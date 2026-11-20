@@ -6,13 +6,14 @@ Swarx uses Go for its local multi-agent runtime and native desktop workbench. Se
 
 Keep `main` linear, including changes from agent worktrees. Every commit after the root must have exactly one parent.
 
-- If a task branch has diverged, rebase it onto the current `main` under the Git authorization rules below. Verify the new tip because a rebase changes its SHA.
-- Integrate the verified task from `main` with `git merge --ff-only <task-branch>`. If the fast-forward fails, keep the task branch and worktree for rebasing and verification.
+- If a task branch has diverged, rebase it onto the current `main` under the Git authorization rules below.
+- In the task worktree, record the tip with `verified_sha=$(git rev-parse HEAD)` and verify that commit.
+- From `main`, confirm the task branch still points to `$verified_sha` and that `git rev-list --count --merges "main..$verified_sha"` returns `0`. Only then run `git merge --ff-only "$verified_sha"`. If either check or the fast-forward fails, preserve the branch and worktree for correction and fresh verification.
 - In each checkout, set `git config --local merge.ff only` and `git config --local pull.ff only`. Check the history with `git rev-list --count --merges main`. The expected result is `0`.
 
 ## Local delivery during development
 
-After changing and validating executable code in the CLI, daemon, MCP server, or desktop app, install the complete standalone binaries locally. Users must be able to run the installed tools directly without `go run` or temporary development scripts.
+After executable changes to the CLI, daemon, MCP server, or desktop app pass final validation, the agent responsible for final delivery installs the standalone binaries and desktop app once from that same worktree. Users must be able to run the installed tools directly without `go run` or temporary development scripts.
 
 1. Build and install both binaries with `CGO_ENABLED=0`. The installation directory is `$(go env GOBIN)`, or `$(go env GOPATH)/bin` when `GOBIN` is empty. Keep it on `PATH`. On this machine it is `/Users/pluto/go/bin`.
 2. Install the self-contained desktop app at `/Applications/Swarx.app`. Generate the bundle in a temporary staging directory with `swarx-gui --bundle-app`. Include the full, matching-architecture CLI at `Contents/MacOS/swarx` so the app can start `swarxd` on demand when opened from Finder.
@@ -22,7 +23,8 @@ After changing and validating executable code in the CLI, daemon, MCP server, or
 
 ```bash
 set -euo pipefail
-cd /Users/pluto/open-swarm
+SWARX_WORKTREE_ROOT="$(git rev-parse --show-toplevel)"
+cd "$SWARX_WORKTREE_ROOT"
 
 # Install the CLI and desktop executable on PATH.
 CGO_ENABLED=0 go install ./cmd/swarx ./cmd/swarx-gui
