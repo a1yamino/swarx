@@ -1,0 +1,490 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+
+	"github.com/a1yamino/open-swarm/internal/protocol"
+)
+
+func (s *Server) registerLeadTools() {
+	s.registerTool(Tool{
+		Name:        "swarm_list_profiles",
+		Description: "List authorized and locally available member profiles (and optional detected CLI candidates) for a workspace or task.",
+		InputSchema: objectSchema(map[string]any{
+			"workspace_path": strProp("Project root directory path."),
+			"task_id":        strProp("Optional task ID to apply task-level profile allowlist."),
+			"lead_agent":     strProp("Foreground lead agent identifier (e.g. agy, codex)."),
+			"task_allowlist": strArrayProp("Optional profile ID allowlist filter."),
+			"include_detect": boolProp("Include locally installed unauthorized CLI candidates."),
+		}, nil),
+	}, s.handleSwarmListProfiles)
+
+	s.registerTool(Tool{
+		Name:        "swarm_create_task",
+		Description: "Create a new Open Swarm collaborative task in a workspace.",
+		InputSchema: objectSchema(map[string]any{
+			"workspace_path":     strProp("Project root directory path (defaults to server working directory)."),
+			"title":              strProp("Short human-readable task title."),
+			"goal":               strProp("Detailed task goal and acceptance criteria."),
+			"conventions":        strArrayProp("Project conventions and constraints workers must follow."),
+			"allowed_profiles":   strArrayProp("Task-scoped profile ID allowlist."),
+			"lead_agent":         strProp("Foreground lead agent identifier (e.g. agy, codex)."),
+			"lead_profile":       strProp("Optional foreground lead profile ID."),
+			"lead_approval_mode": enumProp("Permission approval mode for policy 'ask' verdicts.", "manual", "lead_delegated", "always_allow"),
+			"allow_lead_merge":   boolProp("Whether the user explicitly authorized the lead to merge verified worktree branches."),
+			"worktree_mode":      enumProp("Git worktree strategy for workers.", "auto", "on", "off"),
+			"rework_limit":       intProp("Maximum consecutive verification failures before escalating to lead (default 3)."),
+		}, []string{"title", "goal"}),
+	}, s.handleSwarmCreateTask)
+
+	s.registerTool(Tool{
+		Name:        "swarm_spawn",
+		Description: "Spawn a background worker on a task using an allowlisted profile ID.",
+		InputSchema: objectSchema(map[string]any{
+			"task_id":    strProp("Task ID."),
+			"name":       strProp("Short unique worker name within the task."),
+			"role":       enumProp("Worker role.", "fixer", "verifier", "general"),
+			"profile_id": strProp("Allowlisted profile ID from swarm_list_profiles."),
+			"brief":      strProp("Assignment brief stating ownership, boundaries, and acceptance criteria."),
+			"worktree":   enumProp("Override worktree mode for this worker.", "auto", "on", "off"),
+		}, []string{"task_id", "name", "role", "profile_id", "brief"}),
+	}, s.handleSwarmSpawn)
+
+	s.registerTool(Tool{
+		Name:        "swarm_wait",
+		Description: "Block until the next actionable swarm event (permission_requested, clarification_requested, rework_escalated, merge_conflict, ready_for_lead) or timeout heartbeat.",
+		InputSchema: objectSchema(map[string]any{
+			"task_id":         strProp("Task ID."),
+			"since_seq":       intProp("Only return events after this board sequence number."),
+			"timeout_seconds": intProp("Maximum seconds to wait before returning a heartbeat event."),
+		}, []string{"task_id"}),
+	}, s.handleSwarmWait)
+
+	s.registerTool(Tool{
+		Name:        "swarm_inbox",
+		Description: "Fetch unread board posts, pending permission requests, and waiting merge conflicts for the lead (or specified member).",
+		InputSchema: objectSchema(map[string]any{
+			"task_id":   strProp("Task ID."),
+			"member_id": strProp("Member ID to fetch inbox for (defaults to 'lead')."),
+		}, []string{"task_id"}),
+	}, s.handleSwarmInbox)
+
+	s.registerTool(Tool{
+		Name:        "swarm_post",
+		Description: "Append a message to the task message board as the foreground lead.",
+		InputSchema: objectSchema(map[string]any{
+			"task_id":    strProp("Task ID."),
+			"body":       strProp("Message body."),
+			"recipients": strArrayProp("Optional recipient worker names or 'all'."),
+			"kind":       enumProp("Board post kind (defaults to 'progress').", "brief", "progress", "submit_verify", "verify_pass", "verify_fail", "clarification", "reply", "escalation", "monitor_ping"),
+			"ref_sha":    strProp("Optional git commit SHA reference."),
+			"metadata":   map[string]any{"type": "object", "description": "Optional structured metadata."},
+		}, []string{"task_id", "body"}),
+	}, s.handleSwarmPost)
+
+	s.registerTool(Tool{
+		Name:        "swarm_reply",
+		Description: "Reply to a worker's clarification question and resume the blocked worker.",
+		InputSchema: objectSchema(map[string]any{
+			"task_id":      strProp("Task ID."),
+			"body":         strProp("Clarification answer."),
+			"worker_id":    strProp("Target worker ID."),
+			"worker_name":  strProp("Target worker name."),
+			"reply_to_seq": intProp("Optional clarification board post sequence number."),
+		}, []string{"task_id", "body"}),
+	}, s.handleSwarmReply)
+
+	s.registerTool(Tool{
+		Name:        "swarm_approve",
+		Description: "Resolve a pending delegable permission request as the delegated foreground lead (subject to task lead_approval_mode).",
+		InputSchema: objectSchema(map[string]any{
+			"task_id":       strProp("Task ID."),
+			"permission_id": strProp("Pending permission request ID."),
+			"decision":      enumProp("Approval decision.", "allow", "deny"),
+			"reason":        strProp("Brief audit reason for the decision."),
+		}, []string{"task_id", "permission_id", "decision"}),
+	}, s.handleSwarmApprove)
+
+	s.registerTool(Tool{
+		Name:        "swarm_set_approval_mode",
+		Description: "Toggle a task's lead_approval_mode between manual, lead_delegated, and always_allow.",
+		InputSchema: objectSchema(map[string]any{
+			"task_id": strProp("Task ID."),
+			"mode":    enumProp("Target approval mode.", "manual", "lead_delegated", "always_allow"),
+		}, []string{"task_id", "mode"}),
+	}, s.handleSwarmSetApprovalMode)
+
+	s.registerTool(Tool{
+		Name:        "swarm_merge",
+		Description: "Merge a verified worker worktree branch into the main branch/workspace (requires explicit user allow_lead_merge authorization).",
+		InputSchema: objectSchema(map[string]any{
+			"task_id":       strProp("Task ID."),
+			"worker_id":     strProp("Target worker ID."),
+			"worker_name":   strProp("Target worker name."),
+			"expected_sha":  strProp("Expected verified HEAD commit SHA to guard against drift."),
+			"cleanup_after": boolProp("Clean up temporary worktree and branch after confirmed merge."),
+		}, []string{"task_id"}),
+	}, s.handleSwarmMerge)
+
+	s.registerTool(Tool{
+		Name:        "swarm_switch_profile",
+		Description: "Switch a worker to another allowlisted profile while preserving task context (e.g. after quota exhaustion or driver failure).",
+		InputSchema: objectSchema(map[string]any{
+			"task_id":    strProp("Task ID."),
+			"worker_id":  strProp("Worker ID to switch."),
+			"profile_id": strProp("New allowlisted profile ID."),
+			"reason":     strProp("Reason for switching profile."),
+		}, []string{"task_id", "worker_id", "profile_id"}),
+	}, s.handleSwarmSwitchProfile)
+
+	s.registerTool(Tool{
+		Name:        "swarm_complete",
+		Description: "Mark a task completed after final lead review.",
+		InputSchema: objectSchema(map[string]any{
+			"task_id":        strProp("Task ID."),
+			"summary":        strProp("Final delivery summary."),
+			"cleanup_forced": boolProp("Force clean up remaining temporary worktrees."),
+		}, []string{"task_id"}),
+	}, s.handleSwarmComplete)
+}
+
+func (s *Server) handleSwarmListProfiles(ctx context.Context, raw json.RawMessage) (any, error) {
+	var req protocol.ListProfilesRequest
+	if err := decodeArgs(raw, &req); err != nil {
+		return nil, err
+	}
+	if req.WorkspacePath == "" {
+		req.WorkspacePath = s.cfg.DefaultWorkspacePath
+	}
+	if req.LeadAgent == "" {
+		req.LeadAgent = s.cfg.DefaultLeadAgent
+	}
+	return s.backend.ListProfiles(ctx, req)
+}
+
+func (s *Server) handleSwarmCreateTask(ctx context.Context, raw json.RawMessage) (any, error) {
+	var req protocol.CreateTaskRequest
+	if err := decodeArgs(raw, &req); err != nil {
+		return nil, err
+	}
+	if req.WorkspacePath == "" {
+		req.WorkspacePath = s.cfg.DefaultWorkspacePath
+	}
+	if req.LeadAgent == "" {
+		req.LeadAgent = s.cfg.DefaultLeadAgent
+	}
+	if strings.TrimSpace(req.WorkspacePath) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "workspace_path is required")
+	}
+	if strings.TrimSpace(req.Title) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "title is required")
+	}
+	if strings.TrimSpace(req.Goal) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "goal is required")
+	}
+	if req.LeadApprovalMode != "" && !req.LeadApprovalMode.Valid() {
+		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "invalid lead_approval_mode %q", req.LeadApprovalMode)
+	}
+	if req.WorktreeMode != "" && !req.WorktreeMode.Valid() {
+		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "invalid worktree_mode %q", req.WorktreeMode)
+	}
+	return s.backend.CreateTask(ctx, req)
+}
+
+func (s *Server) handleSwarmSpawn(ctx context.Context, raw json.RawMessage) (any, error) {
+	var args struct {
+		TaskID    string                `json:"task_id"`
+		Name      string                `json:"name"`
+		Role      protocol.WorkerRole   `json:"role"`
+		ProfileID string                `json:"profile_id"`
+		Profile   string                `json:"profile"` // ergonomic alias
+		Brief     string                `json:"brief"`
+		Worktree  protocol.WorktreeMode `json:"worktree"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if args.ProfileID == "" {
+		args.ProfileID = args.Profile
+	}
+	if strings.TrimSpace(args.TaskID) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
+	}
+	if strings.TrimSpace(args.Name) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "name is required")
+	}
+	if !args.Role.Valid() {
+		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "invalid role %q", args.Role)
+	}
+	if strings.TrimSpace(args.ProfileID) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "profile_id is required")
+	}
+	if strings.TrimSpace(args.Brief) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "brief is required")
+	}
+	if args.Worktree != "" && !args.Worktree.Valid() {
+		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "invalid worktree mode %q", args.Worktree)
+	}
+	return s.backend.SpawnWorker(ctx, args.TaskID, protocol.SpawnWorkerRequest{
+		Name:      args.Name,
+		Role:      args.Role,
+		ProfileID: args.ProfileID,
+		Brief:     args.Brief,
+		Worktree:  args.Worktree,
+	})
+}
+
+func (s *Server) handleSwarmWait(ctx context.Context, raw json.RawMessage) (any, error) {
+	var args struct {
+		TaskID         string `json:"task_id"`
+		SinceSeq       int64  `json:"since_seq"`
+		TimeoutSeconds int    `json:"timeout_seconds"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(args.TaskID) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
+	}
+	return s.backend.Wait(ctx, args.TaskID, protocol.WaitRequest{
+		SinceSeq:       args.SinceSeq,
+		TimeoutSeconds: args.TimeoutSeconds,
+	})
+}
+
+func (s *Server) handleSwarmInbox(ctx context.Context, raw json.RawMessage) (any, error) {
+	var args struct {
+		TaskID   string `json:"task_id"`
+		MemberID string `json:"member_id"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(args.TaskID) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
+	}
+	if args.MemberID == "" {
+		args.MemberID = protocol.MemberLead
+	}
+	return s.backend.Inbox(ctx, args.TaskID, args.MemberID)
+}
+
+func (s *Server) handleSwarmPost(ctx context.Context, raw json.RawMessage) (any, error) {
+	var args struct {
+		TaskID     string            `json:"task_id"`
+		Kind       protocol.PostKind `json:"kind"`
+		Recipients []string          `json:"recipients"`
+		RefSHA     string            `json:"ref_sha"`
+		Body       string            `json:"body"`
+		Metadata   map[string]any    `json:"metadata"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(args.TaskID) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
+	}
+	if strings.TrimSpace(args.Body) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "body is required")
+	}
+	kind := args.Kind
+	if kind == "" {
+		kind = protocol.PostProgress
+	}
+	if !kind.Valid() {
+		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "invalid post kind %q", kind)
+	}
+	return s.backend.PostMessage(ctx, args.TaskID, protocol.PostMessageRequest{
+		AuthorID:   protocol.MemberLead,
+		Kind:       kind,
+		Recipients: args.Recipients,
+		RefSHA:     args.RefSHA,
+		Body:       args.Body,
+		Metadata:   args.Metadata,
+	})
+}
+
+func (s *Server) handleSwarmReply(ctx context.Context, raw json.RawMessage) (any, error) {
+	var args struct {
+		TaskID     string `json:"task_id"`
+		WorkerID   string `json:"worker_id"`
+		WorkerName string `json:"worker_name"`
+		ReplyToSeq int64  `json:"reply_to_seq"`
+		Body       string `json:"body"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(args.TaskID) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
+	}
+	if strings.TrimSpace(args.Body) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "body is required")
+	}
+	return s.backend.Reply(ctx, args.TaskID, protocol.ReplyRequest{
+		AuthorID:   protocol.MemberLead,
+		WorkerID:   args.WorkerID,
+		WorkerName: args.WorkerName,
+		ReplyToSeq: args.ReplyToSeq,
+		Body:       args.Body,
+	})
+}
+
+func (s *Server) handleSwarmApprove(ctx context.Context, raw json.RawMessage) (any, error) {
+	var args struct {
+		TaskID       string            `json:"task_id"`
+		PermissionID string            `json:"permission_id"`
+		Decision     protocol.Decision `json:"decision"`
+		Reason       string            `json:"reason"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(args.TaskID) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
+	}
+	if strings.TrimSpace(args.PermissionID) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "permission_id is required")
+	}
+	if !args.Decision.Resolved() {
+		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "decision must be 'allow' or 'deny', got %q", args.Decision)
+	}
+	// Always stamp DecidedByLeadDelegated so the daemon enforces task approval mode
+	// and preserves an accurate audit trail (never spoofing DecidedByUser).
+	return s.backend.ApprovePermission(ctx, args.TaskID, args.PermissionID, protocol.ApprovePermissionRequest{
+		Decision:  args.Decision,
+		DecidedBy: protocol.DecidedByLeadDelegated,
+		Reason:    args.Reason,
+	})
+}
+
+func (s *Server) handleSwarmSetApprovalMode(ctx context.Context, raw json.RawMessage) (any, error) {
+	var args struct {
+		TaskID string                `json:"task_id"`
+		Mode   protocol.ApprovalMode `json:"mode"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(args.TaskID) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
+	}
+	if !args.Mode.Valid() {
+		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "invalid approval mode %q", args.Mode)
+	}
+	return s.backend.SetApprovalMode(ctx, args.TaskID, protocol.SetApprovalModeRequest{
+		Mode:      args.Mode,
+		UpdatedBy: protocol.MemberLead,
+	})
+}
+
+func (s *Server) handleSwarmMerge(ctx context.Context, raw json.RawMessage) (any, error) {
+	var args struct {
+		TaskID       string `json:"task_id"`
+		WorkerID     string `json:"worker_id"`
+		WorkerName   string `json:"worker_name"`
+		ExpectedSHA  string `json:"expected_sha"`
+		CleanupAfter bool   `json:"cleanup_after"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(args.TaskID) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
+	}
+	// Always stamp Actor=lead (and never AllowLeadFlag) so daemon enforces
+	// explicit user authorization (task.AllowLeadMerge).
+	return s.backend.Merge(ctx, args.TaskID, protocol.MergeRequest{
+		WorkerID:     args.WorkerID,
+		WorkerName:   args.WorkerName,
+		ExpectedSHA:  args.ExpectedSHA,
+		Actor:        protocol.MemberLead,
+		CleanupAfter: args.CleanupAfter,
+	})
+}
+
+func (s *Server) handleSwarmSwitchProfile(ctx context.Context, raw json.RawMessage) (any, error) {
+	var args struct {
+		TaskID    string `json:"task_id"`
+		WorkerID  string `json:"worker_id"`
+		ProfileID string `json:"profile_id"`
+		Reason    string `json:"reason"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(args.TaskID) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
+	}
+	if strings.TrimSpace(args.WorkerID) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "worker_id is required")
+	}
+	if strings.TrimSpace(args.ProfileID) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "profile_id is required")
+	}
+	return s.backend.SwitchProfile(ctx, args.TaskID, args.WorkerID, protocol.SwitchProfileRequest{
+		ProfileID: args.ProfileID,
+		Reason:    args.Reason,
+	})
+}
+
+func (s *Server) handleSwarmComplete(ctx context.Context, raw json.RawMessage) (any, error) {
+	var args struct {
+		TaskID        string `json:"task_id"`
+		Summary       string `json:"summary"`
+		CleanupForced bool   `json:"cleanup_forced"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(args.TaskID) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
+	}
+	return s.backend.CompleteTask(ctx, args.TaskID, protocol.CompleteTaskRequest{
+		Summary:       args.Summary,
+		CleanupForced: args.CleanupForced,
+	})
+}
+
+// --- JSON Schema Helpers ---
+
+func objectSchema(props map[string]any, required []string) map[string]any {
+	s := map[string]any{
+		"type":       "object",
+		"properties": props,
+	}
+	if len(required) > 0 {
+		s["required"] = required
+	}
+	return s
+}
+
+func strProp(desc string) map[string]any {
+	return map[string]any{"type": "string", "description": desc}
+}
+
+func boolProp(desc string) map[string]any {
+	return map[string]any{"type": "boolean", "description": desc}
+}
+
+func intProp(desc string) map[string]any {
+	return map[string]any{"type": "integer", "description": desc}
+}
+
+func strArrayProp(desc string) map[string]any {
+	return map[string]any{
+		"type":        "array",
+		"description": desc,
+		"items":       map[string]any{"type": "string"},
+	}
+}
+
+func enumProp(desc string, values ...string) map[string]any {
+	return map[string]any{
+		"type":        "string",
+		"description": desc,
+		"enum":        values,
+	}
+}

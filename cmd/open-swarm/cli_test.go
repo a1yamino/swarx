@@ -1,0 +1,526 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/a1yamino/open-swarm/internal/client"
+	"github.com/a1yamino/open-swarm/internal/mcp"
+	"github.com/a1yamino/open-swarm/internal/protocol"
+)
+
+type cliMockDaemon struct {
+	sock string
+	mu   sync.Mutex
+	reqs []struct {
+		Method string
+		Path   string
+		Query  string
+		Body   map[string]any
+	}
+}
+
+func startCLIMockDaemon(t *testing.T, handler func(w http.ResponseWriter, r *http.Request, body []byte)) *cliMockDaemon {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "osw-cmd-*")
+	if err != nil {
+		t.Fatalf("mkdtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "d.sock")
+
+	md := &cliMockDaemon{sock: sock}
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/attach") {
+			// Do not read body before hijack for PTY upgrade requests.
+			handler(w, r, nil)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		var m map[string]any
+		if len(bytes.TrimSpace(body)) > 0 {
+			_ = json.Unmarshal(body, &m)
+		}
+		md.mu.Lock()
+		md.reqs = append(md.reqs, struct {
+			Method string
+			Path   string
+			Query  string
+			Body   map[string]any
+		}{Method: r.Method, Path: r.URL.Path, Query: r.URL.RawQuery, Body: m})
+		md.mu.Unlock()
+		handler(w, r, body)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		_ = ln.Close()
+	})
+	return md
+}
+
+func (m *cliMockDaemon) last() (method, path, query string, body map[string]any) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r := m.reqs[len(m.reqs)-1]
+	return r.Method, r.Path, r.Query, r.Body
+}
+
+func writeJSONResp(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func newTestApp(sock string, stdin io.Reader) (*App, *bytes.Buffer, *bytes.Buffer) {
+	var stdout, stderr bytes.Buffer
+	app := &App{
+		Stdin:  stdin,
+		Stdout: &stdout,
+		Stderr: &stderr,
+		ClientFactory: func(opts client.Options) *client.Client {
+			if opts.SocketPath == "" {
+				opts.SocketPath = sock
+			}
+			opts.DisableAutoStart = true
+			return client.New(opts)
+		},
+		Getwd: func() (string, error) { return "/repo", nil },
+		LookPath: func(file string) (string, error) {
+			switch file {
+			case "git":
+				return "/usr/bin/git", nil
+			case "agy":
+				return "/opt/homebrew/bin/agy", nil
+			case "codex":
+				return "/opt/homebrew/bin/codex", nil
+			case "npx":
+				return "/opt/homebrew/bin/npx", nil
+			default:
+				return "", errors.New("not found")
+			}
+		},
+	}
+	return app, &stdout, &stderr
+}
+
+func decodeCLIEnvelope(t *testing.T, out []byte) protocol.CLIResponse {
+	t.Helper()
+	var env protocol.CLIResponse
+	if err := json.Unmarshal(out, &env); err != nil {
+		t.Fatalf("unmarshal CLIResponse %q: %v", string(out), err)
+	}
+	return env
+}
+
+func TestDaemonRunnerHookAndMissingRunner(t *testing.T) {
+	app, stdout, stderr := newTestApp("/tmp/unused.sock", nil)
+
+	// Without runner registered, returns structured daemon_unavailable error.
+	code := app.Run(context.Background(), []string{"--json", "daemon", "--socket", "/tmp/x.sock"})
+	if code != 1 {
+		t.Fatalf("expected exit 1 without runner, got %d (stderr=%s)", code, stderr.String())
+	}
+	env := decodeCLIEnvelope(t, stdout.Bytes())
+	if env.OK || env.Error == nil || env.Error.Code != protocol.ErrDaemonUnavailable {
+		t.Fatalf("unexpected missing runner envelope: %+v", env)
+	}
+
+	// With injected DaemonRunner hook, receives parsed DaemonConfig cleanly.
+	var gotCfg DaemonConfig
+	app.DaemonRunner = func(ctx context.Context, cfg DaemonConfig) error {
+		gotCfg = cfg
+		return nil
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = app.Run(context.Background(), []string{
+		"daemon",
+		"--socket", "/tmp/osw-test.sock",
+		"--db", "/tmp/osw-test.db",
+		"--config-dir", "/tmp/osw-cfg",
+		"--state-dir", "/tmp/osw-state",
+	})
+	if code != 0 {
+		t.Fatalf("expected exit 0 with DaemonRunner, got %d (stderr=%s)", code, stderr.String())
+	}
+	if gotCfg.SocketPath != "/tmp/osw-test.sock" || gotCfg.DBPath != "/tmp/osw-test.db" || gotCfg.ConfigDir != "/tmp/osw-cfg" || gotCfg.StateDir != "/tmp/osw-state" {
+		t.Fatalf("unexpected DaemonConfig: %+v", gotCfg)
+	}
+}
+
+func TestProfilesAndTaskSubcommandsJSONAndHuman(t *testing.T) {
+	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == protocol.PathProfiles:
+			writeJSONResp(w, http.StatusOK, protocol.ListProfilesResponse{
+				Profiles:   []protocol.ProfileView{{ID: "self", Agent: "agy", Available: true, BestFor: "general"}},
+				Candidates: []protocol.DetectedCLI{{Agent: "codex", Binary: "codex", Installed: true, ACPAvailable: true}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == protocol.PathProfilesSet:
+			writeJSONResp(w, http.StatusOK, protocol.ProfileView{ID: "codex-v", Agent: "codex", BestFor: "verify", Available: true})
+		case r.Method == http.MethodPost && r.URL.Path == protocol.PathProfilesAllow:
+			writeJSONResp(w, http.StatusOK, protocol.ListProfilesResponse{
+				Profiles: []protocol.ProfileView{{ID: "self", Agent: "agy"}, {ID: "codex-v", Agent: "codex"}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == protocol.PathProfilesValidate:
+			writeJSONResp(w, http.StatusOK, protocol.ValidateProfilesResponse{
+				Valid:    true,
+				Profiles: []protocol.ProfileView{{ID: "self", Agent: "agy", Available: true}},
+				Issues:   []protocol.ProfileIssue{{ProfileID: "codex-v", Severity: "warning", Code: "thinking_unsupported", Message: "ignored"}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == protocol.PathTasks:
+			writeJSONResp(w, http.StatusCreated, protocol.CreateTaskResponse{
+				Task: protocol.Task{ID: "t-1", Title: "Fix CSV", Status: protocol.TaskActive, LeadApprovalMode: protocol.ApprovalLeadDelegated, AllowLeadMerge: true},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == protocol.PathTasks:
+			writeJSONResp(w, http.StatusOK, protocol.ListTasksResponse{
+				Tasks: []protocol.Task{{ID: "t-1", Title: "Fix CSV", Status: protocol.TaskActive, LeadApprovalMode: protocol.ApprovalManual}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-1":
+			writeJSONResp(w, http.StatusOK, protocol.TaskSnapshot{
+				Task:           protocol.Task{ID: "t-1", Title: "Fix CSV", Status: protocol.TaskActive},
+				Workers:        []protocol.Worker{{ID: "w-1", Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Status: protocol.WorkerRunning, BranchName: "swarm/t-1/fixer", HeadSHA: "abcdef123456"}},
+				LatestBoardSeq: 3,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/workers":
+			writeJSONResp(w, http.StatusCreated, protocol.SpawnWorkerResponse{
+				Worker: protocol.Worker{ID: "w-1", Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Status: protocol.WorkerRunning},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/wait":
+			writeJSONResp(w, http.StatusOK, protocol.WaitResponse{
+				Event: protocol.WaitEvent{Type: protocol.EventReadyForLead, TaskID: "t-1", Seq: 4, WorkerName: "fixer", Summary: "ready"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-1/inbox":
+			writeJSONResp(w, http.StatusOK, protocol.InboxResponse{
+				TaskID:      "t-1",
+				MemberID:    "lead",
+				UnreadPosts: []protocol.BoardPost{{Seq: 4, AuthorID: "w-1", Kind: protocol.PostClarification, Body: "quote empty?"}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/board":
+			writeJSONResp(w, http.StatusCreated, protocol.PostMessageResponse{
+				Post: protocol.BoardPost{Seq: 5, TaskID: "t-1", Kind: protocol.PostProgress, Body: "yes"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-1/board":
+			writeJSONResp(w, http.StatusOK, protocol.ListBoardResponse{
+				TaskID: "t-1",
+				Posts:  []protocol.BoardPost{{Seq: 5, AuthorID: "lead", Recipients: []string{"fixer"}, Kind: protocol.PostProgress, Body: "yes"}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/reply":
+			writeJSONResp(w, http.StatusOK, protocol.PostMessageResponse{
+				Post: protocol.BoardPost{Seq: 6, TaskID: "t-1", Kind: protocol.PostReply, Body: "use RFC 4180"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-1/diff":
+			writeJSONResp(w, http.StatusOK, protocol.DiffResponse{
+				TaskID: "t-1",
+				Diffs:  []protocol.BranchDiff{{WorkerName: "fixer", BranchName: "swarm/t-1/fixer", BaseSHA: "1111111", HeadSHA: "2222222", Stat: "1 file", Patch: "+csv"}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/permissions/perm-1/approve":
+			writeJSONResp(w, http.StatusOK, protocol.ApprovePermissionResponse{
+				Permission: protocol.PermissionRequest{ID: "perm-1", Decision: protocol.DecisionAllow, DecidedBy: protocol.DecidedByUser},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/approval-mode":
+			writeJSONResp(w, http.StatusOK, protocol.SetApprovalModeResponse{
+				Task: protocol.Task{ID: "t-1", LeadApprovalMode: protocol.ApprovalAlwaysAllow},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/merge":
+			writeJSONResp(w, http.StatusOK, protocol.MergeResponse{
+				Merged: true, TaskStatus: protocol.TaskActive, BranchName: "swarm/t-1/fixer", MergedSHA: "9999999",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/workers/w-1/switch-profile":
+			writeJSONResp(w, http.StatusOK, protocol.WorkerActionResponse{
+				Worker: protocol.Worker{ID: "w-1", ProfileID: "codex-v", Status: protocol.WorkerRunning}, Handoff: "context_injection",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/complete":
+			writeJSONResp(w, http.StatusOK, protocol.Task{ID: "t-1", Status: protocol.TaskCompleted})
+		default:
+			writeJSONResp(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, r.URL.Path)})
+		}
+	})
+
+	runJSON := func(args ...string) protocol.CLIResponse {
+		t.Helper()
+		app, stdout, stderr := newTestApp(md.sock, nil)
+		code := app.Run(context.Background(), args)
+		if code != 0 {
+			t.Fatalf("cmd %v failed (code=%d) stdout=%s stderr=%s", args, code, stdout.String(), stderr.String())
+		}
+		env := decodeCLIEnvelope(t, stdout.Bytes())
+		if !env.OK {
+			t.Fatalf("cmd %v returned ok=false: %+v", args, env)
+		}
+		return env
+	}
+
+	// Global --json works BOTH before and after subcommand.
+	runJSON("--json", "profiles", "list", "--detect")
+	runJSON("profiles", "set", "--json", "--id", "codex-v", "--agent", "codex", "--best-for", "verify")
+	_, _, _, setBody := md.last()
+	if setBody["model"] != nil || setBody["thinking"] != nil {
+		t.Fatalf("unspecified model/thinking must remain omitted/empty, got %+v", setBody)
+	}
+	runJSON("--json", "profiles", "allow", "self", "codex-v")
+	runJSON("--json", "profiles", "validate")
+
+	// Both `create` and `create-task` (from SKILL.md) work.
+	runJSON("--json", "create", "--title", "Fix CSV", "--goal", "Fix export", "--approval-mode", "lead_delegated", "--allow-lead-merge")
+	runJSON("--json", "create-task", "--title", "Fix CSV", "--goal", "Fix export")
+
+	runJSON("--json", "spawn", "--task", "t-1", "--name", "fixer", "--role", "fixer", "--profile", "self", "--brief", "fix exporter.go")
+	runJSON("--json", "wait", "--task", "t-1", "--since-seq", "1", "--timeout", "5")
+	runJSON("--json", "inbox", "--task", "t-1")
+	runJSON("--json", "post", "--task", "t-1", "--to", "fixer", "--body", "check empty rows")
+	runJSON("--json", "reply", "--task", "t-1", "--worker", "fixer", "--reply-to", "4", "--body", "use RFC 4180")
+	runJSON("--json", "status", "--task", "t-1")
+	runJSON("--json", "status")
+	runJSON("--json", "board", "--task", "t-1")
+	runJSON("--json", "diff", "--task", "t-1", "--worker", "fixer")
+	runJSON("--json", "approve", "--task", "t-1", "--id", "perm-1", "--allow", "--reason", "approved")
+	runJSON("--json", "approve-mode", "--task", "t-1", "always_allow")
+	runJSON("--json", "merge", "--task", "t-1", "--worker", "fixer", "--cleanup", "--authorize-lead=true")
+	_, _, _, mergeBody := md.last()
+	if mergeBody["allow_lead_merge"] != true {
+		t.Fatalf("expected --authorize-lead=true to set allow_lead_merge, got %+v", mergeBody)
+	}
+	runJSON("--json", "switch", "--task", "t-1", "--worker", "w-1", "--profile", "codex-v", "--reason", "quota")
+	runJSON("--json", "complete", "--task", "t-1", "--summary", "done")
+
+	// Also verify human-readable output works cleanly on status & board & diff.
+	app, stdout, stderr := newTestApp(md.sock, nil)
+	if code := app.Run(context.Background(), []string{"status", "--task", "t-1"}); code != 0 || !strings.Contains(stdout.String(), "Fix CSV") {
+		t.Fatalf("human status failed: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestMCPSubcommandModesAndWorkerIsolation(t *testing.T) {
+	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		if r.URL.Path == "/v1/tasks/t-5/board" {
+			writeJSONResp(w, http.StatusOK, protocol.ListBoardResponse{TaskID: "t-5", LatestSeq: 1})
+			return
+		}
+		writeJSONResp(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, r.URL.Path)})
+	})
+
+	// Worker mode without --task/--worker fails cleanly.
+	appBad, stdoutBad, _ := newTestApp(md.sock, strings.NewReader(""))
+	if code := appBad.Run(context.Background(), []string{"--json", "mcp", "--mode=worker"}); code != 1 {
+		t.Fatalf("expected worker mode without --task/--worker to fail, got code=%d", code)
+	}
+	if env := decodeCLIEnvelope(t, stdoutBad.Bytes()); env.OK || env.Error.Code != protocol.ErrInvalidArgument {
+		t.Fatalf("unexpected envelope: %+v", env)
+	}
+
+	// Worker mode via `open-swarm mcp --mode=worker --task t-5 --worker w-5`:
+	// rejects swarm_complete and permits worker_read_board over stdio.
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"swarm_complete","arguments":{"task_id":"t-5"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"worker_read_board","arguments":{}}}`,
+	}, "\n") + "\n"
+
+	app, stdout, stderr := newTestApp(md.sock, strings.NewReader(input))
+	code := app.Run(context.Background(), []string{"mcp", "--mode=worker", "--task", "t-5", "--worker", "w-5", "--token", "secret"})
+	if code != 0 {
+		t.Fatalf("mcp worker exited %d (stderr=%s)", code, stderr.String())
+	}
+
+	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 JSON-RPC responses, got %d: %q", len(lines), stdout.String())
+	}
+
+	byID := make(map[string]mcp.Response)
+	for _, line := range lines {
+		var r mcp.Response
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatalf("unmarshal mcp response %q: %v", line, err)
+		}
+		byID[string(r.ID)] = r
+	}
+	if r1 := byID["1"]; r1.Error == nil || r1.Error.Code != mcp.CodeForbidden {
+		t.Fatalf("expected swarm_complete forbidden in worker mcp, got %+v", r1)
+	}
+	if r2 := byID["2"]; r2.Error != nil {
+		t.Fatalf("expected worker_read_board success, got %+v", r2)
+	}
+}
+
+func TestAttachSubcommandStreamAndDetach(t *testing.T) {
+	var serverSawInput bytes.Buffer
+	var serverMu sync.Mutex
+
+	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		switch r.URL.Path {
+		case protocol.PathPTYSessions:
+			writeJSONResp(w, http.StatusOK, protocol.ListPTYResponse{
+				Sessions: []protocol.PTYSession{{ID: "pty-9", TaskID: "t-1", Status: protocol.PTYRunning}},
+			})
+		case "/v1/pty/sessions/pty-9/attach":
+			hj := w.(http.Hijacker)
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: open-swarm-pty\r\n\r\n")
+			_ = rw.Flush()
+
+			enc := json.NewEncoder(conn)
+			dec := json.NewDecoder(bufio.NewReader(rw))
+
+			_ = enc.Encode(protocol.PTYFrame{Type: protocol.PTYFrameOutput, Data: []byte("welcome>")})
+			_ = enc.Encode(protocol.PTYFrame{Type: protocol.PTYFrameClear})
+
+			for {
+				var f protocol.PTYFrame
+				if err := dec.Decode(&f); err != nil {
+					return
+				}
+				if f.Type == protocol.PTYFrameInput {
+					serverMu.Lock()
+					serverSawInput.Write(f.Data)
+					serverMu.Unlock()
+					_ = enc.Encode(protocol.PTYFrame{Type: protocol.PTYFrameOutput, Data: f.Data})
+				}
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	// Send "hello" followed by Ctrl-] (0x1d) detach byte over stdin pipe.
+	inR, inW := io.Pipe()
+	app, stdout, stderr := newTestApp(md.sock, inR)
+
+	done := make(chan int, 1)
+	go func() {
+		done <- app.Run(context.Background(), []string{"attach", "--task", "t-1"})
+	}()
+
+	_, _ = inW.Write([]byte("hello"))
+	time.Sleep(40 * time.Millisecond)
+	_, _ = inW.Write([]byte{0x1d}) // Ctrl-] detach
+	_ = inW.Close()
+
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("attach exited %d (stderr=%s)", code, stderr.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("attach did not detach cleanly on Ctrl-]")
+	}
+
+	out := stdout.String()
+	if !strings.Contains(out, "welcome>") || !strings.Contains(out, "\x1b[2J\x1b[H") {
+		t.Fatalf("unexpected attach output: %q", out)
+	}
+	serverMu.Lock()
+	gotIn := serverSawInput.String()
+	serverMu.Unlock()
+	if gotIn != "hello" {
+		t.Fatalf("expected server to receive 'hello' before detach byte, got %q", gotIn)
+	}
+}
+
+func TestAttachSubcommandPropagatesRemoteExitCode(t *testing.T) {
+	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		if r.URL.Path != "/v1/pty/sessions/pty-exit/attach" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		hj := w.(http.Hijacker)
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: open-swarm-pty\r\n\r\n")
+		_ = rw.Flush()
+
+		enc := json.NewEncoder(conn)
+		_ = enc.Encode(protocol.PTYFrame{Type: protocol.PTYFrameOutput, Data: []byte("bye\n")})
+		exitCode := 42
+		_ = enc.Encode(protocol.PTYFrame{Type: protocol.PTYFrameExited, ExitCode: &exitCode})
+	})
+
+	app, stdout, _ := newTestApp(md.sock, strings.NewReader(""))
+	code := app.Run(context.Background(), []string{"attach", "--session", "pty-exit"})
+	if code != 42 {
+		t.Fatalf("expected remote exit code 42, got %d", code)
+	}
+	if stdout.String() != "bye\n" {
+		t.Fatalf("expected 'bye\\n' on stdout, got %q", stdout.String())
+	}
+}
+
+func TestDoctorSubcommandRunningAndStoppedDaemon(t *testing.T) {
+	// 1. Stopped daemon: must NOT auto-start, reports daemon_running=false and detected CLIs via LookPath only.
+	appStopped, stdoutStopped, _ := newTestApp("/tmp/definitely-missing-osw.sock", nil)
+	if code := appStopped.Run(context.Background(), []string{"--json", "doctor"}); code != 0 {
+		t.Fatalf("doctor with stopped daemon should exit 0, got %d", code)
+	}
+	envStopped := decodeCLIEnvelope(t, stdoutStopped.Bytes())
+	if !envStopped.OK {
+		t.Fatalf("expected ok=true from doctor: %+v", envStopped)
+	}
+	dataBytes, _ := json.Marshal(envStopped.Data)
+	var rep DoctorReport
+	_ = json.Unmarshal(dataBytes, &rep)
+	if rep.DaemonRunning || !rep.GitAvailable || len(rep.DetectedCLIs) != 4 {
+		t.Fatalf("unexpected stopped doctor report: %+v", rep)
+	}
+	// Verify codex detected npx fallback when codex-acp not in fake LookPath.
+	var codexFound bool
+	for _, c := range rep.DetectedCLIs {
+		if c.Agent == protocol.AgentCodex {
+			codexFound = true
+			if !c.ACPAvailable || !c.ViaFallback {
+				t.Fatalf("expected codex npx fallback in doctor report, got %+v", c)
+			}
+		}
+	}
+	if !codexFound {
+		t.Fatal("expected codex entry in doctor DetectedCLIs")
+	}
+
+	// 2. Running daemon: includes daemon health & profile validation.
+	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		switch r.URL.Path {
+		case protocol.PathHealth:
+			writeJSONResp(w, http.StatusOK, protocol.HealthResponse{Status: "ok", PID: 777})
+		case protocol.PathProfilesValidate:
+			writeJSONResp(w, http.StatusOK, protocol.ValidateProfilesResponse{Valid: true, Profiles: []protocol.ProfileView{{ID: "self"}}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	appUp, stdoutUp, _ := newTestApp(md.sock, nil)
+	if code := appUp.Run(context.Background(), []string{"--json", "doctor"}); code != 0 {
+		t.Fatalf("doctor with running daemon failed: %d", code)
+	}
+	envUp := decodeCLIEnvelope(t, stdoutUp.Bytes())
+	dataUp, _ := json.Marshal(envUp.Data)
+	var repUp DoctorReport
+	_ = json.Unmarshal(dataUp, &repUp)
+	if !repUp.DaemonRunning || repUp.DaemonHealth == nil || repUp.DaemonHealth.PID != 777 || repUp.Validation == nil || !repUp.Validation.Valid {
+		t.Fatalf("unexpected running doctor report: %+v", repUp)
+	}
+}

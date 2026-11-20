@@ -1,0 +1,873 @@
+// Package client implements a thin Go stdlib Unix domain socket client for
+// open-swarmd covering all REST endpoints, SSE event streaming, PTY frame
+// attachment, and daemon lazy-start with socket-ready polling.
+package client
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/a1yamino/open-swarm/internal/protocol"
+)
+
+const (
+	// EnvSocketPath overrides the default Unix socket path for open-swarmd.
+	EnvSocketPath = "OPEN_SWARM_SOCKET"
+	// EnvWorkerToken provides the worker bearer token for restricted worker calls.
+	EnvWorkerToken = "OPEN_SWARM_WORKER_TOKEN"
+
+	// HeaderWorkerToken authenticates restricted worker-scoped daemon requests.
+	HeaderWorkerToken = "X-Open-Swarm-Worker-Token"
+	// HeaderWorkerID identifies the worker making a scoped daemon request.
+	HeaderWorkerID = "X-Open-Swarm-Worker-ID"
+
+	// UpgradeProtocolPTY is the HTTP Upgrade protocol name for PTY NDJSON streams.
+	UpgradeProtocolPTY = "open-swarm-pty"
+
+	defaultDialTimeout    = 5 * time.Second
+	defaultRequestTimeout = 30 * time.Second
+	defaultStartTimeout   = 5 * time.Second
+	defaultDaemonHost     = "open-swarmd"
+)
+
+// StartDaemonFunc starts open-swarmd for the given Unix socket path in the
+// background. It is injectable for deterministic tests.
+type StartDaemonFunc func(ctx context.Context, socketPath string) error
+
+// Options configures a Client connecting to open-swarmd over a Unix socket.
+type Options struct {
+	// SocketPath overrides DefaultSocketPath() when non-empty.
+	SocketPath string
+	// DisableAutoStart disables lazy-starting open-swarmd when the socket is
+	// unreachable. By default auto-start is enabled.
+	DisableAutoStart bool
+	// StartTimeout bounds how long EnsureDaemon waits for /v1/health after
+	// spawning open-swarmd. Defaults to 5s.
+	StartTimeout time.Duration
+	// RequestTimeout is applied to normal RPC calls when the caller's context
+	// carries no deadline. Defaults to 30s.
+	RequestTimeout time.Duration
+	// DaemonBinary overrides os.Executable() when lazy-starting open-swarmd.
+	DaemonBinary string
+	// DaemonArgs overrides the default ["daemon", "--socket", socketPath] args.
+	DaemonArgs []string
+	// StartDaemon overrides process spawning during lazy-start (mainly for tests).
+	StartDaemon StartDaemonFunc
+	// WorkerToken attaches worker authentication headers to outgoing requests.
+	WorkerToken string
+	// WorkerID attaches X-Open-Swarm-Worker-ID to outgoing requests.
+	WorkerID string
+	// DialContext optionally overrides Unix socket dialing (mainly for tests).
+	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
+// Client is a thin Unix domain socket client for open-swarmd.
+type Client struct {
+	socketPath     string
+	autoStart      bool
+	startTimeout   time.Duration
+	requestTimeout time.Duration
+	daemonBinary   string
+	daemonArgs     []string
+	startDaemonFn  StartDaemonFunc
+	workerToken    string
+	workerID       string
+	dialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
+
+	httpClient *http.Client
+	startMu    sync.Mutex
+}
+
+// DefaultSocketPath returns OPEN_SWARM_SOCKET if set, otherwise
+// ~/.local/state/open-swarm/open-swarmd.sock.
+func DefaultSocketPath() string {
+	if v := strings.TrimSpace(os.Getenv(EnvSocketPath)); v != "" {
+		return v
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return filepath.Join(os.TempDir(), "open-swarmd.sock")
+	}
+	return filepath.Join(home, ".local", "state", "open-swarm", "open-swarmd.sock")
+}
+
+// New constructs a Client with the given options.
+func New(opts Options) *Client {
+	socketPath := strings.TrimSpace(opts.SocketPath)
+	if socketPath == "" {
+		socketPath = DefaultSocketPath()
+	}
+	startTimeout := opts.StartTimeout
+	if startTimeout <= 0 {
+		startTimeout = defaultStartTimeout
+	}
+	requestTimeout := opts.RequestTimeout
+	if requestTimeout <= 0 {
+		requestTimeout = defaultRequestTimeout
+	}
+
+	dialFn := opts.DialContext
+	if dialFn == nil {
+		dialer := &net.Dialer{Timeout: defaultDialTimeout}
+		dialFn = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "unix", socketPath)
+		}
+	}
+
+	transport := &http.Transport{
+		DialContext:           dialFn,
+		DisableCompression:    true,
+		IdleConnTimeout:       60 * time.Second,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   16,
+		ResponseHeaderTimeout: 0, // Allow long-polling Wait and SSE streams.
+	}
+
+	return &Client{
+		socketPath:     socketPath,
+		autoStart:      !opts.DisableAutoStart,
+		startTimeout:   startTimeout,
+		requestTimeout: requestTimeout,
+		daemonBinary:   opts.DaemonBinary,
+		daemonArgs:     append([]string(nil), opts.DaemonArgs...),
+		startDaemonFn:  opts.StartDaemon,
+		workerToken:    opts.WorkerToken,
+		workerID:       opts.WorkerID,
+		dialContext:    dialFn,
+		httpClient: &http.Client{
+			Transport: transport,
+			Timeout:   0, // Controlled per-request via context deadlines.
+		},
+	}
+}
+
+// SocketPath returns the configured Unix socket path.
+func (c *Client) SocketPath() string {
+	return c.socketPath
+}
+
+// Close releases idle HTTP connections held by the client.
+func (c *Client) Close() error {
+	if tr, ok := c.httpClient.Transport.(*http.Transport); ok {
+		tr.CloseIdleConnections()
+	}
+	return nil
+}
+
+// --- Health & Workspaces ---
+
+// Health checks open-swarmd health without triggering daemon lazy-start.
+func (c *Client) Health(ctx context.Context) (*protocol.HealthResponse, error) {
+	var resp protocol.HealthResponse
+	if err := c.doJSONNoAutoStart(ctx, http.MethodGet, protocol.PathHealth, nil, nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// ListWorkspaces lists known workspaces registered with open-swarmd.
+func (c *Client) ListWorkspaces(ctx context.Context) (*protocol.WorkspaceListResponse, error) {
+	var resp protocol.WorkspaceListResponse
+	if err := c.doJSON(ctx, http.MethodGet, protocol.PathWorkspaces, nil, nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// EnsureWorkspace registers or looks up a workspace by its root directory path.
+func (c *Client) EnsureWorkspace(ctx context.Context, req protocol.EnsureWorkspaceRequest) (*protocol.Workspace, error) {
+	var resp protocol.Workspace
+	if err := c.doJSON(ctx, http.MethodPost, protocol.PathWorkspaces, nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// --- Profiles ---
+
+// ListProfiles returns authorized profiles (and optionally detected local CLI
+// candidates) for a workspace or task context.
+func (c *Client) ListProfiles(ctx context.Context, req protocol.ListProfilesRequest) (*protocol.ListProfilesResponse, error) {
+	var resp protocol.ListProfilesResponse
+	if err := c.doJSON(ctx, http.MethodPost, protocol.PathProfiles, nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// SetProfile adds or updates a profile entry in global or repo profiles.yaml.
+func (c *Client) SetProfile(ctx context.Context, req protocol.SetProfileRequest) (*protocol.ProfileView, error) {
+	var resp protocol.ProfileView
+	if err := c.doJSON(ctx, http.MethodPost, protocol.PathProfilesSet, nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// AllowProfiles narrows the repo-level allow_profiles list.
+func (c *Client) AllowProfiles(ctx context.Context, req protocol.AllowProfilesRequest) (*protocol.ListProfilesResponse, error) {
+	var resp protocol.ListProfilesResponse
+	if err := c.doJSON(ctx, http.MethodPost, protocol.PathProfilesAllow, nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// ValidateProfiles validates profiles.yaml schema, driver availability, and
+// thinking-level compatibility.
+func (c *Client) ValidateProfiles(ctx context.Context, req protocol.ValidateProfilesRequest) (*protocol.ValidateProfilesResponse, error) {
+	var resp protocol.ValidateProfilesResponse
+	if err := c.doJSON(ctx, http.MethodPost, protocol.PathProfilesValidate, nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// --- Tasks ---
+
+// ListTasksFilter filters tasks returned by ListTasks.
+type ListTasksFilter struct {
+	WorkspaceID   string
+	WorkspacePath string
+	Status        protocol.TaskStatus
+}
+
+// ListTasks returns tasks matching the optional filter.
+func (c *Client) ListTasks(ctx context.Context, filter ListTasksFilter) (*protocol.ListTasksResponse, error) {
+	q := url.Values{}
+	if filter.WorkspaceID != "" {
+		q.Set("workspace_id", filter.WorkspaceID)
+	}
+	if filter.WorkspacePath != "" {
+		q.Set("workspace_path", filter.WorkspacePath)
+	}
+	if filter.Status != "" {
+		q.Set("status", string(filter.Status))
+	}
+	var resp protocol.ListTasksResponse
+	if err := c.doJSON(ctx, http.MethodGet, protocol.PathTasks, q, nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// CreateTask creates a new swarm task in a workspace.
+func (c *Client) CreateTask(ctx context.Context, req protocol.CreateTaskRequest) (*protocol.CreateTaskResponse, error) {
+	var resp protocol.CreateTaskResponse
+	if err := c.doJSON(ctx, http.MethodPost, protocol.PathTasks, nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// GetTask fetches the aggregated TaskSnapshot for a task.
+func (c *Client) GetTask(ctx context.Context, taskID string) (*protocol.TaskSnapshot, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	var resp protocol.TaskSnapshot
+	if err := c.doJSON(ctx, http.MethodGet, taskPath(taskID), nil, nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// CompleteTask marks a task completed after lead final review.
+func (c *Client) CompleteTask(ctx context.Context, taskID string, req protocol.CompleteTaskRequest) (*protocol.Task, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	var resp protocol.Task
+	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "complete"), nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// CancelTask cancels a task and optionally discards unmerged worktrees.
+func (c *Client) CancelTask(ctx context.Context, taskID string, req protocol.CancelTaskRequest) (*protocol.Task, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	var resp protocol.Task
+	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "cancel"), nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// --- Workers ---
+
+// SpawnWorker spawns a background worker on a task using an allowlisted profile.
+func (c *Client) SpawnWorker(ctx context.Context, taskID string, req protocol.SpawnWorkerRequest) (*protocol.SpawnWorkerResponse, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	var resp protocol.SpawnWorkerResponse
+	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "workers"), nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// StopWorker stops a running or waiting worker.
+func (c *Client) StopWorker(ctx context.Context, taskID, workerID string, req protocol.StopWorkerRequest) (*protocol.WorkerActionResponse, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	if err := requireID("worker_id", workerID); err != nil {
+		return nil, err
+	}
+	var resp protocol.WorkerActionResponse
+	if err := c.doJSON(ctx, http.MethodPost, workerPath(taskID, workerID, "stop"), nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// RetryWorker retries a failed, stopped, or quota-exhausted worker.
+func (c *Client) RetryWorker(ctx context.Context, taskID, workerID string, req protocol.RetryWorkerRequest) (*protocol.WorkerActionResponse, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	if err := requireID("worker_id", workerID); err != nil {
+		return nil, err
+	}
+	var resp protocol.WorkerActionResponse
+	if err := c.doJSON(ctx, http.MethodPost, workerPath(taskID, workerID, "retry"), nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// SwitchProfile switches a worker to a new profile while preserving task context.
+func (c *Client) SwitchProfile(ctx context.Context, taskID, workerID string, req protocol.SwitchProfileRequest) (*protocol.WorkerActionResponse, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	if err := requireID("worker_id", workerID); err != nil {
+		return nil, err
+	}
+	var resp protocol.WorkerActionResponse
+	if err := c.doJSON(ctx, http.MethodPost, workerPath(taskID, workerID, "switch-profile"), nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// --- Board, Inbox, Verification, Clarifications, Cursors & Wait ---
+
+// ListBoardOptions filters board posts returned by ListBoard.
+type ListBoardOptions struct {
+	SinceSeq int64
+	Limit    int
+	MemberID string
+}
+
+// ListBoard returns ordered append-only board posts for a task.
+func (c *Client) ListBoard(ctx context.Context, taskID string, opts ListBoardOptions) (*protocol.ListBoardResponse, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	q := url.Values{}
+	if opts.SinceSeq > 0 {
+		q.Set("since_seq", strconv.FormatInt(opts.SinceSeq, 10))
+	}
+	if opts.Limit > 0 {
+		q.Set("limit", strconv.Itoa(opts.Limit))
+	}
+	if opts.MemberID != "" {
+		q.Set("member_id", opts.MemberID)
+	}
+	var resp protocol.ListBoardResponse
+	if err := c.doJSON(ctx, http.MethodGet, taskPath(taskID, "board"), q, nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// PostMessage appends a new message to a task's board.
+func (c *Client) PostMessage(ctx context.Context, taskID string, req protocol.PostMessageRequest) (*protocol.PostMessageResponse, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	var resp protocol.PostMessageResponse
+	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "board"), nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// Inbox fetches unread/actionable posts, pending permissions, and waiting merges
+// for a member (defaults to "lead" when memberID is empty).
+func (c *Client) Inbox(ctx context.Context, taskID, memberID string) (*protocol.InboxResponse, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	q := url.Values{}
+	if memberID != "" {
+		q.Set("member_id", memberID)
+	}
+	var resp protocol.InboxResponse
+	if err := c.doJSON(ctx, http.MethodGet, taskPath(taskID, "inbox"), q, nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// Reply answers a worker's clarification question and resumes the worker.
+func (c *Client) Reply(ctx context.Context, taskID string, req protocol.ReplyRequest) (*protocol.PostMessageResponse, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	var resp protocol.PostMessageResponse
+	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "reply"), nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// SubmitVerify commits a worker's worktree branch, anchors HEAD SHA, and
+// notifies verifier(s).
+func (c *Client) SubmitVerify(ctx context.Context, taskID string, req protocol.SubmitVerifyRequest) (*protocol.SubmitVerifyResponse, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	var resp protocol.SubmitVerifyResponse
+	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "submit-verify"), nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// ReportVerify records a verifier's pass/fail report against an immutable SHA.
+func (c *Client) ReportVerify(ctx context.Context, taskID string, req protocol.ReportVerifyRequest) (*protocol.ReportVerifyResponse, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	var resp protocol.ReportVerifyResponse
+	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "report-verify"), nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// AskLead raises a design/requirements clarification question from a worker.
+func (c *Client) AskLead(ctx context.Context, taskID string, req protocol.AskLeadRequest) (*protocol.PostMessageResponse, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	var resp protocol.PostMessageResponse
+	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "ask-lead"), nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// AckCursor advances a member's read/processed sequence cursor.
+func (c *Client) AckCursor(ctx context.Context, taskID string, req protocol.AckCursorRequest) (*protocol.MemberCursor, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	var resp protocol.MemberCursor
+	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "cursor"), nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// Wait blocks until the next actionable WaitEvent or timeout heartbeat.
+func (c *Client) Wait(ctx context.Context, taskID string, req protocol.WaitRequest) (*protocol.WaitResponse, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	waitCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		timeout := 75 * time.Second
+		if req.TimeoutSeconds > 0 {
+			timeout = time.Duration(req.TimeoutSeconds)*time.Second + 15*time.Second
+		}
+		waitCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	var resp protocol.WaitResponse
+	if err := c.doJSONWithContext(waitCtx, http.MethodPost, taskPath(taskID, "wait"), nil, req, &resp, c.autoStart); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// --- Permissions, Approval Mode, Merge & Diff ---
+
+// ListPermissions returns permission requests (optionally only pending ones)
+// for a task.
+func (c *Client) ListPermissions(ctx context.Context, taskID string, pendingOnly bool) (*protocol.ListPermissionsResponse, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	q := url.Values{}
+	if pendingOnly {
+		q.Set("pending_only", "true")
+	}
+	var resp protocol.ListPermissionsResponse
+	if err := c.doJSON(ctx, http.MethodGet, taskPath(taskID, "permissions"), q, nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// ApprovePermission resolves a pending permission request.
+func (c *Client) ApprovePermission(ctx context.Context, taskID, permID string, req protocol.ApprovePermissionRequest) (*protocol.ApprovePermissionResponse, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	if err := requireID("permission_id", permID); err != nil {
+		return nil, err
+	}
+	var resp protocol.ApprovePermissionResponse
+	path := taskPath(taskID, "permissions", permID, "approve")
+	if err := c.doJSON(ctx, http.MethodPost, path, nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// SetApprovalMode dynamically toggles a task's lead_approval_mode.
+func (c *Client) SetApprovalMode(ctx context.Context, taskID string, req protocol.SetApprovalModeRequest) (*protocol.SetApprovalModeResponse, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	var resp protocol.SetApprovalModeResponse
+	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "approval-mode"), nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// Merge merges a verified worktree branch into the main branch/workspace.
+func (c *Client) Merge(ctx context.Context, taskID string, req protocol.MergeRequest) (*protocol.MergeResponse, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	var resp protocol.MergeResponse
+	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "merge"), nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// DiffOptions filters diffs returned by Diff.
+type DiffOptions struct {
+	WorkerID   string
+	WorkerName string
+}
+
+// Diff fetches branch/workspace diffs for a task.
+func (c *Client) Diff(ctx context.Context, taskID string, opts DiffOptions) (*protocol.DiffResponse, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	q := url.Values{}
+	if opts.WorkerID != "" {
+		q.Set("worker_id", opts.WorkerID)
+	}
+	if opts.WorkerName != "" {
+		q.Set("worker_name", opts.WorkerName)
+	}
+	var resp protocol.DiffResponse
+	if err := c.doJSON(ctx, http.MethodGet, taskPath(taskID, "diff"), q, nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// --- PTY Session Control ---
+
+// ListPTYFilter filters PTY sessions returned by ListPTYSessions.
+type ListPTYFilter struct {
+	WorkspaceID string
+	TaskID      string
+}
+
+// ListPTYSessions lists daemon-hosted foreground PTY sessions.
+func (c *Client) ListPTYSessions(ctx context.Context, filter ListPTYFilter) (*protocol.ListPTYResponse, error) {
+	q := url.Values{}
+	if filter.WorkspaceID != "" {
+		q.Set("workspace_id", filter.WorkspaceID)
+	}
+	if filter.TaskID != "" {
+		q.Set("task_id", filter.TaskID)
+	}
+	var resp protocol.ListPTYResponse
+	if err := c.doJSON(ctx, http.MethodGet, protocol.PathPTYSessions, q, nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// CreatePTYSession starts a daemon-hosted foreground CLI PTY session.
+func (c *Client) CreatePTYSession(ctx context.Context, req protocol.CreatePTYRequest) (*protocol.CreatePTYResponse, error) {
+	var resp protocol.CreatePTYResponse
+	if err := c.doJSON(ctx, http.MethodPost, protocol.PathPTYSessions, nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// GetPTYSession retrieves metadata for a single PTY session.
+func (c *Client) GetPTYSession(ctx context.Context, sessionID string) (*protocol.PTYSession, error) {
+	if err := requireID("session_id", sessionID); err != nil {
+		return nil, err
+	}
+	var resp protocol.PTYSession
+	if err := c.doJSON(ctx, http.MethodGet, ptyPath(sessionID), nil, nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// ResizePTYSession resizes a daemon-hosted PTY session via REST.
+func (c *Client) ResizePTYSession(ctx context.Context, sessionID string, req protocol.ResizePTYRequest) error {
+	if err := requireID("session_id", sessionID); err != nil {
+		return err
+	}
+	return c.doJSON(ctx, http.MethodPost, ptyPath(sessionID, "resize"), nil, req, nil)
+}
+
+// ClearPTYSession sends a server-side clear screen request for a PTY session.
+func (c *Client) ClearPTYSession(ctx context.Context, sessionID string) error {
+	if err := requireID("session_id", sessionID); err != nil {
+		return err
+	}
+	return c.doJSON(ctx, http.MethodPost, ptyPath(sessionID, "clear"), nil, nil, nil)
+}
+
+// DeletePTYSession terminates a daemon-hosted PTY session.
+func (c *Client) DeletePTYSession(ctx context.Context, sessionID string) error {
+	if err := requireID("session_id", sessionID); err != nil {
+		return err
+	}
+	return c.doJSON(ctx, http.MethodDelete, ptyPath(sessionID), nil, nil, nil)
+}
+
+// --- Internal HTTP Helpers ---
+
+func (c *Client) doJSON(ctx context.Context, method, path string, query url.Values, reqBody, out any) error {
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		reqCtx, cancel = context.WithTimeout(ctx, c.requestTimeout)
+		defer cancel()
+	}
+	return c.doJSONWithContext(reqCtx, method, path, query, reqBody, out, c.autoStart)
+}
+
+func (c *Client) doJSONNoAutoStart(ctx context.Context, method, path string, query url.Values, reqBody, out any) error {
+	reqCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		reqCtx, cancel = context.WithTimeout(ctx, c.requestTimeout)
+		defer cancel()
+	}
+	return c.doJSONWithContext(reqCtx, method, path, query, reqBody, out, false)
+}
+
+func (c *Client) doJSONWithContext(ctx context.Context, method, path string, query url.Values, reqBody, out any, allowAutoStart bool) error {
+	var payload []byte
+	if reqBody != nil {
+		var err error
+		payload, err = json.Marshal(reqBody)
+		if err != nil {
+			return protocol.WrapError(protocol.ErrInvalidArgument, "encode request body", err)
+		}
+	}
+
+	resp, err := c.sendRequest(ctx, method, path, query, payload, allowAutoStart)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return protocol.WrapError(protocol.ErrInternal, "read daemon response", err)
+	}
+
+	if resp.StatusCode >= 400 {
+		return decodeHTTPError(resp.StatusCode, body)
+	}
+
+	if out == nil || len(bytes.TrimSpace(body)) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		return protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("decode %s %s response", method, path), err)
+	}
+	return nil
+}
+
+func (c *Client) sendRequest(ctx context.Context, method, path string, query url.Values, payload []byte, allowAutoStart bool) (*http.Response, error) {
+	buildReq := func() (*http.Request, error) {
+		u := buildURL(path, query)
+		var bodyReader io.Reader
+		if payload != nil {
+			bodyReader = bytes.NewReader(payload)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, u, bodyReader)
+		if err != nil {
+			return nil, protocol.WrapError(protocol.ErrInvalidArgument, "build daemon request", err)
+		}
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("Accept", "application/json")
+		c.applyAuthHeaders(req.Header)
+		return req, nil
+	}
+
+	req, err := buildReq()
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err == nil {
+		return resp, nil
+	}
+
+	if allowAutoStart && isDaemonUnreachable(err) && ctx.Err() == nil {
+		if startErr := c.EnsureDaemon(ctx); startErr != nil {
+			return nil, startErr
+		}
+		retryReq, reqErr := buildReq()
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		resp, err = c.httpClient.Do(retryReq)
+		if err == nil {
+			return resp, nil
+		}
+	}
+
+	return nil, classifyTransportError(ctx, err, c.socketPath)
+}
+
+func (c *Client) applyAuthHeaders(h http.Header) {
+	if c.workerToken != "" {
+		h.Set(HeaderWorkerToken, c.workerToken)
+		h.Set("Authorization", "Bearer "+c.workerToken)
+	}
+	if c.workerID != "" {
+		h.Set(HeaderWorkerID, c.workerID)
+	}
+}
+
+func buildURL(path string, query url.Values) string {
+	u := "http://" + defaultDaemonHost + path
+	if len(query) > 0 {
+		u += "?" + query.Encode()
+	}
+	return u
+}
+
+func taskPath(taskID string, parts ...string) string {
+	segs := make([]string, 0, 2+len(parts))
+	segs = append(segs, protocol.PathTasks, url.PathEscape(taskID))
+	for _, p := range parts {
+		segs = append(segs, url.PathEscape(p))
+	}
+	return strings.Join(segs, "/")
+}
+
+func workerPath(taskID, workerID string, parts ...string) string {
+	segs := make([]string, 0, 4+len(parts))
+	segs = append(segs, protocol.PathTasks, url.PathEscape(taskID), "workers", url.PathEscape(workerID))
+	for _, p := range parts {
+		segs = append(segs, url.PathEscape(p))
+	}
+	return strings.Join(segs, "/")
+}
+
+func ptyPath(sessionID string, parts ...string) string {
+	segs := make([]string, 0, 2+len(parts))
+	segs = append(segs, protocol.PathPTYSessions, url.PathEscape(sessionID))
+	for _, p := range parts {
+		segs = append(segs, url.PathEscape(p))
+	}
+	return strings.Join(segs, "/")
+}
+
+func requireID(name, value string) error {
+	if strings.TrimSpace(value) == "" {
+		return protocol.Errorf(protocol.ErrInvalidArgument, "%s is required", name)
+	}
+	return nil
+}
+
+func decodeHTTPError(status int, body []byte) error {
+	var env protocol.ErrorEnvelope
+	if len(body) > 0 && json.Unmarshal(body, &env) == nil && env.Error != nil && (env.Error.Code != "" || env.Error.Message != "") {
+		if env.Error.Code == "" {
+			env.Error.Code = errorCodeForHTTPStatus(status)
+		}
+		return env.Error
+	}
+	var direct protocol.Error
+	if len(body) > 0 && json.Unmarshal(body, &direct) == nil && direct.Code != "" {
+		return &direct
+	}
+	msg := strings.TrimSpace(string(body))
+	if msg == "" {
+		msg = http.StatusText(status)
+	}
+	return protocol.NewError(errorCodeForHTTPStatus(status), msg)
+}
+
+func errorCodeForHTTPStatus(status int) protocol.ErrorCode {
+	switch status {
+	case http.StatusBadRequest:
+		return protocol.ErrInvalidArgument
+	case http.StatusUnauthorized:
+		return protocol.ErrUnauthorized
+	case http.StatusForbidden:
+		return protocol.ErrForbidden
+	case http.StatusNotFound:
+		return protocol.ErrNotFound
+	case http.StatusConflict:
+		return protocol.ErrConflict
+	case http.StatusTooManyRequests:
+		return protocol.ErrQuotaExhausted
+	case http.StatusGatewayTimeout:
+		return protocol.ErrTimeout
+	case http.StatusServiceUnavailable:
+		return protocol.ErrDaemonUnavailable
+	default:
+		return protocol.ErrInternal
+	}
+}
+
+func classifyTransportError(ctx context.Context, err error, socketPath string) error {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return protocol.WrapError(protocol.ErrTimeout, "daemon request timed out", err)
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		return protocol.WrapError(protocol.ErrTimeout, "daemon request cancelled", err)
+	}
+	if isDaemonUnreachable(err) {
+		return protocol.WrapError(protocol.ErrDaemonUnavailable, fmt.Sprintf("open-swarmd unavailable at %s", socketPath), err).WithRetryable(true)
+	}
+	return protocol.WrapError(protocol.ErrDaemonUnavailable, "daemon transport error", err).WithRetryable(true)
+}

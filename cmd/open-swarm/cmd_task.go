@@ -1,0 +1,743 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"strings"
+
+	"github.com/a1yamino/open-swarm/internal/client"
+	"github.com/a1yamino/open-swarm/internal/protocol"
+)
+
+func (a *App) cmdCreate(ctx context.Context, g *globalOpts, args []string) int {
+	var (
+		workspace       string
+		title           string
+		goal            string
+		leadAgent       = protocol.AgentAntigravity
+		leadProfile     string
+		approvalModeStr = string(protocol.ApprovalManual)
+		allowLeadMerge  bool
+		worktreeStr     = string(protocol.WorktreeAuto)
+		reworkLimit     int
+		conventions     repeatStringFlag
+		allowedProfiles stringSliceFlag
+	)
+	fs := a.newFlagSet("create", g)
+	fs.StringVar(&workspace, "workspace", "", "Workspace root path (defaults to cwd)")
+	fs.StringVar(&title, "title", "", "Task title (required)")
+	fs.StringVar(&goal, "goal", "", "Task goal and acceptance criteria (required)")
+	fs.StringVar(&leadAgent, "lead-agent", leadAgent, "Foreground lead agent identifier")
+	fs.StringVar(&leadProfile, "lead-profile", "", "Optional foreground lead profile ID")
+	fs.StringVar(&approvalModeStr, "approval-mode", approvalModeStr, "Approval mode: manual | lead_delegated | always_allow")
+	fs.BoolVar(&allowLeadMerge, "allow-lead-merge", false, "Authorize foreground lead to merge verified worktree branches")
+	fs.StringVar(&worktreeStr, "worktree", worktreeStr, "Worktree mode: auto | on | off")
+	fs.IntVar(&reworkLimit, "rework-limit", 0, "Max verification rework rounds before escalation (default 3)")
+	fs.Var(&conventions, "convention", "Task convention/constraint (repeatable)")
+	fs.Var(&allowedProfiles, "allow-profile", "Task-scoped allowed profile IDs (repeatable or comma-separated)")
+
+	if code, ok := a.parseFlags(fs, args, g); !ok {
+		return code
+	}
+	if strings.TrimSpace(title) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--title is required"))
+	}
+	if strings.TrimSpace(goal) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--goal is required"))
+	}
+	approvalMode := protocol.ApprovalMode(approvalModeStr)
+	if !approvalMode.Valid() {
+		return a.fail(*g, protocol.Errorf(protocol.ErrInvalidArgument, "invalid --approval-mode %q", approvalModeStr))
+	}
+	worktreeMode := protocol.WorktreeMode(worktreeStr)
+	if !worktreeMode.Valid() {
+		return a.fail(*g, protocol.Errorf(protocol.ErrInvalidArgument, "invalid --worktree %q", worktreeStr))
+	}
+
+	cli := a.newClient(*g)
+	defer cli.Close()
+
+	resp, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath:    a.defaultWorkspace(workspace),
+		Title:            title,
+		Goal:             goal,
+		Conventions:      conventions,
+		AllowedProfiles:  allowedProfiles,
+		LeadAgent:        leadAgent,
+		LeadProfile:      leadProfile,
+		LeadApprovalMode: approvalMode,
+		AllowLeadMerge:   allowLeadMerge,
+		WorktreeMode:     worktreeMode,
+		ReworkLimit:      reworkLimit,
+	})
+	if err != nil {
+		return a.fail(*g, err)
+	}
+	return a.succeed(*g, resp, func(w io.Writer) {
+		fmt.Fprintf(w, "Created task %s: %s (status=%s, approval=%s, allow_lead_merge=%v)\n",
+			resp.Task.ID, resp.Task.Title, resp.Task.Status, resp.Task.LeadApprovalMode, resp.Task.AllowLeadMerge)
+	})
+}
+
+func (a *App) cmdSpawn(ctx context.Context, g *globalOpts, args []string) int {
+	var (
+		taskID      string
+		name        string
+		roleStr     = string(protocol.RoleGeneral)
+		profileID   string
+		brief       string
+		worktreeStr string
+	)
+	fs := a.newFlagSet("spawn", g)
+	fs.StringVar(&taskID, "task", "", "Task ID (required)")
+	fs.StringVar(&name, "name", "", "Worker name (required)")
+	fs.StringVar(&roleStr, "role", roleStr, "Worker role: fixer | verifier | general")
+	fs.StringVar(&profileID, "profile", "", "Allowlisted profile ID (required)")
+	fs.StringVar(&profileID, "profile-id", "", "Alias for --profile")
+	fs.StringVar(&brief, "brief", "", "Worker assignment brief (required)")
+	fs.StringVar(&worktreeStr, "worktree", "", "Override worktree mode: auto | on | off")
+
+	if code, ok := a.parseFlags(fs, args, g); !ok {
+		return code
+	}
+	if strings.TrimSpace(taskID) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
+	}
+	if strings.TrimSpace(name) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--name is required"))
+	}
+	role := protocol.WorkerRole(roleStr)
+	if !role.Valid() {
+		return a.fail(*g, protocol.Errorf(protocol.ErrInvalidArgument, "invalid --role %q", roleStr))
+	}
+	if strings.TrimSpace(profileID) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--profile is required"))
+	}
+	if strings.TrimSpace(brief) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--brief is required"))
+	}
+	var wt protocol.WorktreeMode
+	if worktreeStr != "" {
+		wt = protocol.WorktreeMode(worktreeStr)
+		if !wt.Valid() {
+			return a.fail(*g, protocol.Errorf(protocol.ErrInvalidArgument, "invalid --worktree %q", worktreeStr))
+		}
+	}
+
+	cli := a.newClient(*g)
+	defer cli.Close()
+
+	resp, err := cli.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+		Name:      name,
+		Role:      role,
+		ProfileID: profileID,
+		Brief:     brief,
+		Worktree:  wt,
+	})
+	if err != nil {
+		return a.fail(*g, err)
+	}
+	return a.succeed(*g, resp, func(w io.Writer) {
+		fmt.Fprintf(w, "Spawned worker %s (%s, role=%s, profile=%s, status=%s)\n",
+			resp.Worker.ID, resp.Worker.Name, resp.Worker.Role, resp.Worker.ProfileID, resp.Worker.Status)
+	})
+}
+
+func (a *App) cmdWait(ctx context.Context, g *globalOpts, args []string) int {
+	var (
+		taskID   string
+		sinceSeq int64
+		timeout  = 60
+	)
+	fs := a.newFlagSet("wait", g)
+	fs.StringVar(&taskID, "task", "", "Task ID (required)")
+	fs.Int64Var(&sinceSeq, "since-seq", 0, "Wait for events after this board sequence")
+	fs.IntVar(&timeout, "timeout", timeout, "Timeout in seconds before heartbeat")
+
+	if code, ok := a.parseFlags(fs, args, g); !ok {
+		return code
+	}
+	if strings.TrimSpace(taskID) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
+	}
+
+	cli := a.newClient(*g)
+	defer cli.Close()
+
+	resp, err := cli.Wait(ctx, taskID, protocol.WaitRequest{
+		SinceSeq:       sinceSeq,
+		TimeoutSeconds: timeout,
+	})
+	if err != nil {
+		return a.fail(*g, err)
+	}
+	return a.succeed(*g, resp, func(w io.Writer) {
+		ev := resp.Event
+		fmt.Fprintf(w, "[%s] task=%s seq=%d worker=%s: %s\n", ev.Type, ev.TaskID, ev.Seq, ev.WorkerName, ev.Summary)
+	})
+}
+
+func (a *App) cmdInbox(ctx context.Context, g *globalOpts, args []string) int {
+	var (
+		taskID   string
+		memberID = protocol.MemberLead
+	)
+	fs := a.newFlagSet("inbox", g)
+	fs.StringVar(&taskID, "task", "", "Task ID (required)")
+	fs.StringVar(&memberID, "member", memberID, "Member ID (defaults to lead)")
+
+	if code, ok := a.parseFlags(fs, args, g); !ok {
+		return code
+	}
+	if strings.TrimSpace(taskID) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
+	}
+
+	cli := a.newClient(*g)
+	defer cli.Close()
+
+	resp, err := cli.Inbox(ctx, taskID, memberID)
+	if err != nil {
+		return a.fail(*g, err)
+	}
+	return a.succeed(*g, resp, func(w io.Writer) {
+		fmt.Fprintf(w, "Inbox for %s on task %s (cursor read=%d processed=%d):\n",
+			resp.MemberID, resp.TaskID, resp.Cursor.LastReadSeq, resp.Cursor.LastProcessedSeq)
+		fmt.Fprintf(w, "  Unread posts: %d | Pending permissions: %d | Waiting merges: %d\n",
+			len(resp.UnreadPosts), len(resp.PendingPermissions), len(resp.WaitingMerge))
+		for _, p := range resp.UnreadPosts {
+			fmt.Fprintf(w, "  #%d [%s] %s: %s\n", p.Seq, p.Kind, p.AuthorID, p.Body)
+		}
+		for _, perm := range resp.PendingPermissions {
+			fmt.Fprintf(w, "  [PERM %s] worker=%s tool=%s target=%q rule=%s\n",
+				perm.ID, perm.WorkerID, perm.ToolName, perm.CommandOrPath, perm.MatchedRule)
+		}
+		for _, m := range resp.WaitingMerge {
+			fmt.Fprintf(w, "  [MERGE %s] branch=%s reason=%s %s\n", m.WorkerName, m.BranchName, m.Reason, m.Message)
+		}
+	})
+}
+
+func (a *App) cmdPost(ctx context.Context, g *globalOpts, args []string) int {
+	var (
+		taskID     string
+		author     = protocol.MemberLead
+		kindStr    = string(protocol.PostProgress)
+		recipients stringSliceFlag
+		refSHA     string
+		body       string
+	)
+	fs := a.newFlagSet("post", g)
+	fs.StringVar(&taskID, "task", "", "Task ID (required)")
+	fs.StringVar(&author, "author", author, "Author ID (default lead)")
+	fs.StringVar(&kindStr, "kind", kindStr, "Post kind")
+	fs.Var(&recipients, "to", "Recipient member IDs/names (repeatable or comma-separated)")
+	fs.StringVar(&refSHA, "ref-sha", "", "Optional commit SHA reference")
+	fs.StringVar(&body, "body", "", "Message body (or positional args)")
+
+	if code, ok := a.parseFlags(fs, args, g); !ok {
+		return code
+	}
+	if body == "" && fs.NArg() > 0 {
+		body = strings.Join(fs.Args(), " ")
+	}
+	if strings.TrimSpace(taskID) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
+	}
+	if strings.TrimSpace(body) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--body is required"))
+	}
+	kind := protocol.PostKind(kindStr)
+	if !kind.Valid() {
+		return a.fail(*g, protocol.Errorf(protocol.ErrInvalidArgument, "invalid --kind %q", kindStr))
+	}
+
+	cli := a.newClient(*g)
+	defer cli.Close()
+
+	resp, err := cli.PostMessage(ctx, taskID, protocol.PostMessageRequest{
+		AuthorID:   author,
+		Kind:       kind,
+		Recipients: recipients,
+		RefSHA:     refSHA,
+		Body:       body,
+	})
+	if err != nil {
+		return a.fail(*g, err)
+	}
+	return a.succeed(*g, resp, func(w io.Writer) {
+		fmt.Fprintf(w, "Posted #%d (%s) to task %s\n", resp.Post.Seq, resp.Post.Kind, resp.Post.TaskID)
+	})
+}
+
+func (a *App) cmdReply(ctx context.Context, g *globalOpts, args []string) int {
+	var (
+		taskID     string
+		author     = protocol.MemberLead
+		workerID   string
+		workerName string
+		replyToSeq int64
+		body       string
+	)
+	fs := a.newFlagSet("reply", g)
+	fs.StringVar(&taskID, "task", "", "Task ID (required)")
+	fs.StringVar(&author, "author", author, "Author ID (lead or user)")
+	fs.StringVar(&workerID, "worker-id", "", "Target worker ID")
+	fs.StringVar(&workerName, "worker", "", "Target worker name")
+	fs.Int64Var(&replyToSeq, "reply-to", 0, "Clarification post sequence number")
+	fs.StringVar(&body, "body", "", "Reply text (or positional args)")
+
+	if code, ok := a.parseFlags(fs, args, g); !ok {
+		return code
+	}
+	if body == "" && fs.NArg() > 0 {
+		body = strings.Join(fs.Args(), " ")
+	}
+	if strings.TrimSpace(taskID) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
+	}
+	if strings.TrimSpace(body) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--body is required"))
+	}
+
+	cli := a.newClient(*g)
+	defer cli.Close()
+
+	resp, err := cli.Reply(ctx, taskID, protocol.ReplyRequest{
+		AuthorID:   author,
+		WorkerID:   workerID,
+		WorkerName: workerName,
+		ReplyToSeq: replyToSeq,
+		Body:       body,
+	})
+	if err != nil {
+		return a.fail(*g, err)
+	}
+	return a.succeed(*g, resp, func(w io.Writer) {
+		fmt.Fprintf(w, "Replied #%d to task %s\n", resp.Post.Seq, taskID)
+	})
+}
+
+func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) int {
+	var (
+		taskID    string
+		workspace string
+		statusStr string
+	)
+	fs := a.newFlagSet("status", g)
+	fs.StringVar(&taskID, "task", "", "Task ID (omit to list all tasks)")
+	fs.StringVar(&workspace, "workspace", "", "Filter task list by workspace root path")
+	fs.StringVar(&statusStr, "status", "", "Filter task list by status")
+
+	if code, ok := a.parseFlags(fs, args, g); !ok {
+		return code
+	}
+	if taskID == "" && fs.NArg() > 0 {
+		taskID = fs.Arg(0)
+	}
+
+	cli := a.newClient(*g)
+	defer cli.Close()
+
+	if taskID != "" {
+		snap, err := cli.GetTask(ctx, taskID)
+		if err != nil {
+			return a.fail(*g, err)
+		}
+		return a.succeed(*g, snap, func(w io.Writer) {
+			fmt.Fprintf(w, "Task %s: %s\n", snap.Task.ID, snap.Task.Title)
+			fmt.Fprintf(w, "  Status: %s | Approval: %s | AllowLeadMerge: %v | BoardSeq: %d\n",
+				snap.Task.Status, snap.Task.LeadApprovalMode, snap.Task.AllowLeadMerge, snap.LatestBoardSeq)
+			if len(snap.Workers) > 0 {
+				fmt.Fprintln(w, "  Workers:")
+				for _, wk := range snap.Workers {
+					fmt.Fprintf(w, "    %-14s id=%-10s role=%-8s profile=%-10s status=%-18s branch=%s sha=%s rework=%d\n",
+						wk.Name, wk.ID, wk.Role, wk.ProfileID, wk.Status, wk.BranchName, shortSHA(wk.HeadSHA), wk.ReworkCount)
+				}
+			}
+			if len(snap.PendingPermissions) > 0 {
+				fmt.Fprintf(w, "  Pending permissions: %d\n", len(snap.PendingPermissions))
+				for _, p := range snap.PendingPermissions {
+					fmt.Fprintf(w, "    %s worker=%s tool=%s target=%q\n", p.ID, p.WorkerID, p.ToolName, p.CommandOrPath)
+				}
+			}
+		})
+	}
+
+	var status protocol.TaskStatus
+	if statusStr != "" {
+		status = protocol.TaskStatus(statusStr)
+		if !status.Valid() {
+			return a.fail(*g, protocol.Errorf(protocol.ErrInvalidArgument, "invalid --status %q", statusStr))
+		}
+	}
+	list, err := cli.ListTasks(ctx, client.ListTasksFilter{
+		WorkspacePath: workspace,
+		Status:        status,
+	})
+	if err != nil {
+		return a.fail(*g, err)
+	}
+	return a.succeed(*g, list, func(w io.Writer) {
+		if len(list.Tasks) == 0 {
+			fmt.Fprintln(w, "No tasks found.")
+			return
+		}
+		for _, t := range list.Tasks {
+			fmt.Fprintf(w, "%-14s %-20s %-14s %s\n", t.ID, t.Status, t.LeadApprovalMode, t.Title)
+		}
+	})
+}
+
+func (a *App) cmdBoard(ctx context.Context, g *globalOpts, args []string) int {
+	var (
+		taskID   string
+		sinceSeq int64
+		limit    int
+		memberID string
+	)
+	fs := a.newFlagSet("board", g)
+	fs.StringVar(&taskID, "task", "", "Task ID (required)")
+	fs.Int64Var(&sinceSeq, "since-seq", 0, "Only list posts after this seq")
+	fs.IntVar(&limit, "limit", 0, "Maximum posts to return")
+	fs.StringVar(&memberID, "member", "", "Optional member filter")
+
+	if code, ok := a.parseFlags(fs, args, g); !ok {
+		return code
+	}
+	if taskID == "" && fs.NArg() > 0 {
+		taskID = fs.Arg(0)
+	}
+	if strings.TrimSpace(taskID) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
+	}
+
+	cli := a.newClient(*g)
+	defer cli.Close()
+
+	resp, err := cli.ListBoard(ctx, taskID, client.ListBoardOptions{
+		SinceSeq: sinceSeq,
+		Limit:    limit,
+		MemberID: memberID,
+	})
+	if err != nil {
+		return a.fail(*g, err)
+	}
+	return a.succeed(*g, resp, func(w io.Writer) {
+		for _, p := range resp.Posts {
+			recips := ""
+			if len(p.Recipients) > 0 {
+				recips = " -> @" + strings.Join(p.Recipients, " @")
+			}
+			sha := ""
+			if p.RefSHA != "" {
+				sha = " [" + shortSHA(p.RefSHA) + "]"
+			}
+			fmt.Fprintf(w, "#%d (%s) %s%s%s: %s\n", p.Seq, p.Kind, p.AuthorID, recips, sha, p.Body)
+		}
+	})
+}
+
+func (a *App) cmdDiff(ctx context.Context, g *globalOpts, args []string) int {
+	var (
+		taskID     string
+		workerName string
+		workerID   string
+		statOnly   bool
+	)
+	fs := a.newFlagSet("diff", g)
+	fs.StringVar(&taskID, "task", "", "Task ID (required)")
+	fs.StringVar(&workerName, "worker", "", "Filter by worker name")
+	fs.StringVar(&workerID, "worker-id", "", "Filter by worker ID")
+	fs.BoolVar(&statOnly, "stat", false, "Print diff stat only in text mode")
+
+	if code, ok := a.parseFlags(fs, args, g); !ok {
+		return code
+	}
+	if taskID == "" && fs.NArg() > 0 {
+		taskID = fs.Arg(0)
+	}
+	if strings.TrimSpace(taskID) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
+	}
+
+	cli := a.newClient(*g)
+	defer cli.Close()
+
+	resp, err := cli.Diff(ctx, taskID, client.DiffOptions{
+		WorkerID:   workerID,
+		WorkerName: workerName,
+	})
+	if err != nil {
+		return a.fail(*g, err)
+	}
+	return a.succeed(*g, resp, func(w io.Writer) {
+		if len(resp.Diffs) == 0 {
+			fmt.Fprintln(w, "No diffs available.")
+			return
+		}
+		for _, d := range resp.Diffs {
+			fmt.Fprintf(w, "=== %s (branch=%s %s..%s) ===\n", d.WorkerName, d.BranchName, shortSHA(d.BaseSHA), shortSHA(d.HeadSHA))
+			if d.Stat != "" {
+				fmt.Fprintln(w, d.Stat)
+			}
+			if !statOnly && d.Patch != "" {
+				fmt.Fprintln(w, d.Patch)
+			}
+		}
+	})
+}
+
+func (a *App) cmdApprove(ctx context.Context, g *globalOpts, args []string) int {
+	var (
+		taskID       string
+		permID       string
+		decisionStr  string
+		allowFlag    bool
+		denyFlag     bool
+		decidedByStr = string(protocol.DecidedByUser)
+		asLead       bool
+		reason       string
+	)
+	fs := a.newFlagSet("approve", g)
+	fs.StringVar(&taskID, "task", "", "Task ID (required)")
+	fs.StringVar(&permID, "id", "", "Permission request ID (required)")
+	fs.StringVar(&permID, "permission", "", "Alias for --id")
+	fs.StringVar(&decisionStr, "decision", "", "Decision: allow | deny")
+	fs.BoolVar(&allowFlag, "allow", false, "Shortcut for --decision=allow")
+	fs.BoolVar(&denyFlag, "deny", false, "Shortcut for --decision=deny")
+	fs.StringVar(&decidedByStr, "decided-by", decidedByStr, "Audit actor: user | lead_delegated")
+	fs.BoolVar(&asLead, "as-lead", false, "Set --decided-by=lead_delegated")
+	fs.StringVar(&reason, "reason", "", "Optional audit reason")
+
+	if code, ok := a.parseFlags(fs, args, g); !ok {
+		return code
+	}
+	if strings.TrimSpace(taskID) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
+	}
+	if strings.TrimSpace(permID) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--id is required"))
+	}
+	if allowFlag && denyFlag {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "cannot specify both --allow and --deny"))
+	}
+	if decisionStr == "" {
+		switch {
+		case allowFlag:
+			decisionStr = string(protocol.DecisionAllow)
+		case denyFlag:
+			decisionStr = string(protocol.DecisionDeny)
+		}
+	}
+	decision := protocol.Decision(decisionStr)
+	if !decision.Resolved() {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "specify --allow, --deny, or --decision=allow|deny"))
+	}
+	if asLead {
+		decidedByStr = string(protocol.DecidedByLeadDelegated)
+	}
+	decidedBy := protocol.DecidedBy(decidedByStr)
+	if !decidedBy.Valid() {
+		return a.fail(*g, protocol.Errorf(protocol.ErrInvalidArgument, "invalid --decided-by %q", decidedByStr))
+	}
+
+	cli := a.newClient(*g)
+	defer cli.Close()
+
+	resp, err := cli.ApprovePermission(ctx, taskID, permID, protocol.ApprovePermissionRequest{
+		Decision:  decision,
+		DecidedBy: decidedBy,
+		Reason:    reason,
+	})
+	if err != nil {
+		return a.fail(*g, err)
+	}
+	return a.succeed(*g, resp, func(w io.Writer) {
+		fmt.Fprintf(w, "Permission %s resolved: %s (by %s)\n",
+			resp.Permission.ID, resp.Permission.Decision, resp.Permission.DecidedBy)
+	})
+}
+
+func (a *App) cmdApproveMode(ctx context.Context, g *globalOpts, args []string) int {
+	var (
+		taskID    string
+		modeStr   string
+		updatedBy = protocol.MemberUser
+	)
+	fs := a.newFlagSet("approve-mode", g)
+	fs.StringVar(&taskID, "task", "", "Task ID (required)")
+	fs.StringVar(&modeStr, "mode", "", "Approval mode: manual | lead_delegated | always_allow")
+	fs.StringVar(&updatedBy, "by", updatedBy, "Actor updating approval mode: user | lead")
+
+	if code, ok := a.parseFlags(fs, args, g); !ok {
+		return code
+	}
+	if modeStr == "" && fs.NArg() > 0 {
+		modeStr = fs.Arg(0)
+	}
+	if strings.TrimSpace(taskID) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
+	}
+	mode := protocol.ApprovalMode(modeStr)
+	if !mode.Valid() {
+		return a.fail(*g, protocol.Errorf(protocol.ErrInvalidArgument, "invalid --mode %q (want manual, lead_delegated, or always_allow)", modeStr))
+	}
+
+	cli := a.newClient(*g)
+	defer cli.Close()
+
+	resp, err := cli.SetApprovalMode(ctx, taskID, protocol.SetApprovalModeRequest{
+		Mode:      mode,
+		UpdatedBy: updatedBy,
+	})
+	if err != nil {
+		return a.fail(*g, err)
+	}
+	return a.succeed(*g, resp, func(w io.Writer) {
+		fmt.Fprintf(w, "Task %s approval mode set to %s (auto-resolved %d pending)\n",
+			resp.Task.ID, resp.Task.LeadApprovalMode, len(resp.AutoResolved))
+	})
+}
+
+func (a *App) cmdMerge(ctx context.Context, g *globalOpts, args []string) int {
+	var (
+		taskID        string
+		workerName    string
+		workerID      string
+		expectedSHA   string
+		actor         = protocol.MemberUser
+		cleanupAfter  bool
+		authorizeLead optionalBoolFlag
+	)
+	fs := a.newFlagSet("merge", g)
+	fs.StringVar(&taskID, "task", "", "Task ID (required)")
+	fs.StringVar(&workerName, "worker", "", "Target worker name")
+	fs.StringVar(&workerID, "worker-id", "", "Target worker ID")
+	fs.StringVar(&expectedSHA, "expected-sha", "", "Expected verified commit SHA")
+	fs.StringVar(&actor, "actor", actor, "Merge actor: user | lead")
+	fs.BoolVar(&cleanupAfter, "cleanup", false, "Clean up worktree and branch after successful merge")
+	fs.Var(&authorizeLead, "authorize-lead", "Explicitly update allow_lead_merge authorization (true/false)")
+
+	if code, ok := a.parseFlags(fs, args, g); !ok {
+		return code
+	}
+	if strings.TrimSpace(taskID) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
+	}
+
+	req := protocol.MergeRequest{
+		WorkerID:     workerID,
+		WorkerName:   workerName,
+		ExpectedSHA:  expectedSHA,
+		Actor:        actor,
+		CleanupAfter: cleanupAfter,
+	}
+	if authorizeLead.set {
+		v := authorizeLead.value
+		req.AllowLeadFlag = &v
+	}
+
+	cli := a.newClient(*g)
+	defer cli.Close()
+
+	resp, err := cli.Merge(ctx, taskID, req)
+	if err != nil {
+		return a.fail(*g, err)
+	}
+	return a.succeed(*g, resp, func(w io.Writer) {
+		if resp.Merged {
+			fmt.Fprintf(w, "Merged branch %s -> %s (task_status=%s)\n", resp.BranchName, shortSHA(resp.MergedSHA), resp.TaskStatus)
+		} else {
+			fmt.Fprintf(w, "Merge paused (status=%s, reason=%s): %s\n", resp.TaskStatus, resp.WaitingReason, resp.Message)
+		}
+	})
+}
+
+func (a *App) cmdSwitch(ctx context.Context, g *globalOpts, args []string) int {
+	var (
+		taskID    string
+		workerID  string
+		profileID string
+		reason    string
+	)
+	fs := a.newFlagSet("switch", g)
+	fs.StringVar(&taskID, "task", "", "Task ID (required)")
+	fs.StringVar(&workerID, "worker", "", "Worker ID (required)")
+	fs.StringVar(&workerID, "worker-id", "", "Alias for --worker")
+	fs.StringVar(&profileID, "profile", "", "New allowlisted profile ID (required)")
+	fs.StringVar(&profileID, "profile-id", "", "Alias for --profile")
+	fs.StringVar(&reason, "reason", "", "Reason for switching profile")
+
+	if code, ok := a.parseFlags(fs, args, g); !ok {
+		return code
+	}
+	if strings.TrimSpace(taskID) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
+	}
+	if strings.TrimSpace(workerID) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--worker is required"))
+	}
+	if strings.TrimSpace(profileID) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--profile is required"))
+	}
+
+	cli := a.newClient(*g)
+	defer cli.Close()
+
+	resp, err := cli.SwitchProfile(ctx, taskID, workerID, protocol.SwitchProfileRequest{
+		ProfileID: profileID,
+		Reason:    reason,
+	})
+	if err != nil {
+		return a.fail(*g, err)
+	}
+	return a.succeed(*g, resp, func(w io.Writer) {
+		fmt.Fprintf(w, "Switched worker %s to profile %s (handoff=%s, status=%s)\n",
+			resp.Worker.ID, resp.Worker.ProfileID, resp.Handoff, resp.Worker.Status)
+	})
+}
+
+func (a *App) cmdComplete(ctx context.Context, g *globalOpts, args []string) int {
+	var (
+		taskID        string
+		summary       string
+		cleanupForced bool
+	)
+	fs := a.newFlagSet("complete", g)
+	fs.StringVar(&taskID, "task", "", "Task ID (required)")
+	fs.StringVar(&summary, "summary", "", "Final completion summary")
+	fs.BoolVar(&cleanupForced, "force-cleanup", false, "Force cleanup of temporary worktrees")
+
+	if code, ok := a.parseFlags(fs, args, g); !ok {
+		return code
+	}
+	if taskID == "" && fs.NArg() > 0 {
+		taskID = fs.Arg(0)
+	}
+	if strings.TrimSpace(taskID) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
+	}
+
+	cli := a.newClient(*g)
+	defer cli.Close()
+
+	task, err := cli.CompleteTask(ctx, taskID, protocol.CompleteTaskRequest{
+		Summary:       summary,
+		CleanupForced: cleanupForced,
+	})
+	if err != nil {
+		return a.fail(*g, err)
+	}
+	return a.succeed(*g, task, func(w io.Writer) {
+		fmt.Fprintf(w, "Completed task %s (status=%s)\n", task.ID, task.Status)
+	})
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
+}
