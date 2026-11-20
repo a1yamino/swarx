@@ -274,7 +274,11 @@ func (w *worktreeManagerAdapter) Merge(ctx context.Context, repoRoot string, opt
 		CleanupAfter:   opts.CleanupAfter,
 		CommitMessage:  opts.CommitMessage,
 	})
-	if err != nil {
+	// worktree.Manager.Merge returns BOTH a populated res.Conflict AND a
+	// typed error for all safe-pause states (unauthorized, sha_drift,
+	// dirty_worktree, merge_conflict). Preserve res.Conflict so Coordinator
+	// transitions cleanly to TaskWaitingMerge instead of aborting with an error.
+	if err != nil && res.Conflict == nil {
 		return swarm.WorktreeMergeResult{}, err
 	}
 	return swarm.WorktreeMergeResult{

@@ -986,3 +986,254 @@ func TestAuthorizedMergeAndWaitingMergePause(t *testing.T) {
 		t.Fatalf("expected EventReadyForLead(merged=true), got %+v (%v)", evReady, err)
 	}
 }
+
+func TestVerifierWorktreeAutoAndSecurityInvariants(t *testing.T) {
+	ctx := context.Background()
+	wokenCh := make(chan string, 2)
+	rt := newScriptedRuntime(func(ctx context.Context, cfg SessionConfig) (WorkerSession, error) {
+		var turn int
+		return &scriptedSession{
+			id:     "sess-" + cfg.WorkerName,
+			driver: cfg.Profile.Agent,
+			onPrompt: func(ctx context.Context, text string, s *scriptedSession) (TurnResult, error) {
+				turn++
+				if turn >= 2 {
+					wokenCh <- cfg.WorkerName + ":" + text
+				}
+				return TurnResult{StopReason: "end_turn"}, nil
+			},
+		}, nil
+	})
+	wt := newStubWorktree()
+	coord, repoDir, _ := newTestCoordinator(t, rt, wt, -1)
+
+	taskResp, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: repoDir,
+		Title:         "Auto worktree & invariants",
+		Goal:          "Verify verifier stays shared and self-verify/empty-sha blocked",
+		LeadAgent:     protocol.AgentAntigravity,
+		WorktreeMode:  protocol.WorktreeAuto,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	taskID := taskResp.Task.ID
+
+	// 1) Under WorktreeAuto: fixer-1 stays shared, verifier stays shared, fixer-2 isolates!
+	f1, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+		Name: "fixer-1", Role: protocol.RoleFixer, ProfileID: "self", Brief: "fix 1",
+	})
+	if err != nil || f1.Worker.BranchName != "" {
+		t.Fatalf("expected fixer-1 shared under WorktreeAuto, got %+v (%v)", f1.Worker, err)
+	}
+	v1, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+		Name: "verifier-1", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "verify 1",
+	})
+	if err != nil || v1.Worker.BranchName != "" {
+		t.Fatalf("expected verifier-1 shared under WorktreeAuto so it sees fixer-1 edits, got %+v (%v)", v1.Worker, err)
+	}
+	f2, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+		Name: "fixer-2", Role: protocol.RoleFixer, ProfileID: "self", Brief: "fix 2",
+	})
+	if err != nil || f2.Worker.BranchName == "" {
+		t.Fatalf("expected second writer fixer-2 isolated under WorktreeAuto, got %+v (%v)", f2.Worker, err)
+	}
+
+	waitUntil(t, 2*time.Second, "workers idle", func() bool {
+		gw, _ := coord.Store().GetWorker(ctx, v1.Worker.ID)
+		return gw.Status == protocol.WorkerIdle
+	})
+
+	// 2) PostMessage addressing worker by worker.ID normalizes to worker.Name and wakes it!
+	postResp, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
+		AuthorID:   protocol.MemberLead,
+		Kind:       protocol.PostProgress,
+		Recipients: []string{v1.Worker.ID},
+		Body:       "ping by worker ID",
+	})
+	if err != nil || len(postResp.Post.Recipients) != 1 || postResp.Post.Recipients[0] != "verifier-1" {
+		t.Fatalf("expected recipient normalized to verifier-1, got %+v (%v)", postResp.Post.Recipients, err)
+	}
+	select {
+	case msg := <-wokenCh:
+		if !strings.Contains(msg, "ping by worker ID") {
+			t.Fatalf("unexpected wakeup payload: %q", msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("verifier-1 was not woken when addressed by worker.ID")
+	}
+
+	// 3) ReportVerify rejects self-verification AND empty ref_sha on anchored worker!
+	sub, err := coord.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{
+		WorkerID: f2.Worker.ID, Summary: "anchored changes",
+	})
+	if err != nil {
+		t.Fatalf("SubmitVerify: %v", err)
+	}
+	if _, err := coord.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
+		VerifierID: f2.Worker.ID, TargetID: f2.Worker.ID, RefSHA: sub.RefSHA,
+		Result: protocol.VerifyPass, Summary: "self pass attempt",
+	}); !protocol.IsCode(err, protocol.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden on self-verification, got %v", err)
+	}
+	if _, err := coord.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
+		VerifierID: v1.Worker.ID, TargetID: f2.Worker.ID, RefSHA: "",
+		Result: protocol.VerifyPass, Summary: "empty sha bypass attempt",
+	}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument when ref_sha is empty for anchored worker, got %v", err)
+	}
+}
+
+func TestFirstTurnPreservesPriorAllAndResumeDeliversUnprocessedVerifyFail(t *testing.T) {
+	ctx := context.Background()
+	var quotaOnce atomic.Bool
+	promptsCh := make(chan string, 8)
+
+	rt := newScriptedRuntime(func(ctx context.Context, cfg SessionConfig) (WorkerSession, error) {
+		nativeID := cfg.ResumeSessionID
+		if nativeID == "" {
+			nativeID = "sess-" + cfg.WorkerName + "-" + cfg.Profile.ID
+		}
+		return &scriptedSession{
+			id:       nativeID,
+			driver:   cfg.Profile.Agent,
+			resumeID: cfg.ResumeSessionID,
+			onPrompt: func(ctx context.Context, text string, s *scriptedSession) (TurnResult, error) {
+				promptsCh <- text
+				if quotaOnce.CompareAndSwap(true, false) {
+					return TurnResult{}, protocol.NewError(protocol.ErrQuotaExhausted, "quota hit during rework")
+				}
+				return TurnResult{StopReason: "end_turn"}, nil
+			},
+		}, nil
+	})
+	wt := newStubWorktree()
+	coord, repoDir, _ := newTestCoordinator(t, rt, wt, -1)
+	_, _ = coord.SetProfile(ctx, protocol.SetProfileRequest{ID: "agy-alt", Agent: "agy", Model: "alt"})
+
+	taskResp, _ := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: repoDir, Title: "Resume delivery", Goal: "Never drop unprocessed posts", LeadAgent: protocol.AgentAntigravity,
+	})
+	taskID := taskResp.Task.ID
+
+	// Part A: Post an @all broadcast (#1) BEFORE spawning fixer (whose brief is #2).
+	if _, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
+		AuthorID:   protocol.MemberLead,
+		Kind:       protocol.PostProgress,
+		Recipients: []string{protocol.MemberAll},
+		Body:       "GLOBAL_RULE_NO_BLANK_LINES",
+	}); err != nil {
+		t.Fatalf("PostMessage @all: %v", err)
+	}
+
+	fixer, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+		Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "FIXER_BRIEF_UNIQUE",
+	})
+	if err != nil {
+		t.Fatalf("SpawnWorker fixer: %v", err)
+	}
+	firstPrompt := <-promptsCh
+	if !strings.Contains(firstPrompt, "GLOBAL_RULE_NO_BLANK_LINES") {
+		t.Fatalf("expected prior @all post #1 delivered on first turn, got:\n%s", firstPrompt)
+	}
+	if strings.Count(firstPrompt, "FIXER_BRIEF_UNIQUE") != 1 {
+		t.Fatalf("expected brief #2 included exactly once, got:\n%s", firstPrompt)
+	}
+	waitUntil(t, 2*time.Second, "fixer idle after first turn", func() bool {
+		gw, _ := coord.Store().GetWorker(ctx, fixer.Worker.ID)
+		return gw.Status == protocol.WorkerIdle
+	})
+
+	// Part B: Fixer receives a single verify_fail post and hits ErrQuotaExhausted mid-turn,
+	// then resumes via same-driver SwitchWorkerProfile (session_load).
+	sub, _ := coord.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{WorkerID: fixer.Worker.ID, Summary: "try 1"})
+	quotaOnce.Store(true)
+	if _, err := coord.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
+		VerifierID: "verifier", TargetID: fixer.Worker.ID, RefSHA: sub.RefSHA,
+		Result: protocol.VerifyFail, Summary: "UNPROCESSED_FAILURE_MARKER_42",
+	}); err != nil {
+		t.Fatalf("ReportVerify fail: %v", err)
+	}
+	// Drain the failed turn prompt and wait for worker to hit quota_exhausted.
+	<-promptsCh
+	waitUntil(t, 2*time.Second, "fixer quota_exhausted", func() bool {
+		gw, _ := coord.Store().GetWorker(ctx, fixer.Worker.ID)
+		return gw.Status == protocol.WorkerQuotaExhausted
+	})
+
+	// Resume via same-driver session_load -> must deliver UNPROCESSED_FAILURE_MARKER_42!
+	sw, err := coord.SwitchWorkerProfile(ctx, taskID, fixer.Worker.ID, protocol.SwitchProfileRequest{
+		ProfileID: "agy-alt", Reason: "quota_exhausted",
+	})
+	if err != nil || sw.Handoff != "session_load" {
+		t.Fatalf("expected same-driver session_load, got %+v (%v)", sw, err)
+	}
+	select {
+	case resumedPrompt := <-promptsCh:
+		if !strings.Contains(resumedPrompt, "UNPROCESSED_FAILURE_MARKER_42") {
+			t.Fatalf("resumed same-driver prompt dropped unprocessed verify_fail post:\n%s", resumedPrompt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("resumed worker never ran prompt")
+	}
+}
+
+func TestNonBoardWaitEventsExceedLatestBoardSeq(t *testing.T) {
+	ctx := context.Background()
+	wt := newStubWorktree()
+	coord, repoDir, _ := newTestCoordinator(t, nil, wt, -1)
+
+	taskResp, _ := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath:    repoDir,
+		Title:            "Wait seq floor",
+		Goal:             "Non-board WaitEvents must wake Wait(since_seq=LatestBoardSeq)",
+		LeadAgent:        protocol.AgentAntigravity,
+		LeadApprovalMode: protocol.ApprovalManual,
+		AllowLeadMerge:   false,
+		WorktreeMode:     protocol.WorktreeOn,
+	})
+	taskID := taskResp.Task.ID
+
+	// Spawn 2 workers + 1 progress post -> LatestBoardSeq == 3.
+	w1, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+		Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "b1", Worktree: protocol.WorktreeOn,
+	})
+	_, _ = coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+		Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "b2", Worktree: protocol.WorktreeOff,
+	})
+	_, _ = coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
+		AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Body: "status check",
+	})
+
+	latestSeq, err := coord.Store().LatestBoardSeq(ctx, taskID)
+	if err != nil || latestSeq != 3 {
+		t.Fatalf("expected LatestBoardSeq=3, got %d (%v)", latestSeq, err)
+	}
+
+	// Start blocking permission evaluation (non-board WaitEvent) in background.
+	permCtx, permCancel := context.WithCancel(ctx)
+	defer permCancel()
+	go func() {
+		_, _ = coord.EvaluateWorkerPermission(permCtx, taskID, w1.Worker.ID, PermissionPrompt{
+			ToolName: "shell", Action: policy.ActionCommand, Command: "git push origin feat",
+		})
+	}()
+
+	// Wait(since_seq=3) MUST wake immediately with EventPermissionRequested and Seq > 3!
+	ev1, err := coord.Wait(ctx, taskID, latestSeq, 2*time.Second)
+	if err != nil || ev1.Type != protocol.EventPermissionRequested || ev1.Seq <= latestSeq {
+		t.Fatalf("expected permission_requested with Seq > %d, got %+v (%v)", latestSeq, ev1, err)
+	}
+	permCancel()
+
+	// Trigger non-board merge_conflict via unauthorized MergeWorker; Wait(since_seq=ev1.Seq) must also wake!
+	if _, err := coord.MergeWorker(ctx, taskID, protocol.MergeRequest{
+		WorkerID: w1.Worker.ID, Actor: protocol.MemberLead,
+	}); err != nil {
+		t.Fatalf("MergeWorker: %v", err)
+	}
+	ev2, err := coord.Wait(ctx, taskID, ev1.Seq, 2*time.Second)
+	if err != nil || ev2.Type != protocol.EventMergeConflict || ev2.Seq <= ev1.Seq {
+		t.Fatalf("expected merge_conflict with Seq > %d, got %+v (%v)", ev1.Seq, ev2, err)
+	}
+}

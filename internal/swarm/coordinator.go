@@ -530,7 +530,7 @@ func (c *Coordinator) PostMessage(ctx context.Context, taskID string, req protoc
 	if kind == "" {
 		kind = protocol.PostProgress
 	}
-	recipients := mergeRecipients(req.Recipients, extractMentions(req.Body))
+	recipients := c.canonicalizeRecipients(ctx, taskID, mergeRecipients(req.Recipients, extractMentions(req.Body)))
 
 	post, err := c.store.AppendBoardPost(ctx, protocol.BoardPost{
 		TaskID:     taskID,
@@ -759,7 +759,7 @@ func (c *Coordinator) MergeWorker(ctx context.Context, taskID string, req protoc
 	c.maybeRestoreTaskActive(ctx, taskID)
 
 	updatedTask, _ := c.store.GetTask(ctx, taskID)
-	c.events.PublishWaitEvent(protocol.WaitEvent{
+	c.publishWaitEvent(ctx, protocol.WaitEvent{
 		Type:       protocol.EventReadyForLead,
 		TaskID:     taskID,
 		Timestamp:  time.Now().UTC(),
@@ -853,7 +853,7 @@ func (c *Coordinator) recordMergePause(ctx context.Context, taskID string, worke
 	c.mu.Unlock()
 
 	_ = c.setTaskStatus(ctx, taskID, protocol.TaskWaitingMerge)
-	c.events.PublishWaitEvent(protocol.WaitEvent{
+	c.publishWaitEvent(ctx, protocol.WaitEvent{
 		Type:       protocol.EventMergeConflict,
 		TaskID:     taskID,
 		Timestamp:  time.Now().UTC(),
@@ -1003,6 +1003,37 @@ func (c *Coordinator) maybeRestoreTaskActive(ctx context.Context, taskID string)
 	if task.Status == protocol.TaskWaitingConfirmation || task.Status == protocol.TaskWaitingMerge {
 		_ = c.setTaskStatus(ctx, taskID, protocol.TaskActive)
 	}
+}
+
+func (c *Coordinator) publishWaitEvent(ctx context.Context, ev protocol.WaitEvent) protocol.WaitEvent {
+	if latest, err := c.store.LatestBoardSeq(ctx, ev.TaskID); err == nil {
+		if ev.Seq == 0 {
+			// Non-board events (permission_requested, merge_conflict, post-merge
+			// ready_for_lead) must strictly exceed LatestBoardSeq so a lead calling
+			// Wait(since_seq=LatestBoardSeq) never sleeps past them.
+			ev.Seq = latest + 1
+		} else if ev.Seq < latest {
+			ev.Seq = latest
+		}
+	}
+	return c.events.PublishWaitEvent(ev)
+}
+
+func (c *Coordinator) canonicalizeRecipients(ctx context.Context, taskID string, recipients []string) []string {
+	if len(recipients) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(recipients))
+	out := make([]string, 0, len(recipients))
+	for _, r := range recipients {
+		canon := c.canonicalMemberID(ctx, taskID, r)
+		if canon == "" || seen[canon] {
+			continue
+		}
+		seen[canon] = true
+		out = append(out, canon)
+	}
+	return out
 }
 
 func (c *Coordinator) canonicalMemberID(ctx context.Context, taskID, memberID string) string {

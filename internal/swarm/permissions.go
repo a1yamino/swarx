@@ -136,9 +136,15 @@ func (c *Coordinator) EvaluateWorkerPermission(
 	// EvaluateWithMode and registering waitCh.
 	if !created.NonDelegable {
 		if freshTask, gerr := c.store.GetTask(ctx, taskID); gerr == nil && freshTask.LeadApprovalMode == protocol.ApprovalAlwaysAllow {
-			if resolved, rerr := c.store.ResolvePermissionRequest(ctx, created.ID, protocol.DecisionAllow, protocol.DecidedByAlwaysAllow, "auto-approved by always_allow mode"); rerr == nil {
+			resolved, rerr := c.store.ResolvePermissionRequest(ctx, created.ID, protocol.DecisionAllow, protocol.DecidedByAlwaysAllow, "auto-approved by always_allow mode")
+			if rerr == nil {
 				c.events.PublishStream(protocol.StreamPermissionUpdated, taskID, resolved)
 				return resolved, nil
+			}
+			if protocol.IsCode(rerr, protocol.ErrConflict) {
+				if already, aerr := c.store.GetPermissionRequest(ctx, created.ID); aerr == nil && already.Decision.Resolved() {
+					return already, nil
+				}
 			}
 		}
 	}
@@ -148,7 +154,7 @@ func (c *Coordinator) EvaluateWorkerPermission(
 		_ = c.setTaskStatus(ctx, taskID, protocol.TaskWaitingConfirmation)
 	}
 
-	c.events.PublishWaitEvent(protocol.WaitEvent{
+	c.publishWaitEvent(ctx, protocol.WaitEvent{
 		Type:       protocol.EventPermissionRequested,
 		TaskID:     taskID,
 		Timestamp:  time.Now().UTC(),

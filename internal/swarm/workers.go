@@ -23,13 +23,14 @@ type workerRunner struct {
 	wakeCh chan struct{}
 	done   chan struct{}
 
-	mu          sync.Mutex
-	session     WorkerSession
-	initPrompt  string
-	profile     profile.Profile
-	resumeID    string
-	workingDir  string
-	workerToken string
+	mu           sync.Mutex
+	session      WorkerSession
+	initPrompt   string
+	initBriefSeq int64
+	profile      profile.Profile
+	resumeID     string
+	workingDir   string
+	workerToken  string
 }
 
 func (r *workerRunner) wake() {
@@ -110,6 +111,14 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 	if !wtMode.Valid() {
 		return protocol.SpawnWorkerResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "invalid worktree mode %q", wtMode)
 	}
+	// A verifier is a reader/tester rather than a parallel writer: under
+	// WorktreeAuto (when not explicitly forced via req.Worktree), keep it on
+	// the shared workspace so it sees a single shared-workspace fixer's edits.
+	effectiveWriters := activeWriters
+	if role == protocol.RoleVerifier && req.Worktree == "" && wtMode == protocol.WorktreeAuto {
+		wtMode = protocol.WorktreeOff
+		effectiveWriters = 0
+	}
 
 	initialStatus := protocol.WorkerIdle
 	if c.runtime != nil {
@@ -133,7 +142,7 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 		WorkerID:              worker.ID,
 		WorkerName:            worker.Name,
 		Mode:                  wtMode,
-		ExistingActiveWriters: activeWriters,
+		ExistingActiveWriters: effectiveWriters,
 	})
 	if err != nil {
 		_ = c.setWorkerStatus(ctx, taskID, worker.ID, protocol.WorkerFailed, err.Error())
@@ -174,7 +183,7 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 
 	if c.runtime != nil {
 		initialPrompt := buildInitialWorkerPrompt(task, worker, briefPost)
-		c.launchWorkerRunner(worker, prof, "", initialPrompt, nil, token)
+		c.launchWorkerRunner(worker, prof, "", initialPrompt, briefPost.Seq, nil, token)
 	}
 
 	return protocol.SpawnWorkerResponse{
@@ -358,7 +367,7 @@ func (c *Coordinator) resumeOrSwitchWorker(
 	c.touchTaskActivity(task.ID)
 
 	if c.runtime != nil {
-		c.launchWorkerRunner(updated, targetProf, resumeID, promptText, preOpened, token)
+		c.launchWorkerRunner(updated, targetProf, resumeID, promptText, 0, preOpened, token)
 	}
 
 	return protocol.WorkerActionResponse{
@@ -427,8 +436,8 @@ func (c *Coordinator) SubmitVerify(ctx context.Context, taskID string, req proto
 	}
 	c.mu.Unlock()
 
-	// Determine target verifier recipients.
-	recipients := mergeRecipients(req.Verifiers, nil)
+	// Determine target verifier recipients (normalizing worker IDs -> names).
+	recipients := c.canonicalizeRecipients(ctx, taskID, mergeRecipients(req.Verifiers, nil))
 	hasVerifier := len(recipients) > 0
 	if !hasVerifier {
 		workers, _ := c.store.ListWorkers(ctx, taskID)
@@ -478,7 +487,7 @@ func (c *Coordinator) SubmitVerify(ctx context.Context, taskID string, req proto
 	c.wakeAddressedWorkers(ctx, taskID, post)
 
 	if !hasVerifier {
-		c.events.PublishWaitEvent(protocol.WaitEvent{
+		c.publishWaitEvent(ctx, protocol.WaitEvent{
 			Type:       protocol.EventReadyForLead,
 			TaskID:     taskID,
 			Seq:        post.Seq,
@@ -530,14 +539,22 @@ func (c *Coordinator) ReportVerify(ctx context.Context, taskID string, req proto
 	verifierAuthor := strings.TrimSpace(req.VerifierID)
 	if verifierAuthor != "" {
 		if vw, err := c.resolveTargetWorker(ctx, taskID, verifierAuthor, ""); err == nil {
+			if vw.ID == target.ID {
+				return protocol.ReportVerifyResponse{}, protocol.Errorf(protocol.ErrForbidden, "worker %q cannot verify its own changes", target.Name)
+			}
 			verifierAuthor = vw.Name
+		} else if verifierAuthor == target.ID || verifierAuthor == target.Name {
+			return protocol.ReportVerifyResponse{}, protocol.Errorf(protocol.ErrForbidden, "worker %q cannot verify its own changes", target.Name)
 		}
 	} else {
 		verifierAuthor = "verifier"
 	}
 
-	// Verify immutable SHA anchor has not drifted since submit_verify.
+	// Verify immutable SHA anchor is provided and has not drifted since submit_verify.
 	refSHA := strings.TrimSpace(req.RefSHA)
+	if refSHA == "" && (target.BranchName != "" || target.HeadSHA != "") {
+		return protocol.ReportVerifyResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "ref_sha is required when verifying anchored worker %q", target.Name)
+	}
 	if target.HeadSHA != "" && refSHA != "" && target.HeadSHA != refSHA {
 		return protocol.ReportVerifyResponse{}, protocol.Errorf(protocol.ErrSHADrift, "verification ref_sha %q does not match worker %q head_sha %q", refSHA, target.Name, target.HeadSHA)
 	}
@@ -616,7 +633,7 @@ func (c *Coordinator) ReportVerify(ctx context.Context, taskID string, req proto
 			}
 			_ = c.setTaskStatus(ctx, taskID, protocol.TaskWaitingConfirmation)
 			c.events.PublishStream(protocol.StreamBoardPosted, taskID, escPost)
-			c.events.PublishWaitEvent(protocol.WaitEvent{
+			c.publishWaitEvent(ctx, protocol.WaitEvent{
 				Type:       protocol.EventReworkEscalated,
 				TaskID:     taskID,
 				Seq:        escPost.Seq,
@@ -700,7 +717,7 @@ func (c *Coordinator) ReportVerify(ctx context.Context, taskID string, req proto
 	}
 
 	// Shared workspace: verification passed -> immediately ready for lead!
-	c.events.PublishWaitEvent(protocol.WaitEvent{
+	c.publishWaitEvent(ctx, protocol.WaitEvent{
 		Type:       protocol.EventReadyForLead,
 		TaskID:     taskID,
 		Seq:        passPost.Seq,
@@ -783,7 +800,7 @@ func (c *Coordinator) AskLead(ctx context.Context, taskID string, req protocol.A
 
 	c.touchTaskActivity(taskID)
 	c.events.PublishStream(protocol.StreamBoardPosted, taskID, post)
-	c.events.PublishWaitEvent(protocol.WaitEvent{
+	c.publishWaitEvent(ctx, protocol.WaitEvent{
 		Type:       protocol.EventClarificationRequested,
 		TaskID:     taskID,
 		Seq:        post.Seq,
@@ -884,25 +901,27 @@ func (c *Coordinator) launchWorkerRunner(
 	prof profile.Profile,
 	resumeID string,
 	initPrompt string,
+	initBriefSeq int64,
 	preOpened WorkerSession,
 	token string,
 ) {
 	rctx, cancel := context.WithCancel(context.Background())
 	runner := &workerRunner{
-		coord:       c,
-		taskID:      worker.TaskID,
-		workerID:    worker.ID,
-		name:        worker.Name,
-		ctx:         rctx,
-		cancel:      cancel,
-		wakeCh:      make(chan struct{}, 1),
-		done:        make(chan struct{}),
-		session:     preOpened,
-		initPrompt:  initPrompt,
-		profile:     prof,
-		resumeID:    resumeID,
-		workingDir:  worker.WorktreePath,
-		workerToken: token,
+		coord:        c,
+		taskID:       worker.TaskID,
+		workerID:     worker.ID,
+		name:         worker.Name,
+		ctx:          rctx,
+		cancel:       cancel,
+		wakeCh:       make(chan struct{}, 1),
+		done:         make(chan struct{}),
+		session:      preOpened,
+		initPrompt:   initPrompt,
+		initBriefSeq: initBriefSeq,
+		profile:      prof,
+		resumeID:     resumeID,
+		workingDir:   worker.WorktreePath,
+		workerToken:  token,
 	}
 
 	c.mu.Lock()
@@ -1069,9 +1088,18 @@ func (r *workerRunner) run() {
 		if firstTurn && strings.TrimSpace(r.initPrompt) != "" {
 			firstTurn = false
 			promptText = r.initPrompt
-			// Append any additional unprocessed posts beyond the initial brief.
-			if len(posts) > 1 {
-				promptText += "\n\nAdditional messages:\n" + formatPostsForPrompt(posts[1:])
+			// Append EVERY unprocessed post not already embedded as r.initBriefSeq
+			// so prior @all posts and pending verify_fail/reply posts on resume
+			// are NEVER silently dropped and marked processed.
+			var extraPosts []protocol.BoardPost
+			for _, p := range posts {
+				if r.initBriefSeq > 0 && p.Seq == r.initBriefSeq {
+					continue
+				}
+				extraPosts = append(extraPosts, p)
+			}
+			if len(extraPosts) > 0 {
+				promptText += "\n\nAdditional messages:\n" + formatPostsForPrompt(extraPosts)
 			}
 		} else {
 			firstTurn = false

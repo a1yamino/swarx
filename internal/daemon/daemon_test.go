@@ -302,6 +302,16 @@ func TestDaemonHTTPSSERoutesAndWorkerAuthIsolation(t *testing.T) {
 		t.Fatalf("expected ErrUnauthorized for unknown worker ID, got %v", err)
 	}
 
+	// Tokenless worker request for a valid worker ID -> 401 Unauthorized
+	tokenlessWorkerCli := client.New(client.Options{
+		SocketPath: srv.SocketPath(), DisableAutoStart: true,
+		WorkerID: w.Worker.ID,
+	})
+	defer tokenlessWorkerCli.Close()
+	if _, err := tokenlessWorkerCli.PostMessage(ctx, taskID, protocol.PostMessageRequest{Body: "no token"}); !protocol.IsCode(err, protocol.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for tokenless worker request, got %v", err)
+	}
+
 	// Wrong token -> 401 Unauthorized on worker endpoint
 	badWorkerCli := client.New(client.Options{
 		SocketPath: srv.SocketPath(), DisableAutoStart: true,
@@ -321,6 +331,15 @@ func TestDaemonHTTPSSERoutesAndWorkerAuthIsolation(t *testing.T) {
 
 	if _, err := goodWorkerCli.PostMessage(ctx, taskID, protocol.PostMessageRequest{Body: "valid worker update"}); err != nil {
 		t.Fatalf("expected valid worker post to succeed, got %v", err)
+	}
+	// Worker reading board with spoofed ?member_id=lead MUST NOT advance lead's cursor!
+	leadBefore, _ := srv.Coordinator().Store().GetMemberCursor(ctx, taskID, protocol.MemberLead)
+	if _, err := goodWorkerCli.ListBoard(ctx, taskID, client.ListBoardOptions{MemberID: protocol.MemberLead}); err != nil {
+		t.Fatalf("worker ListBoard: %v", err)
+	}
+	leadAfter, _ := srv.Coordinator().Store().GetMemberCursor(ctx, taskID, protocol.MemberLead)
+	if leadAfter.LastReadSeq != leadBefore.LastReadSeq {
+		t.Fatalf("worker spoofed lead cursor: before=%d after=%d", leadBefore.LastReadSeq, leadAfter.LastReadSeq)
 	}
 	if _, err := goodWorkerCli.PostMessage(ctx, task2Resp.Task.ID, protocol.PostMessageRequest{Body: "cross-task"}); !protocol.IsCode(err, protocol.ErrForbidden) {
 		t.Fatalf("expected ErrForbidden on cross-task worker post, got %v", err)
@@ -537,6 +556,133 @@ func TestDaemonACPWorktreeAndPermissionIntegration(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(repoDir, "fixed.txt"))
 	if err != nil || strings.TrimSpace(string(data)) != "fixed!" {
 		t.Fatalf("expected fixed.txt merged into main repo, got %q (%v)", string(data), err)
+	}
+}
+
+func TestDaemonRealWorktreeSafePausesUnauthorizedDirtyAndConflict(t *testing.T) {
+	ctx := context.Background()
+	_, cli, repoDir := startTestDaemon(t, nil)
+	initGitRepo(t, repoDir)
+
+	taskResp, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath:  repoDir,
+		Title:          "Real worktree safe pauses",
+		Goal:           "Verify unauthorized, dirty_worktree, and merge_conflict transition to waiting_merge",
+		LeadAgent:      "agy",
+		AllowLeadMerge: false,
+		WorktreeMode:   protocol.WorktreeOn,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	taskID := taskResp.Task.ID
+
+	fixer, err := cli.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+		Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "edit README", Worktree: protocol.WorktreeOn,
+	})
+	if err != nil {
+		t.Fatalf("SpawnWorker fixer: %v", err)
+	}
+	verifier, err := cli.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+		Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "verify", Worktree: protocol.WorktreeOff,
+	})
+	if err != nil {
+		t.Fatalf("SpawnWorker verifier: %v", err)
+	}
+
+	// Worker modifies README.md in its isolated worktree and submits for verification.
+	if err := os.WriteFile(filepath.Join(fixer.Worker.WorktreePath, "README.md"), []byte("# worker change\n"), 0o644); err != nil {
+		t.Fatalf("write worker README: %v", err)
+	}
+	sub, err := cli.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{
+		WorkerID: fixer.Worker.ID, Summary: "update README",
+	})
+	if err != nil || sub.RefSHA == "" {
+		t.Fatalf("SubmitVerify: %+v (%v)", sub, err)
+	}
+
+	// 1) Unauthorized (AllowLeadMerge=false): ReportVerify(pass) returns 200 OK + TaskWaitingMerge (NOT HTTP 403!),
+	// populates Inbox.WaitingMerge, and emits EventMergeConflict!
+	rep, err := cli.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
+		VerifierID: verifier.Worker.ID, TargetID: fixer.Worker.ID, RefSHA: sub.RefSHA,
+		Result: protocol.VerifyPass, Summary: "looks good",
+	})
+	if err != nil {
+		t.Fatalf("ReportVerify(pass) with AllowLeadMerge=false must not fail with HTTP error: %v", err)
+	}
+	if rep.TaskStatus != protocol.TaskWaitingMerge {
+		t.Fatalf("expected TaskWaitingMerge, got %+v", rep)
+	}
+	inbox, err := cli.Inbox(ctx, taskID, protocol.MemberLead)
+	if err != nil || len(inbox.WaitingMerge) != 1 || inbox.WaitingMerge[0].Reason != "unauthorized" {
+		t.Fatalf("expected Inbox.WaitingMerge[0].Reason=unauthorized, got %+v (%v)", inbox.WaitingMerge, err)
+	}
+	w1, err := cli.Wait(ctx, taskID, protocol.WaitRequest{SinceSeq: rep.Post.Seq, TimeoutSeconds: 2})
+	if err != nil || w1.Event.Type != protocol.EventMergeConflict || w1.Event.Merge == nil || w1.Event.Merge.Reason != "unauthorized" {
+		t.Fatalf("expected EventMergeConflict(unauthorized) with Seq > %d, got %+v (%v)", rep.Post.Seq, w1, err)
+	}
+
+	// 2) Dirty main worktree: user has uncommitted edit in main tree -> merge pauses safely
+	// with dirty_worktree AND preserves the user's uncommitted edit!
+	dirtyFile := filepath.Join(repoDir, "user_uncommitted.txt")
+	if err := os.WriteFile(dirtyFile, []byte("precious user work\n"), 0o644); err != nil {
+		t.Fatalf("write dirty file: %v", err)
+	}
+	allowTrue := true
+	dirtyResp, err := cli.Merge(ctx, taskID, protocol.MergeRequest{
+		WorkerID:      fixer.Worker.ID,
+		ExpectedSHA:   sub.RefSHA,
+		Actor:         protocol.MemberUser,
+		AllowLeadFlag: &allowTrue,
+	})
+	if err != nil {
+		t.Fatalf("Merge with dirty main worktree must return safe pause, got err: %v", err)
+	}
+	if dirtyResp.Merged || dirtyResp.TaskStatus != protocol.TaskWaitingMerge || dirtyResp.WaitingReason != "dirty_worktree" {
+		t.Fatalf("expected waiting_merge(dirty_worktree), got %+v", dirtyResp)
+	}
+	preserved, err := os.ReadFile(dirtyFile)
+	if err != nil || string(preserved) != "precious user work\n" {
+		t.Fatalf("user uncommitted file was lost or modified: %q (%v)", string(preserved), err)
+	}
+	_ = os.Remove(dirtyFile)
+
+	// 3) Real merge conflict: commit a conflicting README.md change on main -> merge aborts safely
+	// with merge_conflict and ConflictedFiles=["README.md"], keeping main tree clean!
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# conflicting main change\n"), 0o644); err != nil {
+		t.Fatalf("write conflicting main README: %v", err)
+	}
+	runGitInDir(t, repoDir, "add", "README.md")
+	runGitInDir(t, repoDir, "commit", "-m", "main conflicting edit")
+
+	confResp, err := cli.Merge(ctx, taskID, protocol.MergeRequest{
+		WorkerID:    fixer.Worker.ID,
+		ExpectedSHA: sub.RefSHA,
+		Actor:       protocol.MemberLead,
+	})
+	if err != nil {
+		t.Fatalf("Merge with real conflict must return safe pause, got err: %v", err)
+	}
+	if confResp.Merged || confResp.TaskStatus != protocol.TaskWaitingMerge || confResp.WaitingReason != "merge_conflict" {
+		t.Fatalf("expected waiting_merge(merge_conflict), got %+v", confResp)
+	}
+	if len(confResp.ConflictedFiles) == 0 || confResp.ConflictedFiles[0] != "README.md" {
+		t.Fatalf("expected ConflictedFiles to include README.md, got %+v", confResp.ConflictedFiles)
+	}
+}
+
+func runGitInDir(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Test",
+		"GIT_AUTHOR_EMAIL=test@local",
+		"GIT_COMMITTER_NAME=Test",
+		"GIT_COMMITTER_EMAIL=test@local",
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
 	}
 }
 

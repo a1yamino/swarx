@@ -688,7 +688,8 @@ func (s *Server) handleTaskWorkers(w http.ResponseWriter, r *http.Request, taskI
 func (s *Server) handleTaskBoard(w http.ResponseWriter, r *http.Request, taskID string) {
 	switch r.Method {
 	case http.MethodGet:
-		if _, _, err := s.authenticateWorkerRequest(r, taskID); err != nil {
+		workerID, isWorker, err := s.authenticateWorkerRequest(r, taskID)
+		if err != nil {
 			writeError(w, err)
 			return
 		}
@@ -712,6 +713,9 @@ func (s *Server) handleTaskBoard(w http.ResponseWriter, r *http.Request, taskID 
 			limit = v
 		}
 		memberID := strings.TrimSpace(q.Get("member_id"))
+		if isWorker {
+			memberID = workerID
+		}
 		resp, err := s.coord.ListBoard(r.Context(), taskID, sinceSeq, limit, memberID)
 		if err != nil {
 			writeError(w, err)
@@ -988,10 +992,8 @@ func (s *Server) authenticateWorkerRequest(r *http.Request, taskID string) (stri
 			return "", true, protocol.Errorf(protocol.ErrUnauthorized, "unknown worker %q", workerID)
 		}
 	}
-	if s.coord.HasWorkerToken(w.ID) || token != "" {
-		if !s.coord.ValidateWorkerToken(w.ID, token) {
-			return "", true, protocol.NewError(protocol.ErrUnauthorized, "invalid worker bearer token")
-		}
+	if !s.coord.ValidateWorkerToken(w.ID, token) {
+		return "", true, protocol.NewError(protocol.ErrUnauthorized, "invalid or missing worker bearer token")
 	}
 	if taskID != "" && w.TaskID != taskID {
 		return "", true, protocol.Errorf(protocol.ErrForbidden, "worker %q is not authorized for task %q", w.ID, taskID)

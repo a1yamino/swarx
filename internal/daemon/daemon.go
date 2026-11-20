@@ -367,8 +367,9 @@ func (s *Server) Start(ctx context.Context) error {
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	if s.shuttingDown {
+		wasStarted := s.started
 		s.mu.Unlock()
-		if s.started {
+		if wasStarted {
 			<-s.serveDone
 		}
 		return nil
