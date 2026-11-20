@@ -2,6 +2,14 @@
 
 Swarx uses Go for its local multi-agent runtime and native desktop workbench. See the [design](DESIGN.md), [implementation plan](docs/implementation-plan.md), and [guide to how Swarm works](docs/google-swarm.md) for the architecture and implementation baseline.
 
+## Linear Git history
+
+Keep `main` linear, including changes from agent worktrees. Every commit after the root must have exactly one parent.
+
+- If a task branch has diverged, rebase it onto the current `main` under the Git authorization rules below. Verify the new tip because a rebase changes its SHA.
+- Integrate the verified task from `main` with `git merge --ff-only <task-branch>`. If the fast-forward fails, keep the task branch and worktree for rebasing and verification.
+- In each checkout, set `git config --local merge.ff only` and `git config --local pull.ff only`. Check the history with `git rev-list --count --merges main`. The expected result is `0`.
+
 ## Local delivery during development
 
 After changing and validating executable code in the CLI, daemon, MCP server, or desktop app, install the complete standalone binaries locally. Users must be able to run the installed tools directly without `go run` or temporary development scripts.
