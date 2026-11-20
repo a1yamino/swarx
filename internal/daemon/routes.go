@@ -1,0 +1,1079 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/a1yamino/open-swarm/internal/protocol"
+)
+
+const (
+	headerWorkerToken = "X-Open-Swarm-Worker-Token"
+	headerWorkerID    = "X-Open-Swarm-Worker-ID"
+	maxJSONBodyBytes  = 8 << 20
+)
+
+func (s *Server) buildHandler() http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc(protocol.PathHealth, s.handleHealth)
+	mux.HandleFunc(protocol.PathWorkspaces, s.handleWorkspaces)
+	mux.HandleFunc(protocol.PathProfiles, s.handleProfiles)
+	mux.HandleFunc(protocol.PathProfilesSet, s.handleProfilesSet)
+	mux.HandleFunc(protocol.PathProfilesAllow, s.handleProfilesAllow)
+	mux.HandleFunc(protocol.PathProfilesValidate, s.handleProfilesValidate)
+	mux.HandleFunc(protocol.PathTasks, s.handleTasksRoot)
+	mux.HandleFunc(protocol.PathTasks+"/", s.handleTasksSubroutes)
+	mux.HandleFunc(protocol.PathEvents, s.handleEventsSSE)
+	mux.HandleFunc(protocol.PathPTYSessions, s.handlePTY)
+	mux.HandleFunc(protocol.PathPTYSessions+"/", s.handlePTY)
+
+	return mux
+}
+
+// --- Health & Workspaces ---
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeMethodNotAllowed(w, http.MethodGet)
+		return
+	}
+	writeJSON(w, http.StatusOK, protocol.HealthResponse{
+		Status:     "ok",
+		Version:    s.version,
+		PID:        os.Getpid(),
+		StartedAt:  s.startedAt,
+		SocketPath: s.socketPath,
+		DBPath:     s.dbPath,
+	})
+}
+
+func (s *Server) handleWorkspaces(w http.ResponseWriter, r *http.Request) {
+	if err := s.rejectIfWorkerRequest(r); err != nil {
+		writeError(w, err)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		list, err := s.coord.ListWorkspaces(r.Context())
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		if list == nil {
+			list = []protocol.Workspace{}
+		}
+		writeJSON(w, http.StatusOK, protocol.WorkspaceListResponse{Workspaces: list})
+	case http.MethodPost:
+		var req protocol.EnsureWorkspaceRequest
+		if err := decodeJSONBody(r, &req, false); err != nil {
+			writeError(w, err)
+			return
+		}
+		ws, err := s.coord.EnsureWorkspace(r.Context(), req.RootPath)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, ws)
+	default:
+		writeMethodNotAllowed(w, http.MethodGet, http.MethodPost)
+	}
+}
+
+// --- Profiles (supports both GET query params for GUI and POST JSON for client) ---
+
+func (s *Server) handleProfiles(w http.ResponseWriter, r *http.Request) {
+	if err := s.rejectIfWorkerRequest(r); err != nil {
+		writeError(w, err)
+		return
+	}
+	var req protocol.ListProfilesRequest
+	switch r.Method {
+	case http.MethodGet:
+		q := r.URL.Query()
+		req.WorkspacePath = strings.TrimSpace(q.Get("workspace_path"))
+		req.TaskID = strings.TrimSpace(q.Get("task_id"))
+		req.LeadAgent = strings.TrimSpace(q.Get("lead_agent"))
+		req.IncludeDetect = parseBoolQuery(q.Get("include_detect"))
+		if rawAllow := strings.TrimSpace(q.Get("task_allowlist")); rawAllow != "" {
+			req.TaskAllowlist = strings.Split(rawAllow, ",")
+		}
+	case http.MethodPost:
+		if err := decodeJSONBody(r, &req, true); err != nil {
+			writeError(w, err)
+			return
+		}
+	default:
+		writeMethodNotAllowed(w, http.MethodGet, http.MethodPost)
+		return
+	}
+
+	resp, err := s.coord.ListProfiles(r.Context(), req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleProfilesSet(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if err := s.rejectIfWorkerRequest(r); err != nil {
+		writeError(w, err)
+		return
+	}
+	var req protocol.SetProfileRequest
+	if err := decodeJSONBody(r, &req, false); err != nil {
+		writeError(w, err)
+		return
+	}
+	view, err := s.coord.SetProfile(r.Context(), req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+func (s *Server) handleProfilesAllow(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if err := s.rejectIfWorkerRequest(r); err != nil {
+		writeError(w, err)
+		return
+	}
+	var req protocol.AllowProfilesRequest
+	if err := decodeJSONBody(r, &req, false); err != nil {
+		writeError(w, err)
+		return
+	}
+	resp, err := s.coord.AllowProfiles(r.Context(), req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleProfilesValidate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if err := s.rejectIfWorkerRequest(r); err != nil {
+		writeError(w, err)
+		return
+	}
+	var req protocol.ValidateProfilesRequest
+	if err := decodeJSONBody(r, &req, true); err != nil {
+		writeError(w, err)
+		return
+	}
+	resp, err := s.coord.ValidateProfiles(r.Context(), req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// --- Tasks & Sub-routes ---
+
+func (s *Server) handleTasksRoot(w http.ResponseWriter, r *http.Request) {
+	if err := s.rejectIfWorkerRequest(r); err != nil {
+		writeError(w, err)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		q := r.URL.Query()
+		wsID := strings.TrimSpace(q.Get("workspace_id"))
+		wsPath := strings.TrimSpace(q.Get("workspace_path"))
+		status := protocol.TaskStatus(strings.TrimSpace(q.Get("status")))
+		if status != "" && !status.Valid() {
+			writeError(w, protocol.Errorf(protocol.ErrInvalidArgument, "invalid status filter %q", status))
+			return
+		}
+		resp, err := s.coord.ListTasks(r.Context(), wsID, wsPath, status)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	case http.MethodPost:
+		var req protocol.CreateTaskRequest
+		if err := decodeJSONBody(r, &req, false); err != nil {
+			writeError(w, err)
+			return
+		}
+		resp, err := s.coord.CreateTask(r.Context(), req)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, resp)
+	default:
+		writeMethodNotAllowed(w, http.MethodGet, http.MethodPost)
+	}
+}
+
+func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
+	rel := strings.TrimPrefix(r.URL.Path, protocol.PathTasks+"/")
+	rel = strings.TrimSuffix(rel, "/")
+	if rel == "" {
+		s.handleTasksRoot(w, r)
+		return
+	}
+
+	rawSegs := strings.Split(rel, "/")
+	segs := make([]string, 0, len(rawSegs))
+	for _, seg := range rawSegs {
+		unesc, err := url.PathUnescape(seg)
+		if err != nil {
+			unesc = seg
+		}
+		segs = append(segs, unesc)
+	}
+
+	taskID := strings.TrimSpace(segs[0])
+	if taskID == "" {
+		writeError(w, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required"))
+		return
+	}
+
+	// GET /v1/tasks/{id}
+	if len(segs) == 1 {
+		if r.Method != http.MethodGet {
+			writeMethodNotAllowed(w, http.MethodGet)
+			return
+		}
+		if err := s.rejectIfWorkerRequest(r); err != nil {
+			writeError(w, err)
+			return
+		}
+		snap, err := s.coord.GetTaskSnapshot(r.Context(), taskID)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, snap)
+		return
+	}
+
+	action := segs[1]
+	switch action {
+	case "complete":
+		if len(segs) != 2 {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(w, http.MethodPost)
+			return
+		}
+		if err := s.rejectIfWorkerRequest(r); err != nil {
+			writeError(w, err)
+			return
+		}
+		var req protocol.CompleteTaskRequest
+		if err := decodeJSONBody(r, &req, true); err != nil {
+			writeError(w, err)
+			return
+		}
+		task, err := s.coord.CompleteTask(r.Context(), taskID, req)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, task)
+
+	case "cancel":
+		if len(segs) != 2 {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(w, http.MethodPost)
+			return
+		}
+		if err := s.rejectIfWorkerRequest(r); err != nil {
+			writeError(w, err)
+			return
+		}
+		var req protocol.CancelTaskRequest
+		if err := decodeJSONBody(r, &req, true); err != nil {
+			writeError(w, err)
+			return
+		}
+		task, err := s.coord.CancelTask(r.Context(), taskID, req)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, task)
+
+	case "workers":
+		if err := s.rejectIfWorkerRequest(r); err != nil {
+			writeError(w, err)
+			return
+		}
+		s.handleTaskWorkers(w, r, taskID, segs[2:])
+
+	case "board":
+		if len(segs) != 2 {
+			http.NotFound(w, r)
+			return
+		}
+		s.handleTaskBoard(w, r, taskID)
+
+	case "inbox":
+		if len(segs) != 2 {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodGet {
+			writeMethodNotAllowed(w, http.MethodGet)
+			return
+		}
+		if err := s.rejectIfWorkerRequest(r); err != nil {
+			writeError(w, err)
+			return
+		}
+		memberID := strings.TrimSpace(r.URL.Query().Get("member_id"))
+		resp, err := s.coord.Inbox(r.Context(), taskID, memberID)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
+	case "reply":
+		if len(segs) != 2 {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(w, http.MethodPost)
+			return
+		}
+		if err := s.rejectIfWorkerRequest(r); err != nil {
+			writeError(w, err)
+			return
+		}
+		var req protocol.ReplyRequest
+		if err := decodeJSONBody(r, &req, false); err != nil {
+			writeError(w, err)
+			return
+		}
+		resp, err := s.coord.ReplyClarification(r.Context(), taskID, req)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
+	case "submit-verify":
+		if len(segs) != 2 {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(w, http.MethodPost)
+			return
+		}
+		var req protocol.SubmitVerifyRequest
+		if err := decodeJSONBody(r, &req, false); err != nil {
+			writeError(w, err)
+			return
+		}
+		if workerID, isWorker, err := s.authenticateWorkerRequest(r, taskID); err != nil {
+			writeError(w, err)
+			return
+		} else if isWorker {
+			req.WorkerID = workerID
+		}
+		resp, err := s.coord.SubmitVerify(r.Context(), taskID, req)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
+	case "report-verify":
+		if len(segs) != 2 {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(w, http.MethodPost)
+			return
+		}
+		var req protocol.ReportVerifyRequest
+		if err := decodeJSONBody(r, &req, false); err != nil {
+			writeError(w, err)
+			return
+		}
+		if workerID, isWorker, err := s.authenticateWorkerRequest(r, taskID); err != nil {
+			writeError(w, err)
+			return
+		} else if isWorker {
+			req.VerifierID = workerID
+		}
+		resp, err := s.coord.ReportVerify(r.Context(), taskID, req)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
+	case "ask-lead":
+		if len(segs) != 2 {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(w, http.MethodPost)
+			return
+		}
+		var req protocol.AskLeadRequest
+		if err := decodeJSONBody(r, &req, false); err != nil {
+			writeError(w, err)
+			return
+		}
+		if workerID, isWorker, err := s.authenticateWorkerRequest(r, taskID); err != nil {
+			writeError(w, err)
+			return
+		} else if isWorker {
+			req.WorkerID = workerID
+		}
+		resp, err := s.coord.AskLead(r.Context(), taskID, req)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
+	case "cursor":
+		if len(segs) != 2 {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(w, http.MethodPost)
+			return
+		}
+		var req protocol.AckCursorRequest
+		if err := decodeJSONBody(r, &req, false); err != nil {
+			writeError(w, err)
+			return
+		}
+		if workerID, isWorker, err := s.authenticateWorkerRequest(r, taskID); err != nil {
+			writeError(w, err)
+			return
+		} else if isWorker {
+			req.MemberID = workerID
+		}
+		cur, err := s.coord.AckCursor(r.Context(), taskID, req)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, cur)
+
+	case "wait":
+		if len(segs) != 2 {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(w, http.MethodPost)
+			return
+		}
+		if err := s.rejectIfWorkerRequest(r); err != nil {
+			writeError(w, err)
+			return
+		}
+		var req protocol.WaitRequest
+		if err := decodeJSONBody(r, &req, true); err != nil {
+			writeError(w, err)
+			return
+		}
+		var timeout time.Duration
+		if req.TimeoutSeconds > 0 {
+			timeout = time.Duration(req.TimeoutSeconds) * time.Second
+		}
+		waitCtx, cancel := s.withShutdownCancel(r.Context())
+		defer cancel()
+		ev, err := s.coord.Wait(waitCtx, taskID, req.SinceSeq, timeout)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, protocol.WaitResponse{Event: ev})
+
+	case "permissions":
+		if err := s.rejectIfWorkerRequest(r); err != nil {
+			writeError(w, err)
+			return
+		}
+		s.handleTaskPermissions(w, r, taskID, segs[2:])
+
+	case "approval-mode":
+		if len(segs) != 2 {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(w, http.MethodPost)
+			return
+		}
+		if err := s.rejectIfWorkerRequest(r); err != nil {
+			writeError(w, err)
+			return
+		}
+		var req protocol.SetApprovalModeRequest
+		if err := decodeJSONBody(r, &req, false); err != nil {
+			writeError(w, err)
+			return
+		}
+		resp, err := s.coord.SetApprovalMode(r.Context(), taskID, req)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
+	case "merge":
+		if len(segs) != 2 {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(w, http.MethodPost)
+			return
+		}
+		if err := s.rejectIfWorkerRequest(r); err != nil {
+			writeError(w, err)
+			return
+		}
+		var req protocol.MergeRequest
+		if err := decodeJSONBody(r, &req, true); err != nil {
+			writeError(w, err)
+			return
+		}
+		resp, err := s.coord.MergeWorker(r.Context(), taskID, req)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
+	case "diff":
+		if len(segs) != 2 {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodGet {
+			writeMethodNotAllowed(w, http.MethodGet)
+			return
+		}
+		if _, _, err := s.authenticateWorkerRequest(r, taskID); err != nil {
+			writeError(w, err)
+			return
+		}
+		q := r.URL.Query()
+		resp, err := s.coord.GetDiff(r.Context(), taskID, strings.TrimSpace(q.Get("worker_id")), strings.TrimSpace(q.Get("worker_name")))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (s *Server) handleTaskWorkers(w http.ResponseWriter, r *http.Request, taskID string, rest []string) {
+	// POST /v1/tasks/{id}/workers (spawn)
+	if len(rest) == 0 {
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(w, http.MethodPost)
+			return
+		}
+		var req protocol.SpawnWorkerRequest
+		if err := decodeJSONBody(r, &req, false); err != nil {
+			writeError(w, err)
+			return
+		}
+		resp, err := s.coord.SpawnWorker(r.Context(), taskID, req)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, resp)
+		return
+	}
+
+	if len(rest) != 2 {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w, http.MethodPost)
+		return
+	}
+	workerID := strings.TrimSpace(rest[0])
+	op := rest[1]
+
+	switch op {
+	case "stop":
+		var req protocol.StopWorkerRequest
+		if err := decodeJSONBody(r, &req, true); err != nil {
+			writeError(w, err)
+			return
+		}
+		resp, err := s.coord.StopWorker(r.Context(), taskID, workerID, req)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
+	case "retry":
+		var req protocol.RetryWorkerRequest
+		if err := decodeJSONBody(r, &req, true); err != nil {
+			writeError(w, err)
+			return
+		}
+		resp, err := s.coord.RetryWorker(r.Context(), taskID, workerID, req)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
+	case "switch-profile":
+		var req protocol.SwitchProfileRequest
+		if err := decodeJSONBody(r, &req, false); err != nil {
+			writeError(w, err)
+			return
+		}
+		resp, err := s.coord.SwitchWorkerProfile(r.Context(), taskID, workerID, req)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (s *Server) handleTaskBoard(w http.ResponseWriter, r *http.Request, taskID string) {
+	switch r.Method {
+	case http.MethodGet:
+		if _, _, err := s.authenticateWorkerRequest(r, taskID); err != nil {
+			writeError(w, err)
+			return
+		}
+		q := r.URL.Query()
+		var sinceSeq int64
+		if raw := strings.TrimSpace(q.Get("since_seq")); raw != "" {
+			v, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || v < 0 {
+				writeError(w, protocol.Errorf(protocol.ErrInvalidArgument, "invalid since_seq %q", raw))
+				return
+			}
+			sinceSeq = v
+		}
+		var limit int
+		if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+			v, err := strconv.Atoi(raw)
+			if err != nil || v < 0 {
+				writeError(w, protocol.Errorf(protocol.ErrInvalidArgument, "invalid limit %q", raw))
+				return
+			}
+			limit = v
+		}
+		memberID := strings.TrimSpace(q.Get("member_id"))
+		resp, err := s.coord.ListBoard(r.Context(), taskID, sinceSeq, limit, memberID)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
+	case http.MethodPost:
+		var req protocol.PostMessageRequest
+		if err := decodeJSONBody(r, &req, false); err != nil {
+			writeError(w, err)
+			return
+		}
+		if workerID, isWorker, err := s.authenticateWorkerRequest(r, taskID); err != nil {
+			writeError(w, err)
+			return
+		} else if isWorker {
+			req.AuthorID = workerID
+			if req.Kind == "" {
+				req.Kind = protocol.PostProgress
+			}
+			if req.Kind != protocol.PostProgress && req.Kind != protocol.PostReply {
+				writeError(w, protocol.Errorf(protocol.ErrForbidden, "worker board posts only allow progress or reply kinds, got %q", req.Kind))
+				return
+			}
+		}
+		resp, err := s.coord.PostMessage(r.Context(), taskID, req)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, resp)
+
+	default:
+		writeMethodNotAllowed(w, http.MethodGet, http.MethodPost)
+	}
+}
+
+func (s *Server) handleTaskPermissions(w http.ResponseWriter, r *http.Request, taskID string, rest []string) {
+	// GET /v1/tasks/{id}/permissions
+	if len(rest) == 0 {
+		if r.Method != http.MethodGet {
+			writeMethodNotAllowed(w, http.MethodGet)
+			return
+		}
+		pendingOnly := parseBoolQuery(r.URL.Query().Get("pending_only"))
+		resp, err := s.coord.ListPermissions(r.Context(), taskID, pendingOnly)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+
+	// POST /v1/tasks/{id}/permissions/{pid}/approve
+	if len(rest) == 2 && rest[1] == "approve" {
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(w, http.MethodPost)
+			return
+		}
+		permID := strings.TrimSpace(rest[0])
+		var req protocol.ApprovePermissionRequest
+		if err := decodeJSONBody(r, &req, false); err != nil {
+			writeError(w, err)
+			return
+		}
+		resp, err := s.coord.ApprovePermission(r.Context(), taskID, permID, req)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+
+	http.NotFound(w, r)
+}
+
+// --- Real-Time SSE Stream (GET /v1/events) ---
+
+func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeMethodNotAllowed(w, http.MethodGet)
+		return
+	}
+	if err := s.rejectIfWorkerRequest(r); err != nil {
+		writeError(w, err)
+		return
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, protocol.NewError(protocol.ErrInternal, "response writer does not support SSE flushing"))
+		return
+	}
+
+	q := r.URL.Query()
+	taskID := strings.TrimSpace(q.Get("task_id"))
+	lastEventID := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	if lastEventID == "" {
+		lastEventID = strings.TrimSpace(q.Get("last_event_id"))
+	}
+
+	ch, replay, unsub := s.coord.Events().Subscribe(taskID, lastEventID, 64)
+	defer unsub()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, ": connected\n\n")
+	flusher.Flush()
+
+	for _, ev := range replay {
+		if err := writeSSEEvent(w, flusher, ev); err != nil {
+			return
+		}
+	}
+
+	ticker := time.NewTicker(s.sseKeepalive)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-s.shutdownCh:
+			return
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			if err := writeSSEEvent(w, flusher, ev); err != nil {
+				return
+			}
+		case <-ticker.C:
+			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
+
+func writeSSEEvent(w io.Writer, flusher http.Flusher, ev protocol.StreamEvent) error {
+	b, err := json.Marshal(ev)
+	if err != nil {
+		return err
+	}
+	var sb strings.Builder
+	if ev.ID != "" {
+		sb.WriteString("id: ")
+		sb.WriteString(ev.ID)
+		sb.WriteByte('\n')
+	}
+	if ev.Type != "" {
+		sb.WriteString("event: ")
+		sb.WriteString(string(ev.Type))
+		sb.WriteByte('\n')
+	}
+	sb.WriteString("data: ")
+	sb.Write(b)
+	sb.WriteString("\n\n")
+	if _, err := io.WriteString(w, sb.String()); err != nil {
+		return err
+	}
+	flusher.Flush()
+	return nil
+}
+
+// --- PTY Mount (/v1/pty/sessions & /v1/pty/sessions/...) ---
+
+type ptyResizer interface {
+	Resize(id string, cols, rows, cellW, cellH int) error
+}
+
+func (s *Server) handlePTY(w http.ResponseWriter, r *http.Request) {
+	if err := s.rejectIfWorkerRequest(r); err != nil {
+		writeError(w, err)
+		return
+	}
+	if s.ptyHandler == nil {
+		writeError(w, protocol.NewError(protocol.ErrDriverUnavailable, "PTY host is not configured on this daemon"))
+		return
+	}
+
+	// Support optional workspace_id / task_id query filtering on GET /v1/pty/sessions
+	// when backed by *ptyhost.Manager.
+	if r.Method == http.MethodGet && r.URL.Path == protocol.PathPTYSessions && s.ptyMgr != nil {
+		wsFilter := strings.TrimSpace(r.URL.Query().Get("workspace_id"))
+		taskFilter := strings.TrimSpace(r.URL.Query().Get("task_id"))
+		if wsFilter != "" || taskFilter != "" {
+			all := s.ptyMgr.List()
+			filtered := make([]protocol.PTYSession, 0, len(all))
+			for _, sess := range all {
+				if wsFilter != "" && sess.WorkspaceID != wsFilter {
+					continue
+				}
+				if taskFilter != "" && sess.TaskID != taskFilter {
+					continue
+				}
+				filtered = append(filtered, sess)
+			}
+			writeJSON(w, http.StatusOK, protocol.ListPTYResponse{Sessions: filtered})
+			return
+		}
+	}
+
+	// Integration note #25/#29: if GET /v1/pty/sessions/{id}/attach includes
+	// optional positive cols & rows query parameters, apply the initial resize
+	// before handing off to PTYHandler (without wrapping w so http.Hijacker
+	// remains intact for `101 Switching Protocols`).
+	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, protocol.PathPTYSessions+"/") {
+		rest := strings.TrimPrefix(r.URL.Path, protocol.PathPTYSessions+"/")
+		id, action, ok := strings.Cut(rest, "/")
+		if ok && action == "attach" && id != "" {
+			q := r.URL.Query()
+			cols, _ := strconv.Atoi(strings.TrimSpace(q.Get("cols")))
+			rows, _ := strconv.Atoi(strings.TrimSpace(q.Get("rows")))
+			if cols > 0 && rows > 0 {
+				if resizer, ok := s.ptyHandler.(ptyResizer); ok {
+					_ = resizer.Resize(id, cols, rows, 0, 0)
+				} else if s.ptyMgr != nil {
+					_ = s.ptyMgr.Resize(id, cols, rows, 0, 0)
+				}
+			}
+		}
+	}
+
+	s.ptyHandler.ServeHTTP(w, r)
+}
+
+// --- Worker Isolation & Auth Helpers ---
+
+func extractWorkerAuth(r *http.Request) (workerID string, token string, isWorkerReq bool) {
+	workerID = strings.TrimSpace(r.Header.Get(headerWorkerID))
+	token = strings.TrimSpace(r.Header.Get(headerWorkerToken))
+	if token == "" {
+		if auth := strings.TrimSpace(r.Header.Get("Authorization")); strings.HasPrefix(auth, "Bearer ") {
+			token = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+		}
+	}
+	isWorkerReq = workerID != "" || token != ""
+	return workerID, token, isWorkerReq
+}
+
+func (s *Server) rejectIfWorkerRequest(r *http.Request) error {
+	_, _, isWorker := extractWorkerAuth(r)
+	if isWorker {
+		return protocol.NewError(protocol.ErrForbidden, "background workers are forbidden from calling privileged lead/admin endpoints")
+	}
+	return nil
+}
+
+func (s *Server) authenticateWorkerRequest(r *http.Request, taskID string) (string, bool, error) {
+	workerID, token, isWorker := extractWorkerAuth(r)
+	if !isWorker {
+		return "", false, nil
+	}
+	if workerID == "" {
+		return "", true, protocol.NewError(protocol.ErrUnauthorized, "missing X-Open-Swarm-Worker-ID header")
+	}
+	w, err := s.store.GetWorker(r.Context(), workerID)
+	if err != nil {
+		if taskID != "" {
+			if byName, nerr := s.store.GetWorkerByName(r.Context(), taskID, workerID); nerr == nil {
+				w = byName
+				err = nil
+			}
+		}
+		if err != nil {
+			return "", true, protocol.Errorf(protocol.ErrUnauthorized, "unknown worker %q", workerID)
+		}
+	}
+	if s.coord.HasWorkerToken(w.ID) || token != "" {
+		if !s.coord.ValidateWorkerToken(w.ID, token) {
+			return "", true, protocol.NewError(protocol.ErrUnauthorized, "invalid worker bearer token")
+		}
+	}
+	if taskID != "" && w.TaskID != taskID {
+		return "", true, protocol.Errorf(protocol.ErrForbidden, "worker %q is not authorized for task %q", w.ID, taskID)
+	}
+	return w.ID, true, nil
+}
+
+func (s *Server) withShutdownCancel(ctx context.Context) (context.Context, context.CancelFunc) {
+	cctx, cancel := context.WithCancel(ctx)
+	go func() {
+		select {
+		case <-s.shutdownCh:
+			cancel()
+		case <-cctx.Done():
+		}
+	}()
+	return cctx, cancel
+}
+
+// --- JSON Helpers ---
+
+func decodeJSONBody(r *http.Request, dst any, allowEmpty bool) error {
+	if r.Body == nil {
+		if allowEmpty {
+			return nil
+		}
+		return protocol.NewError(protocol.ErrInvalidArgument, "request body is required")
+	}
+	defer r.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxJSONBodyBytes))
+	if err != nil {
+		return protocol.WrapError(protocol.ErrInvalidArgument, "read request body", err)
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		if allowEmpty {
+			return nil
+		}
+		return protocol.NewError(protocol.ErrInvalidArgument, "request body must not be empty")
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return protocol.WrapError(protocol.ErrInvalidArgument, "invalid JSON request body", err)
+	}
+	return nil
+}
+
+func parseBoolQuery(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, err error) {
+	if err == nil {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	var pe *protocol.Error
+	if !errors.As(err, &pe) {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			pe = protocol.WrapError(protocol.ErrTimeout, "request timed out or cancelled", err)
+		} else {
+			pe = protocol.WrapError(protocol.ErrInternal, err.Error(), err)
+		}
+	}
+	writeJSON(w, pe.HTTPStatus(), protocol.ErrorEnvelope{Error: pe})
+}
+
+func writeMethodNotAllowed(w http.ResponseWriter, allowed ...string) {
+	if len(allowed) > 0 {
+		w.Header().Set("Allow", strings.Join(allowed, ", "))
+	}
+	writeJSON(w, http.StatusMethodNotAllowed, protocol.ErrorEnvelope{
+		Error: protocol.NewError(protocol.ErrInvalidArgument, "HTTP method not allowed"),
+	})
+}

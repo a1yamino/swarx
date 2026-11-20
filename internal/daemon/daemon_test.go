@@ -1,0 +1,585 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/a1yamino/open-swarm/internal/acp"
+	"github.com/a1yamino/open-swarm/internal/client"
+	"github.com/a1yamino/open-swarm/internal/profile"
+	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/open-swarm/internal/swarm"
+	"github.com/a1yamino/open-swarm/tests/fakeacp"
+)
+
+func testSocketDir(t *testing.T) string {
+	t.Helper()
+	// macOS Unix domain socket paths are limited to 104 bytes (sizeof(sun_path)),
+	// so use a short directory under /tmp instead of t.TempDir().
+	dir, err := os.MkdirTemp("/tmp", "oswd-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+func fakeLookPath(bins map[string]string) profile.LookPathFunc {
+	return func(file string) (string, error) {
+		if p, ok := bins[file]; ok {
+			return p, nil
+		}
+		return "", errors.New("not found: " + file)
+	}
+}
+
+type noopSession struct{ id string }
+
+func (n *noopSession) NativeSessionID() string                      { return n.id }
+func (n *noopSession) DriverName() string                           { return "agy" }
+func (n *noopSession) Prompt(context.Context, string) (swarm.TurnResult, error) {
+	return swarm.TurnResult{StopReason: "end_turn"}, nil
+}
+func (n *noopSession) Cancel(context.Context) error { return nil }
+func (n *noopSession) Close() error                 { return nil }
+
+type noopRuntime struct{}
+
+func (noopRuntime) OpenSession(_ context.Context, cfg swarm.SessionConfig) (swarm.WorkerSession, error) {
+	return &noopSession{id: "noop-" + cfg.WorkerName}, nil
+}
+
+func startTestDaemon(t *testing.T, extraCfg func(*Config)) (*Server, *client.Client, string) {
+	t.Helper()
+	dir := testSocketDir(t)
+	sockPath := filepath.Join(dir, "d.sock")
+	repoDir := filepath.Join(dir, "repo")
+	_ = os.MkdirAll(repoDir, 0o755)
+
+	cfg := Config{
+		SocketPath:          sockPath,
+		StateDir:            dir,
+		ConfigDir:           filepath.Join(dir, "cfg"),
+		HomeDir:             filepath.Join(dir, "home"),
+		DisableGlobalConfig: false,
+		Runtime:             noopRuntime{},
+		SSEKeepalive:        200 * time.Millisecond,
+		MonitorInterval:     -1,
+		LookPath: fakeLookPath(map[string]string{
+			"agy":       "/opt/homebrew/bin/agy",
+			"codex":     "/opt/homebrew/bin/codex",
+			"codex-acp": "/opt/homebrew/bin/codex-acp",
+		}),
+	}
+	if extraCfg != nil {
+		extraCfg(&cfg)
+	}
+
+	srv, err := NewServer(cfg)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = srv.Shutdown(context.Background())
+	})
+
+	cli := client.New(client.Options{
+		SocketPath:       sockPath,
+		DisableAutoStart: true,
+	})
+	t.Cleanup(func() { _ = cli.Close() })
+	return srv, cli, repoDir
+}
+
+func TestDaemonLockPIDStaleSocketAndGracefulShutdown(t *testing.T) {
+	dir := testSocketDir(t)
+	sockPath := filepath.Join(dir, "d.sock")
+	pidPath := sockPath + ".pid"
+	lockPath := sockPath + ".lock"
+
+	// Create a stale socket file on disk before starting the server.
+	if err := os.WriteFile(sockPath, []byte("stale"), 0o600); err != nil {
+		t.Fatalf("write stale socket: %v", err)
+	}
+
+	srv1, err := NewServer(Config{
+		SocketPath:      sockPath,
+		StateDir:        dir,
+		MonitorInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewServer 1: %v", err)
+	}
+	if err := srv1.Start(context.Background()); err != nil {
+		t.Fatalf("Start 1 (should clean stale socket): %v", err)
+	}
+
+	if _, err := os.Stat(pidPath); err != nil {
+		t.Fatalf("expected PID file at %s: %v", pidPath, err)
+	}
+
+	// Second server targeting the same socket/lock must fail with ErrConflict!
+	srv2, err := NewServer(Config{
+		SocketPath:      sockPath,
+		StateDir:        dir,
+		MonitorInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewServer 2: %v", err)
+	}
+	if err := srv2.Start(context.Background()); !protocol.IsCode(err, protocol.ErrConflict) {
+		_ = srv2.Shutdown(context.Background())
+		_ = srv1.Shutdown(context.Background())
+		t.Fatalf("expected ErrConflict when second daemon starts on active socket, got %v", err)
+	}
+	_ = srv2.Shutdown(context.Background())
+
+	// Graceful shutdown removes socket, PID, and lock files.
+	if err := srv1.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown 1: %v", err)
+	}
+	for _, p := range []string{sockPath, pidPath, lockPath} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %s removed on shutdown, stat err=%v", p, err)
+		}
+	}
+}
+
+func TestDaemonRunLifecycleAndContextCancel(t *testing.T) {
+	dir := testSocketDir(t)
+	sockPath := filepath.Join(dir, "run.sock")
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(runCtx, Config{
+			SocketPath:      sockPath,
+			StateDir:        dir,
+			MonitorInterval: -1,
+		})
+	}()
+
+	cli := client.New(client.Options{SocketPath: sockPath, DisableAutoStart: true})
+	defer cli.Close()
+
+	deadline := time.Now().Add(3 * time.Second)
+	var healthy bool
+	for time.Now().Before(deadline) {
+		if h, err := cli.Health(context.Background()); err == nil && h.Status == "ok" {
+			healthy = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !healthy {
+		cancel()
+		t.Fatal("daemon.Run did not become healthy within 3s")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("daemon.Run returned error on clean cancel: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("daemon.Run did not shut down within 3s")
+	}
+
+	if _, err := os.Stat(sockPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected socket %s cleaned up after Run exit, got %v", sockPath, err)
+	}
+}
+
+func TestDaemonHTTPSSERoutesAndWorkerAuthIsolation(t *testing.T) {
+	ctx := context.Background()
+	srv, cli, repoDir := startTestDaemon(t, nil)
+
+	// 1) Health check
+	health, err := cli.Health(ctx)
+	if err != nil || health.Status != "ok" || health.PID <= 0 {
+		t.Fatalf("Health: %+v (%v)", health, err)
+	}
+
+	// 2) Profiles: verify BOTH POST (internal/client) and GET (GUI client) work on /v1/profiles!
+	if _, err := cli.SetProfile(ctx, protocol.SetProfileRequest{
+		Scope:   "global",
+		ID:      "codex",
+		Agent:   "codex",
+		BestFor: "Verifier",
+	}); err != nil {
+		t.Fatalf("SetProfile: %v", err)
+	}
+	postProfs, err := cli.ListProfiles(ctx, protocol.ListProfilesRequest{
+		WorkspacePath: repoDir,
+		LeadAgent:     "agy",
+		IncludeDetect: true,
+	})
+	if err != nil || len(postProfs.Profiles) != 2 {
+		t.Fatalf("POST /v1/profiles: %+v (%v)", postProfs, err)
+	}
+
+	var getProfs protocol.ListProfilesResponse
+	if err := doRawUnixGET(ctx, srv.SocketPath(), "/v1/profiles?lead_agent=agy&include_detect=true", &getProfs); err != nil {
+		t.Fatalf("GET /v1/profiles: %v", err)
+	}
+	if len(getProfs.Profiles) != 2 || len(getProfs.Candidates) == 0 {
+		t.Fatalf("unexpected GET /v1/profiles response: %+v", getProfs)
+	}
+
+	// 3) Create two tasks + SSE subscription on task 1
+	task1Resp, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: repoDir, Title: "Task 1", Goal: "REST+SSE", LeadAgent: "agy",
+	})
+	if err != nil {
+		t.Fatalf("CreateTask 1: %v", err)
+	}
+	task2Resp, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: repoDir, Title: "Task 2", Goal: "Isolation", LeadAgent: "agy",
+	})
+	if err != nil {
+		t.Fatalf("CreateTask 2: %v", err)
+	}
+	taskID := task1Resp.Task.ID
+
+	stream, err := cli.SubscribeEvents(ctx, client.SubscribeOptions{TaskID: taskID})
+	if err != nil {
+		t.Fatalf("SubscribeEvents: %v", err)
+	}
+	defer stream.Close()
+
+	// 4) Post board message & verify SSE delivery
+	postResp, err := cli.PostMessage(ctx, taskID, protocol.PostMessageRequest{
+		AuthorID:   protocol.MemberLead,
+		Kind:       protocol.PostProgress,
+		Recipients: []string{protocol.MemberAll},
+		Body:       "Hello swarm over Unix socket",
+	})
+	if err != nil || postResp.Post.Seq != 1 {
+		t.Fatalf("PostMessage: %+v (%v)", postResp, err)
+	}
+
+	select {
+	case ev := <-stream.Events():
+		if ev.Type != protocol.StreamBoardPosted || ev.TaskID != taskID {
+			t.Fatalf("unexpected SSE event: %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE StreamBoardPosted event")
+	}
+
+	// 5) Worker auth & privilege isolation at daemon HTTP boundary
+	w, err := srv.Coordinator().SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+		Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "work", Worktree: protocol.WorktreeOff,
+	})
+	if err != nil {
+		t.Fatalf("SpawnWorker: %v", err)
+	}
+	tok, ok := srv.Coordinator().WorkerToken(w.Worker.ID)
+	if !ok {
+		t.Fatal("expected coordinator to issue worker token")
+	}
+
+	// Spoofed unknown worker ID (even without token) -> 401 Unauthorized
+	ghostWorkerCli := client.New(client.Options{
+		SocketPath: srv.SocketPath(), DisableAutoStart: true,
+		WorkerID: "wrk_nonexistent",
+	})
+	defer ghostWorkerCli.Close()
+	if _, err := ghostWorkerCli.PostMessage(ctx, taskID, protocol.PostMessageRequest{Body: "ghost"}); !protocol.IsCode(err, protocol.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for unknown worker ID, got %v", err)
+	}
+
+	// Wrong token -> 401 Unauthorized on worker endpoint
+	badWorkerCli := client.New(client.Options{
+		SocketPath: srv.SocketPath(), DisableAutoStart: true,
+		WorkerID: w.Worker.ID, WorkerToken: "wrong-token",
+	})
+	defer badWorkerCli.Close()
+	if _, err := badWorkerCli.PostMessage(ctx, taskID, protocol.PostMessageRequest{Body: "spoof"}); !protocol.IsCode(err, protocol.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for bad worker token, got %v", err)
+	}
+
+	// Valid token -> allowed on own task's worker_post, forbidden on task2 & privileged endpoints!
+	goodWorkerCli := client.New(client.Options{
+		SocketPath: srv.SocketPath(), DisableAutoStart: true,
+		WorkerID: w.Worker.ID, WorkerToken: tok,
+	})
+	defer goodWorkerCli.Close()
+
+	if _, err := goodWorkerCli.PostMessage(ctx, taskID, protocol.PostMessageRequest{Body: "valid worker update"}); err != nil {
+		t.Fatalf("expected valid worker post to succeed, got %v", err)
+	}
+	if _, err := goodWorkerCli.PostMessage(ctx, task2Resp.Task.ID, protocol.PostMessageRequest{Body: "cross-task"}); !protocol.IsCode(err, protocol.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden on cross-task worker post, got %v", err)
+	}
+	if _, err := goodWorkerCli.CompleteTask(ctx, taskID, protocol.CompleteTaskRequest{Summary: "pwn"}); !protocol.IsCode(err, protocol.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden when worker calls CompleteTask, got %v", err)
+	}
+	if _, err := goodWorkerCli.SetApprovalMode(ctx, taskID, protocol.SetApprovalModeRequest{Mode: protocol.ApprovalAlwaysAllow}); !protocol.IsCode(err, protocol.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden when worker calls SetApprovalMode, got %v", err)
+	}
+
+	// 6) Wait heartbeat with 1s timeout
+	waitResp, err := cli.Wait(ctx, taskID, protocol.WaitRequest{
+		SinceSeq:       100,
+		TimeoutSeconds: 1,
+	})
+	if err != nil || waitResp.Event.Type != protocol.EventHeartbeat {
+		t.Fatalf("expected heartbeat from Wait, got %+v (%v)", waitResp, err)
+	}
+}
+
+func TestDaemonPTYCreateAttachResizeAndDisconnectKeepalive(t *testing.T) {
+	ctx := context.Background()
+	_, cli, repoDir := startTestDaemon(t, nil)
+
+	// Start an interactive `/bin/sh` PTY session hosted by open-swarmd.
+	createResp, err := cli.CreatePTYSession(ctx, protocol.CreatePTYRequest{
+		WorkspacePath: repoDir,
+		Command:       "/bin/sh",
+		Cwd:           repoDir,
+		Cols:          80,
+		Rows:          24,
+	})
+	if err != nil {
+		t.Fatalf("CreatePTYSession: %v", err)
+	}
+	sessID := createResp.Session.ID
+
+	// Attach in raw mode with initial cols/rows query params (#25/#29 integration).
+	conn1, err := cli.AttachPTY(ctx, sessID, client.PTYAttachOptions{
+		Mode: client.PTYAttachRaw,
+		Cols: 100,
+		Rows: 30,
+	})
+	if err != nil {
+		t.Fatalf("AttachPTY 1: %v", err)
+	}
+
+	// Verify cols/rows query params resized the session on attach.
+	meta, err := cli.GetPTYSession(ctx, sessID)
+	if err != nil || meta.Cols != 100 || meta.Rows != 30 {
+		t.Fatalf("expected PTY resized to 100x30 on attach, got %+v (%v)", meta, err)
+	}
+
+	// Send a command and read output frame.
+	if err := conn1.WriteInput([]byte("echo OPEN_SWARM_PTY_OK\n")); err != nil {
+		t.Fatalf("WriteInput: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	var collected strings.Builder
+	for time.Now().Before(deadline) {
+		f, rerr := conn1.ReadFrame()
+		if rerr != nil {
+			t.Fatalf("ReadFrame: %v", rerr)
+		}
+		if f.Type == protocol.PTYFrameOutput || f.Type == protocol.PTYFrameSnapshot {
+			collected.Write(f.Data)
+			if strings.Contains(collected.String(), "OPEN_SWARM_PTY_OK") {
+				break
+			}
+		}
+	}
+	if !strings.Contains(collected.String(), "OPEN_SWARM_PTY_OK") {
+		t.Fatalf("did not receive expected PTY output, got %q", collected.String())
+	}
+
+	// Detach client 1 -> session must remain running, and client 2 can re-attach!
+	_ = conn1.Close()
+
+	conn2, err := cli.AttachPTY(ctx, sessID, client.PTYAttachOptions{Mode: client.PTYAttachRaw})
+	if err != nil {
+		t.Fatalf("AttachPTY 2 after disconnect: %v", err)
+	}
+	defer conn2.Close()
+
+	// Re-attach delivers in-band resize frame (100x30) followed by ring-buffer snapshot containing OPEN_SWARM_PTY_OK.
+	sawResize := false
+	sawSnapshot := false
+	reattachDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(reattachDeadline) && (!sawResize || !sawSnapshot) {
+		f2, err := conn2.ReadFrame()
+		if err != nil {
+			t.Fatalf("ReadFrame on re-attach: %v", err)
+		}
+		if f2.Type == protocol.PTYFrameResize && f2.Cols == 100 && f2.Rows == 30 {
+			sawResize = true
+		}
+		if f2.Type == protocol.PTYFrameSnapshot && strings.Contains(string(f2.Data), "OPEN_SWARM_PTY_OK") {
+			sawSnapshot = true
+		}
+	}
+	if !sawResize || !sawSnapshot {
+		t.Fatalf("expected resize(100x30) and snapshot containing OPEN_SWARM_PTY_OK on re-attach (sawResize=%v sawSnapshot=%v)", sawResize, sawSnapshot)
+	}
+
+	if err := cli.DeletePTYSession(ctx, sessID); err != nil {
+		t.Fatalf("DeletePTYSession: %v", err)
+	}
+}
+
+func TestDaemonACPWorktreeAndPermissionIntegration(t *testing.T) {
+	ctx := context.Background()
+
+	// Wire a real acp.ClientPool backed by fakeacp in-process pipe transport!
+	reg := acp.NewRegistry()
+	fakeDriver := acp.NewACPDriver(
+		acp.NewAntigravityAdapter(acp.AntigravityOptions{}),
+		acp.WithTransportFactory(func(ctx context.Context, spec acp.SessionSpec) (acp.Transport, error) {
+			fs := fakeacp.NewServer(fakeacp.Config{
+				Dialect:            fakeacp.DialectAntigravity,
+				Scenario:           fakeacp.ScenarioPermissionBlock,
+				PermissionToolName: "run_command",
+				PermissionCommand:  "git push origin feature-branch",
+			})
+			return fakeacp.NewPipeTransport(fs), nil
+		}),
+	)
+	if err := reg.Register(fakeDriver); err != nil {
+		t.Fatalf("register fake driver: %v", err)
+	}
+	pool := acp.NewClientPool(reg)
+
+	_, cli, repoDir := startTestDaemon(t, func(cfg *Config) {
+		cfg.Runtime = nil // use default NewACPRuntime wired to cfg.ACPPool
+		cfg.ACPPool = pool
+		cfg.WorkerMCPConfig = func(string, string, string) []swarm.MCPServerConfig { return nil }
+	})
+
+	// Initialize a real temporary git repo so NewWorktreeManager exercises real git worktrees!
+	initGitRepo(t, repoDir)
+
+	taskResp, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath:    repoDir,
+		Title:            "ACP + Worktree Integration",
+		Goal:             "Verify real ACP permission callback and real git worktree merge",
+		LeadAgent:        "agy",
+		LeadApprovalMode: protocol.ApprovalLeadDelegated,
+		AllowLeadMerge:   true,
+		WorktreeMode:     protocol.WorktreeOn,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	taskID := taskResp.Task.ID
+
+	spawnResp, err := cli.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+		Name:      "fixer",
+		Role:      protocol.RoleFixer,
+		ProfileID: "self",
+		Brief:     "Test permission callback",
+		Worktree:  protocol.WorktreeOn,
+	})
+	if err != nil {
+		t.Fatalf("SpawnWorker: %v", err)
+	}
+	if spawnResp.Worker.BranchName == "" || spawnResp.Worker.WorktreePath == "" {
+		t.Fatalf("expected isolated git worktree prepared, got %+v", spawnResp.Worker)
+	}
+
+	// Wait receives real permission_requested raised by fakeacp over ACP JSON-RPC!
+	waitResp, err := cli.Wait(ctx, taskID, protocol.WaitRequest{SinceSeq: 0, TimeoutSeconds: 5})
+	if err != nil || waitResp.Event.Type != protocol.EventPermissionRequested || waitResp.Event.Permission == nil {
+		t.Fatalf("expected permission_requested from fakeacp worker, got %+v (%v)", waitResp, err)
+	}
+
+	// Lead approves delegated permission -> fakeacp worker unblocks and finishes turn!
+	appResp, err := cli.ApprovePermission(ctx, taskID, waitResp.Event.Permission.ID, protocol.ApprovePermissionRequest{
+		Decision:  protocol.DecisionAllow,
+		DecidedBy: protocol.DecidedByLeadDelegated,
+		Reason:    "approved in integration test",
+	})
+	if err != nil || appResp.Permission.Decision != protocol.DecisionAllow || appResp.Permission.DecidedBy != protocol.DecidedByLeadDelegated {
+		t.Fatalf("ApprovePermission: %+v (%v)", appResp, err)
+	}
+
+	// Write a change inside the worker's real isolated worktree, commit+anchor, verify pass -> auto-merged into main!
+	if err := os.WriteFile(filepath.Join(spawnResp.Worker.WorktreePath, "fixed.txt"), []byte("fixed!\n"), 0o644); err != nil {
+		t.Fatalf("write worktree file: %v", err)
+	}
+	subResp, err := cli.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{
+		WorkerID: spawnResp.Worker.ID,
+		Summary:  "added fixed.txt",
+	})
+	if err != nil || subResp.RefSHA == "" {
+		t.Fatalf("SubmitVerify: %+v (%v)", subResp, err)
+	}
+
+	repResp, err := cli.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
+		VerifierID: "verifier",
+		TargetID:   spawnResp.Worker.ID,
+		RefSHA:     subResp.RefSHA,
+		Result:     protocol.VerifyPass,
+		Summary:    "verified fixed.txt",
+	})
+	if err != nil {
+		t.Fatalf("ReportVerify: %v", err)
+	}
+	if repResp.TaskStatus == protocol.TaskWaitingMerge {
+		t.Fatalf("expected authorized auto-merge to succeed, got %+v", repResp)
+	}
+
+	// Verify fixed.txt is now merged in the main repository working tree!
+	data, err := os.ReadFile(filepath.Join(repoDir, "fixed.txt"))
+	if err != nil || strings.TrimSpace(string(data)) != "fixed!" {
+		t.Fatalf("expected fixed.txt merged into main repo, got %q (%v)", string(data), err)
+	}
+}
+
+func initGitRepo(t *testing.T, dir string) {
+	t.Helper()
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@local",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@local",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# demo\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-m", "initial commit")
+}
+
+func doRawUnixGET(ctx context.Context, socketPath, path string, out any) error {
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", socketPath)
+		},
+	}
+	defer tr.CloseIdleConnections()
+	hc := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://open-swarmd"+path, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	return json.NewDecoder(resp.Body).Decode(out)
+}

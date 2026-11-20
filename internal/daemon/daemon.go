@@ -1,0 +1,506 @@
+// Package daemon implements open-swarmd: the local persistent Unix domain
+// socket server hosting HTTP/JSON REST APIs, real-time SSE event feeds,
+// upgraded full-duplex PTY streams, PID/lock file management, stale socket
+// cleanup, and graceful shutdown.
+package daemon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/a1yamino/open-swarm/internal/acp"
+	"github.com/a1yamino/open-swarm/internal/profile"
+	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/open-swarm/internal/ptyhost"
+	"github.com/a1yamino/open-swarm/internal/store"
+	"github.com/a1yamino/open-swarm/internal/swarm"
+)
+
+const (
+	// EnvSocketPath overrides the default Unix domain socket path.
+	EnvSocketPath = "OPEN_SWARM_SOCKET"
+	// EnvStateDir overrides the default state directory (~/.local/state/open-swarm).
+	EnvStateDir = "OPEN_SWARM_STATE_DIR"
+
+	defaultVersion      = "0.1.0"
+	defaultSSEKeepalive = 15 * time.Second
+)
+
+// Config configures an open-swarmd Server instance.
+type Config struct {
+	SocketPath string
+	DBPath     string
+	StateDir   string
+	ConfigDir  string
+	PIDPath    string
+	LockPath   string
+	Version    string
+
+	// Optional pre-constructed dependencies (if nil, Server initializes defaults).
+	Store       *store.Store
+	Coordinator *swarm.Coordinator
+	Runtime     swarm.Runtime
+	Worktree    swarm.WorktreeManager
+	ACPPool     *acp.ClientPool
+	PTYManager  *ptyhost.Manager
+	PTYHandler  http.Handler
+
+	// Optional coordinator tuning.
+	GlobalProfilesPath  string
+	GlobalPolicyPath    string
+	DisableGlobalConfig bool
+	HomeDir             string
+	LookPath            profile.LookPathFunc
+	WorkerMCPConfig     swarm.WorkerMCPConfigFunc
+	MonitorInterval     time.Duration
+	MonitorPollInterval time.Duration
+	DefaultWaitTimeout  time.Duration
+	SSEKeepalive        time.Duration
+
+	// OnShutdown is invoked during graceful shutdown before closing the store.
+	OnShutdown func(context.Context)
+}
+
+// DefaultStateDir returns OPEN_SWARM_STATE_DIR if set, otherwise
+// ~/.local/state/open-swarm.
+func DefaultStateDir() string {
+	if v := strings.TrimSpace(os.Getenv(EnvStateDir)); v != "" {
+		return filepath.Clean(v)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return filepath.Join(os.TempDir(), "open-swarm")
+	}
+	return filepath.Join(home, ".local", "state", "open-swarm")
+}
+
+// DefaultSocketPath returns OPEN_SWARM_SOCKET if set, otherwise
+// ~/.local/state/open-swarm/open-swarmd.sock.
+func DefaultSocketPath() string {
+	if v := strings.TrimSpace(os.Getenv(EnvSocketPath)); v != "" {
+		return filepath.Clean(v)
+	}
+	return filepath.Join(DefaultStateDir(), "open-swarmd.sock")
+}
+
+// Server is a running or ready-to-start open-swarmd instance.
+type Server struct {
+	cfg          Config
+	socketPath   string
+	dbPath       string
+	pidPath      string
+	lockPath     string
+	version      string
+	sseKeepalive time.Duration
+	startedAt    time.Time
+
+	store      *store.Store
+	ownsStore  bool
+	coord      *swarm.Coordinator
+	ownsCoord  bool
+	acpPool    *acp.ClientPool
+	ownsPool   bool
+	ptyMgr     *ptyhost.Manager
+	ownsPTY    bool
+	ptyHandler http.Handler
+	handler    http.Handler
+
+	mu           sync.Mutex
+	listener     net.Listener
+	httpServer   *http.Server
+	lockFile     *os.File
+	shutdownCh   chan struct{}
+	serveDone    chan struct{}
+	shuttingDown bool
+	started      bool
+}
+
+// NewServer validates configuration, initializes missing dependencies (SQLite
+// store, ACP pool, Git worktree manager, PTY host, and swarm Coordinator), and
+// constructs the HTTP/SSE/PTY mux.
+func NewServer(cfg Config) (*Server, error) {
+	socketPath := strings.TrimSpace(cfg.SocketPath)
+	if socketPath == "" {
+		socketPath = DefaultSocketPath()
+	}
+	socketPath = filepath.Clean(socketPath)
+
+	stateDir := strings.TrimSpace(cfg.StateDir)
+	if stateDir == "" {
+		if cfg.SocketPath != "" {
+			stateDir = filepath.Dir(socketPath)
+		} else {
+			stateDir = DefaultStateDir()
+		}
+	}
+	stateDir = filepath.Clean(stateDir)
+
+	dbPath := strings.TrimSpace(cfg.DBPath)
+	if dbPath == "" {
+		dbPath = filepath.Join(stateDir, "state.db")
+	}
+
+	pidPath := strings.TrimSpace(cfg.PIDPath)
+	if pidPath == "" {
+		pidPath = socketPath + ".pid"
+	}
+	lockPath := strings.TrimSpace(cfg.LockPath)
+	if lockPath == "" {
+		lockPath = socketPath + ".lock"
+	}
+
+	version := strings.TrimSpace(cfg.Version)
+	if version == "" {
+		version = defaultVersion
+	}
+	keepalive := cfg.SSEKeepalive
+	if keepalive <= 0 {
+		keepalive = defaultSSEKeepalive
+	}
+
+	globalProfiles := strings.TrimSpace(cfg.GlobalProfilesPath)
+	globalPolicy := strings.TrimSpace(cfg.GlobalPolicyPath)
+	if cfg.ConfigDir != "" {
+		if globalProfiles == "" {
+			globalProfiles = filepath.Join(cfg.ConfigDir, "profiles.yaml")
+		}
+		if globalPolicy == "" {
+			globalPolicy = filepath.Join(cfg.ConfigDir, "policy.yaml")
+		}
+	}
+
+	s := &Server{
+		cfg:          cfg,
+		socketPath:   socketPath,
+		dbPath:       dbPath,
+		pidPath:      pidPath,
+		lockPath:     lockPath,
+		version:      version,
+		sseKeepalive: keepalive,
+		startedAt:    time.Now().UTC(),
+		shutdownCh:   make(chan struct{}),
+		serveDone:    make(chan struct{}),
+	}
+
+	// 1) Store
+	st := cfg.Store
+	if st == nil && cfg.Coordinator != nil {
+		st = cfg.Coordinator.Store()
+	}
+	if st == nil {
+		opened, err := store.Open(context.Background(), dbPath)
+		if err != nil {
+			return nil, err
+		}
+		st = opened
+		s.ownsStore = true
+	}
+	s.store = st
+
+	// 2) Coordinator
+	coord := cfg.Coordinator
+	if coord == nil {
+		rt := cfg.Runtime
+		if rt == nil {
+			pool := cfg.ACPPool
+			if pool == nil {
+				pool = acp.NewClientPool(nil)
+				s.ownsPool = true
+			}
+			s.acpPool = pool
+			rt = NewACPRuntime(pool)
+		}
+		wt := cfg.Worktree
+		if wt == nil {
+			wt = NewWorktreeManager()
+		}
+		mcpFn := cfg.WorkerMCPConfig
+		if mcpFn == nil {
+			mcpFn = DefaultWorkerMCPConfig(socketPath, "")
+		}
+		createdCoord, err := swarm.New(swarm.Config{
+			Store:               st,
+			Runtime:             rt,
+			Worktree:            wt,
+			GlobalProfilesPath:  globalProfiles,
+			GlobalPolicyPath:    globalPolicy,
+			DisableGlobalConfig: cfg.DisableGlobalConfig,
+			HomeDir:             cfg.HomeDir,
+			LookPath:            cfg.LookPath,
+			WorkerMCPConfig:     mcpFn,
+			MonitorInterval:     cfg.MonitorInterval,
+			MonitorPollInterval: cfg.MonitorPollInterval,
+			DefaultWaitTimeout:  cfg.DefaultWaitTimeout,
+		})
+		if err != nil {
+			if s.ownsStore {
+				_ = st.Close()
+			}
+			return nil, err
+		}
+		coord = createdCoord
+		s.ownsCoord = true
+	}
+	s.coord = coord
+
+	// 3) PTY Host Manager / Handler
+	s.ptyMgr = cfg.PTYManager
+	s.ptyHandler = cfg.PTYHandler
+	if s.ptyHandler == nil {
+		if s.ptyMgr == nil {
+			s.ptyMgr = ptyhost.NewManager(ptyhost.WithSessionCallback(func(meta protocol.PTYSession) {
+				s.syncPTYSessionToStore(meta)
+				s.coord.Events().PublishStream(protocol.StreamPTYUpdated, meta.TaskID, meta)
+			}))
+			s.ownsPTY = true
+		}
+		s.ptyHandler = s.ptyMgr
+	}
+
+	s.handler = s.buildHandler()
+	return s, nil
+}
+
+// Handler returns the HTTP handler serving all /v1 endpoints.
+func (s *Server) Handler() http.Handler { return s.handler }
+
+// Coordinator returns the server's swarm Coordinator.
+func (s *Server) Coordinator() *swarm.Coordinator { return s.coord }
+
+// PTYManager returns the server's PTY Manager (if configured).
+func (s *Server) PTYManager() *ptyhost.Manager { return s.ptyMgr }
+
+// SocketPath returns the Unix domain socket path.
+func (s *Server) SocketPath() string { return s.socketPath }
+
+// DBPath returns the SQLite database file path.
+func (s *Server) DBPath() string { return s.dbPath }
+
+// Start acquires the daemon lock file, cleans up any stale Unix socket file,
+// binds the Unix domain socket listener, writes the PID file, and begins
+// serving HTTP/SSE/PTY requests in the background.
+func (s *Server) Start(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started {
+		return protocol.NewError(protocol.ErrConflict, "daemon server is already started")
+	}
+	if s.shuttingDown {
+		return protocol.NewError(protocol.ErrConflict, "daemon server has already been shut down")
+	}
+
+	if err := os.MkdirAll(filepath.Dir(s.socketPath), 0o755); err != nil {
+		return fmt.Errorf("create socket directory: %w", err)
+	}
+
+	// 1) Acquire exclusive lock file so two daemons never clobber the same socket.
+	lockFile, err := acquireFileLock(s.lockPath)
+	if err != nil {
+		return err
+	}
+
+	// 2) Check existing socket file: if a live server answers dial, refuse to
+	// overwrite; otherwise unlink the stale socket file.
+	if _, statErr := os.Lstat(s.socketPath); statErr == nil {
+		conn, dialErr := net.DialTimeout("unix", s.socketPath, 200*time.Millisecond)
+		if dialErr == nil {
+			_ = conn.Close()
+			releaseFileLock(lockFile, "")
+			return protocol.Errorf(protocol.ErrConflict, "open-swarmd is already listening on %s", s.socketPath)
+		}
+		if rmErr := os.Remove(s.socketPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			releaseFileLock(lockFile, s.lockPath)
+			return fmt.Errorf("remove stale socket %q: %w", s.socketPath, rmErr)
+		}
+	}
+
+	ln, err := net.Listen("unix", s.socketPath)
+	if err != nil {
+		releaseFileLock(lockFile, s.lockPath)
+		return fmt.Errorf("listen unix %q: %w", s.socketPath, err)
+	}
+	_ = os.Chmod(s.socketPath, 0o600)
+
+	if err := writePIDFile(s.pidPath); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(s.socketPath)
+		releaseFileLock(lockFile, s.lockPath)
+		return err
+	}
+
+	httpSrv := &http.Server{
+		Handler: s.handler,
+		BaseContext: func(net.Listener) context.Context {
+			return ctx
+		},
+	}
+
+	s.lockFile = lockFile
+	s.listener = ln
+	s.httpServer = httpSrv
+	s.started = true
+	s.startedAt = time.Now().UTC()
+
+	go func() {
+		defer close(s.serveDone)
+		_ = httpSrv.Serve(ln)
+	}()
+
+	return nil
+}
+
+// Shutdown gracefully stops the HTTP server, terminates active SSE/wait
+// connections, stops all background workers and PTY sessions (preventing
+// orphan child processes), closes the SQLite store, and removes the socket,
+// PID, and lock files. Shutdown is safe to call multiple times.
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.mu.Lock()
+	if s.shuttingDown {
+		s.mu.Unlock()
+		if s.started {
+			<-s.serveDone
+		}
+		return nil
+	}
+	s.shuttingDown = true
+	wasStarted := s.started
+	httpSrv := s.httpServer
+	ln := s.listener
+	lockFile := s.lockFile
+	s.lockFile = nil
+	s.mu.Unlock()
+
+	// Signal active SSE and long-polling Wait handlers to exit immediately.
+	close(s.shutdownCh)
+
+	var errs []error
+	if s.cfg.OnShutdown != nil {
+		s.cfg.OnShutdown(ctx)
+	}
+
+	// Close Coordinator first so blocked Wait() calls and worker sessions unblock.
+	if s.ownsCoord && s.coord != nil {
+		if err := s.coord.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.ownsPool && s.acpPool != nil {
+		if err := s.acpPool.CloseAll(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.ownsPTY && s.ptyMgr != nil {
+		s.ptyMgr.Shutdown()
+	}
+
+	if wasStarted && httpSrv != nil {
+		shutCtx := ctx
+		var cancel context.CancelFunc
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			shutCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+		}
+		if err := httpSrv.Shutdown(shutCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			_ = httpSrv.Close()
+		}
+		if ln != nil {
+			_ = ln.Close()
+		}
+		<-s.serveDone
+	}
+
+	if s.ownsStore && s.store != nil {
+		if err := s.store.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	if wasStarted {
+		if s.socketPath != "" {
+			_ = os.Remove(s.socketPath)
+		}
+		if s.pidPath != "" {
+			_ = os.Remove(s.pidPath)
+		}
+		releaseFileLock(lockFile, s.lockPath)
+	}
+
+	return errors.Join(errs...)
+}
+
+// Run starts open-swarmd and blocks until ctx is cancelled or SIGINT/SIGTERM
+// arrives, then performs a clean graceful shutdown.
+func Run(ctx context.Context, cfg Config) error {
+	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	srv, err := NewServer(cfg)
+	if err != nil {
+		return err
+	}
+	if err := srv.Start(sigCtx); err != nil {
+		_ = srv.Shutdown(context.Background())
+		return err
+	}
+
+	<-sigCtx.Done()
+
+	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return srv.Shutdown(shutCtx)
+}
+
+func (s *Server) syncPTYSessionToStore(meta protocol.PTYSession) {
+	if s.store == nil || meta.ID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	if _, err := s.store.GetPTYSession(ctx, meta.ID); err == nil {
+		if meta.Cols > 0 && meta.Rows > 0 {
+			_ = s.store.UpdatePTYSessionSize(ctx, meta.ID, meta.Cols, meta.Rows)
+		}
+		if meta.Status.Valid() {
+			_ = s.store.UpdatePTYSessionStatus(ctx, meta.ID, meta.Status)
+		}
+		return
+	}
+
+	wsID := strings.TrimSpace(meta.WorkspaceID)
+	if wsID == "" && meta.Cwd != "" {
+		wsID = meta.Cwd
+	}
+	if wsID != "" {
+		if _, err := s.store.GetWorkspace(ctx, wsID); err != nil {
+			if ws, werr := s.store.EnsureWorkspace(ctx, wsID); werr == nil {
+				meta.WorkspaceID = ws.ID
+			}
+		}
+	}
+	if meta.WorkspaceID != "" && meta.Command != "" {
+		_, _ = s.store.CreatePTYSession(ctx, meta)
+	}
+}
+
+func writePIDFile(pidPath string) error {
+	if strings.TrimSpace(pidPath) == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(pidPath), 0o755); err != nil {
+		return fmt.Errorf("create pid directory: %w", err)
+	}
+	content := strconv.Itoa(os.Getpid()) + "\n"
+	return os.WriteFile(pidPath, []byte(content), 0o644)
+}
