@@ -23,12 +23,34 @@ const (
 	sideTabPermissions = 3
 	sideTabInbox       = 4
 
+	defaultRailWidth  = 272
+	defaultSplitWidth = 540
+
 	maxActivityEntries = 200
 )
 
 // NotifyFunc delivers a desktop notification when supported (injected by main
 // inside App.WhenReady so tests and unbundled binaries never hit needsApp).
 type NotifyFunc func(id, title, subtitle, body string)
+
+type railWorkerVM struct {
+	Worker     protocol.Worker
+	EnvBadge   string
+	Branch     string
+	DiffStats  DiffLineStats
+	ToolAction string
+	Attention  *AttentionItem
+}
+
+type railTaskVM struct {
+	Task       protocol.Task
+	EnvBadge   string
+	Branch     string
+	DiffStats  DiffLineStats
+	ToolAction string
+	Attention  *AttentionItem
+	Workers    []railWorkerVM
+}
 
 type workbenchStore struct {
 	connected    bool
@@ -42,6 +64,7 @@ type workbenchStore struct {
 	diffs        map[string][]protocol.BranchDiff
 	profiles     []protocol.ProfileView
 	activities   map[string][]protocol.WorkerActivityEvent
+	escalations  map[string]bool
 	ptySessions  []protocol.PTYSession
 	prevMode     map[string]protocol.ApprovalMode
 
@@ -67,31 +90,33 @@ type Workbench struct {
 	notifyFn   NotifyFunc
 
 	// UI-thread-only state (accessed exclusively inside View).
-	splitW        float32
-	activeTaskIdx int
-	sideTab       int
-	alwaysAllow   bool
-	mdOpts        markdown.Options
-	switchChoice  map[string]string // workerID -> selected profile ID
-	replyDrafts   map[string]string // postID -> draft reply text
+	railW        float32
+	splitW       float32
+	sideTab      int
+	alwaysAllow  bool
+	mdOpts       markdown.Options
+	switchChoice map[string]string // workerID -> selected profile ID
+	replyDrafts  map[string]string // postID -> draft reply text
 
-	uiConnected  bool
-	uiConnError  string
-	uiTasks      []protocol.Task
-	uiTaskID     string
-	uiSnap       *protocol.TaskSnapshot
-	uiBoard      []protocol.BoardPost
-	uiInbox      protocol.InboxResponse
-	uiDiffs      []protocol.BranchDiff
-	uiProfiles   []protocol.ProfileView
-	uiActivities []protocol.WorkerActivityEvent
-	uiSessions   []protocol.PTYSession
-	uiTerm       *terminal.Terminal
-	uiConn       *remotePTYConn
-	uiSessionID  string
-	uiNotice     string
-	uiLibPath    string
-	uiNotifyCap  bool
+	uiConnected      bool
+	uiConnError      string
+	uiTasks          []protocol.Task
+	uiRailTasks      []railTaskVM
+	uiAttentionQueue []AttentionItem
+	uiTaskID         string
+	uiSnap           *protocol.TaskSnapshot
+	uiBoard          []protocol.BoardPost
+	uiInbox          protocol.InboxResponse
+	uiDiffs          []protocol.BranchDiff
+	uiProfiles       []protocol.ProfileView
+	uiActivities     []protocol.WorkerActivityEvent
+	uiSessions       []protocol.PTYSession
+	uiTerm           *terminal.Terminal
+	uiConn           *remotePTYConn
+	uiSessionID      string
+	uiNotice         string
+	uiLibPath        string
+	uiNotifyCap      bool
 }
 
 func NewWorkbench(client *DaemonClient, workspaceDir, defaultCmd string) *Workbench {
@@ -99,17 +124,19 @@ func NewWorkbench(client *DaemonClient, workspaceDir, defaultCmd string) *Workbe
 		client:       client,
 		workspaceDir: workspaceDir,
 		defaultCmd:   defaultCmd,
-		splitW:       580,
+		railW:        defaultRailWidth,
+		splitW:       defaultSplitWidth,
 		mdOpts:       markdown.Options{WrapCode: true},
 		switchChoice: make(map[string]string),
 		replyDrafts:  make(map[string]string),
 		store: workbenchStore{
-			snapshots:  make(map[string]protocol.TaskSnapshot),
-			boards:     make(map[string][]protocol.BoardPost),
-			inboxes:    make(map[string]protocol.InboxResponse),
-			diffs:      make(map[string][]protocol.BranchDiff),
-			activities: make(map[string][]protocol.WorkerActivityEvent),
-			prevMode:   make(map[string]protocol.ApprovalMode),
+			snapshots:   make(map[string]protocol.TaskSnapshot),
+			boards:      make(map[string][]protocol.BoardPost),
+			inboxes:     make(map[string]protocol.InboxResponse),
+			diffs:       make(map[string][]protocol.BranchDiff),
+			activities:  make(map[string][]protocol.WorkerActivityEvent),
+			escalations: make(map[string]bool),
+			prevMode:    make(map[string]protocol.ApprovalMode),
 		},
 	}
 }
@@ -154,8 +181,8 @@ func (w *Workbench) setNotice(msg string) {
 	w.requestRedraw()
 }
 
-// RefreshAll synchronizes health, tasks, profiles, PTY sessions, and the active
-// task's detailed state from open-swarmd.
+// RefreshAll synchronizes health, tasks, profiles, PTY sessions, and live rail
+// snapshots/diffs/inboxes across all tasks from open-swarmd.
 func (w *Workbench) RefreshAll(ctx context.Context) error {
 	health, err := w.client.Health(ctx)
 	if err != nil {
@@ -203,8 +230,11 @@ func (w *Workbench) RefreshAll(ctx context.Context) error {
 	}
 	w.mu.Unlock()
 
-	if activeID != "" {
-		_ = w.RefreshTask(ctx, activeID)
+	// Refresh every task so the left vertical rail always shows live branch,
+	// worktree/shared badges, +N/-M diff stats, tool actions, and Attention Rings
+	// for background tasks as well as the active task.
+	for _, task := range tasks {
+		_ = w.refreshTaskDetails(ctx, task.ID, task.ID == activeID)
 	}
 	_ = w.EnsurePTYAttached(ctx, activeID)
 	w.requestRedraw()
@@ -213,6 +243,10 @@ func (w *Workbench) RefreshAll(ctx context.Context) error {
 
 // RefreshTask reloads snapshot, board, inbox, diff, and authorized profiles for taskID.
 func (w *Workbench) RefreshTask(ctx context.Context, taskID string) error {
+	return w.refreshTaskDetails(ctx, taskID, true)
+}
+
+func (w *Workbench) refreshTaskDetails(ctx context.Context, taskID string, loadProfiles bool) error {
 	if taskID == "" {
 		return nil
 	}
@@ -224,17 +258,30 @@ func (w *Workbench) RefreshTask(ctx context.Context, taskID string) error {
 	boardResp, _ := w.client.ListBoard(ctx, taskID, 0)
 	inboxResp, _ := w.client.GetInbox(ctx, taskID, protocol.MemberLead)
 	diffResp, _ := w.client.GetDiff(ctx, taskID)
-	profResp, _ := w.client.ListProfiles(ctx, protocol.ListProfilesRequest{
-		WorkspacePath: snap.Workspace.RootPath,
-		TaskID:        taskID,
-		LeadAgent:     snap.Task.LeadAgent,
-	})
+
+	var profResp protocol.ListProfilesResponse
+	if loadProfiles {
+		profResp, _ = w.client.ListProfiles(ctx, protocol.ListProfilesRequest{
+			WorkspacePath: snap.Workspace.RootPath,
+			TaskID:        taskID,
+			LeadAgent:     snap.Task.LeadAgent,
+		})
+	}
 
 	w.mu.Lock()
 	w.store.snapshots[taskID] = snap
 	w.store.boards[taskID] = boardResp.Posts
 	w.store.inboxes[taskID] = inboxResp
 	w.store.diffs[taskID] = diffResp.Diffs
+	for i := range w.store.tasks {
+		if w.store.tasks[i].ID == taskID {
+			w.store.tasks[i] = snap.Task
+			break
+		}
+	}
+	if snap.Task.Status.Terminal() {
+		delete(w.store.escalations, taskID)
+	}
 	if len(profResp.Profiles) > 0 {
 		w.store.profiles = profResp.Profiles
 	}
@@ -424,6 +471,9 @@ func (w *Workbench) HandleStreamEvent(ctx context.Context, ev protocol.StreamEve
 			if !dup {
 				w.store.boards[taskID] = append(posts, post)
 			}
+			if post.Kind == protocol.PostEscalation {
+				w.store.escalations[taskID] = true
+			}
 			w.mu.Unlock()
 			w.requestRedraw()
 		}
@@ -437,6 +487,11 @@ func (w *Workbench) HandleStreamEvent(ctx context.Context, ev protocol.StreamEve
 	case protocol.StreamWaitEvent:
 		var we protocol.WaitEvent
 		if json.Unmarshal(ev.Payload, &we) == nil {
+			if we.Type == protocol.EventReworkEscalated && we.TaskID != "" {
+				w.mu.Lock()
+				w.store.escalations[we.TaskID] = true
+				w.mu.Unlock()
+			}
 			w.notifyWaitEvent(we)
 		}
 		go func() {
@@ -494,7 +549,7 @@ func (w *Workbench) notifyWaitEvent(we protocol.WaitEvent) {
 }
 
 // syncUIState copies thread-safe snapshots from w.store into UI-thread fields
-// at the beginning of each View frame.
+// and builds the left vertical rail + global attention jump queue for this frame.
 func (w *Workbench) syncUIState() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -512,13 +567,72 @@ func (w *Workbench) syncUIState() {
 	w.uiLibPath = w.store.libPath
 	w.uiNotifyCap = w.store.notifyCap
 
-	w.activeTaskIdx = 0
-	for i, t := range w.uiTasks {
-		if t.ID == w.uiTaskID {
-			w.activeTaskIdx = i
-			break
+	rail := make([]railTaskVM, 0, len(w.uiTasks))
+	var attnQueue []AttentionItem
+
+	for _, task := range w.uiTasks {
+		var snapPtr *protocol.TaskSnapshot
+		if s, ok := w.store.snapshots[task.ID]; ok {
+			sCopy := s
+			sCopy.Workers = slices.Clone(s.Workers)
+			sCopy.PendingPermissions = slices.Clone(s.PendingPermissions)
+			snapPtr = &sCopy
 		}
+		inbox := w.store.inboxes[task.ID]
+		board := w.store.boards[task.ID]
+		diffs := w.store.diffs[task.ID]
+		acts := w.store.activities[task.ID]
+		pendingPerms := collectPendingPerms(snapPtr, inbox)
+
+		envBadge, branch := TaskWorkspaceEnv(task, snapPtr, diffs)
+		diffStats := ComputeDiffStats(diffs)
+		toolAction := ActiveTaskToolSummary(snapPtr, acts, pendingPerms)
+		taskAttn := EvaluateTaskAttention(task, snapPtr, inbox, board, w.store.escalations[task.ID])
+		if taskAttn != nil {
+			attnQueue = append(attnQueue, *taskAttn)
+		}
+
+		var workerVMs []railWorkerVM
+		if snapPtr != nil {
+			workerVMs = make([]railWorkerVM, 0, len(snapPtr.Workers))
+			for _, wk := range snapPtr.Workers {
+				wEnv := "shared"
+				if IsWorktreeWorker(wk) {
+					wEnv = "worktree"
+				}
+				workerVMs = append(workerVMs, railWorkerVM{
+					Worker:     wk,
+					EnvBadge:   wEnv,
+					Branch:     wk.BranchName,
+					DiffStats:  WorkerDiffStats(wk, diffs),
+					ToolAction: ActiveWorkerToolSummary(wk, acts, pendingPerms),
+					Attention:  EvaluateWorkerAttention(task, wk, pendingPerms, inbox),
+				})
+			}
+		}
+
+		rail = append(rail, railTaskVM{
+			Task:       task,
+			EnvBadge:   envBadge,
+			Branch:     branch,
+			DiffStats:  diffStats,
+			ToolAction: toolAction,
+			Attention:  taskAttn,
+			Workers:    workerVMs,
+		})
 	}
+
+	slices.SortStableFunc(attnQueue, func(a, b AttentionItem) int {
+		if a.Priority != b.Priority {
+			if a.Priority < b.Priority {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.TaskID, b.TaskID)
+	})
+	w.uiRailTasks = rail
+	w.uiAttentionQueue = attnQueue
 
 	if snap, ok := w.store.snapshots[w.uiTaskID]; ok {
 		snapCopy := snap
@@ -549,7 +663,48 @@ func (w *Workbench) runAction(fn func(ctx context.Context)) {
 	}()
 }
 
-// View renders the full native MyGo desktop workbench.
+// selectTask switches the active task and triggers async refresh + PTY attach.
+func (w *Workbench) selectTask(taskID string) {
+	if taskID == "" {
+		return
+	}
+	w.mu.Lock()
+	changed := w.store.activeTaskID != taskID
+	w.store.activeTaskID = taskID
+	w.mu.Unlock()
+	if changed {
+		w.runAction(func(ctx context.Context) {
+			_ = w.RefreshTask(ctx, taskID)
+			_ = w.EnsurePTYAttached(ctx, taskID)
+		})
+	}
+}
+
+// jumpToAttention switches directly to the blocked task AND focuses the exact
+// right-side action tab that resolves the blocking state.
+func (w *Workbench) jumpToAttention(item AttentionItem) {
+	w.sideTab = item.TargetTab
+	w.selectTask(item.TaskID)
+	w.setNotice(fmt.Sprintf("已跳至阻塞项: %s · %s", item.TaskTitle, item.Badge))
+}
+
+func attentionColor(t *ui.Theme, sev AttentionSeverity) ui.Color {
+	if sev == SeverityDanger {
+		return t.Danger
+	}
+	return t.Warning
+}
+
+func attentionTextColor(t *ui.Theme, sev AttentionSeverity) ui.Color {
+	if sev == SeverityDanger {
+		return t.AccentText
+	}
+	return t.Background
+}
+
+// View renders the full native MyGo desktop workbench with a cmux-inspired
+// left vertical task & member rail, center embedded Ghostty terminal, and
+// right-side inspector panel.
 func (w *Workbench) View(c *ui.Context) {
 	w.syncUIState()
 	t := c.Theme()
@@ -557,11 +712,15 @@ func (w *Workbench) View(c *ui.Context) {
 	ui.Column(c).Fill().Background(t.Background).Children(func() {
 		w.renderTopBar(c)
 
-		ui.Split(c, &w.splitW, func() {
-			w.renderTerminalPane(c)
+		ui.Split(c, &w.railW, func() {
+			w.renderLeftRail(c)
 		}, func() {
-			w.renderSidePanel(c)
-		}).SplitReset(580).Grow(1).FillWidth()
+			ui.Split(c, &w.splitW, func() {
+				w.renderTerminalPane(c)
+			}, func() {
+				w.renderSidePanel(c)
+			}).SplitReset(defaultSplitWidth).Fill()
+		}).SplitReset(defaultRailWidth).Grow(1).FillWidth()
 
 		w.renderStatusBar(c)
 	})
@@ -573,42 +732,26 @@ func (w *Workbench) renderTopBar(c *ui.Context) {
 		BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
 		ui.Text(c, "Open Swarm").Bold().FontSize(14)
 
-		if len(w.uiTasks) > 0 {
-			prevIdx := w.activeTaskIdx
-			tabs := ui.TabsBase(c, &w.activeTaskIdx, len(w.uiTasks))
-			tabs.List.Gap(6).Grow(1).Children(func() {
-				for i, task := range w.uiTasks {
-					tc := c.Key("task-tab-" + task.ID)
-					tab := tabs.Tab(i).Padding(5, 10).Radius(6).Gap(6).AlignItems(ui.Center)
-					if i == w.activeTaskIdx {
-						tab.Background(t.Surface).Border(1, t.Border)
-					}
-					tab.Children(func() {
-						ui.Text(tc, task.Title).SingleLine()
-						badge := ui.Badge(tc, taskStatusLabel(task.Status))
-						switch task.Status {
-						case protocol.TaskWaitingConfirmation, protocol.TaskWaitingMerge:
-							badge.Background(t.Warning).TextColor(t.Background)
-						case protocol.TaskCompleted:
-							badge.Background(t.Success).TextColor(t.Background)
-						case protocol.TaskFailed:
-							badge.Background(t.Danger).TextColor(t.AccentText)
-						}
-					})
-				}
-			})
-			if (tabs.List.Changed() || w.activeTaskIdx != prevIdx) && w.activeTaskIdx >= 0 && w.activeTaskIdx < len(w.uiTasks) {
-				nextID := w.uiTasks[w.activeTaskIdx].ID
-				w.mu.Lock()
-				w.store.activeTaskID = nextID
-				w.mu.Unlock()
-				w.runAction(func(ctx context.Context) {
-					_ = w.RefreshTask(ctx, nextID)
-					_ = w.EnsurePTYAttached(ctx, nextID)
-				})
-			}
+		if w.uiSnap != nil {
+			ui.Text(c, "· "+w.uiSnap.Task.Title).FontSize(13).TextColor(t.TextMuted).SingleLine().Grow(1)
 		} else {
-			ui.Text(c, "暂无进行中任务").TextColor(t.TextMuted).Grow(1)
+			ui.Text(c, "多智能体原生工作台").FontSize(12).TextColor(t.TextMuted).SingleLine().Grow(1)
+		}
+
+		// Global one-click jump pill to the highest-priority blocking attention item.
+		if len(w.uiAttentionQueue) > 0 {
+			top := w.uiAttentionQueue[0]
+			ringCol := attentionColor(t, top.Severity)
+			txtCol := attentionTextColor(t, top.Severity)
+			cta := fmt.Sprintf("阻塞(%d) · %s: %s", len(w.uiAttentionQueue), top.TaskTitle, top.ActionLabel)
+			if ui.Button(c.Key("global-jump"), cta).
+				Label("跳至下一个阻塞项").
+				Background(ringCol).
+				TextColor(txtCol).
+				Border(1, ringCol).
+				Clicked() {
+				w.jumpToAttention(top)
+			}
 		}
 
 		if w.uiConnected {
@@ -622,6 +765,178 @@ func (w *Workbench) renderTopBar(c *ui.Context) {
 			})
 		}
 	})
+}
+
+// renderLeftRail renders the cmux-inspired left vertical task & worker rail
+// with live Git branch, worktree/shared mode, +N/-M diff stats, active tool
+// action summary, high-contrast Attention Ring, and one-click jump controls.
+func (w *Workbench) renderLeftRail(c *ui.Context) {
+	t := c.Theme()
+	ui.Column(c).Fill().Background(t.Background).
+		BorderWidth(0, 1, 0, 0).BorderColor(t.Border).Children(func() {
+		// Rail header.
+		ui.Row(c).Padding(8, 10).Gap(6).AlignItems(ui.Center).
+			BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
+			ui.Text(c, "任务与成员").Bold().FontSize(12).Grow(1)
+			ui.Badge(c, fmt.Sprintf("%d", len(w.uiRailTasks)))
+			if len(w.uiAttentionQueue) > 0 {
+				top := w.uiAttentionQueue[0]
+				ui.Badge(c, fmt.Sprintf("阻塞 %d", len(w.uiAttentionQueue))).
+					Background(attentionColor(t, top.Severity)).
+					TextColor(attentionTextColor(t, top.Severity))
+			}
+		})
+
+		ui.Scroll(c).Grow(1).FillWidth().Padding(8).Children(func() {
+			ui.Column(c).Gap(8).FillWidth().Children(func() {
+				if len(w.uiRailTasks) == 0 {
+					ui.Text(c, "暂无进行中任务").FontSize(12).TextColor(t.TextMuted)
+					return
+				}
+				for _, vm := range w.uiRailTasks {
+					w.renderRailTaskCard(c, vm)
+				}
+			})
+		})
+	})
+}
+
+func (w *Workbench) renderRailTaskCard(c *ui.Context, vm railTaskVM) {
+	t := c.Theme()
+	tc := c.Key("rail-task-" + vm.Task.ID)
+	isActive := vm.Task.ID == w.uiTaskID
+
+	card := ui.Column(tc).Padding(8).Radius(8).Gap(6).FillWidth()
+	if isActive {
+		card.Background(t.Surface)
+	}
+	// High-contrast Attention Ring when task or any worker is blocked.
+	if vm.Attention != nil {
+		ringCol := attentionColor(t, vm.Attention.Severity)
+		card.Border(2, ringCol)
+		if !isActive {
+			card.Background(t.Surface)
+		}
+	} else if isActive {
+		card.Border(1.5, t.Accent)
+	} else {
+		card.Border(1, t.Border)
+	}
+
+	card.Children(func() {
+		// High-contrast Attention Ring banner + one-click jump CTA.
+		if vm.Attention != nil {
+			attn := *vm.Attention
+			ringCol := attentionColor(t, attn.Severity)
+			txtCol := attentionTextColor(t, attn.Severity)
+			ui.Row(tc.Key("ring-bar")).Padding(4, 6).Radius(5).Gap(6).AlignItems(ui.Center).
+				Background(ringCol).FillWidth().Children(func() {
+				ui.Text(tc.Key("ring-label"), "● "+attn.Badge).
+					Label("注意力环 " + vm.Task.ID).
+					Bold().FontSize(11).TextColor(txtCol).SingleLine().Grow(1)
+				if ui.Button(tc.Key("jump-btn"), attn.ActionLabel).
+					Label("跳转处理 " + vm.Task.ID).
+					Padding(2, 6).FontSize(11).Clicked() {
+					w.jumpToAttention(attn)
+				}
+			})
+		}
+
+		// Clickable task title header (selects task without stealing clicks from sibling buttons).
+		header := ui.ButtonBase(tc.Key("select")).Label(vm.Task.Title).
+			Padding(2, 2).Radius(4).Gap(6).AlignItems(ui.Center).FillWidth()
+		header.Children(func() {
+			ui.Text(tc.Key("title"), vm.Task.Title).Bold().FontSize(12).SingleLine().Grow(1)
+			stBadge := ui.Badge(tc.Key("status"), taskStatusLabel(vm.Task.Status))
+			switch vm.Task.Status {
+			case protocol.TaskWaitingConfirmation, protocol.TaskWaitingMerge:
+				stBadge.Background(t.Warning).TextColor(t.Background)
+			case protocol.TaskCompleted:
+				stBadge.Background(t.Success).TextColor(t.Background)
+			case protocol.TaskFailed:
+				stBadge.Background(t.Danger).TextColor(t.AccentText)
+			}
+		})
+		if header.Clicked() {
+			w.selectTask(vm.Task.ID)
+		}
+
+		// Environment badges: worktree vs shared, Git branch, and +N / -M diff line stats.
+		ui.Row(tc.Key("env-row")).Gap(4).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
+			envBadge := ui.Badge(tc.Key("env"), vm.EnvBadge)
+			if vm.EnvBadge == "worktree" {
+				envBadge.Background(t.Accent).TextColor(t.AccentText)
+			}
+			if vm.Branch != "" {
+				ui.Badge(tc.Key("branch"), truncateRunes(vm.Branch, 22))
+			}
+			if !vm.DiffStats.Empty() {
+				ui.Badge(tc.Key("diffstat"), vm.DiffStats.Format())
+			}
+		})
+
+		// Live active tool action summary.
+		ui.Text(tc.Key("tool"), "动作: "+vm.ToolAction).FontSize(11).TextColor(t.TextMuted).SingleLine()
+
+		// Nested worker rows inside the vertical rail.
+		if len(vm.Workers) > 0 {
+			ui.Column(tc.Key("workers")).Gap(4).Padding(4, 0, 0, 0).
+				BorderWidth(1, 0, 0, 0).BorderColor(t.Border).FillWidth().Children(func() {
+				for _, wvm := range vm.Workers {
+					w.renderRailWorkerRow(tc, vm.Task, wvm)
+				}
+			})
+		}
+	})
+}
+
+func (w *Workbench) renderRailWorkerRow(c *ui.Context, task protocol.Task, wvm railWorkerVM) {
+	t := c.Theme()
+	wk := wvm.Worker
+	wc := c.Key("rail-worker-" + wk.ID)
+
+	row := ui.ButtonBase(wc).
+		Label("成员 @" + wk.Name + " " + task.ID).
+		Padding(5, 6).Radius(6).FillWidth()
+	if wvm.Attention != nil {
+		row.Border(2, attentionColor(t, wvm.Attention.Severity)).Background(t.Background)
+	} else {
+		row.Border(1, t.Border).Background(t.Background)
+	}
+
+	row.Children(func() {
+		ui.Column(wc.Key("col")).Gap(3).FillWidth().Children(func() {
+			ui.Row(wc.Key("top")).Gap(4).AlignItems(ui.Center).FillWidth().Children(func() {
+				ui.Text(wc.Key("name"), "@"+wk.Name).Bold().FontSize(11).SingleLine().Grow(1)
+				ui.Badge(wc.Key("wenv"), wvm.EnvBadge)
+				if wvm.Attention != nil {
+					ui.Badge(wc.Key("wattn"), wvm.Attention.Badge).
+						Background(attentionColor(t, wvm.Attention.Severity)).
+						TextColor(attentionTextColor(t, wvm.Attention.Severity))
+				} else {
+					ui.Badge(wc.Key("wst"), string(wk.Status))
+				}
+			})
+			ui.Row(wc.Key("meta")).Gap(4).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
+				if wvm.Branch != "" {
+					ui.Text(wc.Key("wbr"), truncateRunes(wvm.Branch, 20)).FontSize(10).TextColor(t.TextMuted).SingleLine()
+				}
+				if !wvm.DiffStats.Empty() {
+					ui.Badge(wc.Key("wdiff"), wvm.DiffStats.Format())
+				}
+			})
+			ui.Text(wc.Key("wtool"), wvm.ToolAction).FontSize(10).TextColor(t.TextMuted).SingleLine()
+		})
+	})
+
+	if row.Clicked() {
+		if wvm.Attention != nil {
+			w.jumpToAttention(*wvm.Attention)
+		} else {
+			w.sideTab = sideTabActivity
+			w.selectTask(task.ID)
+		}
+	}
 }
 
 func (w *Workbench) renderTerminalPane(c *ui.Context) {
@@ -715,7 +1030,7 @@ func (w *Workbench) renderActivityTab(c *ui.Context) {
 	t := c.Theme()
 	ui.Column(c).Gap(12).FillWidth().Children(func() {
 		if w.uiSnap == nil {
-			ui.Text(c, "请选择或创建一个协作任务以查看后台成员活动。").TextColor(t.TextMuted)
+			ui.Text(c, "请在左侧任务栏选择一个协作任务以查看后台成员活动。").TextColor(t.TextMuted)
 			return
 		}
 
@@ -723,7 +1038,7 @@ func (w *Workbench) renderActivityTab(c *ui.Context) {
 		ui.Column(c).Padding(10).Radius(8).Background(t.Surface).Border(1, t.Border).Gap(4).FillWidth().Children(func() {
 			ui.Text(c, w.uiSnap.Task.Title).Bold()
 			ui.Text(c, w.uiSnap.Task.Goal).FontSize(12).TextColor(t.TextMuted)
-			ui.Row(c).Gap(8).Children(func() {
+			ui.Row(c).Gap(8).Wrap().Children(func() {
 				ui.Badge(c, "负责人: "+w.uiSnap.Task.LeadAgent)
 				ui.Badge(c, "审批模式: "+string(w.uiSnap.Task.LeadApprovalMode))
 				if w.uiSnap.Task.AllowLeadMerge {
@@ -750,7 +1065,7 @@ func (w *Workbench) renderActivityTab(c *ui.Context) {
 			wk := worker
 			wc := c.Key("worker-" + wk.ID)
 			ui.Column(wc).Padding(10).Radius(8).Background(t.Surface).Border(1, t.Border).Gap(6).FillWidth().Children(func() {
-				ui.Row(wc).Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Row(wc).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
 					ui.Text(wc, "@"+wk.Name).Bold()
 					ui.Badge(wc, string(wk.Role))
 					ui.Badge(wc, wk.ProfileID)
@@ -764,7 +1079,10 @@ func (w *Workbench) renderActivityTab(c *ui.Context) {
 						stBadge.Background(t.Danger).TextColor(t.AccentText)
 					}
 					if wk.ReworkCount > 0 {
-						ui.Badge(wc, fmt.Sprintf("返工 %d/%d", wk.ReworkCount, w.uiSnap.Task.ReworkLimit))
+						rw := ui.Badge(wc, fmt.Sprintf("返工 %d/%d", wk.ReworkCount, w.uiSnap.Task.ReworkLimit))
+						if w.uiSnap.Task.ReworkLimit > 0 && wk.ReworkCount >= w.uiSnap.Task.ReworkLimit {
+							rw.Background(t.Danger).TextColor(t.AccentText)
+						}
 					}
 				})
 
@@ -780,7 +1098,7 @@ func (w *Workbench) renderActivityTab(c *ui.Context) {
 				}
 
 				// Operational actions: Stop / Retry / Switch-Profile-Resume.
-				ui.Row(wc).Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Row(wc).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
 					if ui.Button(wc.Key("stop"), "停止").Label("停止 "+wk.Name).Clicked() {
 						w.runAction(func(ctx context.Context) {
 							if _, err := w.client.StopWorker(ctx, taskID, wk.ID, "stopped from workbench"); err != nil {
@@ -797,6 +1115,9 @@ func (w *Workbench) renderActivityTab(c *ui.Context) {
 								w.setNotice(fmt.Sprintf("重试 @%s 失败: %v", wk.Name, err))
 								return
 							}
+							w.mu.Lock()
+							delete(w.store.escalations, taskID)
+							w.mu.Unlock()
 							w.setNotice(fmt.Sprintf("已触发 @%s 重试", wk.Name))
 							_ = w.RefreshTask(ctx, taskID)
 						})
@@ -825,6 +1146,9 @@ func (w *Workbench) renderActivityTab(c *ui.Context) {
 									w.setNotice(fmt.Sprintf("切换 @%s 预设失败: %v", wk.Name, err))
 									return
 								}
+								w.mu.Lock()
+								delete(w.store.escalations, taskID)
+								w.mu.Unlock()
 								w.setNotice(fmt.Sprintf("@%s 已切换至 %s (%s)", wk.Name, targetProfile, resp.Handoff))
 								_ = w.RefreshTask(ctx, taskID)
 							})
@@ -869,7 +1193,7 @@ func (w *Workbench) renderBoardTab(c *ui.Context) {
 		for _, post := range w.uiBoard {
 			pc := c.Key(fmt.Sprintf("post-%d-%s", post.Seq, post.ID))
 			ui.Column(pc).Padding(10).Radius(8).Background(t.Surface).Border(1, t.Border).Gap(4).FillWidth().Children(func() {
-				ui.Row(pc).Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Row(pc).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
 					ui.Text(pc, fmt.Sprintf("#%d", post.Seq)).Bold().FontSize(12)
 					ui.Badge(pc, string(post.Kind))
 					ui.Text(pc, "@"+post.AuthorID).Bold().FontSize(12)
@@ -889,7 +1213,18 @@ func (w *Workbench) renderBoardTab(c *ui.Context) {
 func (w *Workbench) renderDiffTab(c *ui.Context) {
 	t := c.Theme()
 	ui.Column(c).Gap(10).FillWidth().Children(func() {
-		ui.Text(c, "Worktree 分支与 Diff 预览").Bold().FontSize(13)
+		ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
+			ui.Text(c, "Worktree 分支与 Diff 预览").Bold().FontSize(13).Grow(1)
+			stats := ComputeDiffStats(w.uiDiffs)
+			if !stats.Empty() {
+				ui.Badge(c, stats.Format())
+			}
+			if len(w.uiInbox.WaitingMerge) > 0 {
+				if ui.Button(c.Key("goto-merge"), "前往合入操作").Clicked() {
+					w.sideTab = sideTabInbox
+				}
+			}
+		})
 		if len(w.uiDiffs) == 0 {
 			ui.Text(c, "当前任务暂无代码变更 Diff。").TextColor(t.TextMuted).FontSize(12)
 			return
@@ -971,7 +1306,7 @@ func (w *Workbench) renderPermissionsTab(c *ui.Context) {
 			pr := perm
 			pc := c.Key("perm-" + pr.ID)
 			ui.Column(pc).Padding(10).Radius(8).Background(t.Surface).Border(1, t.Border).Gap(6).FillWidth().Children(func() {
-				ui.Row(pc).Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Row(pc).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
 					ui.Text(pc, pr.ToolName).Bold()
 					if pr.MatchedRule != "" {
 						ui.Badge(pc, pr.MatchedRule)
@@ -1088,7 +1423,7 @@ func (w *Workbench) renderInboxTab(c *ui.Context) {
 			m := item
 			mc := c.Key("merge-" + m.WorkerID + "-" + m.BranchName)
 			ui.Column(mc).Padding(10).Radius(8).Background(t.Surface).Border(1, t.Border).Gap(6).FillWidth().Children(func() {
-				ui.Row(mc).Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Row(mc).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
 					ui.Text(mc, m.BranchName).Bold().FontSize(12)
 					ui.Badge(mc, m.Reason).Background(t.Warning).TextColor(t.Background)
 					if m.HeadSHA != "" {
@@ -1101,29 +1436,34 @@ func (w *Workbench) renderInboxTab(c *ui.Context) {
 				if len(m.ConflictedFiles) > 0 {
 					ui.Text(mc, "冲突文件: "+strings.Join(m.ConflictedFiles, ", ")).FontSize(11).TextColor(t.Danger)
 				}
-				if ui.PrimaryButton(mc.Key("merge"), "授权并合入分支").Label("授权并合入 "+m.BranchName).Clicked() {
-					allowFlag := true
-					w.runAction(func(ctx context.Context) {
-						resp, err := w.client.MergeWorker(ctx, taskID, protocol.MergeRequest{
-							WorkerID:      m.WorkerID,
-							WorkerName:    m.WorkerName,
-							ExpectedSHA:   m.HeadSHA,
-							Actor:         protocol.MemberUser,
-							CleanupAfter:  true,
-							AllowLeadFlag: &allowFlag,
+				ui.Row(mc).Gap(8).Children(func() {
+					if ui.PrimaryButton(mc.Key("merge"), "授权并合入分支").Label("授权并合入 "+m.BranchName).Clicked() {
+						allowFlag := true
+						w.runAction(func(ctx context.Context) {
+							resp, err := w.client.MergeWorker(ctx, taskID, protocol.MergeRequest{
+								WorkerID:      m.WorkerID,
+								WorkerName:    m.WorkerName,
+								ExpectedSHA:   m.HeadSHA,
+								Actor:         protocol.MemberUser,
+								CleanupAfter:  true,
+								AllowLeadFlag: &allowFlag,
+							})
+							if err != nil {
+								w.setNotice(fmt.Sprintf("合入 %s 失败: %v", m.BranchName, err))
+								return
+							}
+							if resp.Merged {
+								w.setNotice(fmt.Sprintf("已成功合入分支 %s (%s)", resp.BranchName, shortSHA(resp.MergedSHA)))
+							} else {
+								w.setNotice(fmt.Sprintf("合入暂停 (%s): %s", resp.WaitingReason, resp.Message))
+							}
+							_ = w.RefreshTask(ctx, taskID)
 						})
-						if err != nil {
-							w.setNotice(fmt.Sprintf("合入 %s 失败: %v", m.BranchName, err))
-							return
-						}
-						if resp.Merged {
-							w.setNotice(fmt.Sprintf("已成功合入分支 %s (%s)", resp.BranchName, shortSHA(resp.MergedSHA)))
-						} else {
-							w.setNotice(fmt.Sprintf("合入暂停 (%s): %s", resp.WaitingReason, resp.Message))
-						}
-						_ = w.RefreshTask(ctx, taskID)
-					})
-				}
+					}
+					if ui.Button(mc.Key("viewdiff"), "查看 Diff").Label("查看 Diff "+m.BranchName).Clicked() {
+						w.sideTab = sideTabDiff
+					}
+				})
 			})
 		}
 	})
@@ -1191,25 +1531,7 @@ func (w *Workbench) removePendingPermissionLocal(taskID, permID string) {
 }
 
 func (w *Workbench) pendingPermissions() []protocol.PermissionRequest {
-	seen := make(map[string]struct{})
-	var out []protocol.PermissionRequest
-	add := func(list []protocol.PermissionRequest) {
-		for _, p := range list {
-			if p.Decision != protocol.DecisionPending {
-				continue
-			}
-			if _, ok := seen[p.ID]; ok {
-				continue
-			}
-			seen[p.ID] = struct{}{}
-			out = append(out, p)
-		}
-	}
-	if w.uiSnap != nil {
-		add(w.uiSnap.PendingPermissions)
-	}
-	add(w.uiInbox.PendingPermissions)
-	return out
+	return collectPendingPerms(w.uiSnap, w.uiInbox)
 }
 
 func (w *Workbench) pendingPermissionCount() int {

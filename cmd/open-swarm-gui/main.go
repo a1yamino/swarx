@@ -180,8 +180,8 @@ func (s *guiShell) ensureWindow(ctx context.Context) {
 
 	win := mygo.NewWindow(mygo.WindowOptions{
 		Title:  "Open Swarm 工作台",
-		Width:  1240,
-		Height: 760,
+		Width:  1380,
+		Height: 800,
 		Content: ui.View(func(c *ui.Context) {
 			s.wb.View(c)
 		}),
