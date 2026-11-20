@@ -283,7 +283,9 @@ func (s *ACPSession) Prompt(ctx context.Context, text string) (PromptResult, err
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
-		s.turnBuf = nil
+		if s.turnBuf == &buf {
+			s.turnBuf = nil
+		}
 		s.mu.Unlock()
 	}()
 
@@ -291,12 +293,20 @@ func (s *ACPSession) Prompt(ctx context.Context, text string) (PromptResult, err
 		SessionId: s.sessionID,
 		Prompt:    []sdk.ContentBlock{sdk.TextBlock(text)},
 	})
+
+	s.mu.Lock()
+	if s.turnBuf == &buf {
+		s.turnBuf = nil
+	}
+	outText := buf.String()
+	s.mu.Unlock()
+
 	if err != nil {
-		return PromptResult{Text: buf.String()}, ClassifyError(s.driverName, err, s.transport.Stderr())
+		return PromptResult{Text: outText}, ClassifyError(s.driverName, err, s.transport.Stderr())
 	}
 	return PromptResult{
 		StopReason: string(resp.StopReason),
-		Text:       buf.String(),
+		Text:       outText,
 	}, nil
 }
 
@@ -566,7 +576,15 @@ func (b *clientBridge) SessionUpdate(_ context.Context, params sdk.SessionNotifi
 		})
 
 	case u.ToolCall != nil:
-		norm := NormalizeSessionToolCall(s.adapter.Name(), u.ToolCall)
+		tcUpdate := sdk.ToolCallUpdate{
+			ToolCallId: u.ToolCall.ToolCallId,
+			Name:       sdk.PatchFromPtr(u.ToolCall.Name),
+			Kind:       sdk.PatchSet(u.ToolCall.Kind),
+			Title:      sdk.PatchSet(u.ToolCall.Title),
+			RawInput:   sdk.PatchSet(u.ToolCall.RawInput),
+			Locations:  sdk.PatchSet(u.ToolCall.Locations),
+		}
+		norm := s.adapter.NormalizeToolCall(tcUpdate)
 		s.emit(Event{
 			Type:       EventToolCall,
 			SessionID:  sid,
@@ -577,7 +595,15 @@ func (b *clientBridge) SessionUpdate(_ context.Context, params sdk.SessionNotifi
 		})
 
 	case u.ToolCallUpdate != nil:
-		norm := NormalizeSessionToolCallUpdate(s.adapter.Name(), u.ToolCallUpdate)
+		tcUpdate := sdk.ToolCallUpdate{
+			ToolCallId: u.ToolCallUpdate.ToolCallId,
+			Name:       u.ToolCallUpdate.Name,
+			Kind:       u.ToolCallUpdate.Kind,
+			Title:      u.ToolCallUpdate.Title,
+			RawInput:   u.ToolCallUpdate.RawInput,
+			Locations:  u.ToolCallUpdate.Locations,
+		}
+		norm := s.adapter.NormalizeToolCall(tcUpdate)
 		var status string
 		if st, ok := u.ToolCallUpdate.Status.Value(); ok {
 			status = string(st)

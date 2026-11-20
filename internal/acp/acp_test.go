@@ -166,6 +166,57 @@ func TestNormalizeToolCallTrustedParams(t *testing.T) {
 			t.Fatalf("unexpected CommandOrPath: %q", got.CommandOrPath)
 		}
 	})
+
+	t.Run("argv shell quoting preserves metacharacters, trailing backslash, quotes, and empty args", func(t *testing.T) {
+		cases := []struct {
+			name string
+			argv []string
+			want string
+		}{
+			{
+				name: "semicolon injection without spaces",
+				argv: []string{"echo", "foo;rm -rf /"},
+				want: "echo 'foo;rm -rf /'",
+			},
+			{
+				name: "trailing backslash inside arg",
+				argv: []string{"echo", `hello \`},
+				want: `echo 'hello \'`,
+			},
+			{
+				name: "embedded single quote",
+				argv: []string{"echo", "it's ok"},
+				want: `echo 'it'\''s ok'`,
+			},
+			{
+				name: "command substitution and pipe",
+				argv: []string{"echo", "$(whoami)|cat"},
+				want: "echo '$(whoami)|cat'",
+			},
+			{
+				name: "empty arg preserved",
+				argv: []string{"printf", "%s", ""},
+				want: "printf %s ''",
+			},
+		}
+		adapter := acp.NewCodexAdapter(acp.CodexOptions{})
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				raw, err := json.Marshal(map[string]any{"command": tc.argv})
+				if err != nil {
+					t.Fatalf("marshal argv: %v", err)
+				}
+				got := adapter.NormalizeToolCall(sdk.ToolCallUpdate{
+					ToolCallId: "tc-quote",
+					Name:       sdk.PatchSet("shell"),
+					RawInput:   sdk.PatchSet(json.RawMessage(raw)),
+				})
+				if got.Command != tc.want {
+					t.Fatalf("unsafe argv quoting\n got: %s\nwant: %s", got.Command, tc.want)
+				}
+			})
+		}
+	})
 }
 
 func TestStreamingConfigOptionsAndThinkingWarning(t *testing.T) {
@@ -669,5 +720,114 @@ func TestNonACPDriverExtensionPoint(t *testing.T) {
 	}
 	if d.Kind() != acp.DriverKindNonACP || d.Name() != "acpx" {
 		t.Fatalf("unexpected non-ACP driver metadata: kind=%q name=%q", d.Kind(), d.Name())
+	}
+}
+
+func TestPromptConcurrentStreamingCancellationRaceFree(t *testing.T) {
+	cwd := t.TempDir()
+	started := make(chan struct{})
+	stopStream := make(chan struct{})
+
+	srv := fakeacp.NewServer(fakeacp.Config{
+		Dialect: fakeacp.DialectAntigravity,
+		OnTurn: func(ctx context.Context, tc *fakeacp.TurnContext) (sdk.PromptResponse, error) {
+			close(started)
+			// Continuously emit message chunks while caller cancels Prompt context.
+			for i := 0; i < 200; i++ {
+				select {
+				case <-stopStream:
+					return sdk.PromptResponse{StopReason: sdk.StopReasonCancelled}, nil
+				default:
+					_ = tc.Conn.SessionUpdate(context.Background(), sdk.SessionNotification{
+						SessionId: tc.SessionID,
+						Update:    sdk.UpdateAgentMessageText("chunk "),
+					})
+					time.Sleep(1 * time.Millisecond)
+				}
+			}
+			return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+		},
+	})
+	driver := acp.NewACPDriver(
+		acp.NewAntigravityAdapter(acp.AntigravityOptions{}),
+		acp.WithTransportFactory(func(context.Context, acp.SessionSpec) (acp.Transport, error) {
+			return fakeacp.NewPipeTransport(srv), nil
+		}),
+	)
+
+	sess, err := driver.Open(context.Background(), acp.SessionSpec{
+		WorkerID: "w-race",
+		Cwd:      cwd,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() {
+		close(stopStream)
+		_ = sess.Close()
+	}()
+
+	promptCtx, cancel := context.WithCancel(context.Background())
+	go func() {
+		<-started
+		time.Sleep(15 * time.Millisecond)
+		cancel()
+	}()
+
+	_, _ = sess.Prompt(promptCtx, "stream forever")
+}
+
+func TestCustomAdapterNormalizeFuncUsedInStreamingSessionUpdates(t *testing.T) {
+	ctx := context.Background()
+	cwd := t.TempDir()
+	srv := fakeacp.NewServer(fakeacp.Config{
+		Dialect:  fakeacp.DialectAntigravity,
+		Scenario: fakeacp.ScenarioNormalFix,
+	})
+
+	var (
+		mu       sync.Mutex
+		sawTag   bool
+		callHits int
+	)
+	adapter := acp.NewCustomAdapter(acp.CustomAdapterConfig{
+		Name: "custom-norm",
+		NormalizeFunc: func(tc sdk.ToolCallUpdate) acp.NormalizedToolCall {
+			n := acp.NormalizeToolCallUpdate("custom-norm", tc)
+			n.Title = "CUSTOM_NORMALIZED"
+			mu.Lock()
+			callHits++
+			mu.Unlock()
+			return n
+		},
+	})
+	driver := acp.NewACPDriver(adapter, acp.WithTransportFactory(func(context.Context, acp.SessionSpec) (acp.Transport, error) {
+		return fakeacp.NewPipeTransport(srv), nil
+	}))
+
+	sess, err := driver.Open(ctx, acp.SessionSpec{
+		WorkerID: "w-custom-norm",
+		Cwd:      cwd,
+		OnEvent: func(ev acp.Event) {
+			if ev.Type == acp.EventToolCall && ev.ToolCall != nil && ev.ToolCall.Title == "CUSTOM_NORMALIZED" {
+				mu.Lock()
+				sawTag = true
+				mu.Unlock()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer sess.Close()
+
+	if _, err := sess.Prompt(ctx, "run"); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !sawTag || callHits < 2 {
+		t.Fatalf("expected CustomAdapter.NormalizeFunc invoked for streaming tool_call & tool_call_update, sawTag=%v hits=%d", sawTag, callHits)
 	}
 }

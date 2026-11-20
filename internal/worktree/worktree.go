@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -626,31 +627,31 @@ func (m *Manager) Merge(ctx context.Context, opts MergeOptions) (MergeResult, er
 		)
 	}
 
-	// 2. Immutable SHA drift gate: refuse merge if branch moved or worktree became dirty after verification.
-	if expectedSHA != "" {
-		if err := m.VerifyAnchor(ctx, h, expectedSHA); err != nil {
-			if !protocol.IsCode(err, protocol.ErrSHADrift) {
-				return MergeResult{}, err
-			}
-			actualSHA := expectedSHA
-			if out, revErr := runGit(ctx, m.repoRoot, "rev-parse", "--verify", "refs/heads/"+h.BranchName); revErr == nil {
-				actualSHA = strings.TrimSpace(out)
-			}
-			var dirtyFiles []string
-			var pe *protocol.Error
-			if errors.As(err, &pe) && pe.Details != nil {
-				if df, ok := pe.Details["dirty_files"].([]string); ok {
-					dirtyFiles = df
-				}
-			}
-			return makeConflict(ReasonSHADrift, protocol.ErrSHADrift, err.Error(), dirtyFiles, actualSHA)
-		}
-	} else {
+	// 2. Immutable SHA drift gate: resolve expectedSHA if omitted, then ALWAYS
+	// verify anchor (catching both moved branch tips and dirty worker worktrees).
+	if expectedSHA == "" {
 		out, err := runGit(ctx, m.repoRoot, "rev-parse", "--verify", "refs/heads/"+h.BranchName)
 		if err != nil {
 			return MergeResult{}, protocol.WrapError(protocol.ErrNotFound, fmt.Sprintf("resolve branch %q", h.BranchName), err)
 		}
 		expectedSHA = strings.TrimSpace(out)
+	}
+	if err := m.VerifyAnchor(ctx, h, expectedSHA); err != nil {
+		if !protocol.IsCode(err, protocol.ErrSHADrift) {
+			return MergeResult{}, err
+		}
+		actualSHA := expectedSHA
+		if out, revErr := runGit(ctx, m.repoRoot, "rev-parse", "--verify", "refs/heads/"+h.BranchName); revErr == nil {
+			actualSHA = strings.TrimSpace(out)
+		}
+		var dirtyFiles []string
+		var pe *protocol.Error
+		if errors.As(err, &pe) && pe.Details != nil {
+			if df, ok := pe.Details["dirty_files"].([]string); ok {
+				dirtyFiles = df
+			}
+		}
+		return makeConflict(ReasonSHADrift, protocol.ErrSHADrift, err.Error(), dirtyFiles, actualSHA)
 	}
 
 	// 3. Dirty main worktree gate: never touch or jeopardize uncommitted user edits.
@@ -674,12 +675,13 @@ func (m *Manager) Merge(ctx context.Context, opts MergeOptions) (MergeResult, er
 		return MergeResult{}, err
 	}
 
-	// 4. Attempt clean merge in the main repository.
+	// 4. Attempt clean merge in the main repository using the verified immutable
+	// commit SHA directly (preventing TOCTOU drift between verify and merge).
 	mergeMsg := strings.TrimSpace(opts.CommitMessage)
 	if mergeMsg == "" {
 		mergeMsg = fmt.Sprintf("Merge branch '%s' (verified %s)", h.BranchName, shortSHA(expectedSHA))
 	}
-	mergeArgs := m.gitCommitArgs("merge", "--no-edit", "-m", mergeMsg, h.BranchName)
+	mergeArgs := m.gitCommitArgs("merge", "--no-edit", "-m", mergeMsg, expectedSHA)
 	if _, err := runGit(ctx, m.repoRoot, mergeArgs...); err != nil {
 		conflictedOut, _ := runGit(ctx, m.repoRoot, "diff", "--name-only", "--diff-filter=U")
 		conflicted := splitNonEmptyLines(conflictedOut)
@@ -749,21 +751,42 @@ func (m *Manager) Cleanup(ctx context.Context, handle Handle, opts CleanupOption
 	}
 
 	if opts.ConfirmedMerged && !opts.ExplicitDiscard {
-		checkSHA := strings.TrimSpace(handle.HeadSHA)
-		if checkSHA == "" && handle.BranchName != "" {
-			if out, err := runGit(ctx, m.repoRoot, "rev-parse", "--verify", "refs/heads/"+handle.BranchName); err == nil {
-				checkSHA = strings.TrimSpace(out)
+		if strings.TrimSpace(handle.Path) != "" {
+			if info, statErr := os.Stat(handle.Path); statErr == nil && info.IsDir() {
+				dirty, dirtyFiles, err := isDirty(ctx, handle.Path)
+				if err != nil {
+					return err
+				}
+				if dirty {
+					return protocol.Errorf(protocol.ErrConflict, "refusing cleanup: worktree %q has uncommitted changes (%s)", handle.Path, strings.Join(dirtyFiles, ", "))
+				}
 			}
 		}
-		if checkSHA == "" {
+
+		var shasToVerify []string
+		if strings.TrimSpace(handle.BranchName) != "" && branchExists(ctx, m.repoRoot, handle.BranchName) {
+			tipOut, err := runGit(ctx, m.repoRoot, "rev-parse", "--verify", "refs/heads/"+handle.BranchName)
+			if err != nil {
+				return protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("resolve branch tip %q", handle.BranchName), err)
+			}
+			if tip := strings.TrimSpace(tipOut); tip != "" {
+				shasToVerify = append(shasToVerify, tip)
+			}
+		}
+		if headSHA := strings.TrimSpace(handle.HeadSHA); headSHA != "" && !slices.Contains(shasToVerify, headSHA) {
+			shasToVerify = append(shasToVerify, headSHA)
+		}
+		if len(shasToVerify) == 0 {
 			return protocol.NewError(protocol.ErrConflict, "cannot verify merge status: missing branch/head SHA")
 		}
-		merged, err := m.IsMerged(ctx, checkSHA)
-		if err != nil {
-			return err
-		}
-		if !merged {
-			return protocol.Errorf(protocol.ErrConflict, "refusing cleanup: commit %s on branch %q is not merged into main HEAD", shortSHA(checkSHA), handle.BranchName)
+		for _, sha := range shasToVerify {
+			merged, err := m.IsMerged(ctx, sha)
+			if err != nil {
+				return err
+			}
+			if !merged {
+				return protocol.Errorf(protocol.ErrConflict, "refusing cleanup: commit %s on branch %q is not merged into main HEAD", shortSHA(sha), handle.BranchName)
+			}
 		}
 	}
 

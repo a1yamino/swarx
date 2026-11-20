@@ -170,13 +170,13 @@ func extractCommandAndCwd(adapter string, m map[string]any, out *NormalizedToolC
 		if s, ok := asNonEmptyString(raw); ok {
 			out.Command = s
 			// Check optional sibling `args` array if present.
-			if args := asStringSlice(m["args"]); len(args) > 0 {
+			if args := asArgvSlice(m["args"]); len(args) > 0 {
 				out.CommandArgs = append([]string{s}, args...)
 				out.Command = formatCommandArgs(out.CommandArgs)
 			}
 			return
 		}
-		if argv := asStringSlice(raw); len(argv) > 0 {
+		if argv := asArgvSlice(raw); len(argv) > 0 {
 			out.CommandArgs = argv
 			out.Command = formatCommandArgs(argv)
 			return
@@ -233,6 +233,31 @@ func asNonEmptyString(v any) (string, bool) {
 	return s, s != ""
 }
 
+func asArgvSlice(v any) []string {
+	switch tv := v.(type) {
+	case []string:
+		if len(tv) == 0 {
+			return nil
+		}
+		out := make([]string, len(tv))
+		copy(out, tv)
+		return out
+	case []any:
+		if len(tv) == 0 {
+			return nil
+		}
+		out := make([]string, 0, len(tv))
+		for _, item := range tv {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
 func asStringSlice(v any) []string {
 	switch tv := v.(type) {
 	case []string:
@@ -259,12 +284,42 @@ func asStringSlice(v any) []string {
 func formatCommandArgs(argv []string) string {
 	parts := make([]string, 0, len(argv))
 	for _, arg := range argv {
-		if strings.ContainsAny(arg, " \t\n\"'") {
-			escaped := strings.ReplaceAll(arg, `"`, `\"`)
-			parts = append(parts, `"`+escaped+`"`)
-		} else {
-			parts = append(parts, arg)
-		}
+		parts = append(parts, shellQuoteArg(arg))
 	}
 	return strings.Join(parts, " ")
+}
+
+// shellQuoteArg renders a single argv element using POSIX-safe single-quoting
+// whenever it is empty or contains whitespace or any shell metacharacter.
+// Inside single quotes, every character (including `\`, `"`, `$`, `` ` ``, `;`)
+// is literal; embedded single quotes are represented as `'\”`.
+func shellQuoteArg(arg string) string {
+	if arg == "" {
+		return "''"
+	}
+	if !needsShellQuote(arg) {
+		return arg
+	}
+	return "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
+}
+
+func needsShellQuote(s string) bool {
+	for _, r := range s {
+		if !isSafeShellWordRune(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSafeShellWordRune(r rune) bool {
+	if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+		return true
+	}
+	switch r {
+	case '_', '-', '.', '/', ':', '@', '+', '=', ',', '%':
+		return true
+	default:
+		return false
+	}
 }

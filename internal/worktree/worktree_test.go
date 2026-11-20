@@ -460,3 +460,103 @@ func TestParallelWorkersNonConflictingSequentialMerge(t *testing.T) {
 		t.Fatalf("missing json.go after merge: %v", err)
 	}
 }
+
+func TestCleanupRejectsStaleMergedHeadSHAWhenBranchHasNewerUnmergedCommit(t *testing.T) {
+	ctx := context.Background()
+	repoDir, mgr := initTempRepo(t)
+
+	h, err := mgr.Prepare(ctx, PrepareOptions{
+		TaskID:     "task-stale",
+		WorkerID:   "w-1",
+		WorkerName: "fixer",
+		Mode:       protocol.WorktreeOn,
+	})
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+
+	// Commit 1 and merge it into main (without cleanup yet).
+	if err := os.WriteFile(filepath.Join(h.Path, "exporter.go"), []byte("package csvexport\n// commit 1\n"), 0o644); err != nil {
+		t.Fatalf("write c1: %v", err)
+	}
+	a1, err := mgr.CommitAnchor(ctx, h, "commit 1")
+	if err != nil {
+		t.Fatalf("CommitAnchor c1: %v", err)
+	}
+	h.HeadSHA = a1.HeadSHA
+	if res, err := mgr.Merge(ctx, MergeOptions{
+		Handle:         h,
+		ExpectedSHA:    a1.HeadSHA,
+		AllowLeadMerge: true,
+		CleanupAfter:   false,
+	}); err != nil || !res.Merged {
+		t.Fatalf("merge c1 failed: res=%+v err=%v", res, err)
+	}
+
+	// Case A: worker makes uncommitted dirty edit in worktree after c1 merged.
+	if err := os.WriteFile(filepath.Join(h.Path, "exporter.go"), []byte("package csvexport\n// dirty WIP\n"), 0o644); err != nil {
+		t.Fatalf("write dirty WIP: %v", err)
+	}
+	if err := mgr.Cleanup(ctx, h, CleanupOptions{ConfirmedMerged: true}); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("expected ErrConflict refusing cleanup with dirty worker worktree, got %v", err)
+	}
+
+	// Case B: worker commits c2 on the same branch while h.HeadSHA still holds stale merged a1.HeadSHA.
+	if _, err := mgr.CommitAnchor(ctx, h, "commit 2 unmerged"); err != nil {
+		t.Fatalf("CommitAnchor c2: %v", err)
+	}
+	if err := mgr.Cleanup(ctx, h, CleanupOptions{ConfirmedMerged: true}); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("expected ErrConflict refusing cleanup when branch tip has newer unmerged commit, got %v", err)
+	}
+
+	// Both branch and worktree must remain intact so unmerged work is not lost.
+	if !branchExists(ctx, repoDir, h.BranchName) {
+		t.Fatal("branch with unmerged commit was deleted!")
+	}
+	if _, err := os.Stat(h.Path); err != nil {
+		t.Fatalf("worktree with unmerged commit was deleted: %v", err)
+	}
+}
+
+func TestMergeWithEmptyExpectedSHAStillChecksDirtyWorkerWorktree(t *testing.T) {
+	ctx := context.Background()
+	repoDir, mgr := initTempRepo(t)
+
+	h, err := mgr.Prepare(ctx, PrepareOptions{
+		TaskID:     "task-empty-sha",
+		WorkerID:   "w-1",
+		WorkerName: "fixer",
+		Mode:       protocol.WorktreeOn,
+	})
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(h.Path, "exporter.go"), []byte("package csvexport\n// committed\n"), 0o644); err != nil {
+		t.Fatalf("write committed: %v", err)
+	}
+	if _, err := mgr.CommitAnchor(ctx, h, "commit 1"); err != nil {
+		t.Fatalf("CommitAnchor: %v", err)
+	}
+
+	// Leave an uncommitted dirty modification inside the worker worktree, and
+	// clear both Handle.HeadSHA and MergeOptions.ExpectedSHA.
+	if err := os.WriteFile(filepath.Join(h.Path, "exporter.go"), []byte("package csvexport\n// uncommitted dirty\n"), 0o644); err != nil {
+		t.Fatalf("write dirty: %v", err)
+	}
+	h.HeadSHA = ""
+
+	res, err := mgr.Merge(ctx, MergeOptions{
+		Handle:         h,
+		ExpectedSHA:    "",
+		AllowLeadMerge: true,
+	})
+	if !protocol.IsCode(err, protocol.ErrSHADrift) || res.Merged || res.Conflict == nil || res.Conflict.Reason != ReasonSHADrift {
+		t.Fatalf("expected ErrSHADrift even with empty ExpectedSHA when worker worktree is dirty, got res=%+v err=%v", res, err)
+	}
+
+	// Main repo must remain unmodified.
+	mainContent, _ := os.ReadFile(filepath.Join(repoDir, "exporter.go"))
+	if string(mainContent) != "package csvexport\n// v1\n" {
+		t.Fatalf("main repo changed unexpectedly: %q", string(mainContent))
+	}
+}
