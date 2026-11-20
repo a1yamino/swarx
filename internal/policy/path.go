@@ -72,7 +72,18 @@ func resolveWithMissingLeaf(p string, hops int) (string, error) {
 					return "", rerr
 				}
 				if !filepath.IsAbs(linkTarget) {
-					linkTarget = filepath.Join(filepath.Dir(cur), linkTarget)
+					parentDir := filepath.Dir(cur)
+					resolvedParent, perr := filepath.EvalSymlinks(parentDir)
+					if perr != nil {
+						if isSymlinkLoopErr(perr) {
+							return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, parentDir)
+						}
+						resolvedParent, perr = resolveWithMissingLeaf(parentDir, hops+1)
+						if perr != nil {
+							return "", perr
+						}
+					}
+					linkTarget = filepath.Join(resolvedParent, linkTarget)
 				}
 				next := joinMissing(linkTarget, missing)
 				return resolveWithMissingLeaf(next, hops+1)

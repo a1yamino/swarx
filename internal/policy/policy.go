@@ -323,6 +323,9 @@ func (e *Engine) ruleMatches(r Rule, req Request, baseDir string) (bool, string)
 		if cmd == "" || (cmd != r.CommandPrefix && !strings.HasPrefix(cmd, r.CommandPrefix+" ") && !strings.HasPrefix(cmd, r.CommandPrefix+"\t")) {
 			return false, ""
 		}
+		if r.Verdict == protocol.VerdictAllow && !isSingleCleanCommand(cmd) {
+			return false, ""
+		}
 	}
 	if r.CommandPattern != "" {
 		cmd := strings.TrimSpace(req.Command)
@@ -334,6 +337,9 @@ func (e *Engine) ruleMatches(r Rule, req Request, baseDir string) (bool, string)
 				return false, ""
 			}
 		} else if !matchGlobOrExact(r.CommandPattern, cmd) {
+			return false, ""
+		}
+		if r.Verdict == protocol.VerdictAllow && !isSingleCleanCommand(cmd) {
 			return false, ""
 		}
 	}
@@ -449,7 +455,9 @@ func (e *Engine) evaluateBaselineFile(req Request, baseDir string, allowedRoots 
 			combined = strictestEvaluation(combined, ev)
 			continue
 		}
-		combined.ResolvedPath = resolved
+		if combined.Verdict == protocol.VerdictAllow {
+			combined.ResolvedPath = resolved
+		}
 	}
 
 	return combined
@@ -463,25 +471,14 @@ var allowedWorkerMCPTools = map[string]bool{
 	"worker_read_board":    true,
 }
 
-var forbiddenWorkerMCPTools = map[string]bool{
-	"swarm_complete":          true,
-	"swarm_approve":           true,
-	"swarm_merge":             true,
-	"swarm_set_approval_mode": true,
-	"swarm_spawn":             true,
-	"swarm_create_task":       true,
-}
-
 func evaluateBaselineMCPTool(toolName string) Evaluation {
 	name := strings.ToLower(strings.TrimSpace(toolName))
-	for forbidden := range forbiddenWorkerMCPTools {
-		if name == forbidden || strings.HasSuffix(name, "_"+forbidden) {
-			return Evaluation{
-				Verdict:      protocol.VerdictDeny,
-				MatchedRule:  "baseline:forbidden-worker-tool",
-				Reason:       fmt.Sprintf("background workers are not allowed to invoke %q", toolName),
-				NonDelegable: true,
-			}
+	if strings.HasPrefix(name, "swarm_") || strings.Contains(name, "_swarm_") {
+		return Evaluation{
+			Verdict:      protocol.VerdictDeny,
+			MatchedRule:  "baseline:forbidden-worker-tool",
+			Reason:       fmt.Sprintf("background workers are not allowed to invoke %q", toolName),
+			NonDelegable: true,
 		}
 	}
 	for allowed := range allowedWorkerMCPTools {

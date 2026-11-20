@@ -279,7 +279,11 @@ func (s *Store) CreatePermissionRequest(ctx context.Context, req protocol.Permis
 	if !req.Decision.Valid() {
 		return protocol.PermissionRequest{}, protocol.Errorf(protocol.ErrInvalidArgument, "invalid decision %q", req.Decision)
 	}
-	if req.DecidedBy != "" && !req.DecidedBy.Valid() {
+	if req.Decision.Resolved() {
+		if !req.DecidedBy.Valid() {
+			return protocol.PermissionRequest{}, protocol.Errorf(protocol.ErrInvalidArgument, "resolved permission request requires valid decided_by, got %q", req.DecidedBy)
+		}
+	} else if req.DecidedBy != "" && !req.DecidedBy.Valid() {
 		return protocol.PermissionRequest{}, protocol.Errorf(protocol.ErrInvalidArgument, "invalid decided_by %q", req.DecidedBy)
 	}
 	if req.CreatedAt.IsZero() {

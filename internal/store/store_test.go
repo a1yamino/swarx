@@ -345,6 +345,17 @@ func TestPermissionAuditCRUDAndDoubleResolveConflict(t *testing.T) {
 		Driver:    protocol.AgentAntigravity,
 	})
 
+	// 0) Resolved permission without valid decided_by must be rejected.
+	if _, err := s.CreatePermissionRequest(ctx, protocol.PermissionRequest{
+		TaskID:        task.ID,
+		WorkerID:      worker.ID,
+		ToolName:      "shell",
+		CommandOrPath: "go test ./...",
+		Decision:      protocol.DecisionAllow,
+	}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument when resolved permission lacks decided_by, got %v", err)
+	}
+
 	// 1) Auto-allowed audit record.
 	autoPerm, err := s.CreatePermissionRequest(ctx, protocol.PermissionRequest{
 		TaskID:        task.ID,
