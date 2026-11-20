@@ -285,6 +285,18 @@ func (c *Client) GetTask(ctx context.Context, taskID string) (*protocol.TaskSnap
 	return &resp, nil
 }
 
+// RenameTask updates a task's display title.
+func (c *Client) RenameTask(ctx context.Context, taskID, title string) (*protocol.Task, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	var resp protocol.Task
+	if err := c.doJSON(ctx, http.MethodPatch, taskPath(taskID), nil, protocol.UpdateTaskRequest{Title: title}, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 // CompleteTask marks a task completed after lead final review.
 func (c *Client) CompleteTask(ctx context.Context, taskID string, req protocol.CompleteTaskRequest) (*protocol.Task, error) {
 	if err := requireID("task_id", taskID); err != nil {

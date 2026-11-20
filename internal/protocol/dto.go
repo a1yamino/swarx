@@ -115,15 +115,21 @@ type CreateTaskResponse struct {
 	Task Task `json:"task"`
 }
 
+// UpdateTaskRequest updates editable metadata on an existing task.
+type UpdateTaskRequest struct {
+	Title string `json:"title"`
+}
+
 // TaskSnapshot aggregates a task with its workers, pending permissions, and
 // board metadata for status/dashboard views.
 type TaskSnapshot struct {
-	Task               Task                `json:"task"`
-	Workspace          Workspace           `json:"workspace"`
-	Workers            []Worker            `json:"workers"`
-	PendingPermissions []PermissionRequest `json:"pending_permissions,omitempty"`
-	LatestBoardSeq     int64               `json:"latest_board_seq"`
-	UnreadLeadCount    int                 `json:"unread_lead_count,omitempty"`
+	Task               Task                  `json:"task"`
+	Workspace          Workspace             `json:"workspace"`
+	Workers            []Worker              `json:"workers"`
+	PendingPermissions []PermissionRequest   `json:"pending_permissions,omitempty"`
+	RecentActivities   []WorkerActivityEvent `json:"recent_activities,omitempty"`
+	LatestBoardSeq     int64                 `json:"latest_board_seq"`
+	UnreadLeadCount    int                   `json:"unread_lead_count,omitempty"`
 }
 
 // ListTasksResponse returns tasks matching a workspace/status filter.

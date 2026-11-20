@@ -123,6 +123,16 @@ func (w *Workbench) loadProfileEditor() {
 	e.busy = true
 	w.runAction(func(ctx context.Context) {
 		checked, err := w.client.inspectProfileDefinitions(ctx, req)
+		if profResp, pErr := w.client.ListProfiles(ctx, protocol.ListProfilesRequest{
+			WorkspacePath: req.WorkspacePath,
+			LeadAgent:     req.LeadAgent,
+			IncludeDetect: true,
+		}); pErr == nil && len(profResp.Candidates) > 0 {
+			w.mu.Lock()
+			w.store.candidates = profResp.Candidates
+			w.store.bump()
+			w.mu.Unlock()
+		}
 		w.postUI(func() {
 			e := &w.profileEditor
 			if e.request != request {
@@ -236,10 +246,136 @@ func (w *Workbench) allowSelectedProjectProfile() {
 	})
 }
 
+type recommendedDriverPreset struct {
+	ID      string
+	Agent   string
+	BestFor string
+	Title   string
+	Detail  string
+}
+
+func (w *Workbench) recommendedDriverPresets() []recommendedDriverPreset {
+	e := &w.profileEditor
+	if !e.loaded || len(w.uiCandidates) == 0 {
+		return nil
+	}
+	hasAgentInScope := func(agent string) bool {
+		for _, p := range e.checked.Profiles {
+			if p.Source == e.scopeName() && strings.EqualFold(p.Agent, agent) {
+				return true
+			}
+		}
+		return false
+	}
+	hasIDInScope := func(id string) bool {
+		for _, p := range e.checked.Profiles {
+			if p.Source == e.scopeName() && p.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+	var out []recommendedDriverPreset
+	for _, cand := range w.uiCandidates {
+		if !supportedMemberAgent(cand.Agent) || (!cand.Installed && !cand.ACPAvailable) {
+			continue
+		}
+		if hasAgentInScope(cand.Agent) {
+			continue
+		}
+		switch cand.Agent {
+		case protocol.AgentCodex:
+			if hasIDInScope("codex-verify") {
+				continue
+			}
+			out = append(out, recommendedDriverPreset{
+				ID:      "codex-verify",
+				Agent:   protocol.AgentCodex,
+				BestFor: "独立审查与回归测试（沿用本机 Codex 默认配置）",
+				Title:   "授权添加 codex-verify",
+				Detail:  "检测到本机已可用 Codex ACP 驱动，点击即显式授权添加验证员预设。",
+			})
+		case protocol.AgentAntigravity:
+			if hasIDInScope("agy-worker") {
+				continue
+			}
+			out = append(out, recommendedDriverPreset{
+				ID:      "agy-worker",
+				Agent:   protocol.AgentAntigravity,
+				BestFor: "代码定位与模块修复（沿用本机 Antigravity 默认配置）",
+				Title:   "授权添加 agy-worker",
+				Detail:  "检测到本机已可用 Antigravity ACP 驱动，点击即显式授权添加执行预设。",
+			})
+		}
+	}
+	return out
+}
+
+func (w *Workbench) quickAuthorizeDriverPreset(rec recommendedDriverPreset) {
+	e := &w.profileEditor
+	if e.busy {
+		return
+	}
+	validation := e.validationRequest()
+	req := protocol.SetProfileRequest{
+		Scope:         e.scopeName(),
+		WorkspacePath: validation.WorkspacePath,
+		ID:            rec.ID,
+		Agent:         rec.Agent,
+		BestFor:       rec.BestFor,
+	}
+	e.problem, e.notice = "", ""
+	e.request++
+	request := e.request
+	e.busy = true
+	w.runAction(func(ctx context.Context) {
+		if err := w.client.saveProfileDefinition(ctx, req); err != nil {
+			w.postUI(func() {
+				if e := &w.profileEditor; e.request == request {
+					e.busy = false
+					e.problem = fmt.Sprintf("授权添加预设失败：%v", err)
+				}
+			})
+			return
+		}
+		checked, checkErr := w.client.inspectProfileDefinitions(ctx, validation)
+		if checkErr == nil && e.scope == profileScopeProject && checked.RepoAllowlist != nil && len(*checked.RepoAllowlist) > 0 {
+			if authChecked, authErr := w.client.authorizeProjectProfile(ctx, validation, rec.ID); authErr == nil {
+				checked = authChecked
+			}
+		}
+		w.postUI(func() {
+			e := &w.profileEditor
+			if e.request != request {
+				return
+			}
+			e.busy = false
+			e.editing = req.ID
+			e.draft = req
+			e.notice = fmt.Sprintf("已授权添加预设 %s", req.ID)
+			if checkErr != nil {
+				e.loaded = false
+				e.problem = fmt.Sprintf("保存后的校验未完成：%v", checkErr)
+				return
+			}
+			e.checked = checked
+			e.loaded = true
+		})
+		w.refreshActiveTaskProfiles(ctx)
+	})
+}
+
 func (w *Workbench) renderProfileEditor(c *ui.Context) {
 	e := &w.profileEditor
 	t := c.Theme()
-	ui.Column(c).Fill().Children(func() {
+	inModal := w.hasWorkspaceView()
+	root := ui.Column(c.Key("profile-root"))
+	if inModal {
+		root.Width(600).Height(620)
+	} else {
+		root.Fill()
+	}
+	root.Children(func() {
 		ui.Row(c.Key("profile-header")).Padding(8, 12).Gap(10).AlignItems(ui.Center).FillWidth().Children(func() {
 			if ui.Button(c.Key("back"), "返回").Clicked() {
 				w.closePage()
@@ -291,6 +427,20 @@ func (w *Workbench) renderProfileEditor(c *ui.Context) {
 					ui.Text(c, "全局预设会用于各项目，项目可按同一 ID 覆盖。现有项目与任务白名单继续生效。").FontSize(12).TextColor(t.TextMuted)
 				} else {
 					ui.Text(c, "项目预设保存在该目录内，受项目与任务白名单约束。").FontSize(12).TextColor(t.TextMuted)
+				}
+				if recs := w.recommendedDriverPresets(); len(recs) > 0 {
+					ui.Column(c.Key("profile-recs")).Padding(10).Radius(8).Background(t.Surface).Border(1, t.Border).Gap(6).FillWidth().Children(func() {
+						ui.Text(c, "本机已探测可用驱动（需显式授权添加）").Bold().FontSize(12)
+						for _, rec := range recs {
+							r := rec
+							ui.Row(c.Key("rec-"+r.ID)).Gap(8).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
+								ui.Text(c, r.Detail).FontSize(11).TextColor(t.TextMuted).Wrap().Grow(1)
+								if ui.Button(c.Key("auth-"+r.ID), r.Title).Padding(3, 10).FontSize(11).Disabled(e.busy).Clicked() {
+									w.quickAuthorizeDriverPreset(r)
+								}
+							})
+						}
+					})
 				}
 				w.renderProfileDefinitions(c.Key("profile-definitions"))
 				w.renderProfileForm(c.Key("profile-form-" + e.editing))

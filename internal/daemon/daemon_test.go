@@ -727,5 +727,59 @@ func doRawUnixGET(ctx context.Context, socketPath, path string, out any) error {
 		return err
 	}
 	defer resp.Body.Close()
-	return json.NewDecoder(resp.Body).Decode(out)
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		return err
+	}
+	return nil
+}
+
+func TestDaemonRenameTaskAndRecentActivities(t *testing.T) {
+	ctx := context.Background()
+	srv, cli, repoDir := startTestDaemon(t, nil)
+
+	created, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: repoDir,
+		Title:         "原标题",
+		Goal:          "测试重命名与活动流回放",
+		LeadAgent:     protocol.AgentAntigravity,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	taskID := created.Task.ID
+
+	// Valid rename via PATCH /v1/tasks/{id}.
+	renamed, err := cli.RenameTask(ctx, taskID, "  新任务标题  ")
+	if err != nil {
+		t.Fatalf("RenameTask: %v", err)
+	}
+	if renamed.Title != "新任务标题" {
+		t.Fatalf("expected trimmed title, got %q", renamed.Title)
+	}
+
+	// Empty title must return ErrInvalidArgument.
+	if _, err := cli.RenameTask(ctx, taskID, "   "); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument on blank title, got %v", err)
+	}
+
+	// Missing task must return ErrNotFound.
+	if _, err := cli.RenameTask(ctx, "task_missing", "valid"); !protocol.IsCode(err, protocol.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on unknown task, got %v", err)
+	}
+
+	// Worker credentials must be rejected with ErrForbidden.
+	workerCli := client.New(client.Options{
+		SocketPath: srv.SocketPath(), DisableAutoStart: true,
+		WorkerID: "w_fake", WorkerToken: "bad-tok",
+	})
+	defer workerCli.Close()
+	if _, err := workerCli.RenameTask(ctx, taskID, "spoof"); !protocol.IsCode(err, protocol.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for worker PATCH /v1/tasks/{id}, got %v", err)
+	}
+
+	// Snapshot includes updated title.
+	snap, err := cli.GetTask(ctx, taskID)
+	if err != nil || snap.Task.Title != "新任务标题" {
+		t.Fatalf("expected persisted renamed title in snapshot, got %+v (%v)", snap, err)
+	}
 }

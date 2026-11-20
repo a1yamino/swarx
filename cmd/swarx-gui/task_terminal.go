@@ -9,13 +9,25 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/egoist/mygo/plugins/terminal"
+	"github.com/egoist/mygo/ui"
 
 	"github.com/a1yamino/swarx/internal/protocol"
 )
+
+const maxCachedTerminals = 4
+
+type cachedTerminal struct {
+	taskID    string
+	sessionID string
+	term      *terminal.Terminal
+	conn      *remotePTYConn
+	lastUsed  time.Time
+}
 
 type terminalAction int
 
@@ -39,23 +51,27 @@ func (w *Workbench) ResumeAndAttachPTY(ctx context.Context, taskID string) error
 }
 
 // A task switch and an SSE refresh can both request a connection. Serialize
-// the lookup and start so they reuse the same hosted session.
+// the lookup and start so they reuse the same hosted session and LRU view pool.
 func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, action terminalAction) error {
 	w.ptyMu.Lock()
 	defer w.ptyMu.Unlock()
 
 	w.mu.Lock()
 	active := w.store.activeTaskID == taskID && !w.store.windowClosed
-	other := w.store.attachedSessionID != "" && w.store.attachedTaskID != taskID
 	snap, hasTask := w.store.snapshots[taskID]
-	current := w.store.attachedSessionID
+	current := ""
+	if w.store.attachedTaskID == taskID {
+		current = w.store.attachedSessionID
+	}
+	var cachedEntry *cachedTerminal
+	if w.store.termPool != nil {
+		cachedEntry = w.store.termPool[taskID]
+	}
 	w.mu.Unlock()
 	if !active {
 		return nil
 	}
-	if other {
-		w.DetachPTY()
-	}
+
 	sessions, err := w.client.ListPTYSessions(ctx)
 	if err != nil {
 		return err
@@ -65,6 +81,10 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 		if session.Status != protocol.PTYRunning || session.TaskID != taskID {
 			continue
 		}
+		if cachedEntry != nil && session.ID == cachedEntry.sessionID {
+			target = cachedEntry.sessionID
+			break
+		}
 		if session.ID == current {
 			target = current
 			break
@@ -73,9 +93,29 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 			target = session.ID
 		}
 	}
+
 	if target == "" {
-		w.DetachPTY()
+		// Clear active view pointer & drop any stale cache for this task without
+		// closing unrelated tasks' cached terminal views.
+		var stale *cachedTerminal
+		w.mu.Lock()
+		if w.store.attachedTaskID != "" {
+			w.store.attachedTerm, w.store.attachedConn = nil, nil
+			w.store.attachedTaskID, w.store.attachedSessionID = "", ""
+		}
+		if w.store.termPool != nil {
+			if c, ok := w.store.termPool[taskID]; ok {
+				stale = c
+				delete(w.store.termPool, taskID)
+			}
+		}
+		w.mu.Unlock()
+		if stale != nil {
+			closeTerminalView(stale.term, stale.conn)
+		}
+
 		if action != startTerminal && action != resumeTerminal {
+			w.requestRedraw()
 			return nil
 		}
 		if !hasTask {
@@ -90,31 +130,150 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 			return err
 		}
 		target = session.ID
+	} else if action != reconnectTerminal && cachedEntry != nil && cachedEntry.sessionID == target {
+		// Fast 0ms LRU cache hit!
+		w.mu.Lock()
+		if w.store.activeTaskID != taskID || w.store.windowClosed {
+			w.mu.Unlock()
+			return nil
+		}
+		cachedEntry.lastUsed = time.Now()
+		w.store.attachedTerm = cachedEntry.term
+		w.store.attachedConn = cachedEntry.conn
+		w.store.attachedTaskID = taskID
+		w.store.attachedSessionID = cachedEntry.sessionID
+		w.mu.Unlock()
+		w.requestRedraw()
+		return nil
 	} else if target == current && action != reconnectTerminal {
 		return nil
 	}
 
 	sessionID := target
-	term, conn, err := attachRemoteTerminal(ctx, w.client, sessionID, func(code int) {
-		// Avoid closing a connection from within its own reader.
-		go w.terminalExited(sessionID, code)
-	})
+	term, conn, err := attachRemoteTerminal(ctx, w.client, sessionID, w.terminalHooks(taskID, sessionID))
 	if err != nil {
 		return err
 	}
+
+	var toClose []*cachedTerminal
 	w.mu.Lock()
 	if w.store.activeTaskID != taskID || w.store.windowClosed {
 		w.mu.Unlock()
 		closeTerminalView(term, conn)
 		return nil
 	}
-	oldTerm, oldConn := w.store.attachedTerm, w.store.attachedConn
+	if w.store.termPool == nil {
+		w.store.termPool = make(map[string]*cachedTerminal)
+	}
+	if prev, ok := w.store.termPool[taskID]; ok {
+		toClose = append(toClose, prev)
+		delete(w.store.termPool, taskID)
+	}
+	// Evict least-recently-used cached terminal view if pool exceeds cap.
+	for len(w.store.termPool) >= maxCachedTerminals {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, entry := range w.store.termPool {
+			if oldestKey == "" || entry.lastUsed.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = entry.lastUsed
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		toClose = append(toClose, w.store.termPool[oldestKey])
+		delete(w.store.termPool, oldestKey)
+	}
+	entry := &cachedTerminal{
+		taskID:    taskID,
+		sessionID: sessionID,
+		term:      term,
+		conn:      conn,
+		lastUsed:  time.Now(),
+	}
+	w.store.termPool[taskID] = entry
 	w.store.attachedTerm, w.store.attachedConn = term, conn
 	w.store.attachedTaskID, w.store.attachedSessionID = taskID, sessionID
 	w.mu.Unlock()
-	closeTerminalView(oldTerm, oldConn)
+
+	for _, stale := range toClose {
+		closeTerminalView(stale.term, stale.conn)
+	}
 	w.requestRedraw()
 	return nil
+}
+
+var reLineColSuffix = regexp.MustCompile(`:\d+(?::\d+)?$`)
+
+func (w *Workbench) terminalHooks(taskID, sessionID string) terminalAttachHooks {
+	return terminalAttachHooks{
+		OnExit: func(code int) {
+			// Avoid closing a connection from within its own reader.
+			go w.terminalExited(sessionID, code)
+		},
+		OnKey: func(mods ui.Modifiers, key ui.Key) bool {
+			return w.handleAppShortcut(mods, key)
+		},
+		OnCopy: func(text string, _ terminal.CopySource) {
+			if strings.TrimSpace(text) != "" {
+				w.setStatusHint("已复制终端文本")
+			}
+		},
+		OnSearch: func(s terminal.SearchStatus) {
+			w.termSearchStatus = s
+			if s.Selected > 0 {
+				w.termSearchCurrent = s.Selected - 1
+			} else {
+				w.termSearchCurrent = 0
+			}
+			w.requestRedraw()
+		},
+		OpenLink: func(link string) bool {
+			return w.handleTerminalLink(taskID, link)
+		},
+	}
+}
+
+func (w *Workbench) handleTerminalLink(taskID, link string) bool {
+	trimmed := strings.TrimSpace(link)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "mailto:") {
+		if w.openURLFn != nil {
+			_ = w.openURLFn(trimmed)
+			return true
+		}
+		return false
+	}
+
+	cleaned := reLineColSuffix.ReplaceAllString(trimmed, "")
+	if rest, ok := strings.CutPrefix(cleaned, "~/"); ok {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			cleaned = filepath.Join(home, rest)
+		}
+	} else if !filepath.IsAbs(cleaned) {
+		base := w.workspaceDir
+		w.mu.Lock()
+		if snap, ok := w.store.snapshots[taskID]; ok && strings.TrimSpace(snap.Workspace.RootPath) != "" {
+			base = snap.Workspace.RootPath
+		}
+		w.mu.Unlock()
+		if base != "" {
+			cleaned = filepath.Join(base, cleaned)
+		}
+	}
+	cleaned = filepath.Clean(cleaned)
+	if _, err := os.Stat(cleaned); err != nil {
+		return false
+	}
+	if err := w.openLocalPath(cleaned); err != nil {
+		w.setNotice(fmt.Sprintf("打开文件失败: %v", err))
+		return false
+	}
+	return true
 }
 
 func (w *Workbench) leadTerminalRequest(snap protocol.TaskSnapshot, resume bool) (protocol.CreatePTYRequest, error) {
@@ -389,24 +548,58 @@ func cleanPathForCompare(p string) string {
 func (w *Workbench) terminalExited(id string, code int) {
 	w.ptyMu.Lock()
 	defer w.ptyMu.Unlock()
+
+	var toClose []*cachedTerminal
 	w.mu.Lock()
-	matches := w.store.attachedSessionID == id
+	matchesActive := w.store.attachedSessionID == id
+	if matchesActive {
+		w.store.attachedTerm, w.store.attachedConn = nil, nil
+		w.store.attachedSessionID, w.store.attachedTaskID = "", ""
+	}
+	for k, entry := range w.store.termPool {
+		if entry.sessionID == id {
+			toClose = append(toClose, entry)
+			delete(w.store.termPool, k)
+		}
+	}
 	w.mu.Unlock()
-	if matches {
-		w.DetachPTY()
+
+	for _, entry := range toClose {
+		closeTerminalView(entry.term, entry.conn)
+	}
+	if matchesActive {
+		w.requestRedraw()
 		w.setNotice(fmt.Sprintf("负责人会话已退出（退出码 %d）。可重新打开。", code))
 	}
 }
 
-// Detaching releases only the local window view. The daemon owns the process.
+// Detaching releases all local window views and cached attachments. The daemon owns the processes.
 func (w *Workbench) DetachPTY() {
 	w.mu.Lock()
 	oldTerm, oldConn := w.store.attachedTerm, w.store.attachedConn
 	w.store.attachedTerm, w.store.attachedConn = nil, nil
 	w.store.attachedSessionID, w.store.attachedTaskID = "", ""
+	var pooled []*cachedTerminal
+	for k, entry := range w.store.termPool {
+		pooled = append(pooled, entry)
+		delete(w.store.termPool, k)
+	}
 	w.mu.Unlock()
-	if oldTerm != nil || oldConn != nil {
+
+	closed := make(map[*terminal.Terminal]bool)
+	for _, entry := range pooled {
+		if entry.term != nil {
+			closed[entry.term] = true
+		}
+		closeTerminalView(entry.term, entry.conn)
+	}
+	if (oldTerm != nil && !closed[oldTerm]) || oldConn != nil {
+		if oldTerm != nil && closed[oldTerm] {
+			oldTerm = nil
+		}
 		closeTerminalView(oldTerm, oldConn)
+	}
+	if len(pooled) > 0 || oldTerm != nil || oldConn != nil {
 		w.requestRedraw()
 	}
 }

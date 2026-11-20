@@ -153,6 +153,13 @@ func (c *DaemonClient) GetTaskSnapshot(ctx context.Context, taskID string) (prot
 	return resp, err
 }
 
+func (c *DaemonClient) RenameTask(ctx context.Context, taskID, title string) (protocol.Task, error) {
+	var resp protocol.Task
+	path := fmt.Sprintf("%s/%s", protocol.PathTasks, url.PathEscape(taskID))
+	err := c.doJSON(ctx, http.MethodPatch, path, protocol.UpdateTaskRequest{Title: title}, &resp)
+	return resp, err
+}
+
 func (c *DaemonClient) ListBoard(ctx context.Context, taskID string, sinceSeq int64) (protocol.ListBoardResponse, error) {
 	var resp protocol.ListBoardResponse
 	path := fmt.Sprintf("%s/%s/board", protocol.PathTasks, url.PathEscape(taskID))

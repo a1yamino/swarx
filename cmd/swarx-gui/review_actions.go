@@ -15,6 +15,8 @@ type reviewActions struct {
 	mergeAuthPending     map[string]bool
 	mergesPending        map[string]bool
 	taskLifecyclePending map[string]bool
+	permsPending         map[string]bool
+	workerOpsPending     map[string]bool
 	branchDiff           *mergeDiffPreview
 }
 
@@ -70,20 +72,6 @@ func (w *Workbench) sendClarificationReply(taskID string, post protocol.BoardPos
 	})
 }
 
-func (w *Workbench) renderMergeAuthorization(c *ui.Context, task protocol.Task) {
-	t := c.Theme()
-	label, status := "开启持续代合入", "已关闭"
-	if task.AllowLeadMerge {
-		label, status = "关闭持续代合入", "已开启"
-	}
-	ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-		ui.Text(c, "持续代合入: "+status).FontSize(11).TextColor(t.TextMuted)
-		if ui.Button(c.Key("toggle"), label).Padding(2, 8).FontSize(11).Disabled(w.review.mergeAuthPending[task.ID]).Clicked() {
-			w.setLeadMergeAuthorization(task.ID, !task.AllowLeadMerge)
-		}
-	})
-}
-
 func (w *Workbench) setLeadMergeAuthorization(taskID string, allow bool) {
 	w.review.mergeAuthPending[taskID] = true
 	w.runAction(func(ctx context.Context) {
@@ -102,6 +90,7 @@ func (w *Workbench) setLeadMergeAuthorization(taskID string, allow bool) {
 					break
 				}
 			}
+			w.store.bump()
 			w.mu.Unlock()
 			if task.AllowLeadMerge {
 				w.setNotice("已开启本任务持续代合入")
@@ -241,7 +230,7 @@ func (w *Workbench) mergeBranch(taskID string, item protocol.MergeConflictInfo, 
 			}
 			w.setNotice(msg)
 		} else {
-			w.setNotice(fmt.Sprintf("合入暂停 (%s): %s", resp.WaitingReason, resp.Message))
+			w.setNotice(fmt.Sprintf("合入暂停 (%s): %s", mergeReasonLabel(resp.WaitingReason), resp.Message))
 		}
 		_ = w.RefreshTask(ctx, taskID)
 	})
@@ -335,6 +324,7 @@ func (w *Workbench) completeTaskAction(taskID string) {
 			w.store.snapshots[taskID] = snap
 		}
 		delete(w.store.escalations, taskID)
+		w.store.bump()
 		w.mu.Unlock()
 		w.setNotice("任务已标记完工：" + task.Title)
 		_ = w.RefreshAll(ctx)
@@ -367,6 +357,7 @@ func (w *Workbench) cancelTaskAction(taskID string) {
 			w.store.snapshots[taskID] = snap
 		}
 		delete(w.store.escalations, taskID)
+		w.store.bump()
 		w.mu.Unlock()
 		w.setNotice("任务已取消：" + task.Title)
 		_ = w.RefreshAll(ctx)

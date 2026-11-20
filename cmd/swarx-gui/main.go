@@ -21,18 +21,37 @@ import (
 )
 
 type guiShell struct {
-	mu      sync.Mutex
-	wb      *Workbench
-	win     *mygo.Window
-	tray    *mygo.Tray
-	cancel  context.CancelFunc
-	libPath string
+	mu             sync.Mutex
+	wb             *Workbench
+	win            *mygo.Window
+	tray           *mygo.Tray
+	cancel         context.CancelFunc
+	libPath        string
+	ready          bool
+	pendingTaskID  string
+	pendingNotifID string
+}
+
+func parseTaskFlagFromArgs(args []string) string {
+	for i := 0; i < len(args); i++ {
+		arg := strings.TrimSpace(args[i])
+		for _, prefix := range []string{"--task=", "-task="} {
+			if strings.HasPrefix(arg, prefix) {
+				return strings.TrimSpace(strings.TrimPrefix(arg, prefix))
+			}
+		}
+		if (arg == "--task" || arg == "-task") && i+1 < len(args) {
+			return strings.TrimSpace(args[i+1])
+		}
+	}
+	return ""
 }
 
 func main() {
 	socketFlag := flag.String("socket", DefaultSocketPath(), "path to swarxd Unix socket (default: $SWARX_SOCKET or ~/.local/state/swarx/swarxd.sock)")
 	workspaceFlag := flag.String("workspace", "", "default workspace directory when starting a new foreground PTY session")
 	cmdFlag := flag.String("cmd", "", "override the foreground command (defaults to the selected task lead)")
+	taskFlag := flag.String("task", "", "focus the given task ID on startup")
 	verifyStartup := flag.Bool("verify-startup", false, "verify libghostty-vt loading and notification capability inside App.WhenReady, then exit")
 	bundleOut := flag.String("bundle-app", "", "build a minimal macOS .app bundle at the target path (with CFBundleIdentifier and libghostty-vt.dylib) and exit")
 	bundleID := flag.String("bundle-id", defaultBundleID, "CFBundleIdentifier used with --bundle-app")
@@ -92,23 +111,79 @@ func main() {
 	}
 	client := NewDaemonClient(*socketFlag)
 	wb := NewWorkbench(client, *workspaceFlag, *cmdFlag)
+	wb.EnablePrefs("")
 	ctx, cancel := context.WithCancel(context.Background())
 
 	shell := &guiShell{
-		wb:      wb,
-		cancel:  cancel,
-		libPath: libPath,
+		wb:            wb,
+		cancel:        cancel,
+		libPath:       libPath,
+		pendingTaskID: strings.TrimSpace(*taskFlag),
+	}
+
+	if !mygo.App.RequestSingleInstanceLock() {
+		cancel()
+		return
 	}
 
 	// Keep the app alive in the menu bar / system tray when all windows close
 	// so swarxd, hosted PTYs, and background workers continue seamlessly.
 	mygo.App.OnWindowAllClosed(func() {})
 
+	mygo.App.OnSecondInstance(func(args []string, _ string) {
+		tid := parseTaskFlagFromArgs(args)
+		shell.mu.Lock()
+		ready := shell.ready
+		if !ready && tid != "" {
+			shell.pendingTaskID = tid
+		}
+		shell.mu.Unlock()
+		if !ready {
+			return
+		}
+		shell.ensureWindow(ctx)
+		if tid != "" {
+			wb.SelectTaskByID(tid)
+		}
+	})
+
+	mygo.App.OnActivate(func(hasVisibleWindows bool) {
+		shell.mu.Lock()
+		ready := shell.ready
+		shell.mu.Unlock()
+		if ready && !hasVisibleWindows {
+			shell.ensureWindow(ctx)
+		}
+	})
+
+	mygo.App.OnNotificationClick(func(id string) {
+		shell.mu.Lock()
+		ready := shell.ready
+		if !ready {
+			shell.pendingNotifID = id
+		}
+		shell.mu.Unlock()
+		if !ready {
+			return
+		}
+		shell.ensureWindow(ctx)
+		wb.HandleNotificationClick(id)
+	})
+
 	// ALL mygo backend calls (NotificationsSupported, NewTray, NewWindow) MUST
 	// execute strictly inside App.WhenReady after App.Run initializes the backend.
 	mygo.App.WhenReady(func() {
 		notifySupported := mygo.NotificationsSupported()
 		wb.SetRuntimeInfo(libPath, notifySupported)
+
+		mygo.App.SetMenu(buildAppMenu(
+			wb,
+			func() { shell.ensureWindow(ctx) },
+			func() {
+				shell.shutdown()
+				mygo.App.Quit()
+			},
+		))
 
 		wb.SetCallbacks(
 			func() {
@@ -132,46 +207,56 @@ func main() {
 				_ = n.Show()
 			},
 		)
-
-		trayMenu := mygo.NewMenu([]*mygo.MenuItem{
-			{
-				Label: "显示 Swarx 工作台",
-				Click: func(*mygo.MenuItem, *mygo.Window) {
-					shell.ensureWindow(ctx)
-				},
-			},
-			{
-				Label: "刷新状态",
-				Click: func(*mygo.MenuItem, *mygo.Window) {
-					go func() {
-						rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
-						defer rcancel()
-						_ = wb.RefreshAll(rctx)
-					}()
-				},
-			},
-			mygo.Separator(),
-			{
-				Label:       "退出工作台（保持 daemon 运行）",
-				Accelerator: "CmdOrCtrl+Q",
-				Click: func(*mygo.MenuItem, *mygo.Window) {
-					shell.shutdown()
-					mygo.App.Quit()
-				},
-			},
+		wb.SetShellHooks(
+			mygo.Shell.OpenPath,
+			mygo.Shell.ShowItemInFolder,
+			mygo.Shell.OpenExternal,
+			mygo.Clipboard.WriteText,
+		)
+		wb.SetOSChrome(func(attnCount int, topTitle string, topItems []AttentionItem) {
+			mygo.App.SetBadgeCount(attnCount)
+			shell.mu.Lock()
+			win := shell.win
+			tray := shell.tray
+			shell.mu.Unlock()
+			if win != nil && topTitle != "" {
+				win.SetTitle(topTitle)
+			}
+			if tray != nil {
+				trayTitle := "Swarx"
+				if attnCount > 0 {
+					trayTitle = fmt.Sprintf("Swarx (%d)", attnCount)
+				}
+				tray.SetTitle(trayTitle)
+				tray.SetMenu(shell.buildTrayMenu(ctx, attnCount, topItems))
+			}
 		})
+
 		if tray, err := mygo.NewTray(mygo.TrayOptions{
 			ID:      "io.swarx.workbench.tray",
 			Title:   "Swarx",
 			ToolTip: "Swarx Desktop Workbench",
-			Menu:    trayMenu,
+			Menu:    shell.buildTrayMenu(ctx, 0, nil),
 		}); err == nil {
 			shell.mu.Lock()
 			shell.tray = tray
 			shell.mu.Unlock()
 		}
 
+		shell.mu.Lock()
+		shell.ready = true
+		pendingTask := shell.pendingTaskID
+		pendingNotif := shell.pendingNotifID
+		shell.pendingTaskID = ""
+		shell.pendingNotifID = ""
+		shell.mu.Unlock()
+
 		shell.ensureWindow(ctx)
+		if pendingNotif != "" {
+			wb.HandleNotificationClick(pendingNotif)
+		} else if pendingTask != "" {
+			wb.SelectTaskByID(pendingTask)
+		}
 
 		go func() {
 			maybeLazyStartDaemon(ctx, client)
@@ -188,6 +273,55 @@ func main() {
 	shell.shutdown()
 }
 
+func (s *guiShell) buildTrayMenu(ctx context.Context, attnCount int, topItems []AttentionItem) *mygo.Menu {
+	items := make([]*mygo.MenuItem, 0, len(topItems)+6)
+	if len(topItems) > 0 {
+		items = append(items, &mygo.MenuItem{
+			Label:    fmt.Sprintf("待处理阻塞 (%d)", attnCount),
+			Disabled: true,
+		})
+		for _, item := range topItems {
+			it := item
+			items = append(items, &mygo.MenuItem{
+				Label: fmt.Sprintf("%s · %s", it.TaskTitle, it.Badge),
+				Click: func(*mygo.MenuItem, *mygo.Window) {
+					s.ensureWindow(ctx)
+					s.wb.jumpToAttention(it)
+				},
+			})
+		}
+		items = append(items, mygo.Separator())
+	}
+	items = append(items,
+		&mygo.MenuItem{
+			Label: "显示 Swarx 工作台",
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				s.ensureWindow(ctx)
+			},
+		},
+		&mygo.MenuItem{
+			Label: "刷新状态",
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				go func() {
+					rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
+					defer rcancel()
+					_ = s.wb.RefreshAll(rctx)
+				}()
+			},
+		},
+		mygo.Separator(),
+		&mygo.MenuItem{
+			Label:       "退出工作台（保持 daemon 运行）",
+			Accelerator: "CmdOrCtrl+Q",
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				s.shutdown()
+				mygo.App.Quit()
+			},
+		},
+	)
+	return mygo.NewMenu(items)
+}
+
 func (s *guiShell) ensureWindow(ctx context.Context) {
 	s.mu.Lock()
 	if s.win != nil {
@@ -200,9 +334,12 @@ func (s *guiShell) ensureWindow(ctx context.Context) {
 	s.mu.Unlock()
 
 	win := mygo.NewWindow(mygo.WindowOptions{
-		Title:  "Swarx 工作台",
-		Width:  1380,
-		Height: 800,
+		Title:     "Swarx 工作台",
+		Width:     1380,
+		Height:    800,
+		MinWidth:  960,
+		MinHeight: 600,
+		StateKey:  "swarx-main-window",
 		Content: ui.View(func(c *ui.Context) {
 			s.wb.View(c)
 		}),

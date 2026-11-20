@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	defaultMonitorInterval = 60 * time.Second
-	defaultWaitTimeout     = 30 * time.Second
+	defaultMonitorInterval  = 60 * time.Second
+	defaultWaitTimeout      = 30 * time.Second
+	maxTaskRecentActivities = 100
 )
 
 var mentionRe = regexp.MustCompile(`@([a-zA-Z0-9][a-zA-Z0-9._-]*)`)
@@ -34,16 +35,18 @@ type Coordinator struct {
 	events     *EventBus
 	waitWindow time.Duration
 
-	mu             sync.Mutex
-	closed         bool
-	runners        map[string]*workerRunner                         // workerID -> active runner
-	workerTokens   map[string]string                                // workerID -> bearer secret
-	pendingPerms   map[string]chan protocol.PermissionRequest       // permID -> blocked worker chan
-	waitingMerges  map[string]map[string]protocol.MergeConflictInfo // taskID -> workerID -> conflict
-	verifiedSHAs   map[string]string                                // workerID -> last verify_pass SHA
-	taskActivityAt map[string]time.Time                             // taskID -> last activity timestamp
-	monitorStop    chan struct{}
-	wg             sync.WaitGroup
+	mu               sync.Mutex
+	closed           bool
+	runners          map[string]*workerRunner                         // workerID -> active runner
+	workerTokens     map[string]string                                // workerID -> bearer secret
+	pendingPerms     map[string]chan protocol.PermissionRequest       // permID -> blocked worker chan
+	waitingMerges    map[string]map[string]protocol.MergeConflictInfo // taskID -> workerID -> conflict
+	verifiedSHAs     map[string]string                                // workerID -> last verify_pass SHA
+	taskActivityAt   map[string]time.Time                             // taskID -> last activity timestamp
+	activityMu       sync.RWMutex
+	recentActivities map[string][]protocol.WorkerActivityEvent // taskID -> bounded recent activity buffer
+	monitorStop      chan struct{}
+	wg               sync.WaitGroup
 }
 
 // New creates a Coordinator backed by cfg.Store.
@@ -75,10 +78,11 @@ func New(cfg Config) (*Coordinator, error) {
 		runners:        make(map[string]*workerRunner),
 		workerTokens:   make(map[string]string),
 		pendingPerms:   make(map[string]chan protocol.PermissionRequest),
-		waitingMerges:  make(map[string]map[string]protocol.MergeConflictInfo),
-		verifiedSHAs:   make(map[string]string),
-		taskActivityAt: make(map[string]time.Time),
-		monitorStop:    make(chan struct{}),
+		waitingMerges:    make(map[string]map[string]protocol.MergeConflictInfo),
+		verifiedSHAs:     make(map[string]string),
+		taskActivityAt:   make(map[string]time.Time),
+		recentActivities: make(map[string][]protocol.WorkerActivityEvent),
+		monitorStop:      make(chan struct{}),
 	}
 
 	if cfg.MonitorInterval > 0 {
@@ -461,9 +465,55 @@ func (c *Coordinator) GetTaskSnapshot(ctx context.Context, taskID string) (proto
 		Workspace:          ws,
 		Workers:            workers,
 		PendingPermissions: pendingPerms,
+		RecentActivities:   c.listRecentActivities(taskID),
 		LatestBoardSeq:     latestSeq,
 		UnreadLeadCount:    unreadLeadCount,
 	}, nil
+}
+
+// RenameTask updates a task's display title and broadcasts a task_updated event.
+func (c *Coordinator) RenameTask(ctx context.Context, taskID, title string) (protocol.Task, error) {
+	trimmed := strings.TrimSpace(title)
+	if trimmed == "" {
+		return protocol.Task{}, protocol.NewError(protocol.ErrInvalidArgument, "task title is required")
+	}
+	if err := c.store.UpdateTaskTitle(ctx, taskID, trimmed); err != nil {
+		return protocol.Task{}, err
+	}
+	updated, err := c.store.GetTask(ctx, taskID)
+	if err != nil {
+		return protocol.Task{}, err
+	}
+	c.events.PublishStream(protocol.StreamTaskUpdated, taskID, updated)
+	return updated, nil
+}
+
+func (c *Coordinator) recordWorkerActivity(taskID string, ev protocol.WorkerActivityEvent) {
+	if taskID == "" {
+		return
+	}
+	c.activityMu.Lock()
+	list := append(c.recentActivities[taskID], ev)
+	if len(list) > maxTaskRecentActivities {
+		trimmed := make([]protocol.WorkerActivityEvent, maxTaskRecentActivities)
+		copy(trimmed, list[len(list)-maxTaskRecentActivities:])
+		list = trimmed
+	}
+	c.recentActivities[taskID] = list
+	c.activityMu.Unlock()
+}
+
+func (c *Coordinator) listRecentActivities(taskID string) []protocol.WorkerActivityEvent {
+	c.activityMu.RLock()
+	list := c.recentActivities[taskID]
+	if len(list) == 0 {
+		c.activityMu.RUnlock()
+		return nil
+	}
+	out := make([]protocol.WorkerActivityEvent, len(list))
+	copy(out, list)
+	c.activityMu.RUnlock()
+	return out
 }
 
 func (c *Coordinator) ListTasks(ctx context.Context, workspaceID, workspacePath string, status protocol.TaskStatus) (protocol.ListTasksResponse, error) {

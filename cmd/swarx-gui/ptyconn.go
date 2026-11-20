@@ -8,10 +8,19 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/plugins/terminal"
+	"github.com/egoist/mygo/ui"
 
 	"github.com/a1yamino/swarx/internal/protocol"
 	"github.com/a1yamino/swarx/internal/ptyhost"
 )
+
+type terminalAttachHooks struct {
+	OnExit   func(code int)
+	OnKey    func(mods ui.Modifiers, key ui.Key) bool
+	OnCopy   func(text string, by terminal.CopySource)
+	OnSearch func(s terminal.SearchStatus)
+	OpenLink func(link string) bool
+}
 
 type streamChunk struct {
 	resize *protocol.PTYFrame
@@ -219,7 +228,7 @@ func attachRemoteTerminal(
 	ctx context.Context,
 	client *DaemonClient,
 	sessionID string,
-	onExit func(code int),
+	hooks terminalAttachHooks,
 ) (*terminal.Terminal, *remotePTYConn, error) {
 	if err := terminal.Load(); err != nil {
 		return nil, nil, err
@@ -236,12 +245,16 @@ func attachRemoteTerminal(
 			defer cancel()
 			return client.SyncPTYTheme(tctx, sessionID, theme)
 		},
-		onExit,
+		hooks.OnExit,
 	)
 	term, err := terminal.New(terminal.Options{
 		Conn:         conn,
 		ResizeByConn: true,
 		Font:         terminal.Font{Size: 13},
+		OnKey:        hooks.OnKey,
+		OnCopy:       hooks.OnCopy,
+		OnSearch:     hooks.OnSearch,
+		OpenLink:     hooks.OpenLink,
 		OnClear: func(_ terminal.Clear) bool {
 			_ = conn.ClearScreen()
 			return true

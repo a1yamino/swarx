@@ -1,0 +1,407 @@
+package main
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/markdown"
+
+	"github.com/a1yamino/swarx/internal/protocol"
+)
+
+type parsedFileDiff struct {
+	Path      string
+	Added     int
+	Deleted   int
+	LineCount int
+	Markdown  string
+}
+
+type cachedParsedDiff struct {
+	Files []parsedFileDiff
+}
+
+func diffCacheKey(taskID string, d protocol.BranchDiff) string {
+	return fmt.Sprintf("%s|%s|%s|%s|%d", taskID, d.WorkerID, d.BranchName, d.HeadSHA, len(d.Patch))
+}
+
+func (w *Workbench) parsedFilesForDiff(taskID string, d protocol.BranchDiff) []parsedFileDiff {
+	key := diffCacheKey(taskID, d)
+	if w.diffCache != nil {
+		if cached, ok := w.diffCache[key]; ok {
+			return cached.Files
+		}
+	}
+	files := parseUnifiedPatchByFile(d)
+	if w.diffCache == nil {
+		w.diffCache = make(map[string]cachedParsedDiff)
+	}
+	if len(w.diffCache) > 64 {
+		clear(w.diffCache)
+	}
+	w.diffCache[key] = cachedParsedDiff{Files: files}
+	return files
+}
+
+func parseUnifiedPatchByFile(d protocol.BranchDiff) []parsedFileDiff {
+	patch := strings.ReplaceAll(d.Patch, "\r\n", "\n")
+	if strings.TrimSpace(patch) == "" {
+		return nil
+	}
+
+	lines := strings.Split(patch, "\n")
+	var chunks [][]string
+	var cur []string
+	sawGitHeader := false
+	for _, line := range lines {
+		if strings.HasPrefix(line, "diff --git ") {
+			sawGitHeader = true
+			if len(cur) > 0 {
+				chunks = append(chunks, cur)
+			}
+			cur = []string{line}
+			continue
+		}
+		cur = append(cur, line)
+	}
+	if len(cur) > 0 {
+		chunks = append(chunks, cur)
+	}
+
+	if !sawGitHeader {
+		chunks = [][]string{lines}
+	}
+
+	out := make([]parsedFileDiff, 0, len(chunks))
+	for i, chunk := range chunks {
+		path := extractDiffFilePath(chunk)
+		if path == "" {
+			if i < len(d.ChangedFiles) && d.ChangedFiles[i] != "" {
+				path = d.ChangedFiles[i]
+			} else if len(d.ChangedFiles) == 1 && d.ChangedFiles[0] != "" {
+				path = d.ChangedFiles[0]
+			} else if d.BranchName != "" {
+				path = d.BranchName
+			} else {
+				path = "工作区变更"
+			}
+		}
+		added, deleted := countPatchLines(chunk)
+		raw := strings.TrimRight(strings.Join(chunk, "\n"), "\n")
+		if raw == "" {
+			continue
+		}
+		out = append(out, parsedFileDiff{
+			Path:      path,
+			Added:     added,
+			Deleted:   deleted,
+			LineCount: len(chunk),
+			Markdown:  fmt.Sprintf("```diff\n%s\n```", raw),
+		})
+	}
+	return out
+}
+
+func extractDiffFilePath(lines []string) string {
+	for _, line := range lines {
+		if strings.HasPrefix(line, "+++ b/") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "+++ b/"))
+		}
+		if strings.HasPrefix(line, "+++ ") && !strings.HasPrefix(line, "+++ /dev/null") {
+			p := strings.TrimSpace(strings.TrimPrefix(line, "+++ "))
+			p = strings.TrimPrefix(p, "b/")
+			p = strings.TrimPrefix(p, "a/")
+			if p != "" {
+				return p
+			}
+		}
+	}
+	for _, line := range lines {
+		if strings.HasPrefix(line, "diff --git ") {
+			parts := strings.Fields(line)
+			if len(parts) >= 4 {
+				return strings.TrimPrefix(parts[3], "b/")
+			}
+		}
+		if strings.HasPrefix(line, "--- a/") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "--- a/"))
+		}
+	}
+	return ""
+}
+
+func countPatchLines(lines []string) (added, deleted int) {
+	for _, line := range lines {
+		if line == "" ||
+			strings.HasPrefix(line, "+++") ||
+			strings.HasPrefix(line, "---") ||
+			strings.HasPrefix(line, "diff --git ") ||
+			strings.HasPrefix(line, "index ") ||
+			strings.HasPrefix(line, "@@") {
+			continue
+		}
+		switch line[0] {
+		case '+':
+			added++
+		case '-':
+			deleted++
+		}
+	}
+	return added, deleted
+}
+
+func (w *Workbench) diffFileOpenPtr(key string, idx int, lineCount int) *bool {
+	if w.diffFileOpen == nil {
+		w.diffFileOpen = make(map[string]*bool)
+	}
+	if ptr := w.diffFileOpen[key]; ptr != nil {
+		return ptr
+	}
+	open := idx < 5 && lineCount <= 200
+	ptr := &open
+	w.diffFileOpen[key] = ptr
+	return ptr
+}
+
+func (w *Workbench) renderDiffTab(c *ui.Context) {
+	t := c.Theme()
+	preview := w.review.branchDiff
+	selectedBranch := preview != nil && preview.taskID == w.uiTaskID
+	focused := w.focusedWorker()
+
+	diffs := w.uiDiffs
+	title := "Worktree 分支与 Diff 预览"
+	if selectedBranch {
+		title = preview.branch
+		diffs = preview.diffs
+	} else if focused != nil {
+		var scoped []protocol.BranchDiff
+		for _, d := range w.uiDiffs {
+			if d.WorkerID == focused.ID || d.WorkerName == focused.Name || (focused.BranchName != "" && d.BranchName == focused.BranchName) {
+				scoped = append(scoped, d)
+			}
+		}
+		diffs = scoped
+		if focused.BranchName != "" {
+			title = focused.BranchName
+		} else {
+			title = "@" + focused.Name + " · Diff"
+		}
+	}
+
+	ui.Column(c).Fill().Children(func() {
+		// Sticky Diff review header outside Scroll so merge / reject / branch switchers stay reachable.
+		ui.Column(c.Key("diff-sticky-hdr")).Padding(10, 12).Gap(8).FillWidth().
+			BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
+			ui.Row(c).Gap(8).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
+				ui.Text(c, title).Bold().FontSize(13).Grow(1)
+				stats := ComputeDiffStats(diffs)
+				if !stats.Empty() {
+					ui.Badge(c, stats.Format())
+				}
+				if (selectedBranch || focused != nil) && ui.Button(c.Key("diff-all"), "查看全部分支").Padding(2, 8).FontSize(11).Clicked() {
+					w.review.branchDiff = nil
+					w.focusedWorkerID = ""
+					w.requestRedraw()
+				}
+				if len(w.uiInbox.WaitingMerge) > 0 {
+					if ui.Button(c.Key("goto-merge"), "前往合入操作").Padding(2, 8).FontSize(11).Clicked() {
+						w.sideTab = sideTabStream
+					}
+				}
+			})
+
+			// Quick branch switcher pills across available diffs.
+			if len(w.uiDiffs) > 1 && !(selectedBranch && preview.loading) {
+				ui.Row(c.Key("diff-branch-pills")).Gap(6).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
+					for i, d := range w.uiDiffs {
+						diff := d
+						label := diff.BranchName
+						if label == "" && diff.WorkerName != "" {
+							label = "@" + diff.WorkerName
+						}
+						if label == "" {
+							continue
+						}
+						if diff.WorkerName != "" && diff.BranchName != "" {
+							label = "@" + diff.WorkerName + " · " + diff.BranchName
+						}
+						btn := ui.Button(c.Key(fmt.Sprintf("pill-%d-%s", i, diff.BranchName)), label).
+							Label("切换分支 Diff " + diff.BranchName).Padding(2, 8).FontSize(11)
+						if selectedBranch && preview.branch == diff.BranchName {
+							btn.Border(1.5, t.Accent).Background(t.Surface)
+						}
+						if btn.Clicked() {
+							w.review.branchDiff = &mergeDiffPreview{
+								taskID:     w.uiTaskID,
+								workerID:   diff.WorkerID,
+								workerName: diff.WorkerName,
+								branch:     diff.BranchName,
+								diffs:      []protocol.BranchDiff{diff},
+							}
+							w.requestRedraw()
+						}
+					}
+				})
+			}
+
+			if selectedBranch && preview.loading {
+				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+					ui.Spinner(c)
+					ui.Text(c, "正在读取分支 Diff…").TextColor(t.TextMuted).FontSize(12)
+				})
+				return
+			}
+			if selectedBranch && preview.problem != "" {
+				ui.Text(c, preview.problem).TextColor(t.Danger).FontSize(12).Wrap()
+				return
+			}
+			if len(diffs) == 0 {
+				return
+			}
+
+			isSingleScope := selectedBranch || focused != nil || len(diffs) == 1
+			if isSingleScope {
+				d := diffs[0]
+				renderBranchVerification(c, d, w.uiBoard)
+
+				var matchedMerge *protocol.MergeConflictInfo
+				for i := range w.uiInbox.WaitingMerge {
+					wm := w.uiInbox.WaitingMerge[i]
+					if (wm.WorkerID != "" && wm.WorkerID == d.WorkerID) ||
+						(wm.WorkerName != "" && wm.WorkerName == d.WorkerName) ||
+						(wm.BranchName != "" && wm.BranchName == d.BranchName) {
+						matchedMerge = &wm
+						break
+					}
+				}
+
+				targetWorker := d.WorkerName
+				if targetWorker == "" && d.WorkerID != "" {
+					targetWorker = w.workerNameByID(d.WorkerID)
+				}
+				branchName := d.BranchName
+				if branchName == "" {
+					branchName = title
+				}
+
+				if w.uiSnap != nil && !w.uiSnap.Task.Status.Terminal() && (matchedMerge != nil || targetWorker != "") {
+					ui.Column(c.Key("diff-inline-actions")).Padding(8).Radius(8).Background(t.Surface).Border(1, t.Border).Gap(6).FillWidth().Children(func() {
+						if matchedMerge != nil {
+							m := *matchedMerge
+							mergeKey := w.uiTaskID + "|" + m.WorkerID + "|" + m.BranchName
+							merging := w.review.mergesPending[mergeKey]
+							ui.Row(c.Key("diff-merge-row")).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+								if ui.PrimaryButton(c.Key("diff-merge-once"), "仅本次合入").Label("Diff 仅本次合入 " + m.BranchName).Padding(2, 8).FontSize(11).Disabled(merging).Clicked() {
+									w.mergeBranch(w.uiTaskID, m, false)
+								}
+								if !w.uiSnap.Task.AllowLeadMerge {
+									if ui.Button(c.Key("diff-merge-allow"), "合入并开启持续代合入").Label("Diff 合入并开启持续代合入 " + m.BranchName).Padding(2, 8).FontSize(11).Disabled(merging).Clicked() {
+										w.mergeBranch(w.uiTaskID, m, true)
+									}
+								}
+							})
+						}
+						if targetWorker != "" {
+							ui.Row(c.Key("diff-reject-row")).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
+								in := ui.TextInput(c.Key("diff-reject-input"), &w.diffRejectDraft).
+									Placeholder("发现问题？输入意见直接打回给 @" + targetWorker).
+									Label("填写打回意见").
+									Disabled(w.diffRejectPending).
+									Grow(1)
+								if ui.Button(c.Key("diff-reject-send"), "打回修改").
+									Label("发送打回意见").
+									Padding(2, 8).FontSize(11).
+									Disabled(w.diffRejectPending || strings.TrimSpace(w.diffRejectDraft) == "").
+									Clicked() || in.Submitted() {
+									w.sendDiffRejection(w.uiTaskID, targetWorker, branchName, d.HeadSHA, w.diffRejectDraft)
+								}
+							})
+						}
+					})
+				}
+			}
+		})
+
+		if (selectedBranch && (preview.loading || preview.problem != "")) {
+			return
+		}
+
+		// Scrollable per-file collapsible Diff list.
+		ui.Scroll(c.Key("diff-scroll")).Grow(1).FillWidth().Padding(12).Children(func() {
+			ui.Column(c).Gap(10).FillWidth().Children(func() {
+				if len(diffs) == 0 {
+					ui.Text(c, "当前任务暂无代码变更 Diff。").TextColor(t.TextMuted).FontSize(12)
+					return
+				}
+
+				for di, d := range diffs {
+					dc := c.Key(fmt.Sprintf("diff-branch-%d-%s", di, d.BranchName))
+					branchTitle := d.BranchName
+					if branchTitle == "" {
+						branchTitle = "工作区改动"
+					}
+					if d.WorkerName != "" {
+						branchTitle = fmt.Sprintf("@%s · %s", d.WorkerName, branchTitle)
+					}
+					files := w.parsedFilesForDiff(w.uiTaskID, d)
+
+					ui.Column(dc).Gap(8).FillWidth().Children(func() {
+						ui.Row(dc.Key("hdr")).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+							ui.Text(dc, branchTitle).Bold().FontSize(12)
+							if d.BaseSHA != "" || d.HeadSHA != "" {
+								ui.Badge(dc, fmt.Sprintf("%s → %s", shortSHA(d.BaseSHA), shortSHA(d.HeadSHA)))
+							}
+							if len(d.ChangedFiles) > 0 {
+								ui.Badge(dc, fmt.Sprintf("%d 个文件", len(d.ChangedFiles)))
+							}
+						})
+
+						if len(files) > 1 {
+							ui.Row(dc.Key("file-chips")).Gap(6).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
+								for fi, f := range files {
+									file := f
+									fkey := fmt.Sprintf("%s|%s|%d|%s", w.uiTaskID, d.BranchName, fi, file.Path)
+									openPtr := w.diffFileOpenPtr(fkey, fi, file.LineCount)
+									isOpen := *openPtr
+									chipLabel := fmt.Sprintf("%s (+%d/-%d)", file.Path, file.Added, file.Deleted)
+									btn := ui.Button(dc.Key(fmt.Sprintf("chip-%d", fi)), chipLabel).
+										Padding(2, 6).FontSize(11)
+									if isOpen {
+										btn.Border(1, t.Accent).Background(t.Surface)
+									}
+									if btn.Clicked() {
+										*openPtr = !isOpen
+									}
+								}
+							})
+						}
+
+						if len(files) == 0 {
+							if strings.TrimSpace(d.Stat) != "" {
+								markdown.View(dc.Key("stat"), fmt.Sprintf("```text\n%s\n```", strings.TrimSpace(d.Stat)), &w.mdOpts)
+							} else {
+								ui.Text(dc, "暂无文本 Patch 详情。").FontSize(11).TextColor(t.TextMuted)
+							}
+							return
+						}
+
+						for fi, f := range files {
+							file := f
+							fkey := fmt.Sprintf("%s|%s|%d|%s", w.uiTaskID, d.BranchName, fi, file.Path)
+							openPtr := w.diffFileOpenPtr(fkey, fi, file.LineCount)
+							fc := dc.Key(fmt.Sprintf("file-%d-%s", fi, file.Path))
+							label := fmt.Sprintf("%s  (+%d / -%d · %d 行)", file.Path, file.Added, file.Deleted, file.LineCount)
+							ui.Column(fc).Padding(6).Radius(8).Background(t.Surface).Border(1, t.Border).Gap(4).FillWidth().Children(func() {
+								ui.Collapsible(fc.Key("col"), label, openPtr, func() {
+									markdown.View(fc.Key("md"), file.Markdown, &w.mdOpts)
+								})
+							})
+						}
+					})
+				}
+			})
+		})
+	})
+}

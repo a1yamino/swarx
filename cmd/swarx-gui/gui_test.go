@@ -471,6 +471,34 @@ func (d *testDaemonServer) serveTaskSubroute(w http.ResponseWriter, r *http.Requ
 		writeTestJSON(w, http.StatusOK, snap)
 		return
 	}
+	if len(parts) == 1 && r.Method == http.MethodPatch {
+		snap, ok := d.snapshots[taskID]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		var req protocol.UpdateTaskRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		title := strings.TrimSpace(req.Title)
+		if title == "" {
+			http.Error(w, "title required", http.StatusBadRequest)
+			return
+		}
+		snap.Task.Title = title
+		snap.Task.UpdatedAt = time.Now().UTC()
+		d.snapshots[taskID] = snap
+		for i := range d.tasks {
+			if d.tasks[i].ID == taskID {
+				d.tasks[i].Title = title
+				d.tasks[i].UpdatedAt = snap.Task.UpdatedAt
+			}
+		}
+		writeTestJSON(w, http.StatusOK, snap.Task)
+		return
+	}
 
 	if len(parts) == 2 {
 		switch parts[1] {
@@ -824,10 +852,18 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 	if err := tt.Click("停止 fixer"); err != nil {
 		t.Fatalf("click stop fixer: %v", err)
 	}
+	waitUI(t, tt, "stop worker confirmation dialog opened", func() bool {
+		return tt.HasText("确认停止成员？") && tt.HasText("继续运行") && tt.HasText("确认停止")
+	})
+	if err := tt.Click("确认停止"); err != nil {
+		t.Fatalf("click confirm stop fixer: %v", err)
+	}
 	waitUI(t, tt, "stop worker API called", func() bool {
 		daemon.mu.Lock()
-		defer daemon.mu.Unlock()
-		return len(daemon.stoppedWorkers) == 1 && daemon.stoppedWorkers[0] == "w_fixer"
+		stopped := len(daemon.stoppedWorkers) == 1 && daemon.stoppedWorkers[0] == "w_fixer"
+		daemon.mu.Unlock()
+		return stopped && !wb.review.workerOpsPending["w_fixer"] &&
+			wb.uiSnap != nil && len(wb.uiSnap.Workers) > 0 && wb.uiSnap.Workers[0].Status == protocol.WorkerStopped
 	})
 
 	if err := tt.Click("重试 fixer"); err != nil {
@@ -835,8 +871,9 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 	}
 	waitUI(t, tt, "retry worker API called", func() bool {
 		daemon.mu.Lock()
-		defer daemon.mu.Unlock()
-		return len(daemon.retriedWorkers) == 1 && daemon.retriedWorkers[0] == "w_fixer"
+		retried := len(daemon.retriedWorkers) == 1 && daemon.retriedWorkers[0] == "w_fixer"
+		daemon.mu.Unlock()
+		return retried && !wb.review.workerOpsPending["w_fixer"]
 	})
 
 	if err := tt.Click("换预设续跑 fixer"); err != nil {
@@ -849,6 +886,9 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 	})
 
 	// 7. Message board timeline tab.
+	if r, ok := tt.Find("消息板"); ok && r.Y+r.H > 760 {
+		tt.Scroll(1100, 400, 0, r.Y+r.H-560)
+	}
 	if err := tt.Click("消息板"); err != nil {
 		t.Fatalf("click 消息板 tab: %v", err)
 	}
@@ -871,6 +911,9 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 	waitUI(t, tt, "permission cards rendered", func() bool {
 		return tt.HasText("go test ./...") && tt.HasText("git push origin main")
 	})
+	if r, ok := tt.Find("允许一次 perm_1"); ok && r.Y < 80 {
+		tt.Scroll(1100, 400, 0, r.Y-200)
+	}
 
 	if err := tt.Click("允许一次 perm_1"); err != nil {
 		t.Fatalf("click allow perm_1: %v", err)
@@ -892,7 +935,13 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 		return ok && req.Decision == protocol.DecisionDeny && req.DecidedBy == protocol.DecidedByUser && !tt.HasText("git push origin main")
 	})
 
-	if err := tt.Click("开启本任务持续同意"); err != nil {
+	if err := tt.Click("审批与合入策略"); err != nil {
+		t.Fatalf("open policy popover: %v", err)
+	}
+	waitUI(t, tt, "policy popover opened", func() bool {
+		return tt.HasText("任务协作策略") && tt.HasText("持续同意")
+	})
+	if err := tt.Click("持续同意"); err != nil {
 		t.Fatalf("toggle always_allow on: %v", err)
 	}
 	waitUI(t, tt, "approval mode switched to always_allow", func() bool {
@@ -903,10 +952,10 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 			last = daemon.modeHistory[n-1]
 		}
 		daemon.mu.Unlock()
-		return n >= 1 && last == protocol.ApprovalAlwaysAllow && tt.HasText("当前模式: always_allow")
+		return n >= 1 && last == protocol.ApprovalAlwaysAllow && tt.HasText("策略: 持续同意")
 	})
 
-	if err := tt.Click("开启本任务持续同意"); err != nil {
+	if err := tt.Click("手动把关"); err != nil {
 		t.Fatalf("toggle always_allow off: %v", err)
 	}
 	waitUI(t, tt, "approval mode restored to manual", func() bool {
@@ -917,7 +966,11 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 			last = daemon.modeHistory[n-1]
 		}
 		daemon.mu.Unlock()
-		return n >= 2 && last == protocol.ApprovalManual && tt.HasText("当前模式: manual")
+		return n >= 2 && last == protocol.ApprovalManual && tt.HasText("策略: 手动把关")
+	})
+	tt.Key(0, ui.KeyEscape)
+	waitUI(t, tt, "policy popover dismissed", func() bool {
+		return !tt.HasText("任务协作策略")
 	})
 
 	// 10. Unified triage queue: failed reply recovery, scoped diff and independent merge controls.
@@ -1016,26 +1069,34 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 			daemon.merges[0].ExpectedSHA == "9f1c2ab0000001" &&
 			daemon.merges[0].AllowLeadFlag == nil && !daemon.snapshots["task_csv"].Task.AllowLeadMerge
 		daemon.mu.Unlock()
-		// Refreshing the inbox removes the merge card and moves the authorization
-		// button. Wait for that layout before clicking the button by position.
-		return mergedOnce && len(wb.uiInbox.WaitingMerge) == 0 && tt.HasText("开启持续代合入")
+		return mergedOnce && len(wb.uiInbox.WaitingMerge) == 0 && tt.HasText("策略: 手动把关 · 手动合入")
 	})
-	if err := tt.Click("开启持续代合入"); err != nil {
+	if err := tt.Click("审批与合入策略"); err != nil {
+		t.Fatalf("open policy popover for merge switch: %v", err)
+	}
+	waitUI(t, tt, "merge switch visible in popover", func() bool {
+		return tt.HasText("持续代合入开关")
+	})
+	if err := tt.Click("持续代合入开关"); err != nil {
 		t.Fatalf("enable task-wide authorization: %v", err)
 	}
 	waitUI(t, tt, "task authorization enabled via independent action", func() bool {
 		daemon.mu.Lock()
 		allowed := daemon.snapshots["task_csv"].Task.AllowLeadMerge
 		daemon.mu.Unlock()
-		return allowed && wb.uiSnap.Task.AllowLeadMerge && !wb.review.mergeAuthPending["task_csv"] && tt.HasText("关闭持续代合入")
+		return allowed && wb.uiSnap.Task.AllowLeadMerge && !wb.review.mergeAuthPending["task_csv"] && tt.HasText("策略: 手动把关 · 自动合入")
 	})
-	if err := tt.Click("关闭持续代合入"); err != nil {
+	if err := tt.Click("持续代合入开关"); err != nil {
 		t.Fatalf("disable task-wide authorization: %v", err)
 	}
 	waitUI(t, tt, "task authorization restored without another merge", func() bool {
 		daemon.mu.Lock()
 		defer daemon.mu.Unlock()
 		return len(daemon.merges) == 1 && wb.uiSnap != nil && !wb.uiSnap.Task.AllowLeadMerge && !daemon.snapshots["task_csv"].Task.AllowLeadMerge
+	})
+	tt.Key(0, ui.KeyEscape)
+	waitUI(t, tt, "policy popover dismissed after merge toggle", func() bool {
+		return !tt.HasText("任务协作策略")
 	})
 
 	// 11. SSE WaitEvent triggers desktop notification callback.
@@ -1738,30 +1799,37 @@ func TestUnifiedStreamInlineMergeRejectBoardFocusAndLifecycle(t *testing.T) {
 	if err := tt.Click("标记完工 task_csv"); err != nil {
 		t.Fatalf("click 标记完工 task_csv: %v", err)
 	}
-	waitUI(t, tt, "task_csv marked completed and dead worker operational buttons hidden", func() bool {
+	waitUI(t, tt, "complete task confirmation dialog shown", func() bool {
+		return tt.HasText("确认标记任务完工？") && tt.HasText("仍标记完工")
+	})
+	if err := tt.Click("仍标记完工"); err != nil {
+		t.Fatalf("confirm complete task_csv: %v", err)
+	}
+	waitUI(t, tt, "task_csv marked completed and hidden under active rail filter", func() bool {
 		daemon.mu.Lock()
 		done := len(daemon.completedTasks) == 1 && daemon.completedTasks[0] == "task_csv"
 		daemon.mu.Unlock()
 		_, hasStop := tt.Access("停止 fixer")
 		_, hasRetry := tt.Access("重试 fixer")
 		_, hasSwitch := tt.Access("换预设续跑 fixer")
+		_, hasFixerRow := tt.Access("成员 @fixer task_csv")
 		return done && wb.uiSnap != nil && wb.uiSnap.Task.Status == protocol.TaskCompleted &&
-			!hasStop && !hasRetry && !hasSwitch
+			!hasStop && !hasRetry && !hasSwitch && !hasFixerRow && tt.HasText("已隐藏 1 项已完结")
 	})
 
-	if err := tt.Click("隐藏已完结"); err != nil {
-		t.Fatalf("toggle 隐藏已完结 on: %v", err)
+	if err := tt.Click("全部"); err != nil {
+		t.Fatalf("switch rail filter to 全部: %v", err)
 	}
-	waitUI(t, tt, "completed task_csv hidden in left rail", func() bool {
-		_, hasFixerRow := tt.Access("成员 @fixer task_csv")
-		return !hasFixerRow && tt.HasText("已隐藏 1")
-	})
-	if err := tt.Click("隐藏已完结"); err != nil {
-		t.Fatalf("toggle 隐藏已完结 off: %v", err)
-	}
-	waitUI(t, tt, "completed task_csv visible again", func() bool {
+	waitUI(t, tt, "completed task_csv visible again under 全部", func() bool {
 		_, hasFixerRow := tt.Access("成员 @fixer task_csv")
 		return hasFixerRow
+	})
+	if err := tt.Click("进行中"); err != nil {
+		t.Fatalf("switch rail filter back to 进行中: %v", err)
+	}
+	waitUI(t, tt, "completed task_csv hidden again under 进行中", func() bool {
+		_, hasFixerRow := tt.Access("成员 @fixer task_csv")
+		return !hasFixerRow
 	})
 
 	if err := tt.Click("性能基准回归"); err != nil {
@@ -1772,6 +1840,12 @@ func TestUnifiedStreamInlineMergeRejectBoardFocusAndLifecycle(t *testing.T) {
 	})
 	if err := tt.Click("取消任务 task_bench"); err != nil {
 		t.Fatalf("click 取消任务 task_bench: %v", err)
+	}
+	waitUI(t, tt, "cancel task confirmation dialog shown", func() bool {
+		return tt.HasText("确认取消任务？") && tt.HasText("确认取消")
+	})
+	if err := tt.Click("确认取消"); err != nil {
+		t.Fatalf("confirm cancel task_bench: %v", err)
 	}
 	waitUI(t, tt, "task_bench cancelled", func() bool {
 		daemon.mu.Lock()

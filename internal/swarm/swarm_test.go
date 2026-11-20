@@ -1304,3 +1304,49 @@ func TestCreateTaskReuseUpgradesEmptySessionInPlace(t *testing.T) {
 		t.Fatalf("expected new task ID when reused task already has workers, got same ID %q", second.Task.ID)
 	}
 }
+
+func TestCoordinatorRenameAndRecentActivitiesCap(t *testing.T) {
+	ctx := context.Background()
+	wt := newStubWorktree()
+	coord, repoDir, _ := newTestCoordinator(t, nil, wt, -1)
+
+	created, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: repoDir,
+		Title:         "初始名称",
+		Goal:          "验证重命名与活动缓存上限",
+		LeadAgent:     protocol.AgentAntigravity,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	taskID := created.Task.ID
+
+	renamed, err := coord.RenameTask(ctx, taskID, "已重命名任务")
+	if err != nil || renamed.Title != "已重命名任务" {
+		t.Fatalf("RenameTask = %+v, %v", renamed, err)
+	}
+
+	// Record 120 events and confirm snapshot preserves only the newest 100 in chronological order.
+	base := time.Now().UTC()
+	for i := 0; i < 120; i++ {
+		coord.recordWorkerActivity(taskID, protocol.WorkerActivityEvent{
+			TaskID:     taskID,
+			WorkerID:   "w1",
+			WorkerName: "fixer",
+			Kind:       "tool_call",
+			ToolName:   "edit_file",
+			Text:       fmt.Sprintf("act-%03d", i),
+			Timestamp:  base.Add(time.Duration(i) * time.Second),
+		})
+	}
+	snap, err := coord.GetTaskSnapshot(ctx, taskID)
+	if err != nil {
+		t.Fatalf("GetTaskSnapshot: %v", err)
+	}
+	if len(snap.RecentActivities) != maxTaskRecentActivities {
+		t.Fatalf("expected %d recent activities, got %d", maxTaskRecentActivities, len(snap.RecentActivities))
+	}
+	if snap.RecentActivities[0].Text != "act-020" || snap.RecentActivities[len(snap.RecentActivities)-1].Text != "act-119" {
+		t.Fatalf("unexpected activity window: first=%q last=%q", snap.RecentActivities[0].Text, snap.RecentActivities[len(snap.RecentActivities)-1].Text)
+	}
+}

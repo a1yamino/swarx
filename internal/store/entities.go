@@ -248,6 +248,15 @@ func (s *Store) UpdateTaskStatus(ctx context.Context, taskID string, status prot
 	return s.execTaskUpdate(ctx, taskID, "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?", string(status), formatTime(time.Now().UTC()), taskID)
 }
 
+// UpdateTaskTitle updates a task's display title.
+func (s *Store) UpdateTaskTitle(ctx context.Context, taskID, title string) error {
+	trimmed := strings.TrimSpace(title)
+	if trimmed == "" {
+		return protocol.NewError(protocol.ErrInvalidArgument, "task title must not be empty")
+	}
+	return s.execTaskUpdate(ctx, taskID, "UPDATE tasks SET title = ?, updated_at = ? WHERE id = ?", trimmed, formatTime(time.Now().UTC()), taskID)
+}
+
 func (s *Store) UpdateTaskApprovalMode(ctx context.Context, taskID string, mode protocol.ApprovalMode) error {
 	if !mode.Valid() {
 		return protocol.Errorf(protocol.ErrInvalidArgument, "invalid lead_approval_mode %q", mode)

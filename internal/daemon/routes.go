@@ -255,22 +255,35 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// GET /v1/tasks/{id}
+	// GET / PATCH /v1/tasks/{id}
 	if len(segs) == 1 {
-		if r.Method != http.MethodGet {
-			writeMethodNotAllowed(w, http.MethodGet)
-			return
-		}
 		if err := s.rejectIfWorkerRequest(r); err != nil {
 			writeError(w, err)
 			return
 		}
-		snap, err := s.coord.GetTaskSnapshot(r.Context(), taskID)
-		if err != nil {
-			writeError(w, err)
-			return
+		switch r.Method {
+		case http.MethodGet:
+			snap, err := s.coord.GetTaskSnapshot(r.Context(), taskID)
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, snap)
+		case http.MethodPatch:
+			var req protocol.UpdateTaskRequest
+			if err := decodeJSONBody(r, &req, false); err != nil {
+				writeError(w, err)
+				return
+			}
+			task, err := s.coord.RenameTask(r.Context(), taskID, req.Title)
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, task)
+		default:
+			writeMethodNotAllowed(w, http.MethodGet, http.MethodPatch)
 		}
-		writeJSON(w, http.StatusOK, snap)
 		return
 	}
 

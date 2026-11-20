@@ -131,3 +131,74 @@ func TestProfileEditorScopeThroughDaemon(t *testing.T) {
 		t.Fatalf("explicit authorization must add the profile to the project dispatch roster, got %+v, %v", roster, err)
 	}
 }
+
+func TestProfileEditorQuickAuthorizeDetectedDrivers(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	configDir := filepath.Join(root, "config")
+	sockDir, err := os.MkdirTemp("/tmp", "swarx-prof-rec-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+
+	srv, err := daemon.NewServer(daemon.Config{
+		SocketPath:      filepath.Join(sockDir, "swarxd.sock"),
+		ConfigDir:       configDir,
+		StateDir:        filepath.Join(root, "state"),
+		MonitorInterval: -1,
+		LookPath: func(name string) (string, error) {
+			if name == "codex-acp" || name == "agy" {
+				return "/test/" + name, nil
+			}
+			return "", exec.ErrNotFound
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+	if err := srv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	cli := NewDaemonClient(srv.SocketPath())
+	wb := NewWorkbench(cli, "", "")
+	if err := wb.RefreshAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tt := ui.NewTester(wb.View, 1100, 840)
+
+	if err := tt.Click("成员配置"); err != nil {
+		t.Fatalf("click 成员配置: %v", err)
+	}
+	waitUI(t, tt, "detected driver recommendation cards rendered", func() bool {
+		return tt.HasText("本机已探测可用驱动（需显式授权添加）") &&
+			tt.HasText("授权添加 codex-verify") &&
+			tt.HasText("授权添加 agy-worker")
+	})
+
+	// Explicit-authorization policy: no global preset is created until user clicks.
+	if _, err := os.Stat(filepath.Join(configDir, "profiles.yaml")); err == nil {
+		globalBefore, loadErr := profile.LoadFile(filepath.Join(configDir, "profiles.yaml"))
+		if loadErr == nil && len(globalBefore.Profiles) > 0 {
+			t.Fatalf("expected 0 presets before explicit authorization click, got %+v", globalBefore.Profiles)
+		}
+	}
+
+	if err := tt.Click("授权添加 codex-verify"); err != nil {
+		t.Fatalf("click 授权添加 codex-verify: %v", err)
+	}
+	waitUI(t, tt, "codex-verify explicitly authorized and saved", func() bool {
+		return tt.HasText("已授权添加预设 codex-verify") && tt.HasText("编辑预设 codex-verify")
+	})
+
+	globalAfter, err := profile.LoadFile(filepath.Join(configDir, "profiles.yaml"))
+	if err != nil {
+		t.Fatalf("load global profiles.yaml: %v", err)
+	}
+	if p, ok := globalAfter.Profiles["codex-verify"]; !ok || p.Agent != protocol.AgentCodex {
+		t.Fatalf("expected explicitly authorized codex-verify preset in global config, got %+v", globalAfter.Profiles)
+	}
+}

@@ -35,6 +35,8 @@ func (w *Workbench) openTaskComposer() {
 	if w.taskComposer.busy || w.page == pageNewTask {
 		return
 	}
+	w.cmdPalette.open = false
+	w.policyPopoverOpen = false
 	workspace := w.workspaceDir
 	if w.uiSnap != nil {
 		workspace = w.uiSnap.Workspace.RootPath
@@ -239,7 +241,7 @@ func (w *Workbench) quickLaunchSessionWithProfile(workspacePath, leadAgent, lead
 	w.selectedWorkspace = checkedDir
 	w.quickLaunchBusy = true
 	title := defaultSessionTitle(checkedDir, leadAgent, leadProfile)
-	w.setNotice(fmt.Sprintf("正在打开 %s 终端…", title))
+	w.setStatusHint(fmt.Sprintf("正在打开 %s 终端…", title))
 	req := protocol.CreateTaskRequest{
 		WorkspacePath:    checkedDir,
 		Title:            title,
@@ -266,7 +268,7 @@ func (w *Workbench) quickLaunchSessionWithProfile(workspacePath, leadAgent, lead
 			if launchErr != nil {
 				w.setNotice(fmt.Sprintf("会话已创建，终端未能打开：%v", launchErr))
 			} else {
-				w.setNotice("已启动会话：" + created.Task.Title)
+				w.setStatusHint("已启动会话：" + created.Task.Title)
 			}
 		})
 	})
@@ -373,6 +375,8 @@ func (w *Workbench) openMemberComposer() {
 	if w.taskComposer.busy || w.page == pageMember || w.uiSnap == nil || w.uiSnap.Task.Status.Terminal() {
 		return
 	}
+	w.cmdPalette.open = false
+	w.policyPopoverOpen = false
 	task := w.uiSnap.Task
 	w.taskComposer = taskComposer{taskID: task.ID, role: protocol.RoleGeneral}
 	w.page = pageMember
@@ -550,9 +554,9 @@ func (draft *taskComposer) spawnWorkerRequest(profiles []protocol.ProfileView) (
 }
 
 func renderComposer(c *ui.Context, title string, form func()) {
-	ui.Scroll(c).Grow(1).FillWidth().Children(func() {
-		ui.Column(c).FillWidth().AlignItems(ui.Center).Padding(16, 16).Children(func() {
-			ui.Column(c).FillWidth().MaxWidth(640).Gap(8).Children(func() {
+	ui.Scroll(c).MaxHeight(680).FillWidth().Children(func() {
+		ui.Column(c).FillWidth().AlignItems(ui.Center).Padding(12, 16).Children(func() {
+			ui.Column(c).FillWidth().MaxWidth(580).MinWidth(440).Gap(8).Children(func() {
 				ui.Text(c, title).Bold().FontSize(18).Margin(0, 0, 4, 0)
 				form()
 			})

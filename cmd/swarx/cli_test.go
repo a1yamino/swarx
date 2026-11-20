@@ -622,3 +622,96 @@ func TestSwarxTaskIDEnvFallbackInCLI(t *testing.T) {
 		t.Fatalf("unexpected CLI paths hit: %+v", seenPaths)
 	}
 }
+
+func TestResolveGUILaunchCommand(t *testing.T) {
+	tmp := t.TempDir()
+	appDir := filepath.Join(tmp, "Swarx.app")
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	appInfo, err := os.Stat(appDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binFile := filepath.Join(tmp, "swarx-gui")
+	if err := os.WriteFile(binFile, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	binInfo, err := os.Stat(binFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// macOS prefers installed /Applications/Swarx.app and forwards --socket & --task.
+	cmd, args, err := resolveGUILaunchCommand(
+		"darwin",
+		"/usr/local/bin/swarx",
+		"/tmp/swarxd.sock",
+		"task_42",
+		func(p string) (os.FileInfo, error) {
+			if p == macOSAppBundlePath {
+				return appInfo, nil
+			}
+			return nil, os.ErrNotExist
+		},
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("resolveGUILaunchCommand darwin app: %v", err)
+	}
+	wantArgs := []string{"-a", macOSAppBundlePath, "--args", "--socket", "/tmp/swarxd.sock", "--task", "task_42"}
+	if cmd != "open" || strings.Join(args, "|") != strings.Join(wantArgs, "|") {
+		t.Fatalf("unexpected macOS app launch: cmd=%q args=%v (want %v)", cmd, args, wantArgs)
+	}
+
+	// Falls back to sibling swarx-gui executable when bundle is absent.
+	cmd, args, err = resolveGUILaunchCommand(
+		"darwin",
+		filepath.Join(tmp, "swarx"),
+		"",
+		"task_sibling",
+		func(p string) (os.FileInfo, error) {
+			if p == binFile {
+				return binInfo, nil
+			}
+			return nil, os.ErrNotExist
+		},
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("resolveGUILaunchCommand sibling: %v", err)
+	}
+	if cmd != binFile || strings.Join(args, "|") != "--task|task_sibling" {
+		t.Fatalf("unexpected sibling launch: cmd=%q args=%v", cmd, args)
+	}
+
+	// Falls back to LookPath("swarx-gui"), and fails cleanly when missing.
+	cmd, args, err = resolveGUILaunchCommand(
+		"linux",
+		"/nonexistent/swarx",
+		"/tmp/s.sock",
+		"",
+		func(string) (os.FileInfo, error) { return nil, os.ErrNotExist },
+		func(name string) (string, error) {
+			if name == "swarx-gui" {
+				return "/opt/bin/swarx-gui", nil
+			}
+			return "", os.ErrNotExist
+		},
+	)
+	if err != nil || cmd != "/opt/bin/swarx-gui" || strings.Join(args, "|") != "--socket|/tmp/s.sock" {
+		t.Fatalf("unexpected LookPath launch: cmd=%q args=%v err=%v", cmd, args, err)
+	}
+
+	_, _, err = resolveGUILaunchCommand(
+		"linux",
+		"/nonexistent/swarx",
+		"",
+		"",
+		func(string) (os.FileInfo, error) { return nil, os.ErrNotExist },
+		func(string) (string, error) { return "", os.ErrNotExist },
+	)
+	if err == nil {
+		t.Fatal("expected error when neither bundle nor swarx-gui exists")
+	}
+}

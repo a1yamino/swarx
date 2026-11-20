@@ -1029,6 +1029,7 @@ func (c *Coordinator) openSessionForWorker(
 				ev.Timestamp = time.Now().UTC()
 			}
 			c.touchTaskActivity(worker.TaskID)
+			c.recordWorkerActivity(worker.TaskID, ev)
 			c.events.PublishStream(protocol.StreamWorkerActivity, worker.TaskID, ev)
 		},
 		OnPermission: func(pctx context.Context, prompt PermissionPrompt) (bool, error) {

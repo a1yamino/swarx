@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -38,6 +39,8 @@ func (w *Workbench) applyUIActions() {
 }
 
 func (w *Workbench) showProfiles(workspace, lead string) {
+	w.cmdPalette.open = false
+	w.policyPopoverOpen = false
 	w.profileBack = w.page
 	w.page = pageProfiles
 	w.openProfileEditor(workspace, lead)
@@ -57,6 +60,64 @@ func (w *Workbench) closePage() {
 	} else {
 		w.page = pageWorkbench
 	}
+	w.requestRedraw()
+}
+
+// HandleNotificationClick routes desktop notification clicks directly to the
+// originating task and target triage panel.
+func (w *Workbench) HandleNotificationClick(notificationID string) {
+	taskID := ""
+	targetTab := sideTabStream
+
+	switch {
+	case strings.HasPrefix(notificationID, "perm:"):
+		taskID = strings.TrimPrefix(notificationID, "perm:")
+		targetTab = sideTabPermissions
+	case strings.HasPrefix(notificationID, "clarify:"):
+		taskID = strings.TrimPrefix(notificationID, "clarify:")
+		targetTab = sideTabInbox
+	case strings.HasPrefix(notificationID, "rework:"):
+		taskID = strings.TrimPrefix(notificationID, "rework:")
+		targetTab = sideTabActivity
+	case strings.HasPrefix(notificationID, "merge:"):
+		taskID = strings.TrimPrefix(notificationID, "merge:")
+		targetTab = sideTabInbox
+	case strings.HasPrefix(notificationID, "ready:"):
+		taskID = strings.TrimPrefix(notificationID, "ready:")
+		targetTab = sideTabStream
+	case strings.HasPrefix(notificationID, "wait-perm-"):
+		taskID = strings.TrimPrefix(notificationID, "wait-perm-")
+		targetTab = sideTabPermissions
+	case strings.HasPrefix(notificationID, "wait-clarify-"):
+		taskID = strings.TrimPrefix(notificationID, "wait-clarify-")
+		targetTab = sideTabInbox
+	case strings.HasPrefix(notificationID, "wait-rework-"):
+		taskID = strings.TrimPrefix(notificationID, "wait-rework-")
+		targetTab = sideTabActivity
+	case strings.HasPrefix(notificationID, "wait-merge-"):
+		taskID = strings.TrimPrefix(notificationID, "wait-merge-")
+		targetTab = sideTabInbox
+	case strings.HasPrefix(notificationID, "wait-ready-"):
+		taskID = strings.TrimPrefix(notificationID, "wait-ready-")
+		targetTab = sideTabStream
+	}
+	if taskID == "" {
+		if len(w.uiAttentionQueue) > 0 {
+			w.jumpToAttention(w.uiAttentionQueue[0])
+		}
+		return
+	}
+	for _, item := range w.uiAttentionQueue {
+		if item.TaskID == taskID {
+			w.jumpToAttention(item)
+			return
+		}
+	}
+	w.page = pageWorkbench
+	w.sideTab = targetTab
+	w.focusedWorkerID = ""
+	w.inspectorOverride[taskID] = true
+	w.selectTask(taskID)
 	w.requestRedraw()
 }
 
@@ -117,6 +178,7 @@ func (w *Workbench) openLead(taskID string) {
 }
 
 func (s *workbenchStore) rememberTask(task protocol.Task) {
+	defer s.bump()
 	for i, known := range s.tasks {
 		if known.ID == task.ID {
 			s.tasks[i] = task
