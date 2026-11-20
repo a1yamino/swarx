@@ -1,6 +1,6 @@
 # Open Swarm 设计方案
 
-Open Swarm 是一个本地多智能体协作运行时与工作台。核心采用 **Skill-first + 本地守护进程（`open-swarmd`）** 架构：用户可以直接在顺手的 Agent 客户端里安装 Skill，通过 `/openswarm` 启动后台协作；也可以在此基础上启用独立的 **MyGo 原生桌面工作台**（内嵌 Ghostty 终端、实时活动流、审批卡片与系统通知）获得完整的多任务管理体验。分工与返工机制参考 Google Antigravity 的做法。[Swarm 工作原理](docs/google-swarm.md)
+Open Swarm 是一个本地多智能体协作运行时与工作台。核心采用 **Skill-first + 本地守护进程（`open-swarmd`）** 架构：用户可以直接在顺手的 Agent 客户端里安装 Skill，通过 `/openswarm` 启动后台协作；也可以在此基础上启用独立的 **MyGo 原生桌面工作台**（内嵌 Ghostty 终端、实时活动流、审批卡片与系统通知）获得完整的多任务管理体验。分工与返工机制参考 Google Antigravity 的做法。[Swarm 工作原理](docs/google-swarm.md) · [实施计划](docs/implementation-plan.md)
 
 ## 使用形态（渐进式分层）
 
@@ -36,7 +36,7 @@ Open Swarm 是一个本地多智能体协作运行时与工作台。核心采用
 
 - **消息板与巡检**：任务内维护追加式消息板，支持 `@mention` 定向点名，按成员记录已读/已处理游标，避免重复唤醒；待命成员不消耗 token；任务未完而全队静默时由 `@monitor` 触发巡检提醒。
 - **版本锚定与返工熔断**：成员提交改动送验时绑定不可变版本锚点（commit SHA / patch 摘要），确保验证针对当前版本生效。验证失败时，失败用例与复现步骤自动回到原作者会话；同一项返工超过上限（默认 3 轮）自动熔断，升级给前台负责人或用户裁决。验证通过后回报负责人，由负责人做最终完工判定。
-- **按需 Git worktree**：默认共享工作区；当存在并行写入或构建冲突风险时，按需为成员创建独立 Git worktree。验证通过且版本锚点未漂移后，由负责人/调度器自动尝试合回主工作区；若遇合并冲突或主工作区存在未提交冲突改动，立即暂停合入并通知用户处理。临时 worktree 仅在改动确认落盘或显式丢弃后清理。
+- **按需 Git worktree**：默认共享工作区；当存在并行写入或构建冲突风险时，按需为成员创建独立 Git worktree。独立 worktree 中的改动先提交到各自独立分支（作为不可变 commit SHA 锚点）；验证通过且版本锚点未漂移后，在**用户显式授权**的前提下，前台负责人模型可代为合入主分支/主工作区。若未获授权、遇到合并冲突或主工作区存在未提交冲突改动，立即暂停合入（`waiting_merge`）并通知用户处理；临时 worktree 与分支仅在确认合入或显式丢弃后清理。
 
 ## 等待确认与事件回流
 
@@ -44,26 +44,26 @@ Open Swarm 是一个本地多智能体协作运行时与工作台。核心采用
 
 | 阻塞类型 | 触发与路由 | 处理方式 |
 | --- | --- | --- |
-| 权限类阻塞 | 后台成员经 ACP 发起 `session/request_permission`，由驱动层提取可信操作参数（命令、路径、范围），不采信成员自述。 | 直接进入 `open-swarmd` 确定性规则引擎（`allow` / `deny` / `ask`）。命中放行或拒绝规则即时生效；命中 `ask` 或不可委托红线时挂起并交由用户确认。若未来接入非挂起式 CLI 且原回合已结束，获批后续接原会话重试被阻塞步骤。 |
+| 权限类阻塞 | 后台成员经 ACP 发起 `session/request_permission`，由驱动层提取可信操作参数（命令、路径、范围），不采信成员自述。 | 直接进入 `open-swarmd` 确定性规则引擎（`allow` / `deny` / `ask`，规则位于 `~/.config/open-swarm/policy.yaml` 与 `<repo>/.open-swarm/policy.yaml`）。默认基线：工作区/worktree 内文件读写、本地测试/构建命令与只读 Git 命令默认 `allow`；越界路径（含符号链接逃逸）、敏感凭证目录（如 `~/.ssh`、`~/.aws`）、`git push`、大范围破坏性删除及其他未知高危命令默认 `ask` 或 `deny`。命中 `ask` 或不可委托红线时挂起，待确认事件同时经 `swarm_wait` 与任务收件箱上报；除用户经 CLI 或桌面端审批卡片手动处理外，支持用户显式授权前台负责人 LLM 代为同意（`swarm_approve`），且为保障任务流畅支持随时开启/关闭**“持续同意（always-allow）”模式**。所有放行/拒绝均留存审计记录（标注来源：规则自动 / 用户本人 / 授权前台 / 持续同意模式）。若未来接入非挂起式 CLI 且原回合已结束，获批后续接原会话重试被阻塞步骤。 |
 | 设计/业务类问题 | 后台成员缺少需求依据或面临设计取舍，在消息板 `@lead` 向上抛出，优先检索任务记录。 | 前台若正处于 `swarm_wait` 主动等待态，问题作为工具结果直接回流给前台负责人，由其自行决定拍板或停下来问用户；若前台已空闲停在提示符，事件进入任务收件箱并触发通知（桌面端可在侧栏直接答复或交回前台拉取 `swarm_inbox`；纯 Skill 模式下由负责人收件后向用户确认并回填）。 |
 
 ## 持久化与首版技术实现
 
 - **工作区与持久化**：一个工作区对应一个项目目录，可容纳多项任务。每项任务保存目标、用户约定、负责人信息、成员会话、worktree 映射、消息板与成员游标、改动、验证证据及审批记录，统一存入 `open-swarmd` 管理的 SQLite；代码与产物保留在对应工作目录。
 - **常驻运行**：关闭桌面窗口或退出外部客户端后，`open-swarmd` 继续推进后台在途任务，并保持由其托管的前台 PTY 存活；重开客户端自动接回进度、收件箱与待确认队列。
-- **纯 Go 单栈**：
-  - `open-swarmd`：独立守护进程，负责 Go 原生 ACP Client、PTY 会话托管、消息板调度、按需 worktree 管理、确定性规则引擎与 SQLite 存储。
+- **纯 Go 单栈**（Go Module：`github.com/a1yamino/open-swarm`）：
+  - `open-swarmd`：独立守护进程，负责 Go 原生 ACP Client（`codex-acp` 优先调用 `PATH` 中已安装版本，缺失时自动回退 `npx -y --package=@agentclientprotocol/codex-acp -- codex-acp`）、PTY 会话托管、消息板调度、按需 worktree 管理、确定性规则引擎与 SQLite 存储。
   - `open-swarm`：薄 CLI 与内置 MCP Server，供用户命令行运维及外部 Agent 客户端通过 Skill 调用。
-  - MyGo Native GUI：基于 `egoist/mygo` 原生 GPU UI（`plugins/terminal` 通过自定义 `Conn` 对接 `open-swarmd` 托管的 PTY 实现内嵌 Ghostty，`ui/markdown` 渲染活动流与 Diff，配合系统托盘与原生通知）。
+  - MyGo Native GUI：基于 `egoist/mygo` 原生 GPU UI（`plugins/terminal` 通过自定义 `Conn` / `Mirror` 同步画面防光标错位，对接 `open-swarmd` 托管的 PTY 实现内嵌 Ghostty；`ui/markdown` 渲染活动流与 Diff；配合系统托盘，macOS 原生系统通知需以 `.app` bundle 形态发布启用）。
 
 ## 首版前置验证与验收
 
 ### 前置技术验证（Spike）
 
-1. **MyGo + Ghostty 链路**：验证 `mygo/plugins/terminal`（`libghostty-vt`）在 macOS 下的编译配置、通过自定义 `Conn` 对接 `open-swarmd` PTY 的缩放与中文 IME 输入体验，以及 `ui/markdown` 展示长日志与 Diff 的可读性。
-2. **ACP 驱动兼容性**：实测 `agy acp` 与 `codex-acp` 的会话创建、`session/resume` 续接、流式工具事件和 `session/request_permission` 挂起审批行为。
+1. **MyGo + Ghostty 链路**：验证 `mygo/plugins/terminal`（`libghostty-vt`）在 macOS 下的编译配置、通过自定义 `Conn` / `Mirror` 对接 `open-swarmd` PTY 的缩放、断连重连与中文 IME 输入体验，以及 `ui/markdown` 展示长日志与 Diff 的可读性与 `.app` 通知能力。
+2. **ACP 驱动兼容性**：实测 `agy acp` 与 `codex-acp` 的会话创建、`session/load` 续接、流式工具事件和 `session/request_permission` 挂起审批行为。
 
 ### 首版验收（“修复 CSV 导出”）
 
-1. **基础路径（Skill-first + CLI）**：在顺手的客户端中通过 `/openswarm` 发起任务，默认沿用前台自身同配置（`agy`），再经自然语言显式启用 `codex` 预设（未授权的本地 CLI 不会被静默调用）；由 Antigravity（`agy`）担任负责人并按预设描述派出后台成员修复、Codex（`codex-acp`）担任验证员。验收项包括：验证失败自动唤回原作者；连续失败达 3 轮触发熔断升级；规则引擎对权限请求执行自动放行/拦截与人工确认；设计问题通过 `swarm_wait` 上浮给前台负责人决定是否问用户；按需启用 worktree 验证通过后自动尝试合入，并在主工作区存在冲突改动时安全暂停；模拟成员配额耗尽或异常时保留上下文切换模型/驱动续跑。
+1. **基础路径（Skill-first + CLI）**：在顺手的客户端中通过 `/openswarm` 发起任务，默认沿用前台自身同配置（`agy`），再经自然语言显式启用 `codex` 预设（未授权的本地 CLI 不会被静默调用）；由 Antigravity（`agy`）担任负责人并按预设描述派出后台成员修复、Codex（`codex-acp`）担任验证员。验收项包括：验证失败自动唤回原作者；连续失败达 3 轮触发熔断升级；规则引擎对权限请求执行默认基线判定，支持用户手动审批、授权前台代为同意以及随时开关“持续同意（always-allow）”模式并留存审计记录；设计问题通过 `swarm_wait` 上浮给前台负责人决定是否问用户；按需启用 worktree 后成员先提交到各自独立分支，验证通过后在用户显式授权下可由前台代为合入主分支/主工作区，未授权或主工作区存在冲突改动时安全暂停；模拟成员配额耗尽或异常时保留上下文切换模型/驱动续跑。
 2. **扩展路径（MyGo 桌面工作台）**：连接同一 `open-swarmd`，在原生窗口内通过内嵌 Ghostty 操控前台 CLI，侧栏实时观察只读活动流、消息板与待确认卡片；关闭桌面窗口后确认后台任务继续推进，重开窗口无缝接回前台终端与任务状态。
