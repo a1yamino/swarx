@@ -1,0 +1,146 @@
+package protocol
+
+import (
+	"encoding/json"
+	"time"
+)
+
+// Workspace maps uniquely to a project root directory on disk.
+type Workspace struct {
+	ID        string    `json:"id"`
+	RootPath  string    `json:"root_path"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// Task represents a collaborative swarm task inside a workspace.
+type Task struct {
+	ID                 string       `json:"id"`
+	WorkspaceID        string       `json:"workspace_id"`
+	Title              string       `json:"title"`
+	Goal               string       `json:"goal"`
+	Conventions        []string     `json:"conventions,omitempty"`
+	AllowedProfiles    []string     `json:"allowed_profiles,omitempty"`
+	LeadAgent          string       `json:"lead_agent"`
+	LeadProfile        string       `json:"lead_profile"`
+	LeadApprovalMode   ApprovalMode `json:"lead_approval_mode"`
+	AllowLeadMerge     bool         `json:"allow_lead_merge"`
+	Status             TaskStatus   `json:"status"`
+	ActiveWorktreeMode WorktreeMode `json:"active_worktree_mode"`
+	ReworkLimit        int          `json:"rework_limit"`
+	CreatedAt          time.Time    `json:"created_at"`
+	UpdatedAt          time.Time    `json:"updated_at"`
+}
+
+// Worker represents a background member spawned for a task.
+type Worker struct {
+	ID              string       `json:"id"`
+	TaskID          string       `json:"task_id"`
+	Name            string       `json:"name"`
+	Role            WorkerRole   `json:"role"`
+	ProfileID       string       `json:"profile_id"`
+	Driver          string       `json:"driver"`
+	NativeSessionID string       `json:"native_session_id,omitempty"`
+	WorktreePath    string       `json:"worktree_path,omitempty"`
+	BranchName      string       `json:"branch_name,omitempty"`
+	BaseSHA         string       `json:"base_sha,omitempty"`
+	HeadSHA         string       `json:"head_sha,omitempty"`
+	Status          WorkerStatus `json:"status"`
+	ReworkCount     int          `json:"rework_count"`
+	LastError       string       `json:"last_error,omitempty"`
+	UpdatedAt       time.Time    `json:"updated_at"`
+}
+
+// BoardPost is an immutable entry in a task's append-only message board.
+// Seq is strictly monotonically increasing per task starting at 1.
+type BoardPost struct {
+	ID         string         `json:"id"`
+	TaskID     string         `json:"task_id"`
+	Seq        int64          `json:"seq"`
+	AuthorID   string         `json:"author_id"`
+	Kind       PostKind       `json:"kind"`
+	Recipients []string       `json:"recipients,omitempty"`
+	RefSHA     string         `json:"ref_sha,omitempty"`
+	Body       string         `json:"body"`
+	Metadata   map[string]any `json:"metadata,omitempty"`
+	CreatedAt  time.Time      `json:"created_at"`
+}
+
+// MemberCursor tracks per-member read and processed board sequence positions
+// to prevent duplicate wakeup on already-handled messages.
+type MemberCursor struct {
+	TaskID           string    `json:"task_id"`
+	MemberID         string    `json:"member_id"`
+	LastReadSeq      int64     `json:"last_read_seq"`
+	LastProcessedSeq int64     `json:"last_processed_seq"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+// PermissionRequest records an ACP tool permission check and its full audit
+// trail (policy auto-decision, user approval, delegated lead approval, or
+// always_allow mode).
+type PermissionRequest struct {
+	ID            string          `json:"id"`
+	TaskID        string          `json:"task_id"`
+	WorkerID      string          `json:"worker_id"`
+	ToolName      string          `json:"tool_name"`
+	CommandOrPath string          `json:"command_or_path"`
+	RawParams     json.RawMessage `json:"raw_params,omitempty"`
+	MatchedRule   string          `json:"matched_rule,omitempty"`
+	Decision      Decision        `json:"decision"`
+	DecidedBy     DecidedBy       `json:"decided_by,omitempty"`
+	NonDelegable  bool            `json:"non_delegable,omitempty"`
+	Reason        string          `json:"reason,omitempty"`
+	CreatedAt     time.Time       `json:"created_at"`
+	ResolvedAt    *time.Time      `json:"resolved_at,omitempty"`
+}
+
+// PTYSession records a foreground interactive CLI session hosted by open-swarmd
+// and shared between the MyGo desktop GUI and `open-swarm attach`.
+type PTYSession struct {
+	ID          string    `json:"id"`
+	WorkspaceID string    `json:"workspace_id"`
+	TaskID      string    `json:"task_id,omitempty"`
+	Command     string    `json:"command"`
+	Cwd         string    `json:"cwd"`
+	Cols        int       `json:"cols,omitempty"`
+	Rows        int       `json:"rows,omitempty"`
+	Status      PTYStatus `json:"status"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// ProfileView is the wire representation of an authorized member profile
+// exposed to leads, CLI users, and the desktop workbench.
+type ProfileView struct {
+	ID          string   `json:"id"`
+	Agent       string   `json:"agent"`
+	Model       string   `json:"model,omitempty"`
+	Thinking    string   `json:"thinking,omitempty"`
+	BestFor     string   `json:"best_for,omitempty"`
+	Fallback    string   `json:"fallback,omitempty"`
+	Source      string   `json:"source,omitempty"`
+	Available   bool     `json:"available"`
+	CommandHint string   `json:"command_hint,omitempty"`
+	Warnings    []string `json:"warnings,omitempty"`
+}
+
+// DetectedCLI describes a locally installed official CLI found via PATH lookup
+// without ever executing it.
+type DetectedCLI struct {
+	Agent        string `json:"agent"`
+	Binary       string `json:"binary"`
+	Path         string `json:"path,omitempty"`
+	Installed    bool   `json:"installed"`
+	ACPBinary    string `json:"acp_binary,omitempty"`
+	ACPPath      string `json:"acp_path,omitempty"`
+	ACPAvailable bool   `json:"acp_available"`
+	ViaFallback  bool   `json:"via_fallback,omitempty"`
+	Authorized   bool   `json:"authorized"`
+}
+
+// ProfileIssue reports an error or warning from `open-swarm profiles validate`.
+type ProfileIssue struct {
+	ProfileID string `json:"profile_id,omitempty"`
+	Severity  string `json:"severity"` // "error" or "warning"
+	Code      string `json:"code"`
+	Message   string `json:"message"`
+}
