@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/a1yamino/open-swarm/internal/client"
@@ -12,19 +11,17 @@ import (
 )
 
 func (a *App) cmdDaemon(ctx context.Context, g *globalOpts, args []string) int {
-	stateDir := defaultStateDir()
 	cfg := DaemonConfig{
 		SocketPath: g.socketPath,
-		DBPath:     filepath.Join(stateDir, "state.db"),
 		ConfigDir:  defaultConfigDir(),
-		StateDir:   stateDir,
+		StateDir:   strings.TrimSpace(os.Getenv("OPEN_SWARM_STATE_DIR")),
 		Foreground: true,
 	}
 
 	fs := a.newFlagSet("daemon", g)
-	fs.StringVar(&cfg.DBPath, "db", cfg.DBPath, "SQLite database path")
-	fs.StringVar(&cfg.ConfigDir, "config-dir", cfg.ConfigDir, "Global configuration directory (~/.config/open-swarm)")
-	fs.StringVar(&cfg.StateDir, "state-dir", cfg.StateDir, "State directory (~/.local/state/open-swarm)")
+	fs.StringVar(&cfg.DBPath, "db", "", "SQLite database path (defaults to <state-dir>/state.db)")
+	fs.StringVar(&cfg.ConfigDir, "config-dir", cfg.ConfigDir, "Global configuration directory ($OPEN_SWARM_CONFIG_DIR or ~/.config/open-swarm)")
+	fs.StringVar(&cfg.StateDir, "state-dir", cfg.StateDir, "State directory ($OPEN_SWARM_STATE_DIR or derived from --socket)")
 	fs.BoolVar(&cfg.Foreground, "foreground", cfg.Foreground, "Run daemon in foreground")
 
 	if code, ok := a.parseFlags(fs, args, g); !ok {
@@ -33,9 +30,6 @@ func (a *App) cmdDaemon(ctx context.Context, g *globalOpts, args []string) int {
 
 	if g.socketPath != "" {
 		cfg.SocketPath = g.socketPath
-	}
-	if cfg.SocketPath == "" {
-		cfg.SocketPath = client.DefaultSocketPath()
 	}
 
 	runner := a.DaemonRunner

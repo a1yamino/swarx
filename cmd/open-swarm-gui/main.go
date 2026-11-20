@@ -6,7 +6,11 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -154,6 +158,7 @@ func main() {
 		shell.ensureWindow(ctx)
 
 		go func() {
+			maybeLazyStartDaemon(ctx, client)
 			rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
 			_ = wb.RefreshAll(rctx)
 			rcancel()
@@ -209,4 +214,86 @@ func (s *guiShell) ensureWindow(ctx context.Context) {
 func (s *guiShell) shutdown() {
 	s.cancel()
 	s.wb.DetachPTY()
+}
+
+// maybeLazyStartDaemon makes a best-effort, non-fatal attempt to start
+// open-swarmd if the Unix socket is unreachable and an `open-swarm` binary is
+// available alongside the GUI executable or in PATH.
+func maybeLazyStartDaemon(ctx context.Context, c *DaemonClient) {
+	if c == nil || ctx.Err() != nil {
+		return
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	_, err := c.Health(probeCtx)
+	cancel()
+	if err == nil {
+		return
+	}
+
+	bin := findOpenSwarmBinary()
+	if bin == "" {
+		return
+	}
+
+	sockPath := c.SocketPath()
+	sockDir := filepath.Dir(sockPath)
+	if sockDir != "" && sockDir != "." {
+		_ = os.MkdirAll(sockDir, 0o700)
+	}
+
+	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		return
+	}
+	defer devNull.Close()
+
+	logFile := devNull
+	if lf, err := os.OpenFile(filepath.Join(sockDir, "open-swarmd.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+		logFile = lf
+		defer lf.Close()
+	}
+
+	cmd := exec.Command(bin, "daemon", "--socket", sockPath)
+	cmd.Stdin = devNull
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	if runtime.GOOS != "windows" {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	}
+	if err := cmd.Start(); err != nil {
+		return
+	}
+	_ = cmd.Process.Release()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		pctx, pcancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		_, herr := c.Health(pctx)
+		pcancel()
+		if herr == nil {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+func findOpenSwarmBinary() string {
+	name := "open-swarm"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	if exe, err := os.Executable(); err == nil {
+		cand := filepath.Join(filepath.Dir(exe), name)
+		if info, statErr := os.Stat(cand); statErr == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return cand
+		}
+	}
+	if p, err := exec.LookPath(name); err == nil {
+		return p
+	}
+	return ""
 }

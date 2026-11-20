@@ -132,6 +132,13 @@ func decodeCLIEnvelope(t *testing.T, out []byte) protocol.CLIResponse {
 }
 
 func TestDaemonRunnerHookAndMissingRunner(t *testing.T) {
+	if DefaultDaemonRunner == nil {
+		t.Fatal("expected DefaultDaemonRunner to be wired by daemon_wire.go init()")
+	}
+	origDefault := DefaultDaemonRunner
+	DefaultDaemonRunner = nil
+	t.Cleanup(func() { DefaultDaemonRunner = origDefault })
+
 	app, stdout, stderr := newTestApp("/tmp/unused.sock", nil)
 
 	// Without runner registered, returns structured daemon_unavailable error.
@@ -164,6 +171,32 @@ func TestDaemonRunnerHookAndMissingRunner(t *testing.T) {
 	}
 	if gotCfg.SocketPath != "/tmp/osw-test.sock" || gotCfg.DBPath != "/tmp/osw-test.db" || gotCfg.ConfigDir != "/tmp/osw-cfg" || gotCfg.StateDir != "/tmp/osw-state" {
 		t.Fatalf("unexpected DaemonConfig: %+v", gotCfg)
+	}
+
+	// When --db is omitted, cfg.DBPath stays empty so daemon.NewServer derives <stateDir>/state.db.
+	t.Setenv("OPEN_SWARM_STATE_DIR", "/tmp/env-state")
+	t.Setenv("OPEN_SWARM_CONFIG_DIR", "/tmp/env-cfg")
+	gotCfg = DaemonConfig{}
+	stdout.Reset()
+	stderr.Reset()
+	code = app.Run(context.Background(), []string{"daemon", "--socket", "/tmp/sock-only/d.sock"})
+	if code != 0 {
+		t.Fatalf("expected exit 0, got %d (stderr=%s)", code, stderr.String())
+	}
+	if gotCfg.DBPath != "" || gotCfg.StateDir != "/tmp/env-state" || gotCfg.ConfigDir != "/tmp/env-cfg" || gotCfg.SocketPath != "/tmp/sock-only/d.sock" {
+		t.Fatalf("unexpected derived DaemonConfig: %+v", gotCfg)
+	}
+
+	// When neither --state-dir nor OPEN_SWARM_STATE_DIR is set, StateDir also stays empty
+	// so daemon.NewServer derives stateDir from --socket's parent directory.
+	t.Setenv("OPEN_SWARM_STATE_DIR", "")
+	gotCfg = DaemonConfig{}
+	code = app.Run(context.Background(), []string{"daemon", "--socket", "/tmp/sock-only/d.sock"})
+	if code != 0 {
+		t.Fatalf("expected exit 0, got %d", code)
+	}
+	if gotCfg.DBPath != "" || gotCfg.StateDir != "" || gotCfg.SocketPath != "/tmp/sock-only/d.sock" {
+		t.Fatalf("expected empty DBPath & StateDir for socket-only override, got %+v", gotCfg)
 	}
 }
 

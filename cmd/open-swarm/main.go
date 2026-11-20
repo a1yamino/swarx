@@ -354,6 +354,9 @@ func (b *optionalBoolFlag) Set(s string) error {
 }
 
 func defaultStateDir() string {
+	if v := strings.TrimSpace(os.Getenv("OPEN_SWARM_STATE_DIR")); v != "" {
+		return filepath.Clean(v)
+	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		return filepath.Join(os.TempDir(), "open-swarm")
@@ -362,6 +365,9 @@ func defaultStateDir() string {
 }
 
 func defaultConfigDir() string {
+	if v := strings.TrimSpace(os.Getenv("OPEN_SWARM_CONFIG_DIR")); v != "" {
+		return filepath.Clean(v)
+	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		return filepath.Join(os.TempDir(), "open-swarm-config")
