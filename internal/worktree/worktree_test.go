@@ -1,0 +1,462 @@
+package worktree
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/a1yamino/open-swarm/internal/protocol"
+)
+
+func initTempRepo(t *testing.T) (string, *Manager) {
+	t.Helper()
+	ctx := context.Background()
+
+	repoDir := t.TempDir()
+	wtBase := t.TempDir()
+
+	if _, err := runGit(ctx, repoDir, "init", "-b", "main"); err != nil {
+		t.Fatalf("git init: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("initial\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "exporter.go"), []byte("package csvexport\n// v1\n"), 0o644); err != nil {
+		t.Fatalf("write exporter.go: %v", err)
+	}
+	if _, err := runGit(ctx, repoDir, "add", "-A"); err != nil {
+		t.Fatalf("git add: %v", err)
+	}
+	if _, err := runGit(ctx, repoDir, "-c", "user.name=Test", "-c", "user.email=test@local", "commit", "-m", "initial commit"); err != nil {
+		t.Fatalf("git commit: %v", err)
+	}
+
+	mgr, err := NewManager(repoDir, WithWorktreeRoot(wtBase))
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	return repoDir, mgr
+}
+
+func TestShouldIsolateModes(t *testing.T) {
+	if ShouldIsolate(protocol.WorktreeOff, 5) {
+		t.Fatal("WorktreeOff must not isolate even with active writers")
+	}
+	if !ShouldIsolate(protocol.WorktreeOn, 0) {
+		t.Fatal("WorktreeOn must always isolate")
+	}
+	if ShouldIsolate(protocol.WorktreeAuto, 0) {
+		t.Fatal("WorktreeAuto with 0 existing writers should share workspace")
+	}
+	if !ShouldIsolate(protocol.WorktreeAuto, 1) {
+		t.Fatal("WorktreeAuto with >=1 existing writer must isolate")
+	}
+}
+
+func TestSharedWorkspacePrepareAndCleanupNoop(t *testing.T) {
+	ctx := context.Background()
+	repoDir, mgr := initTempRepo(t)
+
+	h, err := mgr.Prepare(ctx, PrepareOptions{
+		TaskID:                "task-1",
+		WorkerID:              "w-1",
+		WorkerName:            "fixer",
+		Mode:                  protocol.WorktreeAuto,
+		ExistingActiveWriters: 0,
+	})
+	if err != nil {
+		t.Fatalf("Prepare shared: %v", err)
+	}
+	if !h.Shared || h.Path != mgr.RepoRoot() || h.BranchName != "" {
+		t.Fatalf("unexpected shared handle: %+v", h)
+	}
+
+	// Cleanup on shared handle must be a safe no-op and never remove the repo.
+	if err := mgr.Cleanup(ctx, h, CleanupOptions{ExplicitDiscard: true}); err != nil {
+		t.Fatalf("Cleanup shared: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, "README.md")); err != nil {
+		t.Fatalf("shared cleanup damaged repo: %v", err)
+	}
+}
+
+func TestIsolatedBranchCommitVerifyDiffAndAuthorizedMerge(t *testing.T) {
+	ctx := context.Background()
+	repoDir, mgr := initTempRepo(t)
+
+	h, err := mgr.Prepare(ctx, PrepareOptions{
+		TaskID:     "task-42",
+		WorkerID:   "w-fixer",
+		WorkerName: "csv-fixer",
+		Mode:       protocol.WorktreeOn,
+	})
+	if err != nil {
+		t.Fatalf("Prepare isolated: %v", err)
+	}
+	if h.Shared {
+		t.Fatal("expected isolated worktree")
+	}
+	if h.BranchName != "swarm/task-42/csv-fixer" {
+		t.Fatalf("unexpected branch name: %q", h.BranchName)
+	}
+
+	// Main repo must stay completely clean (worktree dir does not pollute main).
+	dirty, files, err := mgr.IsMainDirty(ctx)
+	if err != nil || dirty {
+		t.Fatalf("main repo became dirty after Prepare: dirty=%v files=%v err=%v", dirty, files, err)
+	}
+
+	// Edit a file inside the worker worktree.
+	fixedContent := "package csvexport\n// v2 fixed\n"
+	if err := os.WriteFile(filepath.Join(h.Path, "exporter.go"), []byte(fixedContent), 0o644); err != nil {
+		t.Fatalf("write worktree file: %v", err)
+	}
+
+	// Commit to worker's independent branch and obtain immutable SHA anchor.
+	anchor, err := mgr.CommitAnchor(ctx, h, "fix(csv): escape special characters")
+	if err != nil {
+		t.Fatalf("CommitAnchor: %v", err)
+	}
+	if !anchor.Committed || !anchor.HasChanges || anchor.HeadSHA == "" || anchor.HeadSHA == anchor.BaseSHA {
+		t.Fatalf("unexpected anchor: %+v", anchor)
+	}
+	if !slices.Equal(anchor.ChangedFiles, []string{"exporter.go"}) {
+		t.Fatalf("unexpected changed files: %v", anchor.ChangedFiles)
+	}
+	if !strings.Contains(anchor.PatchSummary, "// v2 fixed") {
+		t.Fatalf("expected patch summary to include fix, got: %q", anchor.PatchSummary)
+	}
+
+	// Main workspace still has old content before merge.
+	mainBefore, _ := os.ReadFile(filepath.Join(repoDir, "exporter.go"))
+	if string(mainBefore) != "package csvexport\n// v1\n" {
+		t.Fatalf("main workspace changed prematurely: %q", string(mainBefore))
+	}
+
+	// Calling CommitAnchor again when clean is idempotent and preserves SHA.
+	anchor2, err := mgr.CommitAnchor(ctx, h, "ignored")
+	if err != nil {
+		t.Fatalf("second CommitAnchor: %v", err)
+	}
+	if anchor2.Committed || anchor2.HeadSHA != anchor.HeadSHA {
+		t.Fatalf("expected idempotent anchor, got: %+v", anchor2)
+	}
+
+	h.HeadSHA = anchor.HeadSHA
+	if err := mgr.VerifyAnchor(ctx, h, anchor.HeadSHA); err != nil {
+		t.Fatalf("VerifyAnchor failed on valid anchor: %v", err)
+	}
+
+	// Unauthorized lead merge must fail safely and keep worktree & branch.
+	unauthRes, unauthErr := mgr.Merge(ctx, MergeOptions{
+		Handle:         h,
+		ExpectedSHA:    anchor.HeadSHA,
+		AllowLeadMerge: false,
+		Actor:          protocol.MemberLead,
+	})
+	if !protocol.IsCode(unauthErr, protocol.ErrMergeNotAuthorized) {
+		t.Fatalf("expected ErrMergeNotAuthorized, got %v", unauthErr)
+	}
+	if unauthRes.Merged || unauthRes.Conflict == nil || unauthRes.Conflict.Reason != ReasonUnauthorized {
+		t.Fatalf("unexpected unauthorized merge result: %+v", unauthRes)
+	}
+	if _, err := os.Stat(h.Path); err != nil {
+		t.Fatalf("worktree was removed on unauthorized merge: %v", err)
+	}
+
+	// Cleanup before merge must be refused unless ExplicitDiscard is set.
+	if err := mgr.Cleanup(ctx, h, CleanupOptions{ConfirmedMerged: true}); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("expected ErrConflict refusing cleanup of unmerged commit, got: %v", err)
+	}
+
+	// Authorized lead merge succeeds and cleans up when CleanupAfter=true.
+	mergeRes, err := mgr.Merge(ctx, MergeOptions{
+		Handle:         h,
+		ExpectedSHA:    anchor.HeadSHA,
+		AllowLeadMerge: true,
+		Actor:          protocol.MemberLead,
+		CleanupAfter:   true,
+	})
+	if err != nil {
+		t.Fatalf("authorized Merge failed: %v", err)
+	}
+	if !mergeRes.Merged || !mergeRes.CleanedUp {
+		t.Fatalf("expected merged and cleaned up, got: %+v", mergeRes)
+	}
+
+	mainAfter, _ := os.ReadFile(filepath.Join(repoDir, "exporter.go"))
+	if string(mainAfter) != fixedContent {
+		t.Fatalf("main workspace missing merged content: %q", string(mainAfter))
+	}
+	if _, err := os.Stat(h.Path); !os.IsNotExist(err) {
+		t.Fatalf("expected worktree directory to be removed after cleanup, err=%v", err)
+	}
+	if branchExists(ctx, repoDir, h.BranchName) {
+		t.Fatalf("expected branch %q to be deleted after cleanup", h.BranchName)
+	}
+}
+
+func TestMergeSHADriftBlocked(t *testing.T) {
+	ctx := context.Background()
+	repoDir, mgr := initTempRepo(t)
+
+	h, err := mgr.Prepare(ctx, PrepareOptions{
+		TaskID:     "task-drift",
+		WorkerID:   "w-1",
+		WorkerName: "fixer",
+		Mode:       protocol.WorktreeOn,
+	})
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(h.Path, "exporter.go"), []byte("package csvexport\n// verified\n"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	verified, err := mgr.CommitAnchor(ctx, h, "verified commit")
+	if err != nil {
+		t.Fatalf("CommitAnchor: %v", err)
+	}
+
+	// Case A: uncommitted dirty modification inside worker worktree after verification.
+	if err := os.WriteFile(filepath.Join(h.Path, "exporter.go"), []byte("package csvexport\n// sneaky edit\n"), 0o644); err != nil {
+		t.Fatalf("write dirty edit: %v", err)
+	}
+	resDirty, errDirty := mgr.Merge(ctx, MergeOptions{
+		Handle:         h,
+		ExpectedSHA:    verified.HeadSHA,
+		AllowLeadMerge: true,
+	})
+	if !protocol.IsCode(errDirty, protocol.ErrSHADrift) || resDirty.Conflict == nil || resDirty.Conflict.Reason != ReasonSHADrift {
+		t.Fatalf("expected sha_drift on dirty worker worktree, got res=%+v err=%v", resDirty, errDirty)
+	}
+
+	// Case B: a second commit advances the branch beyond the verified SHA.
+	if _, err := mgr.CommitAnchor(ctx, h, "unverified follow-up commit"); err != nil {
+		t.Fatalf("second CommitAnchor: %v", err)
+	}
+	resTip, errTip := mgr.Merge(ctx, MergeOptions{
+		Handle:         h,
+		ExpectedSHA:    verified.HeadSHA,
+		AllowLeadMerge: true,
+	})
+	if !protocol.IsCode(errTip, protocol.ErrSHADrift) || resTip.Conflict == nil || resTip.Conflict.Reason != ReasonSHADrift {
+		t.Fatalf("expected sha_drift on moved branch tip, got res=%+v err=%v", resTip, errTip)
+	}
+
+	// Main repo must remain untouched.
+	mainContent, _ := os.ReadFile(filepath.Join(repoDir, "exporter.go"))
+	if string(mainContent) != "package csvexport\n// v1\n" {
+		t.Fatalf("main repo modified despite SHA drift: %q", string(mainContent))
+	}
+}
+
+func TestMergeDirtyMainWorktreePreservesUserEdits(t *testing.T) {
+	ctx := context.Background()
+	repoDir, mgr := initTempRepo(t)
+
+	h, err := mgr.Prepare(ctx, PrepareOptions{
+		TaskID:     "task-dirty",
+		WorkerID:   "w-1",
+		WorkerName: "fixer",
+		Mode:       protocol.WorktreeOn,
+	})
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(h.Path, "exporter.go"), []byte("package csvexport\n// worker fix\n"), 0o644); err != nil {
+		t.Fatalf("write worker file: %v", err)
+	}
+	anchor, err := mgr.CommitAnchor(ctx, h, "worker fix")
+	if err != nil {
+		t.Fatalf("CommitAnchor: %v", err)
+	}
+
+	// User has uncommitted edits in main worktree (both modified tracked file and untracked file).
+	userEdit := "package csvexport\n// user WIP do not lose!\n"
+	if err := os.WriteFile(filepath.Join(repoDir, "exporter.go"), []byte(userEdit), 0o644); err != nil {
+		t.Fatalf("write user WIP: %v", err)
+	}
+	userScratch := "my local notes\n"
+	if err := os.WriteFile(filepath.Join(repoDir, "notes.txt"), []byte(userScratch), 0o644); err != nil {
+		t.Fatalf("write untracked notes: %v", err)
+	}
+
+	res, err := mgr.Merge(ctx, MergeOptions{
+		Handle:         h,
+		ExpectedSHA:    anchor.HeadSHA,
+		AllowLeadMerge: true,
+		Actor:          protocol.MemberUser,
+	})
+	if !protocol.IsCode(err, protocol.ErrDirtyWorktree) {
+		t.Fatalf("expected ErrDirtyWorktree, got %v", err)
+	}
+	if res.Merged || res.Conflict == nil || res.Conflict.Reason != ReasonDirtyWorktree {
+		t.Fatalf("unexpected dirty merge result: %+v", res)
+	}
+	if !slices.Contains(res.ConflictedFiles, "exporter.go") || !slices.Contains(res.ConflictedFiles, "notes.txt") {
+		t.Fatalf("expected dirty files reported, got: %v", res.ConflictedFiles)
+	}
+
+	// Verify zero bytes of user uncommitted edits were lost or modified.
+	gotUserEdit, _ := os.ReadFile(filepath.Join(repoDir, "exporter.go"))
+	if string(gotUserEdit) != userEdit {
+		t.Fatalf("user modified file was altered!\n got: %q\nwant: %q", string(gotUserEdit), userEdit)
+	}
+	gotNotes, _ := os.ReadFile(filepath.Join(repoDir, "notes.txt"))
+	if string(gotNotes) != userScratch {
+		t.Fatalf("user untracked file was altered: %q", string(gotNotes))
+	}
+
+	// Worker worktree and branch remain preserved.
+	if !branchExists(ctx, repoDir, h.BranchName) {
+		t.Fatal("worker branch was unexpectedly removed")
+	}
+	if _, err := os.Stat(h.Path); err != nil {
+		t.Fatalf("worker worktree was unexpectedly removed: %v", err)
+	}
+}
+
+func TestMergeConflictAbortsCleanlyAndPreservesWorktree(t *testing.T) {
+	ctx := context.Background()
+	repoDir, mgr := initTempRepo(t)
+
+	h, err := mgr.Prepare(ctx, PrepareOptions{
+		TaskID:     "task-conflict",
+		WorkerID:   "w-1",
+		WorkerName: "fixer",
+		Mode:       protocol.WorktreeOn,
+	})
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+
+	// Worker modifies exporter.go on its branch.
+	if err := os.WriteFile(filepath.Join(h.Path, "exporter.go"), []byte("package csvexport\n// worker branch line\n"), 0o644); err != nil {
+		t.Fatalf("write worker file: %v", err)
+	}
+	anchor, err := mgr.CommitAnchor(ctx, h, "worker change")
+	if err != nil {
+		t.Fatalf("CommitAnchor: %v", err)
+	}
+
+	// Meanwhile main commits a conflicting edit to the exact same line.
+	mainContent := "package csvexport\n// main branch conflicting line\n"
+	if err := os.WriteFile(filepath.Join(repoDir, "exporter.go"), []byte(mainContent), 0o644); err != nil {
+		t.Fatalf("write main conflicting file: %v", err)
+	}
+	if _, err := runGit(ctx, repoDir, "add", "exporter.go"); err != nil {
+		t.Fatalf("git add main: %v", err)
+	}
+	if _, err := runGit(ctx, repoDir, "-c", "user.name=Main", "-c", "user.email=main@local", "commit", "-m", "main conflicting change"); err != nil {
+		t.Fatalf("git commit main: %v", err)
+	}
+	mainHeadBefore, err := mgr.MainHeadSHA(ctx)
+	if err != nil {
+		t.Fatalf("MainHeadSHA: %v", err)
+	}
+
+	res, err := mgr.Merge(ctx, MergeOptions{
+		Handle:         h,
+		ExpectedSHA:    anchor.HeadSHA,
+		AllowLeadMerge: true,
+	})
+	if !protocol.IsCode(err, protocol.ErrMergeConflict) {
+		t.Fatalf("expected ErrMergeConflict, got %v", err)
+	}
+	if res.Merged || res.Conflict == nil || res.Conflict.Reason != ReasonMergeConflict {
+		t.Fatalf("unexpected conflict result: %+v", res)
+	}
+	if !slices.Equal(res.ConflictedFiles, []string{"exporter.go"}) {
+		t.Fatalf("expected exporter.go in ConflictedFiles, got %v", res.ConflictedFiles)
+	}
+
+	// Main repo must be completely clean (merge aborted, no conflict markers, HEAD unchanged).
+	dirty, dirtyFiles, err := mgr.IsMainDirty(ctx)
+	if err != nil || dirty {
+		t.Fatalf("main repo left dirty after conflict abort: dirty=%v files=%v err=%v", dirty, dirtyFiles, err)
+	}
+	mainHeadAfter, _ := mgr.MainHeadSHA(ctx)
+	if mainHeadAfter != mainHeadBefore {
+		t.Fatalf("main HEAD moved on aborted merge: %s -> %s", mainHeadBefore, mainHeadAfter)
+	}
+	gotMain, _ := os.ReadFile(filepath.Join(repoDir, "exporter.go"))
+	if string(gotMain) != mainContent {
+		t.Fatalf("main exporter.go corrupted after conflict abort: %q", string(gotMain))
+	}
+
+	// Explicit discard cleans up unmerged branch and worktree cleanly.
+	if err := mgr.Cleanup(ctx, h, CleanupOptions{}); !protocol.IsCode(err, protocol.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden when neither ConfirmedMerged nor ExplicitDiscard is set, got %v", err)
+	}
+	if err := mgr.Cleanup(ctx, h, CleanupOptions{ExplicitDiscard: true}); err != nil {
+		t.Fatalf("Cleanup ExplicitDiscard failed: %v", err)
+	}
+	if branchExists(ctx, repoDir, h.BranchName) {
+		t.Fatal("branch still exists after ExplicitDiscard")
+	}
+	if _, err := os.Stat(h.Path); !os.IsNotExist(err) {
+		t.Fatalf("worktree path still exists after ExplicitDiscard: %v", err)
+	}
+}
+
+func TestParallelWorkersNonConflictingSequentialMerge(t *testing.T) {
+	ctx := context.Background()
+	repoDir, mgr := initTempRepo(t)
+
+	h1, err := mgr.Prepare(ctx, PrepareOptions{
+		TaskID:     "task-par",
+		WorkerID:   "w-1",
+		WorkerName: "csv",
+		Mode:       protocol.WorktreeOn,
+	})
+	if err != nil {
+		t.Fatalf("Prepare w1: %v", err)
+	}
+	h2, err := mgr.Prepare(ctx, PrepareOptions{
+		TaskID:                "task-par",
+		WorkerID:              "w-2",
+		WorkerName:            "json",
+		Mode:                  protocol.WorktreeAuto,
+		ExistingActiveWriters: 1,
+	})
+	if err != nil {
+		t.Fatalf("Prepare w2: %v", err)
+	}
+	if h2.Shared {
+		t.Fatal("expected second concurrent writer in auto mode to be isolated")
+	}
+
+	if err := os.WriteFile(filepath.Join(h1.Path, "csv.go"), []byte("package csvexport\n// csv\n"), 0o644); err != nil {
+		t.Fatalf("write csv.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(h2.Path, "json.go"), []byte("package csvexport\n// json\n"), 0o644); err != nil {
+		t.Fatalf("write json.go: %v", err)
+	}
+
+	a1, err := mgr.CommitAnchor(ctx, h1, "add csv.go")
+	if err != nil {
+		t.Fatalf("CommitAnchor w1: %v", err)
+	}
+	a2, err := mgr.CommitAnchor(ctx, h2, "add json.go")
+	if err != nil {
+		t.Fatalf("CommitAnchor w2: %v", err)
+	}
+
+	// Merge worker 1 (fast-forward) then worker 2 (true merge commit).
+	if res, err := mgr.Merge(ctx, MergeOptions{Handle: h1, ExpectedSHA: a1.HeadSHA, AllowLeadMerge: true, CleanupAfter: true}); err != nil || !res.Merged {
+		t.Fatalf("merge w1 failed: res=%+v err=%v", res, err)
+	}
+	if res, err := mgr.Merge(ctx, MergeOptions{Handle: h2, ExpectedSHA: a2.HeadSHA, AllowLeadMerge: true, CleanupAfter: true}); err != nil || !res.Merged {
+		t.Fatalf("merge w2 failed: res=%+v err=%v", res, err)
+	}
+
+	if _, err := os.Stat(filepath.Join(repoDir, "csv.go")); err != nil {
+		t.Fatalf("missing csv.go after merge: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, "json.go")); err != nil {
+		t.Fatalf("missing json.go after merge: %v", err)
+	}
+}

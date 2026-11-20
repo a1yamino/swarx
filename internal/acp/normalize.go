@@ -1,0 +1,270 @@
+package acp
+
+import (
+	"encoding/json"
+	"slices"
+	"strings"
+
+	sdk "github.com/coder/acp-go-sdk"
+)
+
+// NormalizeToolCallUpdate extracts trusted, structured tool call parameters
+// from an ACP ToolCallUpdate according to the adapter dialect (e.g., agy's
+// `CommandLine` vs codex-acp's `command` + `cwd`).
+//
+// It intentionally ignores natural-language justifications and extracts only
+// structured tool metadata, rawInput JSON fields, and locations.
+func NormalizeToolCallUpdate(adapterName string, tc sdk.ToolCallUpdate) NormalizedToolCall {
+	var (
+		name      string
+		kind      string
+		title     string
+		rawInput  json.RawMessage
+		locations []sdk.ToolCallLocation
+	)
+	if v, ok := tc.Name.Value(); ok {
+		name = v
+	}
+	if v, ok := tc.Kind.Value(); ok {
+		kind = string(v)
+	}
+	if v, ok := tc.Title.Value(); ok {
+		title = v
+	}
+	if v, ok := tc.RawInput.Value(); ok && len(v) > 0 {
+		rawInput = append(json.RawMessage(nil), v...)
+	}
+	if v, ok := tc.Locations.Value(); ok {
+		locations = v
+	}
+
+	return normalizeToolCallFields(adapterName, string(tc.ToolCallId), name, kind, title, rawInput, locations)
+}
+
+// NormalizeSessionToolCall extracts trusted parameters from a
+// SessionUpdateToolCall notification.
+func NormalizeSessionToolCall(adapterName string, tc *sdk.SessionUpdateToolCall) NormalizedToolCall {
+	if tc == nil {
+		return NormalizedToolCall{}
+	}
+	var name string
+	if tc.Name != nil {
+		name = *tc.Name
+	}
+	var rawInput json.RawMessage
+	if len(tc.RawInput) > 0 {
+		rawInput = append(json.RawMessage(nil), tc.RawInput...)
+	}
+	return normalizeToolCallFields(adapterName, string(tc.ToolCallId), name, string(tc.Kind), tc.Title, rawInput, tc.Locations)
+}
+
+// NormalizeSessionToolCallUpdate extracts trusted parameters from a
+// SessionToolCallUpdate notification.
+func NormalizeSessionToolCallUpdate(adapterName string, tc *sdk.SessionToolCallUpdate) NormalizedToolCall {
+	if tc == nil {
+		return NormalizedToolCall{}
+	}
+	return NormalizeToolCallUpdate(adapterName, sdk.ToolCallUpdate{
+		ToolCallId: tc.ToolCallId,
+		Name:       tc.Name,
+		Kind:       tc.Kind,
+		Title:      tc.Title,
+		RawInput:   tc.RawInput,
+		Locations:  tc.Locations,
+	})
+}
+
+func normalizeToolCallFields(
+	adapterName string,
+	toolCallID string,
+	name string,
+	kind string,
+	title string,
+	rawInput json.RawMessage,
+	locations []sdk.ToolCallLocation,
+) NormalizedToolCall {
+	out := NormalizedToolCall{
+		ToolCallID: toolCallID,
+		ToolName:   strings.TrimSpace(name),
+		ToolKind:   strings.TrimSpace(kind),
+		Title:      strings.TrimSpace(title),
+		RawParams:  rawInput,
+	}
+
+	if out.ToolName == "" {
+		out.ToolName = out.Title
+	}
+	if out.ToolName == "" && out.ToolKind != "" {
+		out.ToolName = out.ToolKind
+	}
+
+	// Spike 0.1: agy prefixes injected MCP tools as `mcp_<server>_<tool>`.
+	if srv := extractMCPServerPrefix(out.ToolName); srv != "" {
+		out.MCPServer = srv
+	}
+
+	var paths []string
+	addPath := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		if !slices.Contains(paths, p) {
+			paths = append(paths, p)
+		}
+	}
+
+	for _, loc := range locations {
+		addPath(loc.Path)
+	}
+
+	if len(rawInput) > 0 {
+		var m map[string]any
+		if err := json.Unmarshal(rawInput, &m); err == nil && len(m) > 0 {
+			extractCommandAndCwd(strings.ToLower(strings.TrimSpace(adapterName)), m, &out)
+			extractPaths(m, addPath)
+		}
+	}
+
+	out.Paths = paths
+
+	switch {
+	case out.Command != "":
+		out.CommandOrPath = out.Command
+	case len(out.Paths) > 0:
+		out.CommandOrPath = out.Paths[0]
+	case out.Cwd != "":
+		out.CommandOrPath = out.Cwd
+	default:
+		out.CommandOrPath = out.ToolName
+	}
+
+	return out
+}
+
+func extractCommandAndCwd(adapter string, m map[string]any, out *NormalizedToolCall) {
+	// CWD keys across agy (`Cwd`), codex-acp (`cwd`), and generic drivers.
+	for _, key := range []string{"cwd", "Cwd", "workdir", "working_directory", "workingDirectory"} {
+		if s, ok := asNonEmptyString(m[key]); ok {
+			out.Cwd = s
+			break
+		}
+	}
+
+	// Choose key priority by adapter while still handling cross-driver payloads.
+	var cmdKeys []string
+	switch adapter {
+	case "antigravity", "agy":
+		cmdKeys = []string{"CommandLine", "command_line", "commandLine", "command", "cmd"}
+	case "codex", "codex-acp":
+		cmdKeys = []string{"command", "cmd", "CommandLine", "command_line", "commandLine"}
+	default:
+		cmdKeys = []string{"command", "CommandLine", "command_line", "commandLine", "cmd"}
+	}
+
+	for _, key := range cmdKeys {
+		raw, exists := m[key]
+		if !exists || raw == nil {
+			continue
+		}
+		if s, ok := asNonEmptyString(raw); ok {
+			out.Command = s
+			// Check optional sibling `args` array if present.
+			if args := asStringSlice(m["args"]); len(args) > 0 {
+				out.CommandArgs = append([]string{s}, args...)
+				out.Command = formatCommandArgs(out.CommandArgs)
+			}
+			return
+		}
+		if argv := asStringSlice(raw); len(argv) > 0 {
+			out.CommandArgs = argv
+			out.Command = formatCommandArgs(argv)
+			return
+		}
+	}
+
+	// Fallback: some drivers nest `parsed_cmd` or `input`.
+	if nested, ok := m["input"].(map[string]any); ok {
+		extractCommandAndCwd(adapter, nested, out)
+	}
+}
+
+func extractPaths(m map[string]any, addPath func(string)) {
+	singleKeys := []string{
+		"path", "Path",
+		"file_path", "filePath", "FilePath",
+		"target_file", "targetFile", "TargetFile",
+		"target_path", "targetPath", "TargetPath",
+		"absolute_path", "absolutePath", "AbsolutePath",
+		"source_path", "dest_path",
+		"directory", "DirectoryPath", "SearchPath",
+	}
+	for _, k := range singleKeys {
+		if s, ok := asNonEmptyString(m[k]); ok {
+			addPath(s)
+		}
+	}
+	multiKeys := []string{"paths", "files", "file_paths", "TargetFiles"}
+	for _, k := range multiKeys {
+		for _, s := range asStringSlice(m[k]) {
+			addPath(s)
+		}
+	}
+}
+
+func extractMCPServerPrefix(toolName string) string {
+	if !strings.HasPrefix(toolName, "mcp_") {
+		return ""
+	}
+	rest := strings.TrimPrefix(toolName, "mcp_")
+	idx := strings.IndexByte(rest, '_')
+	if idx <= 0 {
+		return ""
+	}
+	return rest[:idx]
+}
+
+func asNonEmptyString(v any) (string, bool) {
+	s, ok := v.(string)
+	if !ok {
+		return "", false
+	}
+	s = strings.TrimSpace(s)
+	return s, s != ""
+}
+
+func asStringSlice(v any) []string {
+	switch tv := v.(type) {
+	case []string:
+		out := make([]string, 0, len(tv))
+		for _, s := range tv {
+			if t := strings.TrimSpace(s); t != "" {
+				out = append(out, t)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(tv))
+		for _, item := range tv {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func formatCommandArgs(argv []string) string {
+	parts := make([]string, 0, len(argv))
+	for _, arg := range argv {
+		if strings.ContainsAny(arg, " \t\n\"'") {
+			escaped := strings.ReplaceAll(arg, `"`, `\"`)
+			parts = append(parts, `"`+escaped+`"`)
+		} else {
+			parts = append(parts, arg)
+		}
+	}
+	return strings.Join(parts, " ")
+}

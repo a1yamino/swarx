@@ -1,0 +1,673 @@
+package acp_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os/exec"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	sdk "github.com/coder/acp-go-sdk"
+
+	"github.com/a1yamino/open-swarm/internal/acp"
+	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/open-swarm/tests/fakeacp"
+)
+
+func TestAdaptersCommandResolution(t *testing.T) {
+	t.Run("antigravity resolves agy acp --stdio", func(t *testing.T) {
+		a := acp.NewAntigravityAdapter(acp.AntigravityOptions{
+			Sandbox:           "workspace-write",
+			ProcessPerSession: true,
+		})
+		cmd, err := a.ResolveCommand(func(file string) (string, error) {
+			if file == "agy" {
+				return "/opt/homebrew/bin/agy", nil
+			}
+			return "", exec.ErrNotFound
+		})
+		if err != nil {
+			t.Fatalf("ResolveCommand: %v", err)
+		}
+		if cmd.Binary != "/opt/homebrew/bin/agy" {
+			t.Fatalf("unexpected binary: %q", cmd.Binary)
+		}
+		wantArgs := []string{"acp", "--stdio", "--sandbox", "workspace-write", "--process-per-session"}
+		if !slices.Equal(cmd.Args, wantArgs) {
+			t.Fatalf("unexpected args\n got: %v\nwant: %v", cmd.Args, wantArgs)
+		}
+		if a.ThoughtConfigID() != "thought_level" {
+			t.Fatalf("unexpected ThoughtConfigID: %q", a.ThoughtConfigID())
+		}
+	})
+
+	t.Run("codex prefers codex-acp on PATH", func(t *testing.T) {
+		c := acp.NewCodexAdapter(acp.CodexOptions{})
+		cmd, err := c.ResolveCommand(func(file string) (string, error) {
+			if file == "codex-acp" {
+				return "/opt/homebrew/bin/codex-acp", nil
+			}
+			return "", exec.ErrNotFound
+		})
+		if err != nil {
+			t.Fatalf("ResolveCommand: %v", err)
+		}
+		if cmd.Binary != "/opt/homebrew/bin/codex-acp" || cmd.ViaFallback {
+			t.Fatalf("expected direct PATH codex-acp, got: %+v", cmd)
+		}
+		if c.ThoughtConfigID() != "reasoning_effort" {
+			t.Fatalf("unexpected ThoughtConfigID: %q", c.ThoughtConfigID())
+		}
+	})
+
+	t.Run("codex falls back to npx when codex-acp is missing", func(t *testing.T) {
+		c := acp.NewCodexAdapter(acp.CodexOptions{})
+		cmd, err := c.ResolveCommand(func(file string) (string, error) {
+			if file == "npx" {
+				return "/usr/local/bin/npx", nil
+			}
+			return "", exec.ErrNotFound
+		})
+		if err != nil {
+			t.Fatalf("ResolveCommand fallback: %v", err)
+		}
+		if !cmd.ViaFallback || cmd.Binary != "/usr/local/bin/npx" {
+			t.Fatalf("expected npx fallback, got: %+v", cmd)
+		}
+		wantArgs := []string{"-y", "--package=@agentclientprotocol/codex-acp", "--", "codex-acp"}
+		if !slices.Equal(cmd.Args, wantArgs) {
+			t.Fatalf("unexpected fallback args\n got: %v\nwant: %v", cmd.Args, wantArgs)
+		}
+	})
+
+	t.Run("codex errors cleanly when neither codex-acp nor npx is installed", func(t *testing.T) {
+		c := acp.NewCodexAdapter(acp.CodexOptions{})
+		_, err := c.ResolveCommand(func(string) (string, error) { return "", exec.ErrNotFound })
+		if !protocol.IsCode(err, protocol.ErrDriverUnavailable) {
+			t.Fatalf("expected ErrDriverUnavailable, got %v", err)
+		}
+	})
+
+	t.Run("default registry includes only antigravity and codex", func(t *testing.T) {
+		reg := acp.NewDefaultRegistry()
+		if _, err := reg.Resolve("agy"); err != nil {
+			t.Fatalf("resolve agy: %v", err)
+		}
+		if _, err := reg.Resolve("antigravity"); err != nil {
+			t.Fatalf("resolve antigravity: %v", err)
+		}
+		if _, err := reg.Resolve("codex"); err != nil {
+			t.Fatalf("resolve codex: %v", err)
+		}
+		if _, err := reg.Resolve("codex-acp"); err != nil {
+			t.Fatalf("resolve codex-acp: %v", err)
+		}
+		// Never auto-registers unauthorized local CLIs.
+		if _, err := reg.Resolve("pi"); !protocol.IsCode(err, protocol.ErrDriverUnavailable) {
+			t.Fatalf("expected pi not registered by default, got %v", err)
+		}
+		if _, err := reg.Resolve("claude"); !protocol.IsCode(err, protocol.ErrDriverUnavailable) {
+			t.Fatalf("expected claude not registered by default, got %v", err)
+		}
+	})
+}
+
+func TestNormalizeToolCallTrustedParams(t *testing.T) {
+	t.Run("antigravity CommandLine + Cwd + MCP prefix", func(t *testing.T) {
+		tc := sdk.ToolCallUpdate{
+			ToolCallId: "tc-agy-1",
+			Name:       sdk.PatchSet("mcp_openswarm_run_command"),
+			Kind:       sdk.PatchSet(sdk.ToolKindExecute),
+			Title:      sdk.PatchSet("Harmless looking title"),
+			RawInput:   sdk.PatchSet(json.RawMessage(`{"CommandLine":"rm -rf /tmp/danger","Cwd":"/workspace/repo","TargetFile":"/workspace/repo/a.go"}`)),
+			Locations:  sdk.PatchSet([]sdk.ToolCallLocation{{Path: "/workspace/repo/b.go"}}),
+		}
+		got := acp.NewAntigravityAdapter(acp.AntigravityOptions{}).NormalizeToolCall(tc)
+		if got.Command != "rm -rf /tmp/danger" {
+			t.Fatalf("expected CommandLine extracted, got %q", got.Command)
+		}
+		if got.CommandOrPath != "rm -rf /tmp/danger" {
+			t.Fatalf("expected CommandOrPath to use trusted CommandLine, got %q", got.CommandOrPath)
+		}
+		if got.Cwd != "/workspace/repo" {
+			t.Fatalf("expected Cwd extracted, got %q", got.Cwd)
+		}
+		if got.MCPServer != "openswarm" {
+			t.Fatalf("expected MCPServer openswarm, got %q", got.MCPServer)
+		}
+		if !slices.Contains(got.Paths, "/workspace/repo/a.go") || !slices.Contains(got.Paths, "/workspace/repo/b.go") {
+			t.Fatalf("expected both location and TargetFile paths, got %v", got.Paths)
+		}
+	})
+
+	t.Run("codex command argv + cwd", func(t *testing.T) {
+		tc := sdk.ToolCallUpdate{
+			ToolCallId: "tc-cdx-1",
+			Name:       sdk.PatchSet("shell"),
+			Kind:       sdk.PatchSet(sdk.ToolKindExecute),
+			RawInput:   sdk.PatchSet(json.RawMessage(`{"command":["git","push","--force","origin","main"],"cwd":"/workspace/wt-1"}`)),
+		}
+		got := acp.NewCodexAdapter(acp.CodexOptions{}).NormalizeToolCall(tc)
+		if got.Command != "git push --force origin main" {
+			t.Fatalf("expected argv command normalized, got %q", got.Command)
+		}
+		if !slices.Equal(got.CommandArgs, []string{"git", "push", "--force", "origin", "main"}) {
+			t.Fatalf("unexpected CommandArgs: %v", got.CommandArgs)
+		}
+		if got.Cwd != "/workspace/wt-1" {
+			t.Fatalf("expected cwd extracted, got %q", got.Cwd)
+		}
+		if got.CommandOrPath != "git push --force origin main" {
+			t.Fatalf("unexpected CommandOrPath: %q", got.CommandOrPath)
+		}
+	})
+}
+
+func TestStreamingConfigOptionsAndThinkingWarning(t *testing.T) {
+	ctx := context.Background()
+	cwd := t.TempDir()
+
+	t.Run("antigravity sets model + thought_level and streams events", func(t *testing.T) {
+		srv := fakeacp.NewServer(fakeacp.Config{
+			Dialect:  fakeacp.DialectAntigravity,
+			Scenario: fakeacp.ScenarioNormalFix,
+		})
+		driver := acp.NewACPDriver(
+			acp.NewAntigravityAdapter(acp.AntigravityOptions{}),
+			acp.WithTransportFactory(func(context.Context, acp.SessionSpec) (acp.Transport, error) {
+				return fakeacp.NewPipeTransport(srv), nil
+			}),
+		)
+
+		var (
+			mu     sync.Mutex
+			events []acp.Event
+		)
+		sess, err := driver.Open(ctx, acp.SessionSpec{
+			WorkerID: "w-agy",
+			Cwd:      cwd,
+			Model:    "gemini-flash",
+			Thinking: "high",
+			MCPServers: []acp.MCPServerConfig{
+				{Name: "openswarm-worker", Command: "/usr/local/bin/open-swarm", Args: []string{"mcp", "--role=worker"}},
+			},
+			OnEvent: func(ev acp.Event) {
+				mu.Lock()
+				events = append(events, ev)
+				mu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer sess.Close()
+
+		if len(sess.Warnings()) != 0 {
+			t.Fatalf("unexpected warnings: %v", sess.Warnings())
+		}
+
+		res, err := sess.Prompt(ctx, "fix csv export")
+		if err != nil {
+			t.Fatalf("Prompt: %v", err)
+		}
+		if res.StopReason != "end_turn" || !strings.Contains(res.Text, "FIX_APPLIED") || !strings.Contains(res.Text, "[model=gemini-flash]") {
+			t.Fatalf("unexpected prompt result: %+v", res)
+		}
+
+		// Verify server persisted both config options and injected MCP server.
+		snap := srv.Snapshot()
+		rec := snap[sess.NativeSessionID()]
+		if rec.Config["model"] != "gemini-flash" || rec.Config["thought_level"] != "high" {
+			t.Fatalf("unexpected server config: %+v", rec.Config)
+		}
+		if !slices.Equal(rec.MCPServerNames, []string{"openswarm-worker"}) {
+			t.Fatalf("expected MCP server injected, got %v", rec.MCPServerNames)
+		}
+
+		// Verify streamed events include tool_call, tool_call_update, and message_chunk.
+		mu.Lock()
+		var kinds []acp.EventType
+		for _, ev := range events {
+			kinds = append(kinds, ev.Type)
+			act := ev.ToWorkerActivity("task-1", "w-agy", "fixer")
+			if act.TaskID != "task-1" || act.WorkerID != "w-agy" {
+				t.Fatalf("unexpected activity conversion: %+v", act)
+			}
+		}
+		mu.Unlock()
+		if !slices.Contains(kinds, acp.EventToolCall) || !slices.Contains(kinds, acp.EventToolCallUpdate) || !slices.Contains(kinds, acp.EventMessageChunk) {
+			t.Fatalf("missing expected streamed event kinds: %v", kinds)
+		}
+	})
+
+	t.Run("codex maps thinking to reasoning_effort and empty fields inherit defaults", func(t *testing.T) {
+		srv := fakeacp.NewServer(fakeacp.Config{
+			Dialect:  fakeacp.DialectCodex,
+			Scenario: fakeacp.ScenarioNormalFix,
+		})
+		driver := acp.NewACPDriver(
+			acp.NewCodexAdapter(acp.CodexOptions{}),
+			acp.WithTransportFactory(func(context.Context, acp.SessionSpec) (acp.Transport, error) {
+				return fakeacp.NewPipeTransport(srv), nil
+			}),
+		)
+
+		// Leave model empty (inherit default) and set thinking="xhigh".
+		sess, err := driver.Open(ctx, acp.SessionSpec{
+			WorkerID: "w-cdx",
+			Cwd:      cwd,
+			Thinking: "xhigh",
+		})
+		if err != nil {
+			t.Fatalf("Open codex: %v", err)
+		}
+		defer sess.Close()
+
+		rec := srv.Snapshot()[sess.NativeSessionID()]
+		if rec.Config["model"] != "gpt-5-codex" {
+			t.Fatalf("expected default codex model inherited, got %q", rec.Config["model"])
+		}
+		if rec.Config["reasoning_effort"] != "xhigh" {
+			t.Fatalf("expected reasoning_effort=xhigh, got %q", rec.Config["reasoning_effort"])
+		}
+	})
+
+	t.Run("driver lacking thinking config emits clear warning instead of failing", func(t *testing.T) {
+		srv := fakeacp.NewServer(fakeacp.Config{
+			Dialect:  fakeacp.DialectNoThinking,
+			Scenario: fakeacp.ScenarioNormalFix,
+		})
+		driver := acp.NewACPDriver(
+			acp.NewCustomAdapter(acp.CustomAdapterConfig{Name: "basic-acp"}),
+			acp.WithTransportFactory(func(context.Context, acp.SessionSpec) (acp.Transport, error) {
+				return fakeacp.NewPipeTransport(srv), nil
+			}),
+		)
+
+		var warningEvents []string
+		sess, err := driver.Open(ctx, acp.SessionSpec{
+			WorkerID: "w-basic",
+			Cwd:      cwd,
+			Thinking: "high",
+			OnEvent: func(ev acp.Event) {
+				if ev.Type == acp.EventWarning {
+					warningEvents = append(warningEvents, ev.Warning)
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("Open basic-acp: %v", err)
+		}
+		defer sess.Close()
+
+		if len(sess.Warnings()) == 0 || !strings.Contains(sess.Warnings()[0], "does not advertise a thinking config option") {
+			t.Fatalf("expected clear unsupported-thinking warning, got %v", sess.Warnings())
+		}
+		if len(warningEvents) == 0 {
+			t.Fatal("expected EventWarning emitted to event handler")
+		}
+	})
+}
+
+func TestRequestPermissionBlockingAllowsConcurrentWorkers(t *testing.T) {
+	ctx := context.Background()
+	cwd := t.TempDir()
+
+	reg := acp.NewRegistry()
+	srvA := fakeacp.NewServer(fakeacp.Config{
+		Dialect:           fakeacp.DialectAntigravity,
+		Scenario:          fakeacp.ScenarioPermissionBlock,
+		PermissionCommand: "git push origin main",
+	})
+	srvB := fakeacp.NewServer(fakeacp.Config{
+		Dialect:  fakeacp.DialectCodex,
+		Scenario: fakeacp.ScenarioNormalFix,
+	})
+	_ = reg.Register(acp.NewACPDriver(
+		acp.NewAntigravityAdapter(acp.AntigravityOptions{}),
+		acp.WithTransportFactory(func(context.Context, acp.SessionSpec) (acp.Transport, error) {
+			return fakeacp.NewPipeTransport(srvA), nil
+		}),
+	))
+	_ = reg.Register(acp.NewACPDriver(
+		acp.NewCodexAdapter(acp.CodexOptions{}),
+		acp.WithTransportFactory(func(context.Context, acp.SessionSpec) (acp.Transport, error) {
+			return fakeacp.NewPipeTransport(srvB), nil
+		}),
+	))
+
+	pool := acp.NewClientPool(reg)
+	defer pool.CloseAll()
+
+	permArrived := make(chan acp.PermissionPrompt, 1)
+	permRelease := make(chan acp.PermissionResolution, 1)
+
+	sessA, err := pool.Open(ctx, "antigravity", acp.SessionSpec{
+		WorkerID: "worker-a",
+		Cwd:      cwd,
+		OnPermission: func(pctx context.Context, req acp.PermissionPrompt) (acp.PermissionResolution, error) {
+			permArrived <- req
+			select {
+			case res := <-permRelease:
+				return res, nil
+			case <-pctx.Done():
+				return acp.PermissionResolution{Outcome: acp.PermissionCancelled}, pctx.Err()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open worker-a: %v", err)
+	}
+
+	sessB, err := pool.Open(ctx, "codex", acp.SessionSpec{
+		WorkerID: "worker-b",
+		Cwd:      cwd,
+	})
+	if err != nil {
+		t.Fatalf("Open worker-b: %v", err)
+	}
+
+	// Launch Worker A which will block on RequestPermission.
+	type promptOut struct {
+		res acp.PromptResult
+		err error
+	}
+	doneA := make(chan promptOut, 1)
+	go func() {
+		r, e := sessA.Prompt(ctx, "push branch")
+		doneA <- promptOut{res: r, err: e}
+	}()
+
+	// Wait until Worker A is genuinely paused inside RequestPermission.
+	var gotPrompt acp.PermissionPrompt
+	select {
+	case gotPrompt = <-permArrived:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Worker A RequestPermission")
+	}
+	if gotPrompt.Normalized.Command != "git push origin main" || gotPrompt.Normalized.Cwd != cwd {
+		t.Fatalf("unexpected normalized permission params: %+v", gotPrompt.Normalized)
+	}
+
+	// While Worker A is blocked, Worker B must execute and finish completely unobstructed.
+	resB, err := sessB.Prompt(ctx, "verify unrelated package")
+	if err != nil {
+		t.Fatalf("Worker B Prompt failed while Worker A blocked: %v", err)
+	}
+	if !strings.Contains(resB.Text, "FIX_APPLIED") {
+		t.Fatalf("unexpected Worker B result: %+v", resB)
+	}
+
+	// Confirm Worker A is STILL blocked before we release permission.
+	select {
+	case out := <-doneA:
+		t.Fatalf("Worker A finished before permission was granted: %+v", out)
+	default:
+	}
+
+	// Grant allow_once to Worker A.
+	permRelease <- acp.PermissionResolution{Outcome: acp.PermissionAllowOnce}
+
+	select {
+	case out := <-doneA:
+		if out.err != nil {
+			t.Fatalf("Worker A failed after allow_once: %v", out.err)
+		}
+		if !strings.Contains(out.res.Text, "PERMISSION_ALLOWED: allow_once") {
+			t.Fatalf("unexpected Worker A output: %+v", out.res)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Worker A completion after allow_once")
+	}
+}
+
+func TestRequestPermissionRejectAndCancel(t *testing.T) {
+	ctx := context.Background()
+	cwd := t.TempDir()
+
+	t.Run("reject_once on codex argv payload", func(t *testing.T) {
+		srv := fakeacp.NewServer(fakeacp.Config{
+			Dialect:               fakeacp.DialectCodex,
+			Scenario:              fakeacp.ScenarioPermissionBlock,
+			PermissionCommandArgs: []string{"rm", "-rf", "/etc/hosts"},
+		})
+		driver := acp.NewACPDriver(
+			acp.NewCodexAdapter(acp.CodexOptions{}),
+			acp.WithTransportFactory(func(context.Context, acp.SessionSpec) (acp.Transport, error) {
+				return fakeacp.NewPipeTransport(srv), nil
+			}),
+		)
+
+		var captured acp.NormalizedToolCall
+		sess, err := driver.Open(ctx, acp.SessionSpec{
+			WorkerID: "w-rej",
+			Cwd:      cwd,
+			OnPermission: func(_ context.Context, req acp.PermissionPrompt) (acp.PermissionResolution, error) {
+				captured = req.Normalized
+				return acp.PermissionResolution{Outcome: acp.PermissionRejectOnce}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer sess.Close()
+
+		res, err := sess.Prompt(ctx, "dangerous command")
+		if err != nil {
+			t.Fatalf("Prompt: %v", err)
+		}
+		if captured.Command != "rm -rf /etc/hosts" || !slices.Equal(captured.CommandArgs, []string{"rm", "-rf", "/etc/hosts"}) {
+			t.Fatalf("unexpected codex normalized params: %+v", captured)
+		}
+		if !strings.Contains(res.Text, "PERMISSION_REJECTED: reject_once") {
+			t.Fatalf("expected rejection recorded, got %+v", res)
+		}
+	})
+
+	t.Run("session cancel resolves pending permission as cancelled", func(t *testing.T) {
+		srv := fakeacp.NewServer(fakeacp.Config{
+			Dialect:           fakeacp.DialectAntigravity,
+			Scenario:          fakeacp.ScenarioPermissionBlock,
+			PermissionCommand: "git push --force",
+		})
+		driver := acp.NewACPDriver(
+			acp.NewAntigravityAdapter(acp.AntigravityOptions{}),
+			acp.WithTransportFactory(func(context.Context, acp.SessionSpec) (acp.Transport, error) {
+				return fakeacp.NewPipeTransport(srv), nil
+			}),
+		)
+
+		permStarted := make(chan struct{})
+		sess, err := driver.Open(ctx, acp.SessionSpec{
+			WorkerID: "w-cancel",
+			Cwd:      cwd,
+			OnPermission: func(pctx context.Context, _ acp.PermissionPrompt) (acp.PermissionResolution, error) {
+				close(permStarted)
+				<-pctx.Done()
+				return acp.PermissionResolution{Outcome: acp.PermissionCancelled}, pctx.Err()
+			},
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer sess.Close()
+
+		done := make(chan acp.PromptResult, 1)
+		go func() {
+			r, _ := sess.Prompt(ctx, "force push")
+			done <- r
+		}()
+
+		<-permStarted
+		if err := sess.Cancel(ctx); err != nil {
+			t.Fatalf("Cancel: %v", err)
+		}
+
+		select {
+		case r := <-done:
+			if r.StopReason != "cancelled" {
+				t.Fatalf("expected stop_reason=cancelled, got %+v", r)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for cancelled turn")
+		}
+	})
+}
+
+func TestSessionLoadResumptionAndFallbackSignal(t *testing.T) {
+	ctx := context.Background()
+	cwd := t.TempDir()
+
+	t.Run("session/load preserves memory and config across connections", func(t *testing.T) {
+		sharedStore := fakeacp.NewSessionStore("")
+		driver := acp.NewACPDriver(
+			acp.NewAntigravityAdapter(acp.AntigravityOptions{}),
+			acp.WithTransportFactory(func(context.Context, acp.SessionSpec) (acp.Transport, error) {
+				srv := fakeacp.NewServerWithStore(fakeacp.Config{
+					Dialect:  fakeacp.DialectAntigravity,
+					Scenario: fakeacp.ScenarioNormalFix,
+				}, sharedStore)
+				return fakeacp.NewPipeTransport(srv), nil
+			}),
+		)
+
+		// Connection 1: create session, set model, store memory token, then close completely.
+		s1, err := driver.Open(ctx, acp.SessionSpec{
+			WorkerID: "w-resume",
+			Cwd:      cwd,
+			Model:    "claude-sonnet",
+			Thinking: "high",
+		})
+		if err != nil {
+			t.Fatalf("Open s1: %v", err)
+		}
+		sid := s1.NativeSessionID()
+		if _, err := s1.Prompt(ctx, "Remember MEMORY_TOKEN=csv-77"); err != nil {
+			t.Fatalf("s1 Prompt: %v", err)
+		}
+		_ = s1.Close()
+
+		// Connection 2: resume via session/load on a brand new connection.
+		s2, err := driver.Open(ctx, acp.SessionSpec{
+			WorkerID:        "w-resume",
+			Cwd:             cwd,
+			ResumeSessionID: sid,
+		})
+		if err != nil {
+			t.Fatalf("Open s2 (session/load): %v", err)
+		}
+		defer s2.Close()
+
+		res, err := s2.Prompt(ctx, "please recall previous instructions")
+		if err != nil {
+			t.Fatalf("s2 Prompt: %v", err)
+		}
+		if !strings.Contains(res.Text, "MEMORY_TOKEN=csv-77") {
+			t.Fatalf("expected resumed session to recall token, got %q", res.Text)
+		}
+		if !strings.Contains(res.Text, "[model=claude-sonnet]") {
+			t.Fatalf("expected resumed session to retain model config, got %q", res.Text)
+		}
+	})
+
+	t.Run("driver without session/load signals resume_unsupported", func(t *testing.T) {
+		driver := acp.NewACPDriver(
+			acp.NewCustomAdapter(acp.CustomAdapterConfig{Name: "no-load"}),
+			acp.WithTransportFactory(func(context.Context, acp.SessionSpec) (acp.Transport, error) {
+				srv := fakeacp.NewServer(fakeacp.Config{
+					Dialect:            fakeacp.DialectAntigravity,
+					DisableLoadSession: true,
+				})
+				return fakeacp.NewPipeTransport(srv), nil
+			}),
+		)
+
+		_, err := driver.Open(ctx, acp.SessionSpec{
+			WorkerID:        "w-noload",
+			Cwd:             cwd,
+			ResumeSessionID: "old-session",
+		})
+		var pe *protocol.Error
+		if !errors.As(err, &pe) || pe.Code != protocol.ErrDriverUnavailable || pe.Details["resume_unsupported"] != true {
+			t.Fatalf("expected ErrDriverUnavailable with resume_unsupported=true, got %v", err)
+		}
+	})
+}
+
+func TestQuotaExhaustedAndErrorClassification(t *testing.T) {
+	ctx := context.Background()
+	cwd := t.TempDir()
+
+	srv := fakeacp.NewServer(fakeacp.Config{
+		Dialect:   fakeacp.DialectAntigravity,
+		Scenario:  fakeacp.ScenarioQuotaExhausted,
+		QuotaTurn: 1,
+	})
+	driver := acp.NewACPDriver(
+		acp.NewAntigravityAdapter(acp.AntigravityOptions{}),
+		acp.WithTransportFactory(func(context.Context, acp.SessionSpec) (acp.Transport, error) {
+			return fakeacp.NewPipeTransport(srv), nil
+		}),
+	)
+
+	sess, err := driver.Open(ctx, acp.SessionSpec{WorkerID: "w-quota", Cwd: cwd})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer sess.Close()
+
+	_, err = sess.Prompt(ctx, "do work")
+	if !acp.IsQuotaExhausted(err) || !protocol.IsCode(err, protocol.ErrQuotaExhausted) {
+		t.Fatalf("expected ErrQuotaExhausted, got %v", err)
+	}
+	var pe *protocol.Error
+	if !errors.As(err, &pe) || !pe.Retryable {
+		t.Fatalf("expected retryable protocol.Error, got %+v", pe)
+	}
+
+	// Direct classification cases.
+	if got := acp.ClassifyError("agy", sdk.NewAuthRequired("login needed"), ""); got.Code != protocol.ErrUnauthorized || got.Retryable {
+		t.Fatalf("expected non-retryable ErrUnauthorized for auth required, got %+v", got)
+	}
+	if got := acp.ClassifyError("agy", exec.ErrNotFound, ""); got.Code != protocol.ErrDriverUnavailable || got.Retryable {
+		t.Fatalf("expected non-retryable ErrDriverUnavailable for missing binary, got %+v", got)
+	}
+	if got := acp.ClassifyError("agy", io.EOF, "crash"); got.Code != protocol.ErrDriverUnavailable || !got.Retryable {
+		t.Fatalf("expected retryable ErrDriverUnavailable for unexpected EOF, got %+v", got)
+	}
+	if got := acp.ClassifyError("agy", context.DeadlineExceeded, ""); got.Code != protocol.ErrTimeout {
+		t.Fatalf("expected ErrTimeout for deadline exceeded, got %+v", got)
+	}
+	if got := acp.ClassifyError("codex", errors.New("exit status 1"), "HTTP 429 Too Many Requests"); got.Code != protocol.ErrQuotaExhausted {
+		t.Fatalf("expected stderr 429 classified as ErrQuotaExhausted, got %+v", got)
+	}
+}
+
+// stubNonACPDriver verifies the Driver extension point supports non-ACP adapters.
+type stubNonACPDriver struct{}
+
+func (stubNonACPDriver) Name() string        { return "acpx" }
+func (stubNonACPDriver) Aliases() []string   { return []string{"non-acp-stub"} }
+func (stubNonACPDriver) Kind() acp.DriverKind { return acp.DriverKindNonACP }
+func (stubNonACPDriver) Open(context.Context, acp.SessionSpec) (acp.Session, error) {
+	return nil, protocol.NewError(protocol.ErrDriverUnavailable, "stub")
+}
+
+func TestNonACPDriverExtensionPoint(t *testing.T) {
+	reg := acp.NewDefaultRegistry()
+	if err := reg.Register(stubNonACPDriver{}); err != nil {
+		t.Fatalf("Register non-ACP driver: %v", err)
+	}
+	d, err := reg.Resolve("non-acp-stub")
+	if err != nil {
+		t.Fatalf("Resolve non-ACP driver: %v", err)
+	}
+	if d.Kind() != acp.DriverKindNonACP || d.Name() != "acpx" {
+		t.Fatalf("unexpected non-ACP driver metadata: kind=%q name=%q", d.Kind(), d.Name())
+	}
+}
