@@ -1,0 +1,255 @@
+// Package store implements the SQLite persistence layer for open-swarmd using
+// pure-Go modernc.org/sqlite (CGO_ENABLED=0) in WAL mode with foreign keys and
+// busy timeout enforced on every connection.
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/a1yamino/open-swarm/internal/protocol"
+)
+
+// Store wraps the SQLite database connection pool and enforces schema
+// migrations and transactional invariants.
+type Store struct {
+	db       *sql.DB
+	path     string
+	inMemory bool
+}
+
+// Open opens (or creates) a SQLite database at path, configures WAL mode,
+// foreign keys, and busy_timeout, and runs all pending schema migrations.
+// Pass ":memory:" for an ephemeral in-memory database.
+func Open(ctx context.Context, path string) (*Store, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "database path must not be empty")
+	}
+
+	inMemory := path == ":memory:" || strings.Contains(path, "mode=memory")
+	var dsn string
+	if inMemory {
+		dsn = "file::memory:?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"
+	} else {
+		cleanPath := filepath.Clean(path)
+		if err := os.MkdirAll(filepath.Dir(cleanPath), 0o755); err != nil {
+			return nil, fmt.Errorf("create db directory: %w", err)
+		}
+		u := url.URL{
+			Scheme: "file",
+			Path:   filepath.ToSlash(cleanPath),
+		}
+		q := url.Values{}
+		q.Add("_pragma", "journal_mode(WAL)")
+		q.Add("_pragma", "foreign_keys(1)")
+		q.Add("_pragma", "busy_timeout(5000)")
+		q.Add("_pragma", "synchronous(NORMAL)")
+		u.RawQuery = q.Encode()
+		dsn = u.String()
+		path = cleanPath
+	}
+
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite %q: %w", path, err)
+	}
+
+	if inMemory {
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+	} else {
+		db.SetMaxOpenConns(16)
+		db.SetMaxIdleConns(4)
+	}
+
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping sqlite %q: %w", path, err)
+	}
+
+	// Explicitly enforce required PRAGMAs on initial connection as well.
+	pragmas := []string{
+		"PRAGMA foreign_keys=ON;",
+		"PRAGMA busy_timeout=5000;",
+	}
+	if !inMemory {
+		pragmas = append([]string{"PRAGMA journal_mode=WAL;"}, pragmas...)
+	}
+	for _, p := range pragmas {
+		if _, err := db.ExecContext(ctx, p); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("apply %s: %w", p, err)
+		}
+	}
+
+	s := &Store{db: db, path: path, inMemory: inMemory}
+	if err := s.migrate(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate sqlite %q: %w", path, err)
+	}
+	return s, nil
+}
+
+// Close closes the underlying SQLite connection pool.
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+// DB exposes the underlying *sql.DB for diagnostics and testing.
+func (s *Store) DB() *sql.DB { return s.db }
+
+// Path returns the configured database path.
+func (s *Store) Path() string { return s.path }
+
+// JournalMode returns SQLite's active journal_mode PRAGMA value.
+func (s *Store) JournalMode(ctx context.Context) (string, error) {
+	var mode string
+	if err := s.db.QueryRowContext(ctx, "PRAGMA journal_mode;").Scan(&mode); err != nil {
+		return "", err
+	}
+	return mode, nil
+}
+
+// ForeignKeysEnabled reports whether PRAGMA foreign_keys is active.
+func (s *Store) ForeignKeysEnabled(ctx context.Context) (bool, error) {
+	var enabled int
+	if err := s.db.QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&enabled); err != nil {
+		return false, err
+	}
+	return enabled == 1, nil
+}
+
+// SchemaVersion returns the highest applied migration version.
+func (s *Store) SchemaVersion(ctx context.Context) (int, error) {
+	var v int
+	if err := s.db.QueryRowContext(ctx, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations").Scan(&v); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+// withWriteTx executes fn inside a BEGIN IMMEDIATE transaction with brief
+// bounded retry on SQLITE_BUSY / SQLITE_LOCKED so concurrent writers never
+// fail spuriously under heavy contention.
+func (s *Store) withWriteTx(ctx context.Context, fn func(conn *sql.Conn) error) error {
+	const maxAttempts = 20
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		err := s.runImmediateTx(ctx, fn)
+		if err == nil {
+			return nil
+		}
+		if !isSQLiteBusy(err) || attempt == maxAttempts-1 {
+			return err
+		}
+		delay := time.Duration(5*(attempt+1)) * time.Millisecond
+		if delay > 100*time.Millisecond {
+			delay = 100 * time.Millisecond
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+	return nil
+}
+
+func (s *Store) runImmediateTx(ctx context.Context, fn func(conn *sql.Conn) error) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+
+	if err := fn(conn); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+func isSQLiteBusy(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "database table is locked") ||
+		strings.Contains(msg, "sqlite_locked")
+}
+
+func isSQLiteConstraint(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "constraint failed") || strings.Contains(msg, "unique constraint")
+}
+
+func generateID(prefix string) string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%s_%d", prefix, time.Now().UTC().UnixNano())
+	}
+	return prefix + "_" + hex.EncodeToString(b[:])
+}
+
+func formatTime(t time.Time) string {
+	if t.IsZero() {
+		t = time.Now().UTC()
+	}
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+func parseTime(raw string) (time.Time, error) {
+	if raw == "" {
+		return time.Time{}, nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return time.Parse(time.RFC3339, raw)
+	}
+	return t, nil
+}
+
+func mapNotFound(err error, entity, id string) error {
+	if errors.Is(err, sql.ErrNoRows) {
+		return protocol.Errorf(protocol.ErrNotFound, "%s %q not found", entity, id)
+	}
+	return err
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

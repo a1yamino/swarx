@@ -1,0 +1,175 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"time"
+)
+
+type migration struct {
+	version int
+	name    string
+	sql     string
+}
+
+var migrations = []migration{
+	{
+		version: 1,
+		name:    "initial_schema",
+		sql: `
+CREATE TABLE IF NOT EXISTS workspaces (
+	id         TEXT PRIMARY KEY,
+	root_path  TEXT NOT NULL UNIQUE,
+	created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+	id                    TEXT PRIMARY KEY,
+	workspace_id          TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+	title                 TEXT NOT NULL,
+	goal                  TEXT NOT NULL,
+	conventions_json      TEXT NOT NULL DEFAULT '[]',
+	allowed_profiles_json TEXT NOT NULL DEFAULT '[]',
+	lead_agent            TEXT NOT NULL,
+	lead_profile          TEXT NOT NULL,
+	lead_approval_mode    TEXT NOT NULL DEFAULT 'manual',
+	allow_lead_merge      INTEGER NOT NULL DEFAULT 0,
+	status                TEXT NOT NULL DEFAULT 'active',
+	active_worktree_mode  TEXT NOT NULL DEFAULT 'auto',
+	rework_limit          INTEGER NOT NULL DEFAULT 3,
+	created_at            TEXT NOT NULL,
+	updated_at            TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_workspace_status
+	ON tasks(workspace_id, status, updated_at);
+
+CREATE TABLE IF NOT EXISTS workers (
+	id                TEXT PRIMARY KEY,
+	task_id           TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	name              TEXT NOT NULL,
+	role              TEXT NOT NULL,
+	profile_id        TEXT NOT NULL,
+	driver            TEXT NOT NULL,
+	native_session_id TEXT NOT NULL DEFAULT '',
+	worktree_path     TEXT NOT NULL DEFAULT '',
+	branch_name       TEXT NOT NULL DEFAULT '',
+	base_sha          TEXT NOT NULL DEFAULT '',
+	head_sha          TEXT NOT NULL DEFAULT '',
+	status            TEXT NOT NULL DEFAULT 'starting',
+	rework_count      INTEGER NOT NULL DEFAULT 0,
+	last_error        TEXT NOT NULL DEFAULT '',
+	updated_at        TEXT NOT NULL,
+	UNIQUE(task_id, name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_workers_task_status
+	ON workers(task_id, status);
+
+CREATE TABLE IF NOT EXISTS board_posts (
+	id              TEXT PRIMARY KEY,
+	task_id         TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	seq             INTEGER NOT NULL,
+	author_id       TEXT NOT NULL,
+	kind            TEXT NOT NULL,
+	recipients_json TEXT NOT NULL DEFAULT '[]',
+	ref_sha         TEXT NOT NULL DEFAULT '',
+	body            TEXT NOT NULL,
+	metadata_json   TEXT NOT NULL DEFAULT '{}',
+	created_at      TEXT NOT NULL,
+	UNIQUE(task_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_board_posts_task_seq
+	ON board_posts(task_id, seq);
+
+CREATE TABLE IF NOT EXISTS member_cursors (
+	task_id            TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	member_id          TEXT NOT NULL,
+	last_read_seq      INTEGER NOT NULL DEFAULT 0,
+	last_processed_seq INTEGER NOT NULL DEFAULT 0,
+	updated_at         TEXT NOT NULL,
+	PRIMARY KEY(task_id, member_id)
+);
+
+CREATE TABLE IF NOT EXISTS permission_requests (
+	id              TEXT PRIMARY KEY,
+	task_id         TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	worker_id       TEXT NOT NULL REFERENCES workers(id) ON DELETE CASCADE,
+	tool_name       TEXT NOT NULL,
+	command_or_path TEXT NOT NULL,
+	raw_params_json TEXT NOT NULL DEFAULT '{}',
+	matched_rule    TEXT NOT NULL DEFAULT '',
+	decision        TEXT NOT NULL DEFAULT 'pending',
+	decided_by      TEXT NOT NULL DEFAULT '',
+	non_delegable   INTEGER NOT NULL DEFAULT 0,
+	reason          TEXT NOT NULL DEFAULT '',
+	created_at      TEXT NOT NULL,
+	resolved_at     TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_permission_requests_task_decision
+	ON permission_requests(task_id, decision, created_at);
+
+CREATE TABLE IF NOT EXISTS pty_sessions (
+	id           TEXT PRIMARY KEY,
+	workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+	task_id      TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+	command      TEXT NOT NULL,
+	cwd          TEXT NOT NULL,
+	cols         INTEGER NOT NULL DEFAULT 0,
+	rows         INTEGER NOT NULL DEFAULT 0,
+	status       TEXT NOT NULL DEFAULT 'running',
+	created_at   TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_pty_sessions_workspace_status
+	ON pty_sessions(workspace_id, status, created_at);
+`,
+	},
+}
+
+func (s *Store) migrate(ctx context.Context) error {
+	const createTable = `
+CREATE TABLE IF NOT EXISTS schema_migrations (
+	version    INTEGER PRIMARY KEY,
+	name       TEXT NOT NULL,
+	applied_at TEXT NOT NULL
+);`
+	if _, err := s.db.ExecContext(ctx, createTable); err != nil {
+		return fmt.Errorf("create schema_migrations: %w", err)
+	}
+
+	for _, m := range migrations {
+		var exists int
+		err := s.db.QueryRowContext(ctx, "SELECT 1 FROM schema_migrations WHERE version = ?", m.version).Scan(&exists)
+		if err == nil {
+			continue
+		}
+		if err != sql.ErrNoRows {
+			return fmt.Errorf("check migration %d: %w", m.version, err)
+		}
+
+		if err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+			// Re-check inside write tx in case another process migrated concurrently.
+			var again int
+			if err := conn.QueryRowContext(ctx, "SELECT 1 FROM schema_migrations WHERE version = ?", m.version).Scan(&again); err == nil {
+				return nil
+			}
+			if _, err := conn.ExecContext(ctx, m.sql); err != nil {
+				return fmt.Errorf("apply migration %d (%s): %w", m.version, m.name, err)
+			}
+			if _, err := conn.ExecContext(ctx,
+				"INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
+				m.version, m.name, formatTime(time.Now().UTC()),
+			); err != nil {
+				return fmt.Errorf("record migration %d: %w", m.version, err)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}

@@ -1,0 +1,542 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/a1yamino/open-swarm/internal/protocol"
+)
+
+func openTestStore(t *testing.T) *Store {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	s, err := Open(context.Background(), dbPath)
+	if err != nil {
+		t.Fatalf("Open(%q): %v", dbPath, err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+func TestOpenWALForeignKeysAndIdempotentMigrations(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "nested", "state.db")
+
+	s, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	mode, err := s.JournalMode(ctx)
+	if err != nil {
+		t.Fatalf("JournalMode: %v", err)
+	}
+	if strings.ToLower(mode) != "wal" {
+		t.Fatalf("expected WAL journal_mode, got %q", mode)
+	}
+	fk, err := s.ForeignKeysEnabled(ctx)
+	if err != nil || !fk {
+		t.Fatalf("expected foreign_keys=ON, got enabled=%v err=%v", fk, err)
+	}
+	v, err := s.SchemaVersion(ctx)
+	if err != nil || v != 1 {
+		t.Fatalf("expected schema version 1, got v=%d err=%v", v, err)
+	}
+
+	// Verify all 7 required tables exist.
+	requiredTables := []string{
+		"workspaces",
+		"tasks",
+		"workers",
+		"board_posts",
+		"member_cursors",
+		"permission_requests",
+		"pty_sessions",
+	}
+	for _, tbl := range requiredTables {
+		var name string
+		if err := s.DB().QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name=?", tbl).Scan(&name); err != nil {
+			t.Fatalf("expected table %q to exist: %v", tbl, err)
+		}
+	}
+
+	// Verify foreign key constraint is genuinely enforced (creating task for nonexistent workspace fails).
+	if _, err := s.CreateTask(ctx, protocol.Task{
+		WorkspaceID: "ws_missing",
+		Title:       "orphan",
+		Goal:        "should fail FK",
+		LeadAgent:   protocol.AgentAntigravity,
+	}); err == nil {
+		t.Fatal("expected foreign key violation for nonexistent workspace_id")
+	}
+
+	_ = s.Close()
+
+	// Re-open the same database file to verify idempotent migrations.
+	s2, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("re-open: %v", err)
+	}
+	defer s2.Close()
+	if v2, err := s2.SchemaVersion(ctx); err != nil || v2 != 1 {
+		t.Fatalf("expected schema version 1 on reopen, got %d (%v)", v2, err)
+	}
+}
+
+func TestWorkspacesTasksWorkersAndPTYCRUD(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	repoDir := t.TempDir()
+	ws1, err := s.EnsureWorkspace(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("EnsureWorkspace 1: %v", err)
+	}
+	ws2, err := s.EnsureWorkspace(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("EnsureWorkspace 2: %v", err)
+	}
+	if ws1.ID != ws2.ID {
+		t.Fatalf("expected EnsureWorkspace idempotent, got %s vs %s", ws1.ID, ws2.ID)
+	}
+
+	task, err := s.CreateTask(ctx, protocol.Task{
+		WorkspaceID:        ws1.ID,
+		Title:              "Fix CSV export",
+		Goal:               "Fix empty order blank line and escaping",
+		Conventions:        []string{"no API changes", "CGO_ENABLED=0"},
+		AllowedProfiles:    []string{"self", "codex"},
+		LeadAgent:          protocol.AgentAntigravity,
+		LeadProfile:        "self",
+		LeadApprovalMode:   protocol.ApprovalManual,
+		AllowLeadMerge:     false,
+		ActiveWorktreeMode: protocol.WorktreeOn,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	if task.ReworkLimit != protocol.DefaultReworkLimit {
+		t.Fatalf("expected default rework_limit=3, got %d", task.ReworkLimit)
+	}
+
+	if err := s.UpdateTaskApprovalMode(ctx, task.ID, protocol.ApprovalAlwaysAllow); err != nil {
+		t.Fatalf("UpdateTaskApprovalMode: %v", err)
+	}
+	if err := s.UpdateTaskAllowLeadMerge(ctx, task.ID, true); err != nil {
+		t.Fatalf("UpdateTaskAllowLeadMerge: %v", err)
+	}
+	if err := s.UpdateTaskStatus(ctx, task.ID, protocol.TaskWaitingMerge); err != nil {
+		t.Fatalf("UpdateTaskStatus: %v", err)
+	}
+	gotTask, err := s.GetTask(ctx, task.ID)
+	if err != nil {
+		t.Fatalf("GetTask: %v", err)
+	}
+	if gotTask.LeadApprovalMode != protocol.ApprovalAlwaysAllow || !gotTask.AllowLeadMerge || gotTask.Status != protocol.TaskWaitingMerge {
+		t.Fatalf("unexpected task after updates: %+v", gotTask)
+	}
+	if len(gotTask.Conventions) != 2 || len(gotTask.AllowedProfiles) != 2 {
+		t.Fatalf("expected conventions and allowed_profiles preserved: %+v", gotTask)
+	}
+
+	w, err := s.CreateWorker(ctx, protocol.Worker{
+		TaskID:       task.ID,
+		Name:         "fixer",
+		Role:         protocol.RoleFixer,
+		ProfileID:    "self",
+		Driver:       protocol.AgentAntigravity,
+		WorktreePath: "/tmp/wt/fixer",
+		BranchName:   "swarm/task/fixer",
+		BaseSHA:      "aaaa",
+		HeadSHA:      "aaaa",
+		Status:       protocol.WorkerRunning,
+	})
+	if err != nil {
+		t.Fatalf("CreateWorker: %v", err)
+	}
+	// Duplicate worker name in same task must fail with ErrConflict.
+	if _, err := s.CreateWorker(ctx, protocol.Worker{
+		TaskID:    task.ID,
+		Name:      "fixer",
+		Role:      protocol.RoleFixer,
+		ProfileID: "self",
+		Driver:    protocol.AgentAntigravity,
+	}); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("expected ErrConflict for duplicate worker name, got %v", err)
+	}
+
+	if err := s.UpdateWorkerGitState(ctx, w.ID, "/tmp/wt/fixer", "swarm/task/fixer", "aaaa", "bbbb"); err != nil {
+		t.Fatalf("UpdateWorkerGitState: %v", err)
+	}
+	if err := s.UpdateWorkerSession(ctx, w.ID, "sess-123", "codex", protocol.AgentCodex); err != nil {
+		t.Fatalf("UpdateWorkerSession: %v", err)
+	}
+	c1, err := s.IncrementWorkerRework(ctx, w.ID)
+	if err != nil || c1 != 1 {
+		t.Fatalf("expected rework_count=1, got %d (%v)", c1, err)
+	}
+	c2, err := s.IncrementWorkerRework(ctx, w.ID)
+	if err != nil || c2 != 2 {
+		t.Fatalf("expected rework_count=2, got %d (%v)", c2, err)
+	}
+
+	gotW, err := s.GetWorkerByName(ctx, task.ID, "fixer")
+	if err != nil {
+		t.Fatalf("GetWorkerByName: %v", err)
+	}
+	if gotW.HeadSHA != "bbbb" || gotW.NativeSessionID != "sess-123" || gotW.ProfileID != "codex" || gotW.ReworkCount != 2 {
+		t.Fatalf("unexpected worker state: %+v", gotW)
+	}
+
+	ptySess, err := s.CreatePTYSession(ctx, protocol.PTYSession{
+		WorkspaceID: ws1.ID,
+		TaskID:      task.ID,
+		Command:     "agy",
+		Cwd:         ws1.RootPath,
+		Cols:        120,
+		Rows:        40,
+	})
+	if err != nil {
+		t.Fatalf("CreatePTYSession: %v", err)
+	}
+	if err := s.UpdatePTYSessionSize(ctx, ptySess.ID, 140, 45); err != nil {
+		t.Fatalf("UpdatePTYSessionSize: %v", err)
+	}
+	if err := s.UpdatePTYSessionStatus(ctx, ptySess.ID, protocol.PTYExited); err != nil {
+		t.Fatalf("UpdatePTYSessionStatus: %v", err)
+	}
+	runningPTYs, err := s.ListPTYSessions(ctx, ws1.ID, true)
+	if err != nil || len(runningPTYs) != 0 {
+		t.Fatalf("expected 0 running PTY sessions, got %d (%v)", len(runningPTYs), err)
+	}
+	allPTYs, err := s.ListPTYSessions(ctx, ws1.ID, false)
+	if err != nil || len(allPTYs) != 1 || allPTYs[0].Cols != 140 || allPTYs[0].Status != protocol.PTYExited {
+		t.Fatalf("unexpected PTY sessions list: %+v (%v)", allPTYs, err)
+	}
+}
+
+func TestBoardCursorsPreventDuplicateWakeup(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	ws, err := s.EnsureWorkspace(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("EnsureWorkspace: %v", err)
+	}
+	task, err := s.CreateTask(ctx, protocol.Task{
+		WorkspaceID: ws.ID,
+		Title:       "Cursor test",
+		Goal:        "Verify unread and unprocessed cursors",
+		LeadAgent:   protocol.AgentAntigravity,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	p1, err := s.AppendBoardPost(ctx, protocol.BoardPost{
+		TaskID:     task.ID,
+		AuthorID:   protocol.MemberLead,
+		Kind:       protocol.PostBrief,
+		Recipients: []string{"fixer"},
+		Body:       "Fix the bug",
+	})
+	if err != nil || p1.Seq != 1 {
+		t.Fatalf("expected seq=1, got %+v (%v)", p1, err)
+	}
+	p2, err := s.AppendBoardPost(ctx, protocol.BoardPost{
+		TaskID:     task.ID,
+		AuthorID:   "fixer",
+		Kind:       protocol.PostSubmitVerify,
+		Recipients: []string{"verifier"},
+		RefSHA:     "deadbeef",
+		Body:       "Ready for verification",
+	})
+	if err != nil || p2.Seq != 2 {
+		t.Fatalf("expected seq=2, got %+v (%v)", p2, err)
+	}
+	p3, err := s.AppendBoardPost(ctx, protocol.BoardPost{
+		TaskID:     task.ID,
+		AuthorID:   protocol.MemberLead,
+		Kind:       protocol.PostProgress,
+		Recipients: []string{protocol.MemberAll},
+		Body:       "Heads up everyone",
+	})
+	if err != nil || p3.Seq != 3 {
+		t.Fatalf("expected seq=3, got %+v (%v)", p3, err)
+	}
+
+	// Fixer should see p1 (addressed to fixer) and p3 (@all), but NOT p2 (authored by fixer for verifier).
+	addressed, err := s.ListUnprocessedAddressedPosts(ctx, task.ID, "fixer")
+	if err != nil {
+		t.Fatalf("ListUnprocessedAddressedPosts: %v", err)
+	}
+	if len(addressed) != 2 || addressed[0].Seq != 1 || addressed[1].Seq != 3 {
+		t.Fatalf("expected seqs [1, 3] for fixer, got %+v", addressed)
+	}
+
+	// Marking read up to 3 leaves unprocessed at 0.
+	cur, err := s.MarkRead(ctx, task.ID, "fixer", 3)
+	if err != nil || cur.LastReadSeq != 3 || cur.LastProcessedSeq != 0 {
+		t.Fatalf("unexpected cursor after MarkRead: %+v (%v)", cur, err)
+	}
+	unread, err := s.ListUnreadPosts(ctx, task.ID, "fixer")
+	if err != nil || len(unread) != 0 {
+		t.Fatalf("expected 0 unread after MarkRead(3), got %d (%v)", len(unread), err)
+	}
+	// Still unprocessed until MarkProcessed!
+	addressed, err = s.ListUnprocessedAddressedPosts(ctx, task.ID, "fixer")
+	if err != nil || len(addressed) != 2 {
+		t.Fatalf("expected 2 unprocessed before MarkProcessed, got %d (%v)", len(addressed), err)
+	}
+
+	// Advance processed cursor to 3, then ensure trying to move backwards to 1 is a no-op.
+	cur, err = s.MarkProcessed(ctx, task.ID, "fixer", 3)
+	if err != nil || cur.LastProcessedSeq != 3 || cur.LastReadSeq != 3 {
+		t.Fatalf("unexpected cursor after MarkProcessed(3): %+v (%v)", cur, err)
+	}
+	curBack, err := s.MarkProcessed(ctx, task.ID, "fixer", 1)
+	if err != nil || curBack.LastProcessedSeq != 3 {
+		t.Fatalf("cursor must never regress, got %+v (%v)", curBack, err)
+	}
+	addressed, err = s.ListUnprocessedAddressedPosts(ctx, task.ID, "fixer")
+	if err != nil || len(addressed) != 0 {
+		t.Fatalf("expected 0 unprocessed after MarkProcessed(3), got %d (%v)", len(addressed), err)
+	}
+
+	// New post #4 for fixer wakes fixer with ONLY #4.
+	p4, err := s.AppendBoardPost(ctx, protocol.BoardPost{
+		TaskID:     task.ID,
+		AuthorID:   "verifier",
+		Kind:       protocol.PostVerifyFail,
+		Recipients: []string{"@fixer"},
+		RefSHA:     "deadbeef",
+		Body:       "Empty orders still emit extra newline",
+	})
+	if err != nil || p4.Seq != 4 {
+		t.Fatalf("expected seq=4, got %+v (%v)", p4, err)
+	}
+	addressed, err = s.ListUnprocessedAddressedPosts(ctx, task.ID, "fixer")
+	if err != nil || len(addressed) != 1 || addressed[0].Seq != 4 {
+		t.Fatalf("expected only seq=4 for fixer, got %+v (%v)", addressed, err)
+	}
+}
+
+func TestPermissionAuditCRUDAndDoubleResolveConflict(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	ws, _ := s.EnsureWorkspace(ctx, t.TempDir())
+	task, _ := s.CreateTask(ctx, protocol.Task{
+		WorkspaceID: ws.ID,
+		Title:       "Perm audit",
+		Goal:        "Check permission audit lifecycle",
+		LeadAgent:   protocol.AgentAntigravity,
+	})
+	worker, _ := s.CreateWorker(ctx, protocol.Worker{
+		TaskID:    task.ID,
+		Name:      "fixer",
+		Role:      protocol.RoleFixer,
+		ProfileID: "self",
+		Driver:    protocol.AgentAntigravity,
+	})
+
+	// 1) Auto-allowed audit record.
+	autoPerm, err := s.CreatePermissionRequest(ctx, protocol.PermissionRequest{
+		TaskID:        task.ID,
+		WorkerID:      worker.ID,
+		ToolName:      "shell",
+		CommandOrPath: "go test ./...",
+		RawParams:     json.RawMessage(`{"command":"go test ./..."}`),
+		MatchedRule:   "baseline:local-test",
+		Decision:      protocol.DecisionAllow,
+		DecidedBy:     protocol.DecidedByPolicyAuto,
+	})
+	if err != nil {
+		t.Fatalf("CreatePermissionRequest auto: %v", err)
+	}
+	if autoPerm.ResolvedAt == nil {
+		t.Fatal("expected resolved_at populated for immediately resolved audit entry")
+	}
+
+	// 2) Pending ask record resolved by lead_delegated.
+	pendingPerm, err := s.CreatePermissionRequest(ctx, protocol.PermissionRequest{
+		TaskID:        task.ID,
+		WorkerID:      worker.ID,
+		ToolName:      "shell",
+		CommandOrPath: "git push origin feature",
+		RawParams:     json.RawMessage(`{"command":"git push origin feature"}`),
+		MatchedRule:   "baseline:git-push",
+		Decision:      protocol.DecisionPending,
+	})
+	if err != nil {
+		t.Fatalf("CreatePermissionRequest pending: %v", err)
+	}
+	if pendingPerm.ResolvedAt != nil {
+		t.Fatal("expected nil resolved_at for pending permission")
+	}
+
+	pendingList, err := s.ListPermissionRequests(ctx, task.ID, protocol.DecisionPending)
+	if err != nil || len(pendingList) != 1 || pendingList[0].ID != pendingPerm.ID {
+		t.Fatalf("expected 1 pending permission, got %+v (%v)", pendingList, err)
+	}
+
+	resolved, err := s.ResolvePermissionRequest(ctx, pendingPerm.ID, protocol.DecisionAllow, protocol.DecidedByLeadDelegated, "approved by lead")
+	if err != nil {
+		t.Fatalf("ResolvePermissionRequest: %v", err)
+	}
+	if resolved.Decision != protocol.DecisionAllow || resolved.DecidedBy != protocol.DecidedByLeadDelegated || resolved.ResolvedAt == nil {
+		t.Fatalf("unexpected resolved record: %+v", resolved)
+	}
+
+	// Resolving again must fail with ErrConflict.
+	if _, err := s.ResolvePermissionRequest(ctx, pendingPerm.ID, protocol.DecisionDeny, protocol.DecidedByUser, "too late"); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("expected ErrConflict on double resolve, got %v", err)
+	}
+
+	allAudit, err := s.ListPermissionRequests(ctx, task.ID, "")
+	if err != nil || len(allAudit) != 2 {
+		t.Fatalf("expected 2 audit records total, got %d (%v)", len(allAudit), err)
+	}
+}
+
+func TestConcurrentBoardAppendsAndPermissionResolutions(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	ws, err := s.EnsureWorkspace(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("EnsureWorkspace: %v", err)
+	}
+	taskA, err := s.CreateTask(ctx, protocol.Task{
+		WorkspaceID: ws.ID,
+		Title:       "Task A",
+		Goal:        "Concurrent writers",
+		LeadAgent:   protocol.AgentAntigravity,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask A: %v", err)
+	}
+	taskB, err := s.CreateTask(ctx, protocol.Task{
+		WorkspaceID: ws.ID,
+		Title:       "Task B",
+		Goal:        "Independent seq space",
+		LeadAgent:   protocol.AgentAntigravity,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask B: %v", err)
+	}
+	workerA, err := s.CreateWorker(ctx, protocol.Worker{
+		TaskID:    taskA.ID,
+		Name:      "w1",
+		Role:      protocol.RoleFixer,
+		ProfileID: "self",
+		Driver:    protocol.AgentAntigravity,
+	})
+	if err != nil {
+		t.Fatalf("CreateWorker: %v", err)
+	}
+
+	// 1) Concurrent board appends across both tasks + concurrent cursor updates.
+	const writers = 8
+	const postsPerWriter = 10
+	var wg sync.WaitGroup
+	errCh := make(chan error, writers*postsPerWriter*2)
+
+	for g := 0; g < writers; g++ {
+		wg.Add(1)
+		go func(gid int) {
+			defer wg.Done()
+			taskID := taskA.ID
+			if gid%2 == 1 {
+				taskID = taskB.ID
+			}
+			for i := 0; i < postsPerWriter; i++ {
+				p, err := s.AppendBoardPost(ctx, protocol.BoardPost{
+					TaskID:     taskID,
+					AuthorID:   fmt.Sprintf("worker-%d", gid),
+					Kind:       protocol.PostProgress,
+					Recipients: []string{protocol.MemberLead},
+					Body:       fmt.Sprintf("msg %d-%d", gid, i),
+				})
+				if err != nil {
+					errCh <- fmt.Errorf("append %d-%d: %w", gid, i, err)
+					return
+				}
+				if _, err := s.MarkRead(ctx, taskID, protocol.MemberLead, p.Seq); err != nil {
+					errCh <- fmt.Errorf("mark read %d-%d: %w", gid, i, err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// Each task received 4 writers * 10 posts = 40 strictly contiguous seqs 1..40.
+	for _, tid := range []string{taskA.ID, taskB.ID} {
+		posts, err := s.ListBoardPosts(ctx, tid, 0, 0)
+		if err != nil {
+			t.Fatalf("ListBoardPosts(%s): %v", tid, err)
+		}
+		if len(posts) != 40 {
+			t.Fatalf("task %s: expected 40 posts, got %d", tid, len(posts))
+		}
+		for i, p := range posts {
+			want := int64(i + 1)
+			if p.Seq != want {
+				t.Fatalf("task %s: expected contiguous seq %d at index %d, got %d", tid, want, i, p.Seq)
+			}
+		}
+		cur, err := s.GetMemberCursor(ctx, tid, protocol.MemberLead)
+		if err != nil || cur.LastReadSeq != 40 {
+			t.Fatalf("task %s: expected lead last_read_seq=40, got %+v (%v)", tid, cur, err)
+		}
+	}
+
+	// 2) Concurrent resolution race on the same pending permission: exactly ONE winner.
+	perm, err := s.CreatePermissionRequest(ctx, protocol.PermissionRequest{
+		TaskID:        taskA.ID,
+		WorkerID:      workerA.ID,
+		ToolName:      "shell",
+		CommandOrPath: "git push origin feat",
+		Decision:      protocol.DecisionPending,
+	})
+	if err != nil {
+		t.Fatalf("CreatePermissionRequest: %v", err)
+	}
+
+	var winners int32
+	var conflicts int32
+	const racers = 8
+	var rwg sync.WaitGroup
+	for i := 0; i < racers; i++ {
+		rwg.Add(1)
+		go func(idx int) {
+			defer rwg.Done()
+			by := protocol.DecidedByUser
+			if idx%2 == 0 {
+				by = protocol.DecidedByLeadDelegated
+			}
+			_, err := s.ResolvePermissionRequest(ctx, perm.ID, protocol.DecisionAllow, by, "race")
+			if err == nil {
+				atomic.AddInt32(&winners, 1)
+			} else if protocol.IsCode(err, protocol.ErrConflict) {
+				atomic.AddInt32(&conflicts, 1)
+			} else {
+				t.Errorf("unexpected error in resolve race: %v", err)
+			}
+		}(i)
+	}
+	rwg.Wait()
+	if winners != 1 || conflicts != racers-1 {
+		t.Fatalf("expected 1 winner and %d conflicts, got winners=%d conflicts=%d", racers-1, winners, conflicts)
+	}
+}
