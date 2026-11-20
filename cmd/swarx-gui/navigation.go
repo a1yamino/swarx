@@ -110,7 +110,7 @@ func (w *Workbench) openLead(taskID string) {
 		return
 	}
 	w.runAction(func(ctx context.Context) {
-		if err := w.StartAndAttachPTY(ctx, taskID); err != nil {
+		if err := w.ResumeAndAttachPTY(ctx, taskID); err != nil {
 			w.setNotice(fmt.Sprintf("打开负责人会话失败：%v", err))
 		}
 	})

@@ -1,12 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/plugins/terminal"
 
@@ -18,6 +22,7 @@ type terminalAction int
 const (
 	findTerminal terminalAction = iota
 	startTerminal
+	resumeTerminal
 	reconnectTerminal
 )
 
@@ -27,6 +32,10 @@ func (w *Workbench) EnsurePTYAttached(ctx context.Context, taskID string) error 
 
 func (w *Workbench) StartAndAttachPTY(ctx context.Context, taskID string) error {
 	return w.connectTaskTerminal(ctx, taskID, startTerminal)
+}
+
+func (w *Workbench) ResumeAndAttachPTY(ctx context.Context, taskID string) error {
+	return w.connectTaskTerminal(ctx, taskID, resumeTerminal)
 }
 
 // A task switch and an SSE refresh can both request a connection. Serialize
@@ -66,13 +75,13 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 	}
 	if target == "" {
 		w.DetachPTY()
-		if action != startTerminal {
+		if action != startTerminal && action != resumeTerminal {
 			return nil
 		}
 		if !hasTask {
 			return fmt.Errorf("请先选择协作任务")
 		}
-		req, err := w.leadTerminalRequest(snap)
+		req, err := w.leadTerminalRequest(snap, action == resumeTerminal)
 		if err != nil {
 			return err
 		}
@@ -108,7 +117,7 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 	return nil
 }
 
-func (w *Workbench) leadTerminalRequest(snap protocol.TaskSnapshot) (protocol.CreatePTYRequest, error) {
+func (w *Workbench) leadTerminalRequest(snap protocol.TaskSnapshot, resume bool) (protocol.CreatePTYRequest, error) {
 	task := snap.Task
 	req := protocol.CreatePTYRequest{
 		TaskID: task.ID, WorkspacePath: snap.Workspace.RootPath, Cwd: snap.Workspace.RootPath,
@@ -135,17 +144,29 @@ func (w *Workbench) leadTerminalRequest(snap protocol.TaskSnapshot) (protocol.Cr
 			task.ID, task.ID, task.LeadApprovalMode, mergeAuth, task.Goal,
 		)
 	}
+	var sessionCwd string
 	rawLead := strings.TrimSpace(task.LeadAgent)
 	agent := strings.ToLower(rawLead)
 	switch agent {
 	case protocol.AgentCodex, "codex-acp":
 		agent = protocol.AgentCodex
-		if goal != "" {
+		if resume {
+			if sid, scwd := findCodexSessionForTask(snap); sid != "" {
+				req.Args = []string{"resume", sid}
+				sessionCwd = scwd
+			} else if goal == "" {
+				req.Args = []string{"resume", "--last"}
+			} else {
+				req.Args = []string{prompt}
+			}
+		} else if goal != "" {
 			req.Args = []string{prompt}
 		}
 	case "antigravity", protocol.AgentAntigravity:
 		agent = protocol.AgentAntigravity
-		if goal != "" {
+		if resume && goal == "" {
+			req.Args = []string{"--continue"}
+		} else if goal != "" {
 			req.Args = []string{"--prompt-interactive", prompt}
 		}
 	case "shell", "终端":
@@ -161,6 +182,7 @@ func (w *Workbench) leadTerminalRequest(snap protocol.TaskSnapshot) (protocol.Cr
 		if err == nil {
 			req.Args = []string{"-l"}
 		}
+		req.Cwd = pickExistingDir(req.Cwd, sessionCwd, w.workspaceDir)
 		return req, err
 	default:
 		fields := strings.Fields(rawLead)
@@ -181,6 +203,7 @@ func (w *Workbench) leadTerminalRequest(snap protocol.TaskSnapshot) (protocol.Cr
 		if goal != "" {
 			req.Args = append(req.Args, prompt)
 		}
+		req.Cwd = pickExistingDir(req.Cwd, sessionCwd, w.workspaceDir)
 		return req, nil
 	}
 	bin, err := exec.LookPath(agent)
@@ -188,7 +211,179 @@ func (w *Workbench) leadTerminalRequest(snap protocol.TaskSnapshot) (protocol.Cr
 		return req, fmt.Errorf("未找到负责人程序 %s，请安装后重试", agent)
 	}
 	req.Command, err = filepath.Abs(bin)
+	if err == nil {
+		req.Cwd = pickExistingDir(req.Cwd, sessionCwd, w.workspaceDir)
+	}
 	return req, err
+}
+
+func pickExistingDir(candidates ...string) string {
+	for _, dir := range candidates {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			continue
+		}
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			return dir
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		return home
+	}
+	return "/"
+}
+
+type codexRolloutMeta struct {
+	Timestamp string `json:"timestamp"`
+	Type      string `json:"type"`
+	Payload   struct {
+		ID             string `json:"id"`
+		SessionID      string `json:"session_id"`
+		ParentThreadID string `json:"parent_thread_id"`
+		Timestamp      string `json:"timestamp"`
+		Cwd            string `json:"cwd"`
+	} `json:"payload"`
+}
+
+func findCodexSessionForTask(snap protocol.TaskSnapshot) (sessionID, sessionCwd string) {
+	codexHome := strings.TrimSpace(os.Getenv("CODEX_HOME"))
+	if codexHome == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return "", ""
+		}
+		codexHome = filepath.Join(home, ".codex")
+	}
+	sessionsRoot := filepath.Join(codexHome, "sessions")
+	if info, err := os.Stat(sessionsRoot); err != nil || !info.IsDir() {
+		return "", ""
+	}
+
+	workerSessions := make(map[string]bool, len(snap.Workers))
+	for _, wk := range snap.Workers {
+		if id := strings.TrimSpace(wk.NativeSessionID); id != "" {
+			workerSessions[id] = true
+		}
+	}
+
+	taskCreated := snap.Task.CreatedAt
+	taskRoot := cleanPathForCompare(snap.Workspace.RootPath)
+
+	var (
+		bestByTaskID    string
+		bestByTaskCwd   string
+		bestByTaskDelta = math.MaxFloat64
+
+		bestByCwd    string
+		bestByCwdDir string
+		bestCwdDelta = math.MaxFloat64
+	)
+
+	_ = filepath.WalkDir(sessionsRoot, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
+			return nil
+		}
+		if !taskCreated.IsZero() {
+			if info, err := d.Info(); err == nil && info.ModTime().Before(taskCreated.Add(-1*time.Minute)) {
+				return nil
+			}
+		}
+
+		meta, mentionsTask, sessTime, ok := readCodexRolloutCandidate(path, snap.Task.ID)
+		if !ok {
+			return nil
+		}
+		if meta.Payload.ParentThreadID != "" {
+			return nil
+		}
+		sid := strings.TrimSpace(meta.Payload.ID)
+		if sid == "" {
+			sid = strings.TrimSpace(meta.Payload.SessionID)
+		}
+		if sid == "" || workerSessions[sid] {
+			return nil
+		}
+
+		delta := 0.0
+		if !taskCreated.IsZero() && !sessTime.IsZero() {
+			delta = math.Abs(sessTime.Sub(taskCreated).Seconds())
+		}
+
+		if mentionsTask {
+			if bestByTaskID == "" || delta < bestByTaskDelta {
+				bestByTaskID = sid
+				bestByTaskCwd = meta.Payload.Cwd
+				bestByTaskDelta = delta
+			}
+		}
+
+		if taskRoot != "" && cleanPathForCompare(meta.Payload.Cwd) == taskRoot {
+			if taskCreated.IsZero() || sessTime.IsZero() || !sessTime.Before(taskCreated.Add(-15*time.Second)) {
+				if bestByCwd == "" || delta < bestCwdDelta {
+					bestByCwd = sid
+					bestByCwdDir = meta.Payload.Cwd
+					bestCwdDelta = delta
+				}
+			}
+		}
+		return nil
+	})
+
+	if bestByTaskID != "" {
+		return bestByTaskID, bestByTaskCwd
+	}
+	return bestByCwd, bestByCwdDir
+}
+
+func readCodexRolloutCandidate(path, taskID string) (meta codexRolloutMeta, mentionsTask bool, sessTime time.Time, ok bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return meta, false, time.Time{}, false
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	if !scanner.Scan() {
+		return meta, false, time.Time{}, false
+	}
+	firstLine := scanner.Text()
+	if err := json.Unmarshal([]byte(firstLine), &meta); err != nil || meta.Type != "session_meta" {
+		return meta, false, time.Time{}, false
+	}
+	tsRaw := strings.TrimSpace(meta.Payload.Timestamp)
+	if tsRaw == "" {
+		tsRaw = strings.TrimSpace(meta.Timestamp)
+	}
+	if tsRaw != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, tsRaw); err == nil {
+			sessTime = parsed
+		}
+	}
+	if taskID != "" {
+		if strings.Contains(firstLine, taskID) {
+			mentionsTask = true
+		} else {
+			for scanner.Scan() {
+				if strings.Contains(scanner.Text(), taskID) {
+					mentionsTask = true
+					break
+				}
+			}
+		}
+	}
+	return meta, mentionsTask, sessTime, true
+}
+
+func cleanPathForCompare(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(p)
 }
 
 func (w *Workbench) terminalExited(id string, code int) {
