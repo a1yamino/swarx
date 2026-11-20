@@ -11,10 +11,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
-// EnsureDaemon checks whether open-swarmd is reachable on the configured Unix
+// EnsureDaemon checks whether swarxd is reachable on the configured Unix
 // socket; if not, it spawns the daemon in the background (when auto-start is
 // enabled) and polls /v1/health until ready or the start timeout expires.
 func (c *Client) EnsureDaemon(ctx context.Context) error {
@@ -22,7 +22,7 @@ func (c *Client) EnsureDaemon(ctx context.Context) error {
 		return nil
 	}
 	if !c.autoStart {
-		return protocol.Errorf(protocol.ErrDaemonUnavailable, "open-swarmd is not running at %s", c.socketPath).WithRetryable(true)
+		return protocol.Errorf(protocol.ErrDaemonUnavailable, "swarxd is not running at %s", c.socketPath).WithRetryable(true)
 	}
 
 	c.startMu.Lock()
@@ -38,11 +38,11 @@ func (c *Client) EnsureDaemon(ctx context.Context) error {
 
 	if c.startDaemonFn != nil {
 		if err := c.startDaemonFn(startCtx, c.socketPath); err != nil {
-			return protocol.WrapError(protocol.ErrDaemonUnavailable, "start open-swarmd", err).WithRetryable(true)
+			return protocol.WrapError(protocol.ErrDaemonUnavailable, "start swarxd", err).WithRetryable(true)
 		}
 	} else {
 		if err := c.spawnDaemonProcess(); err != nil {
-			return protocol.WrapError(protocol.ErrDaemonUnavailable, "spawn open-swarmd process", err).WithRetryable(true)
+			return protocol.WrapError(protocol.ErrDaemonUnavailable, "spawn swarxd process", err).WithRetryable(true)
 		}
 	}
 
@@ -74,7 +74,7 @@ func (c *Client) waitUntilReady(ctx context.Context) error {
 			timer.Stop()
 			return protocol.WrapError(
 				protocol.ErrDaemonUnavailable,
-				fmt.Sprintf("open-swarmd did not become ready at %s within %s", c.socketPath, c.startTimeout),
+				fmt.Sprintf("swarxd did not become ready at %s within %s", c.socketPath, c.startTimeout),
 				lastErr,
 			).WithRetryable(true)
 		case <-timer.C:
@@ -100,7 +100,7 @@ func (c *Client) spawnDaemonProcess() error {
 	if bin == "" {
 		exe, err := os.Executable()
 		if err != nil {
-			return fmt.Errorf("resolve open-swarm executable: %w", err)
+			return fmt.Errorf("resolve swarx executable: %w", err)
 		}
 		bin = exe
 	}
@@ -117,7 +117,7 @@ func (c *Client) spawnDaemonProcess() error {
 	defer devNull.Close()
 
 	logFile := devNull
-	if lf, err := os.OpenFile(filepath.Join(socketDir, "open-swarmd.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+	if lf, err := os.OpenFile(filepath.Join(socketDir, "swarxd.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
 		logFile = lf
 		defer lf.Close()
 	}

@@ -94,8 +94,8 @@ type PermissionRequest struct {
 	ResolvedAt    *time.Time      `json:"resolved_at,omitempty"`
 }
 
-// PTYSession records a foreground interactive CLI session hosted by open-swarmd
-// and shared between the MyGo desktop GUI and `open-swarm attach`.
+// PTYSession records a foreground interactive CLI session hosted by swarxd
+// and shared between the MyGo desktop GUI and `swarx attach`.
 type PTYSession struct {
 	ID          string    `json:"id"`
 	WorkspaceID string    `json:"workspace_id"`
@@ -137,7 +137,7 @@ type DetectedCLI struct {
 	Authorized   bool   `json:"authorized"`
 }
 
-// ProfileIssue reports an error or warning from `open-swarm profiles validate`.
+// ProfileIssue reports an error or warning from `swarx profiles validate`.
 type ProfileIssue struct {
 	ProfileID string `json:"profile_id,omitempty"`
 	Severity  string `json:"severity"` // "error" or "warning"

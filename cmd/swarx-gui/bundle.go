@@ -11,9 +11,9 @@ import (
 )
 
 const (
-	defaultBundleID   = "io.openswarm.workbench"
-	defaultBundleName = "Open Swarm"
-	defaultExecName   = "open-swarm-gui"
+	defaultBundleID   = "io.swarx.workbench"
+	defaultBundleName = "Swarx"
+	defaultExecName   = "swarx-gui"
 	defaultAppVersion = "0.1.0"
 )
 
@@ -32,7 +32,7 @@ type BundleOptions struct {
 // BuildAppBundle assembles a minimal macOS .app bundle directory layout:
 //
 //	<OutputDir>/Contents/Info.plist
-//	<OutputDir>/Contents/MacOS/open-swarm-gui
+//	<OutputDir>/Contents/MacOS/swarx-gui
 //	<OutputDir>/Contents/Resources/libghostty-vt.dylib
 func BuildAppBundle(opts BundleOptions) (string, error) {
 	if strings.TrimSpace(opts.OutputDir) == "" {

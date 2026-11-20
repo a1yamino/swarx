@@ -11,8 +11,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/a1yamino/open-swarm/internal/client"
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/client"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 // Mode selects which isolated tool surface the MCP server exposes.
@@ -30,7 +30,7 @@ func (m Mode) Valid() bool {
 	return m == ModeLead || m == ModeWorker
 }
 
-// Backend defines the open-swarmd operations required by the MCP server.
+// Backend defines the swarxd operations required by the MCP server.
 // *client.Client directly implements Backend.
 type Backend interface {
 	ListProfiles(ctx context.Context, req protocol.ListProfilesRequest) (*protocol.ListProfilesResponse, error)
@@ -109,9 +109,9 @@ func NewServer(backend Backend, cfg Config) (*Server, error) {
 	}
 	if cfg.ServerName == "" {
 		if cfg.Mode == ModeWorker {
-			cfg.ServerName = "open-swarm-worker"
+			cfg.ServerName = "swarx-worker"
 		} else {
-			cfg.ServerName = "open-swarm"
+			cfg.ServerName = "swarx"
 		}
 	}
 	if cfg.ServerVersion == "" {
@@ -481,7 +481,7 @@ func (s *Server) untrackInflight(idKey string) {
 
 func (s *Server) logf(format string, args ...any) {
 	if s.cfg.Stderr != nil {
-		_, _ = fmt.Fprintf(s.cfg.Stderr, "[open-swarm-mcp] "+format+"\n", args...)
+		_, _ = fmt.Fprintf(s.cfg.Stderr, "[swarx-mcp] "+format+"\n", args...)
 	}
 }
 

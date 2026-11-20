@@ -11,7 +11,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/a1yamino/open-swarm/tests/fakeacp"
+	"github.com/a1yamino/swarx/tests/fakeacp"
 )
 
 func main() {

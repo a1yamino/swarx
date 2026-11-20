@@ -8,8 +8,8 @@ import (
 	"os/exec"
 	"path/filepath"
 
-	"github.com/a1yamino/open-swarm/internal/client"
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/client"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 func defaultLookPath(file string) (string, error) {
@@ -17,7 +17,7 @@ func defaultLookPath(file string) (string, error) {
 }
 
 // DoctorReport summarizes read-only local environment, CLI candidate, and
-// daemon health checks produced by `open-swarm doctor`.
+// daemon health checks produced by `swarx doctor`.
 type DoctorReport struct {
 	Version        string                              `json:"version"`
 	SocketPath     string                              `json:"socket_path"`
@@ -82,7 +82,7 @@ func (a *App) cmdDoctor(ctx context.Context, g *globalOpts, args []string) int {
 	}
 
 	return a.succeed(*g, report, func(w io.Writer) {
-		fmt.Fprintf(w, "open-swarm doctor (version %s)\n", report.Version)
+		fmt.Fprintf(w, "swarx doctor (version %s)\n", report.Version)
 		fmt.Fprintf(w, "  Socket:   %s\n", report.SocketPath)
 		if report.DaemonRunning {
 			fmt.Fprintf(w, "  Daemon:   running (pid=%d)\n", report.DaemonHealth.PID)

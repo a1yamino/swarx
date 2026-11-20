@@ -16,7 +16,7 @@ import (
 
 	"github.com/egoist/mygo/plugins/terminal"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 func TestRingBufferWrapAndCopy(t *testing.T) {
@@ -613,5 +613,44 @@ func TestUnixSocketHTTPUpgradeAttachEndToEnd(t *testing.T) {
 	}
 	if _, exists := mgr.Get(sid); exists {
 		t.Fatal("session still registered after DELETE")
+	}
+}
+
+func TestBuildPTYEnvStripsNoColorAndHeadlessVars(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	t.Setenv("CI", "1")
+	t.Setenv("CODEX_CI", "1")
+	t.Setenv("CODEX_SHELL", "1")
+	t.Setenv("CODEX_TOOL_CALL_ID", "call_123")
+	t.Setenv("FORCE_COLOR", "0")
+	t.Setenv("CLICOLOR_FORCE", "0")
+	t.Setenv("TERM_PROGRAM", "headless")
+	t.Setenv("CLICOLOR", "0")
+
+	env := buildPTYEnv(map[string]string{"SWARX_TASK_ID": "task_abc"})
+	got := make(map[string]string, len(env))
+	for _, entry := range env {
+		k, v, ok := strings.Cut(entry, "=")
+		if ok {
+			got[k] = v
+		}
+	}
+
+	for _, stripped := range []string{"NO_COLOR", "CI", "CODEX_CI", "CODEX_SHELL", "CODEX_TOOL_CALL_ID", "FORCE_COLOR", "CLICOLOR_FORCE", "TERM_PROGRAM"} {
+		if _, exists := got[stripped]; exists {
+			t.Fatalf("expected %s to be stripped from PTY env, got %q", stripped, got[stripped])
+		}
+	}
+	if got["TERM"] != "xterm-256color" {
+		t.Fatalf("TERM = %q, want xterm-256color", got["TERM"])
+	}
+	if got["COLORTERM"] != "truecolor" {
+		t.Fatalf("COLORTERM = %q, want truecolor", got["COLORTERM"])
+	}
+	if got["CLICOLOR"] != "1" {
+		t.Fatalf("CLICOLOR = %q, want 1", got["CLICOLOR"])
+	}
+	if got["SWARX_TASK_ID"] != "task_abc" {
+		t.Fatalf("SWARX_TASK_ID = %q, want task_abc", got["SWARX_TASK_ID"])
 	}
 }

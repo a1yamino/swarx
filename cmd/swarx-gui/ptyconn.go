@@ -9,8 +9,8 @@ import (
 
 	"github.com/egoist/mygo/plugins/terminal"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
-	"github.com/a1yamino/open-swarm/internal/ptyhost"
+	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/ptyhost"
 )
 
 type streamChunk struct {

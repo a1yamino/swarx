@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 func shortSocketPath(t *testing.T) string {
@@ -56,14 +56,14 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func TestDefaultSocketPath(t *testing.T) {
-	t.Setenv(EnvSocketPath, "/tmp/custom-open-swarm.sock")
-	if got := DefaultSocketPath(); got != "/tmp/custom-open-swarm.sock" {
+	t.Setenv(EnvSocketPath, "/tmp/custom-swarx.sock")
+	if got := DefaultSocketPath(); got != "/tmp/custom-swarx.sock" {
 		t.Fatalf("expected env override socket path, got %q", got)
 	}
 
 	t.Setenv(EnvSocketPath, "")
 	got := DefaultSocketPath()
-	wantSuffix := filepath.Join(".local", "state", "open-swarm", "open-swarmd.sock")
+	wantSuffix := filepath.Join(".local", "state", "swarx", "swarxd.sock")
 	if !strings.HasSuffix(got, wantSuffix) {
 		t.Fatalf("expected default socket path ending with %q, got %q", wantSuffix, got)
 	}
@@ -662,7 +662,7 @@ func TestClientPTYFrameStream(t *testing.T) {
 		}
 		defer conn.Close()
 
-		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: open-swarm-pty\r\n\r\n")
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: swarx-pty\r\n\r\n")
 		_ = rw.Flush()
 
 		enc := json.NewEncoder(conn)

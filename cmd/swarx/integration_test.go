@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/a1yamino/open-swarm/internal/client"
-	"github.com/a1yamino/open-swarm/internal/mcp"
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/client"
+	"github.com/a1yamino/swarx/internal/mcp"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
@@ -31,7 +31,7 @@ func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
 	stateDir := filepath.Join(tmpRoot, "state")
 	cfgDir := filepath.Join(tmpRoot, "cfg")
 	repoDir := filepath.Join(tmpRoot, "repo")
-	binPath := filepath.Join(tmpRoot, "open-swarm")
+	binPath := filepath.Join(tmpRoot, "swarx")
 
 	for _, dir := range []string{stateDir, cfgDir, repoDir} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -44,13 +44,13 @@ func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
 	buildCmd := exec.CommandContext(buildCtx, "go", "build", "-mod=readonly", "-o", binPath, ".")
 	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("go build open-swarm failed: %v\n%s", err, string(out))
+		t.Fatalf("go build swarx failed: %v\n%s", err, string(out))
 	}
 
 	env := append(os.Environ(),
-		"OPEN_SWARM_SOCKET="+sockPath,
-		"OPEN_SWARM_STATE_DIR="+stateDir,
-		"OPEN_SWARM_CONFIG_DIR="+cfgDir,
+		"SWARX_SOCKET="+sockPath,
+		"SWARX_STATE_DIR="+stateDir,
+		"SWARX_CONFIG_DIR="+cfgDir,
 	)
 
 	// Ensure cleanup shuts down any lazy-started daemon cleanly via SIGTERM.
@@ -84,19 +84,19 @@ func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
 		if err := cmd.Run(); err != nil {
-			t.Fatalf("open-swarm %v failed: %v\nstdout: %s\nstderr: %s", args, err, stdout.String(), stderr.String())
+			t.Fatalf("swarx %v failed: %v\nstdout: %s\nstderr: %s", args, err, stdout.String(), stderr.String())
 		}
 		var resp protocol.CLIResponse
 		if err := json.Unmarshal(stdout.Bytes(), &resp); err != nil {
 			t.Fatalf("unmarshal CLIResponse from %v (%q): %v", args, stdout.String(), err)
 		}
 		if !resp.OK {
-			t.Fatalf("open-swarm %v returned ok=false: %+v", args, resp)
+			t.Fatalf("swarx %v returned ok=false: %+v", args, resp)
 		}
 		return resp
 	}
 
-	// 1. First CLI invocation (`status --json`) must lazy-start open-swarmd and succeed.
+	// 1. First CLI invocation (`status --json`) must lazy-start swarxd and succeed.
 	statusResp := runCLI("status", "--json")
 	statusBytes, _ := json.Marshal(statusResp.Data)
 	var listTasks protocol.ListTasksResponse
@@ -104,7 +104,7 @@ func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
 		t.Fatalf("decode status tasks: %v", err)
 	}
 
-	// Verify SQLite state.db was created inside the isolated OPEN_SWARM_STATE_DIR.
+	// Verify SQLite state.db was created inside the isolated SWARX_STATE_DIR.
 	if _, err := os.Stat(filepath.Join(stateDir, "state.db")); err != nil {
 		t.Fatalf("expected isolated state.db inside %s: %v", stateDir, err)
 	}
@@ -134,7 +134,7 @@ func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
 		t.Fatalf("expected synthesized self profile, got %+v", profList)
 	}
 
-	// 4. Verify `open-swarm mcp` stdio JSON-RPC 2.0 handshake & tool call against the live daemon.
+	// 4. Verify `swarx mcp` stdio JSON-RPC 2.0 handshake & tool call against the live daemon.
 	mcpCtx, mcpCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer mcpCancel()
 	mcpCmd := exec.CommandContext(mcpCtx, binPath, "mcp", "--mode=lead", "--workspace", repoDir, "--lead-agent", protocol.AgentAntigravity)
@@ -152,7 +152,7 @@ func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
 	var mcpStderr bytes.Buffer
 	mcpCmd.Stderr = &mcpStderr
 	if err := mcpCmd.Start(); err != nil {
-		t.Fatalf("start open-swarm mcp: %v", err)
+		t.Fatalf("start swarx mcp: %v", err)
 	}
 
 	reader := bufio.NewReader(stdoutPipe)
@@ -200,7 +200,7 @@ func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
 
 	_ = stdinPipe.Close()
 	if err := mcpCmd.Wait(); err != nil {
-		t.Fatalf("open-swarm mcp wait failed: %v (stderr=%s)", err, mcpStderr.String())
+		t.Fatalf("swarx mcp wait failed: %v (stderr=%s)", err, mcpStderr.String())
 	}
 
 	// 5. Explicitly verify clean daemon shutdown removes socket & PID file.

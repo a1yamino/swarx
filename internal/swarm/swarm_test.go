@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/a1yamino/open-swarm/internal/policy"
-	"github.com/a1yamino/open-swarm/internal/profile"
-	"github.com/a1yamino/open-swarm/internal/protocol"
-	"github.com/a1yamino/open-swarm/internal/store"
+	"github.com/a1yamino/swarx/internal/policy"
+	"github.com/a1yamino/swarx/internal/profile"
+	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/store"
 )
 
 // --- Controllable Test Runtime & Worktree Stubs ---
@@ -1235,5 +1235,72 @@ func TestNonBoardWaitEventsExceedLatestBoardSeq(t *testing.T) {
 	ev2, err := coord.Wait(ctx, taskID, ev1.Seq, 2*time.Second)
 	if err != nil || ev2.Type != protocol.EventMergeConflict || ev2.Seq <= ev1.Seq {
 		t.Fatalf("expected merge_conflict with Seq > %d, got %+v (%v)", ev1.Seq, ev2, err)
+	}
+}
+
+func TestCreateTaskReuseUpgradesEmptySessionInPlace(t *testing.T) {
+	ctx := context.Background()
+	wt := newStubWorktree()
+	coord, repoDir, _ := newTestCoordinator(t, nil, wt, -1)
+
+	// 1. Simulate opening a clean interactive Codex terminal session (Goal == "", 0 workers).
+	placeholder, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath:    repoDir,
+		Title:            "Codex · repo",
+		Goal:             "",
+		LeadAgent:        protocol.AgentCodex,
+		LeadApprovalMode: protocol.ApprovalLeadDelegated,
+		AllowLeadMerge:   true,
+	})
+	if err != nil {
+		t.Fatalf("create placeholder: %v", err)
+	}
+
+	// 2. From inside that terminal ($SWARX_TASK_ID), upgrading via ReuseTaskID updates
+	// the existing task in-place while preserving ID, LeadAgent, LeadApprovalMode, AllowLeadMerge.
+	altRepo := t.TempDir()
+	upgraded, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: altRepo,
+		Title:         "三人试麦协作",
+		Goal:          "组织三人试麦对话并记录结果",
+		ReuseTaskID:   placeholder.Task.ID,
+	})
+	if err != nil {
+		t.Fatalf("upgrade task in-place: %v", err)
+	}
+	if upgraded.Task.ID != placeholder.Task.ID {
+		t.Fatalf("expected reused task ID %q, got %q", placeholder.Task.ID, upgraded.Task.ID)
+	}
+	if upgraded.Task.Title != "三人试麦协作" || upgraded.Task.Goal != "组织三人试麦对话并记录结果" {
+		t.Fatalf("unexpected upgraded title/goal: %+v", upgraded.Task)
+	}
+	if upgraded.Task.LeadAgent != protocol.AgentCodex ||
+		upgraded.Task.LeadApprovalMode != protocol.ApprovalLeadDelegated ||
+		!upgraded.Task.AllowLeadMerge {
+		t.Fatalf("in-place upgrade lost host session lead/policy: %+v", upgraded.Task)
+	}
+	all, err := coord.ListTasks(ctx, "", "", "")
+	if err != nil || len(all.Tasks) != 1 {
+		t.Fatalf("expected exactly 1 task after in-place reuse, got %d (%v)", len(all.Tasks), err)
+	}
+
+	// 3. Once a worker has been spawned, calling CreateTask with the same ReuseTaskID
+	// must NOT overwrite the active multi-worker task; it creates a fresh task instead.
+	if _, err := coord.SpawnWorker(ctx, upgraded.Task.ID, protocol.SpawnWorkerRequest{
+		Name: "shop", Role: protocol.RoleGeneral, ProfileID: "self", Brief: "say hi", Worktree: protocol.WorktreeOff,
+	}); err != nil {
+		t.Fatalf("spawn worker: %v", err)
+	}
+	second, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: repoDir,
+		Title:         "第二个独立任务",
+		Goal:          "不能覆盖已有成员的任务",
+		ReuseTaskID:   placeholder.Task.ID,
+	})
+	if err != nil {
+		t.Fatalf("create second task when reuse has workers: %v", err)
+	}
+	if second.Task.ID == placeholder.Task.ID {
+		t.Fatalf("expected new task ID when reused task already has workers, got same ID %q", second.Task.ID)
 	}
 }

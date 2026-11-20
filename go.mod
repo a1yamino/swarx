@@ -1,4 +1,4 @@
-module github.com/a1yamino/open-swarm
+module github.com/a1yamino/swarx
 
 go 1.27.3
 

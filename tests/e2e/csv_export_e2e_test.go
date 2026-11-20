@@ -19,18 +19,18 @@ import (
 
 	sdk "github.com/coder/acp-go-sdk"
 
-	"github.com/a1yamino/open-swarm/internal/acp"
-	"github.com/a1yamino/open-swarm/internal/client"
-	"github.com/a1yamino/open-swarm/internal/daemon"
-	"github.com/a1yamino/open-swarm/internal/mcp"
-	"github.com/a1yamino/open-swarm/internal/protocol"
-	"github.com/a1yamino/open-swarm/internal/swarm"
-	"github.com/a1yamino/open-swarm/internal/worktree"
-	"github.com/a1yamino/open-swarm/tests/fakeacp"
+	"github.com/a1yamino/swarx/internal/acp"
+	"github.com/a1yamino/swarx/internal/client"
+	"github.com/a1yamino/swarx/internal/daemon"
+	"github.com/a1yamino/swarx/internal/mcp"
+	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/swarm"
+	"github.com/a1yamino/swarx/internal/worktree"
+	"github.com/a1yamino/swarx/tests/fakeacp"
 )
 
 // e2eWorkerHandler handles one scripted ACP worker turn using real MCP worker
-// tools backed by the running open-swarmd server.
+// tools backed by the running swarxd server.
 type e2eWorkerHandler func(ctx context.Context, tc *fakeacp.TurnContext, wmcp *mcpSession) (sdk.PromptResponse, error)
 
 // e2eRig wires together a real daemon.Server over Unix socket, real SQLite WAL
@@ -197,12 +197,12 @@ func newE2ERig(t *testing.T, opts e2eRigOptions) *e2eRig {
 			rig.mu.Unlock()
 			return []swarm.MCPServerConfig{
 				{
-					Name:    "openswarm",
+					Name:    "swarx",
 					Command: "in-process-mcp-worker",
 					Args:    []string{"--task", taskID, "--worker", workerID},
 					Env: map[string]string{
-						"OPEN_SWARM_SOCKET":       rig.sockPath,
-						"OPEN_SWARM_WORKER_TOKEN": workerToken,
+						"SWARX_SOCKET":       rig.sockPath,
+						"SWARX_WORKER_TOKEN": workerToken,
 					},
 				},
 			}
@@ -274,7 +274,7 @@ func (r *e2eRig) newLeadMCP() *mcpSession {
 
 func (r *e2eRig) exportArtifacts(taskID, label string) string {
 	r.t.Helper()
-	baseDir := strings.TrimSpace(os.Getenv("OPEN_SWARM_E2E_ARTIFACT_DIR"))
+	baseDir := strings.TrimSpace(os.Getenv("SWARX_E2E_ARTIFACT_DIR"))
 	if baseDir == "" {
 		baseDir = r.t.TempDir()
 	}

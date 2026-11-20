@@ -1,4 +1,4 @@
-// Package store implements the SQLite persistence layer for open-swarmd using
+// Package store implements the SQLite persistence layer for swarxd using
 // pure-Go modernc.org/sqlite (CGO_ENABLED=0) in WAL mode with foreign keys and
 // busy timeout enforced on every connection.
 package store
@@ -18,7 +18,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 // Store wraps the SQLite database connection pool and enforces schema

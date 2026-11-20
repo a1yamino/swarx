@@ -13,12 +13,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/a1yamino/open-swarm/internal/acp"
-	"github.com/a1yamino/open-swarm/internal/client"
-	"github.com/a1yamino/open-swarm/internal/profile"
-	"github.com/a1yamino/open-swarm/internal/protocol"
-	"github.com/a1yamino/open-swarm/internal/swarm"
-	"github.com/a1yamino/open-swarm/tests/fakeacp"
+	"github.com/a1yamino/swarx/internal/acp"
+	"github.com/a1yamino/swarx/internal/client"
+	"github.com/a1yamino/swarx/internal/profile"
+	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/swarm"
+	"github.com/a1yamino/swarx/tests/fakeacp"
 )
 
 func testSocketDir(t *testing.T) string {
@@ -365,7 +365,7 @@ func TestDaemonPTYCreateAttachResizeAndDisconnectKeepalive(t *testing.T) {
 	ctx := context.Background()
 	_, cli, repoDir := startTestDaemon(t, nil)
 
-	// Start an interactive `/bin/sh` PTY session hosted by open-swarmd.
+	// Start an interactive `/bin/sh` PTY session hosted by swarxd.
 	createResp, err := cli.CreatePTYSession(ctx, protocol.CreatePTYRequest{
 		WorkspacePath: repoDir,
 		Command:       "/bin/sh",
@@ -395,7 +395,7 @@ func TestDaemonPTYCreateAttachResizeAndDisconnectKeepalive(t *testing.T) {
 	}
 
 	// Send a command and read output frame.
-	if err := conn1.WriteInput([]byte("echo OPEN_SWARM_PTY_OK\n")); err != nil {
+	if err := conn1.WriteInput([]byte("echo SWARX_PTY_OK\n")); err != nil {
 		t.Fatalf("WriteInput: %v", err)
 	}
 
@@ -408,12 +408,12 @@ func TestDaemonPTYCreateAttachResizeAndDisconnectKeepalive(t *testing.T) {
 		}
 		if f.Type == protocol.PTYFrameOutput || f.Type == protocol.PTYFrameSnapshot {
 			collected.Write(f.Data)
-			if strings.Contains(collected.String(), "OPEN_SWARM_PTY_OK") {
+			if strings.Contains(collected.String(), "SWARX_PTY_OK") {
 				break
 			}
 		}
 	}
-	if !strings.Contains(collected.String(), "OPEN_SWARM_PTY_OK") {
+	if !strings.Contains(collected.String(), "SWARX_PTY_OK") {
 		t.Fatalf("did not receive expected PTY output, got %q", collected.String())
 	}
 
@@ -426,7 +426,7 @@ func TestDaemonPTYCreateAttachResizeAndDisconnectKeepalive(t *testing.T) {
 	}
 	defer conn2.Close()
 
-	// Re-attach delivers in-band resize frame (100x30) followed by ring-buffer snapshot containing OPEN_SWARM_PTY_OK.
+	// Re-attach delivers in-band resize frame (100x30) followed by ring-buffer snapshot containing SWARX_PTY_OK.
 	sawResize := false
 	sawSnapshot := false
 	reattachDeadline := time.Now().Add(3 * time.Second)
@@ -438,12 +438,12 @@ func TestDaemonPTYCreateAttachResizeAndDisconnectKeepalive(t *testing.T) {
 		if f2.Type == protocol.PTYFrameResize && f2.Cols == 100 && f2.Rows == 30 {
 			sawResize = true
 		}
-		if f2.Type == protocol.PTYFrameSnapshot && strings.Contains(string(f2.Data), "OPEN_SWARM_PTY_OK") {
+		if f2.Type == protocol.PTYFrameSnapshot && strings.Contains(string(f2.Data), "SWARX_PTY_OK") {
 			sawSnapshot = true
 		}
 	}
 	if !sawResize || !sawSnapshot {
-		t.Fatalf("expected resize(100x30) and snapshot containing OPEN_SWARM_PTY_OK on re-attach (sawResize=%v sawSnapshot=%v)", sawResize, sawSnapshot)
+		t.Fatalf("expected resize(100x30) and snapshot containing SWARX_PTY_OK on re-attach (sawResize=%v sawSnapshot=%v)", sawResize, sawSnapshot)
 	}
 
 	if err := cli.DeletePTYSession(ctx, sessID); err != nil {
@@ -718,7 +718,7 @@ func doRawUnixGET(ctx context.Context, socketPath, path string, out any) error {
 	}
 	defer tr.CloseIdleConnections()
 	hc := &http.Client{Transport: tr, Timeout: 5 * time.Second}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://open-swarmd"+path, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://swarxd"+path, nil)
 	if err != nil {
 		return err
 	}

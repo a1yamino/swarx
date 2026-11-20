@@ -1,5 +1,5 @@
 // Package mcp implements a pure Go JSON-RPC 2.0 stdio Model Context Protocol
-// (MCP) server for Open Swarm with strict dispatcher-level isolation between
+// (MCP) server for Swarx with strict dispatcher-level isolation between
 // foreground lead mode and restricted background worker mode.
 package mcp
 
@@ -13,7 +13,7 @@ const (
 	DefaultProtocolVersion = "2024-11-05"
 )
 
-// Standard JSON-RPC 2.0 and Open Swarm MCP error codes.
+// Standard JSON-RPC 2.0 and Swarx MCP error codes.
 const (
 	CodeParseError     = -32700
 	CodeInvalidRequest = -32600

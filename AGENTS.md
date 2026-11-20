@@ -1,78 +1,67 @@
-# Open Swarm 开发与交付规范（AGENTS.md）
+# Swarx development and delivery guidelines
 
-本项目采用纯 Go 单栈实现本地多智能体协作运行时与原生桌面工作台。详细架构与实施基线见 [DESIGN.md](DESIGN.md)、[实施计划](docs/implementation-plan.md) 与 [Swarm 工作原理](docs/google-swarm.md)。
+Swarx uses Go for its local multi-agent runtime and native desktop workbench. See the [design](DESIGN.md), [implementation plan](docs/implementation-plan.md), and [guide to how Swarm works](docs/google-swarm.md) for the architecture and implementation baseline.
 
----
+## Local delivery during development
 
-## 一、开发阶段默认本地交付规则
+After changing and validating executable code in the CLI, daemon, MCP server, or desktop app, install the complete standalone binaries locally. Users must be able to run the installed tools directly without `go run` or temporary development scripts.
 
-在每次修改并验证通过任何可运行代码（CLI、守护进程、MCP 或桌面端）后，**默认必须交付完整、自包含的独立二进制到本机可直接使用的位置**（严禁要求用户依赖 `go run` 或临时开发脚本运行）：
+1. Build and install both binaries with `CGO_ENABLED=0`. The installation directory is `$(go env GOBIN)`, or `$(go env GOPATH)/bin` when `GOBIN` is empty. Keep it on `PATH`. On this machine it is `/Users/pluto/go/bin`.
+2. Install the self-contained desktop app at `/Applications/Swarx.app`. Generate the bundle in a temporary staging directory with `swarx-gui --bundle-app`. Include the full, matching-architecture CLI at `Contents/MacOS/swarx` so the app can start `swarxd` on demand when opened from Finder.
+3. Include `Contents/Resources/libghostty-vt.dylib` and an `Info.plist` under `Contents` with a `CFBundleIdentifier` for native macOS notifications. Apply a deep ad-hoc signature before replacing the installed app. Keep built binaries and app bundles outside the repository.
 
-1. **构建完整独立二进制（全程 `CGO_ENABLED=0`）并默认把 CLI 加入 `PATH`**：
-   - 使用 `CGO_ENABLED=0 go install ./cmd/open-swarm ./cmd/open-swarm-gui` 将完整的独立二进制 `open-swarm` 与 `open-swarm-gui` 安装到 `$(go env GOBIN)`（若 `GOBIN` 为空则为 `$(go env GOPATH)/bin`，本机默认为 `/Users/pluto/go/bin`，已在 `$PATH` 中）。
-2. **默认将完整自包含的桌面 App 安装到 `/Applications/OpenSwarm.app`**：
-   - 在临时 staging 目录使用 `open-swarm-gui --bundle-app` 生成 macOS `.app` bundle；
-   - 必须把同架构完整 `open-swarm` 二进制一并拷入 `OpenSwarm.app/Contents/MacOS/open-swarm`（使 `.app` 双击启动即可自动懒启动 `open-swarmd`，不依赖外部环境）；
-   - 确保 `Contents/Resources/libghostty-vt.dylib` 与 `Contents/Info.plist`（含 `CFBundleIdentifier` 以启用 macOS 原生系统通知）齐全；
-   - 执行 `codesign --force --deep --sign -` 完成 ad-hoc 深度签名后，覆盖安装到 `/Applications/OpenSwarm.app`；
-   - 使用临时目录 staging，不在仓库内残留编译出的二进制或 `.app` 目录。
-
-### 标准一键安装与自检命令
+### Install and verify
 
 ```bash
 set -euo pipefail
 cd /Users/pluto/open-swarm
 
-# 1. 构建并安装完整独立二进制到 PATH
-CGO_ENABLED=0 go install ./cmd/open-swarm ./cmd/open-swarm-gui
+# Install the CLI and desktop executable on PATH.
+CGO_ENABLED=0 go install ./cmd/swarx ./cmd/swarx-gui
 
 BIN_DIR="$(go env GOBIN)"
 if [ -z "$BIN_DIR" ]; then
   BIN_DIR="$(go env GOPATH)/bin"
 fi
 
-# 2. 在临时目录打包自包含的完整 OpenSwarm.app 并签章安装到 /Applications
-STAGE="$(mktemp -d /tmp/open-swarm-app-stage.XXXXXX)"
+# Assemble, sign, and install the standalone app.
+STAGE="$(mktemp -d /tmp/swarx-app-stage.XXXXXX)"
 trap 'rm -rf "$STAGE"' EXIT
 
-"$BIN_DIR/open-swarm-gui" --bundle-app "$STAGE/OpenSwarm.app"
-cp "$BIN_DIR/open-swarm" "$STAGE/OpenSwarm.app/Contents/MacOS/open-swarm"
-chmod 0755 "$STAGE/OpenSwarm.app/Contents/MacOS/open-swarm"
-codesign --force --deep --sign - "$STAGE/OpenSwarm.app"
+"$BIN_DIR/swarx-gui" --bundle-app "$STAGE/Swarx.app"
+cp "$BIN_DIR/swarx" "$STAGE/Swarx.app/Contents/MacOS/swarx"
+chmod 0755 "$STAGE/Swarx.app/Contents/MacOS/swarx"
+codesign --force --deep --sign - "$STAGE/Swarx.app"
 
-rm -rf /Applications/OpenSwarm.app
-cp -R "$STAGE/OpenSwarm.app" /Applications/OpenSwarm.app
+rm -rf /Applications/Swarx.app
+cp -R "$STAGE/Swarx.app" /Applications/Swarx.app
 
-# 3. 交付后必查
-which open-swarm open-swarm-gui
-open-swarm doctor --json
-/Applications/OpenSwarm.app/Contents/MacOS/open-swarm doctor --json
-/Applications/OpenSwarm.app/Contents/MacOS/open-swarm-gui --verify-startup
-codesign --verify --deep --strict /Applications/OpenSwarm.app
+# Verify the installed binaries, startup, and signature.
+which swarx swarx-gui
+swarx doctor --json
+/Applications/Swarx.app/Contents/MacOS/swarx doctor --json
+/Applications/Swarx.app/Contents/MacOS/swarx-gui --verify-startup
+codesign --verify --deep --strict /Applications/Swarx.app
 ```
 
----
-
-## 二、构建与测试命令
+## Build and test commands
 
 ```bash
-# 静态检查（零 CGO）
+# Static analysis with CGO disabled
 CGO_ENABLED=0 go vet ./...
 
-# 全仓单测与自动化 E2E
+# Unit and automated end-to-end tests
 CGO_ENABLED=0 go test -count=1 ./...
 
-# 全仓竞态检查
+# Race detection across all packages
 go test -count=1 -race ./...
 ```
 
----
+## Architecture and safety requirements
 
-## 三、关键架构与安全红线
-
-- **全程零 CGO**：依赖 `modernc.org/sqlite` 与 `egoist/mygo` 的 `purego` 运行时加载，所有包、单测与产物构建均需保持 `CGO_ENABLED=0` 可用。
-- **绝不擅自调用未授权本机 CLI**：本机仅 `agy` 与 `codex-acp` 为默认可接入驱动；对未授权本地 CLI（如 `pi`、`claude`）的候选探测**仅允许使用 `exec.LookPath`**，未经用户显式授权严禁执行。
-- **MyGo 生命周期约束**：所有涉及原生后端的调用（`mygo.NotificationsSupported`、`mygo.NewTray`、`mygo.NewWindow`）必须放在 `mygo.App.WhenReady(...)` 回调内执行；`UNUserNotificationCenter` 仅在带 `CFBundleIdentifier` 的 `.app` bundle 中启用。
-- **权限规则引擎与审计边界**：配置分层合并（全局 → 项目 → 单次任务开关），硬 `deny` 规则（如敏感凭证目录 `~/.ssh`/`~/.aws`/`~/.gnupg`、高危强制操作）**绝不可**被 `always_allow` 模式绕过；所有审批决定必须完整记录 `decided_by`（`policy_auto` / `user` / `lead_delegated` / `always_allow`）。
-- **Git Worktree 与合并边界**：按需隔离 worktree 时，成员改动必须先提交至各自独立分支以形成不可变 commit SHA 锚点；验证期间发生 SHA 漂移、主工作区存在未提交冲突改动、或未获 `allow_lead_merge` 授权时安全暂停并保留 worktree，绝不丢失用户未提交修改。
-- **Git 操作规范**：未经用户明确指令，不自动执行 `git commit`、`git push` 或修改提交历史。
+- **CGO-free builds.** Use `modernc.org/sqlite` for SQLite and the `purego` runtime loading provided by `egoist/mygo`. All packages, unit tests, and release builds must work with `CGO_ENABLED=0`.
+- **Local CLI authorization.** Only `agy` and `codex-acp` are authorized as drivers by default on this machine. Limit discovery of other candidates such as `pi` and `claude` to `exec.LookPath`. Running them requires explicit user authorization.
+- **MyGo lifecycle.** Call native backend functions, including `mygo.NotificationsSupported`, `mygo.NewTray`, and `mygo.NewWindow`, inside the `mygo.App.WhenReady(...)` callback. Enable `UNUserNotificationCenter` only in an app bundle with a `CFBundleIdentifier`.
+- **Permissions and auditing.** Merge configuration in order from global settings to project settings to per-task overrides. Enforce hard `deny` rules in every mode, including `always_allow`. These rules protect credential directories such as `~/.ssh`, `~/.aws`, and `~/.gnupg` and cover high-risk forced operations. Record `decided_by` for every approval decision using `policy_auto`, `user`, `lead_delegated`, or `always_allow`.
+- **Worktrees and merges.** When a member uses an isolated worktree, commit its changes on its own branch before verification to establish an immutable commit SHA. Pause and preserve the worktree if the SHA changes during verification, the main worktree has conflicting uncommitted changes, or the lead lacks `allow_lead_merge` authorization. Preserve the user's uncommitted work.
+- **Git operations.** Committing, pushing, and rewriting history require an explicit user instruction.

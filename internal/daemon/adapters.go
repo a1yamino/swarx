@@ -8,11 +8,11 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/a1yamino/open-swarm/internal/acp"
-	"github.com/a1yamino/open-swarm/internal/policy"
-	"github.com/a1yamino/open-swarm/internal/protocol"
-	"github.com/a1yamino/open-swarm/internal/swarm"
-	"github.com/a1yamino/open-swarm/internal/worktree"
+	"github.com/a1yamino/swarx/internal/acp"
+	"github.com/a1yamino/swarx/internal/policy"
+	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/swarm"
+	"github.com/a1yamino/swarx/internal/worktree"
 )
 
 // --- ACP Runtime Adapter ---
@@ -333,7 +333,7 @@ func fromSwarmHandle(h swarm.WorktreeHandle) worktree.Handle {
 }
 
 // DefaultWorkerMCPConfig builds the restricted worker MCP server configuration
-// (`open-swarm mcp --mode=worker`) pointing back to socketPath with the
+// (`swarx mcp --mode=worker`) pointing back to socketPath with the
 // worker's scoped bearer token.
 func DefaultWorkerMCPConfig(socketPath string, binaryPath string) swarm.WorkerMCPConfigFunc {
 	if strings.TrimSpace(binaryPath) == "" {
@@ -345,7 +345,7 @@ func DefaultWorkerMCPConfig(socketPath string, binaryPath string) swarm.WorkerMC
 		}
 		return []swarm.MCPServerConfig{
 			{
-				Name:    "openswarm",
+				Name:    "swarx",
 				Command: binaryPath,
 				Args: []string{
 					"--socket", socketPath,
@@ -355,8 +355,8 @@ func DefaultWorkerMCPConfig(socketPath string, binaryPath string) swarm.WorkerMC
 					"--worker", workerID,
 				},
 				Env: map[string]string{
-					"OPEN_SWARM_SOCKET":       socketPath,
-					"OPEN_SWARM_WORKER_TOKEN": workerToken,
+					"SWARX_SOCKET":       socketPath,
+					"SWARX_WORKER_TOKEN": workerToken,
 				},
 			},
 		}

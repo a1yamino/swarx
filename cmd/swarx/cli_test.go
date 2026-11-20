@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/a1yamino/open-swarm/internal/client"
-	"github.com/a1yamino/open-swarm/internal/mcp"
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/client"
+	"github.com/a1yamino/swarx/internal/mcp"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 type cliMockDaemon struct {
@@ -174,8 +174,8 @@ func TestDaemonRunnerHookAndMissingRunner(t *testing.T) {
 	}
 
 	// When --db is omitted, cfg.DBPath stays empty so daemon.NewServer derives <stateDir>/state.db.
-	t.Setenv("OPEN_SWARM_STATE_DIR", "/tmp/env-state")
-	t.Setenv("OPEN_SWARM_CONFIG_DIR", "/tmp/env-cfg")
+	t.Setenv("SWARX_STATE_DIR", "/tmp/env-state")
+	t.Setenv("SWARX_CONFIG_DIR", "/tmp/env-cfg")
 	gotCfg = DaemonConfig{}
 	stdout.Reset()
 	stderr.Reset()
@@ -187,9 +187,9 @@ func TestDaemonRunnerHookAndMissingRunner(t *testing.T) {
 		t.Fatalf("unexpected derived DaemonConfig: %+v", gotCfg)
 	}
 
-	// When neither --state-dir nor OPEN_SWARM_STATE_DIR is set, StateDir also stays empty
+	// When neither --state-dir nor SWARX_STATE_DIR is set, StateDir also stays empty
 	// so daemon.NewServer derives stateDir from --socket's parent directory.
-	t.Setenv("OPEN_SWARM_STATE_DIR", "")
+	t.Setenv("SWARX_STATE_DIR", "")
 	gotCfg = DaemonConfig{}
 	code = app.Run(context.Background(), []string{"daemon", "--socket", "/tmp/sock-only/d.sock"})
 	if code != 0 {
@@ -361,7 +361,7 @@ func TestMCPSubcommandModesAndWorkerIsolation(t *testing.T) {
 		t.Fatalf("unexpected envelope: %+v", env)
 	}
 
-	// Worker mode via `open-swarm mcp --mode=worker --task t-5 --worker w-5`:
+	// Worker mode via `swarx mcp --mode=worker --task t-5 --worker w-5`:
 	// rejects swarm_complete and permits worker_read_board over stdio.
 	input := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"swarm_complete","arguments":{"task_id":"t-5"}}}`,
@@ -412,7 +412,7 @@ func TestAttachSubcommandStreamAndDetach(t *testing.T) {
 				return
 			}
 			defer conn.Close()
-			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: open-swarm-pty\r\n\r\n")
+			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: swarx-pty\r\n\r\n")
 			_ = rw.Flush()
 
 			enc := json.NewEncoder(conn)
@@ -485,7 +485,7 @@ func TestAttachSubcommandPropagatesRemoteExitCode(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: open-swarm-pty\r\n\r\n")
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: swarx-pty\r\n\r\n")
 		_ = rw.Flush()
 
 		enc := json.NewEncoder(conn)
@@ -555,5 +555,70 @@ func TestDoctorSubcommandRunningAndStoppedDaemon(t *testing.T) {
 	_ = json.Unmarshal(dataUp, &repUp)
 	if !repUp.DaemonRunning || repUp.DaemonHealth == nil || repUp.DaemonHealth.PID != 777 || repUp.Validation == nil || !repUp.Validation.Valid {
 		t.Fatalf("unexpected running doctor report: %+v", repUp)
+	}
+}
+
+func TestSwarxTaskIDEnvFallbackInCLI(t *testing.T) {
+	var seenPaths []string
+	var createBody map[string]any
+	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+		seenPaths = append(seenPaths, r.Method+" "+r.URL.Path)
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == protocol.PathTasks:
+			_ = json.Unmarshal(body, &createBody)
+			writeJSONResp(w, http.StatusCreated, protocol.CreateTaskResponse{
+				Task: protocol.Task{ID: "t-env-9", Title: "Upgraded"},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-env-9/spawn":
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-env-9/workers":
+			writeJSONResp(w, http.StatusCreated, protocol.SpawnWorkerResponse{
+				Worker: protocol.Worker{ID: "w-9", Name: "alice", Status: protocol.WorkerRunning},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-env-9/board":
+			writeJSONResp(w, http.StatusCreated, protocol.PostMessageResponse{
+				Post: protocol.BoardPost{Seq: 2, TaskID: "t-env-9", Kind: protocol.PostProgress, Body: "ping"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-env-9":
+			writeJSONResp(w, http.StatusOK, protocol.TaskSnapshot{
+				Task: protocol.Task{ID: "t-env-9", Title: "Upgraded", Status: protocol.TaskActive},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-env-9/complete":
+			writeJSONResp(w, http.StatusOK, protocol.Task{ID: "t-env-9", Status: protocol.TaskCompleted})
+		default:
+			writeJSONResp(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, r.URL.Path)})
+		}
+	})
+
+	t.Setenv("SWARX_TASK_ID", "t-env-9")
+
+	runJSON := func(args ...string) {
+		t.Helper()
+		app, stdout, stderr := newTestApp(md.sock, nil)
+		code := app.Run(context.Background(), args)
+		if code != 0 {
+			t.Fatalf("cmd %v failed (code=%d) stdout=%s stderr=%s", args, code, stdout.String(), stderr.String())
+		}
+	}
+
+	// create-task omits --lead-agent and --approval-mode -> preserves hosted defaults via reuse_task_id.
+	runJSON("--json", "create-task", "--title", "Upgraded", "--goal", "Test reuse")
+	if createBody["reuse_task_id"] != "t-env-9" {
+		t.Fatalf("expected reuse_task_id=t-env-9 in create-task body, got %+v", createBody)
+	}
+	if lead, _ := createBody["lead_agent"].(string); lead != "" {
+		t.Fatalf("expected unpassed lead_agent to stay empty during auto-reuse, got %+v", createBody)
+	}
+	if _, hasMode := createBody["lead_approval_mode"]; hasMode {
+		t.Fatalf("expected unpassed lead_approval_mode to be omitted during auto-reuse, got %+v", createBody)
+	}
+
+	// Subsequent task-scoped commands work seamlessly without --task.
+	runJSON("--json", "spawn", "--name", "alice", "--role", "general", "--profile", "self", "--brief", "hi")
+	runJSON("--json", "post", "--body", "ping")
+	runJSON("--json", "status")
+	runJSON("--json", "complete", "--summary", "done")
+	if len(seenPaths) != 5 {
+		t.Fatalf("unexpected CLI paths hit: %+v", seenPaths)
 	}
 }

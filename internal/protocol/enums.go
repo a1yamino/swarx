@@ -1,5 +1,5 @@
-// Package protocol defines the shared wire contract for open-swarmd, the
-// open-swarm CLI / MCP server, and the MyGo desktop GUI.
+// Package protocol defines the shared wire contract for swarxd, the
+// swarx CLI / MCP server, and the MyGo desktop GUI.
 //
 // All enums serialize as explicit lowercase snake_case strings in JSON and
 // SQLite. Call Valid() on incoming values at API and config boundaries.

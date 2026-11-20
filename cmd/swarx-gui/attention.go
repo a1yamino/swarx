@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 // AttentionKind classifies a blocking or high-attention condition that triggers
@@ -272,8 +272,8 @@ func EvaluateWorkerAttention(
 	}
 
 	// 4. Waiting clarification.
-	for _, post := range inbox.UnreadPosts {
-		if post.Kind == protocol.PostClarification && (post.AuthorID == worker.Name || post.AuthorID == worker.ID) {
+	for _, post := range inboxClarificationPosts(inbox) {
+		if post.AuthorID == worker.Name || post.AuthorID == worker.ID {
 			return &AttentionItem{
 				TaskID:      task.ID,
 				TaskTitle:   task.Title,
@@ -289,7 +289,7 @@ func EvaluateWorkerAttention(
 			}
 		}
 	}
-	if worker.Status == protocol.WorkerWaitingClarification {
+	if inbox.PendingClarifications == nil && worker.Status == protocol.WorkerWaitingClarification {
 		return &AttentionItem{
 			TaskID:      task.ID,
 			TaskTitle:   task.Title,
@@ -444,23 +444,21 @@ func EvaluateTaskAttention(
 		})
 	}
 
-	// Unread clarification posts at task level.
-	for _, post := range inbox.UnreadPosts {
-		if post.Kind == protocol.PostClarification {
-			consider(&AttentionItem{
-				TaskID:      task.ID,
-				TaskTitle:   task.Title,
-				WorkerName:  post.AuthorID,
-				Kind:        AttentionClarification,
-				Severity:    SeverityWarning,
-				Badge:       "待答复",
-				Summary:     fmt.Sprintf("@%s: %s", post.AuthorID, truncateRunes(post.Body, 26)),
-				ActionLabel: "答复澄清",
-				TargetTab:   sideTabInbox,
-				Priority:    4,
-			})
-			break
-		}
+	// Pending clarification posts at task level.
+	if posts := inboxClarificationPosts(inbox); len(posts) > 0 {
+		post := posts[0]
+		consider(&AttentionItem{
+			TaskID:      task.ID,
+			TaskTitle:   task.Title,
+			WorkerName:  post.AuthorID,
+			Kind:        AttentionClarification,
+			Severity:    SeverityWarning,
+			Badge:       "待答复",
+			Summary:     fmt.Sprintf("@%s: %s", post.AuthorID, truncateRunes(post.Body, 26)),
+			ActionLabel: "答复澄清",
+			TargetTab:   sideTabInbox,
+			Priority:    4,
+		})
 	}
 
 	// Waiting merge at task level.
@@ -609,6 +607,85 @@ func formatActivitySummary(act protocol.WorkerActivityEvent) string {
 	default:
 		return "活动中"
 	}
+}
+
+// RecentWorkerActivities returns up to limit most recent activities (newest first)
+// belonging to worker.
+func RecentWorkerActivities(worker protocol.Worker, activities []protocol.WorkerActivityEvent, limit int) []protocol.WorkerActivityEvent {
+	if limit <= 0 || len(activities) == 0 {
+		return nil
+	}
+	var out []protocol.WorkerActivityEvent
+	for i := len(activities) - 1; i >= 0 && len(out) < limit; i-- {
+		act := activities[i]
+		if (act.WorkerID != "" && act.WorkerID == worker.ID) ||
+			(act.WorkerName != "" && act.WorkerName == worker.Name) {
+			out = append(out, act)
+		}
+	}
+	return out
+}
+
+// LatestWorkerFailureSummary extracts the most recent escalation or verification
+// failure summary relevant to worker from the board, falling back to LastError.
+func LatestWorkerFailureSummary(worker protocol.Worker, board []protocol.BoardPost) string {
+	for i := len(board) - 1; i >= 0; i-- {
+		p := board[i]
+		if p.Kind != protocol.PostEscalation && p.Kind != protocol.PostVerifyFail {
+			continue
+		}
+		targetID, _ := p.Metadata["target_worker_id"].(string)
+		matches := targetID == worker.ID ||
+			p.AuthorID == worker.Name ||
+			p.AuthorID == worker.ID
+		if !matches {
+			for _, r := range p.Recipients {
+				if r == worker.Name || r == worker.ID {
+					matches = true
+					break
+				}
+			}
+		}
+		if matches && strings.TrimSpace(p.Body) != "" {
+			return strings.TrimSpace(p.Body)
+		}
+	}
+	if strings.TrimSpace(worker.LastError) != "" {
+		return strings.TrimSpace(worker.LastError)
+	}
+	return ""
+}
+
+// LatestWorkerBoardSummary returns the most recent non-empty message body posted
+// by worker on the task board, formatted as a concise single-line preview.
+func LatestWorkerBoardSummary(worker protocol.Worker, board []protocol.BoardPost) string {
+	for i := len(board) - 1; i >= 0; i-- {
+		p := board[i]
+		if p.AuthorID == "" {
+			continue
+		}
+		if p.AuthorID == worker.Name || p.AuthorID == worker.ID ||
+			(worker.Name != "" && strings.EqualFold(p.AuthorID, worker.Name)) {
+			if body := truncateRunes(p.Body, 32); body != "" {
+				return "💬 " + body
+			}
+		}
+	}
+	return ""
+}
+
+// LatestTaskBoardSummary returns the most recent non-empty board post body as a
+// concise single-line preview.
+func LatestTaskBoardSummary(board []protocol.BoardPost) string {
+	for i := len(board) - 1; i >= 0; i-- {
+		if body := truncateRunes(board[i].Body, 32); body != "" {
+			if board[i].AuthorID != "" {
+				return fmt.Sprintf("💬 @%s: %s", board[i].AuthorID, body)
+			}
+			return "💬 " + body
+		}
+	}
+	return ""
 }
 
 func truncateRunes(s string, maxLen int) string {

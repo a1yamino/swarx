@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 const (

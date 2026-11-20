@@ -61,7 +61,7 @@ type ReadyForLeadInfo struct {
 	Changed    []string `json:"changed_files,omitempty"`
 }
 
-// StreamEvent is an SSE envelope streamed from open-swarmd to CLI/GUI clients.
+// StreamEvent is an SSE envelope streamed from swarxd to CLI/GUI clients.
 type StreamEvent struct {
 	ID        string          `json:"id,omitempty"`
 	Type      StreamEventType `json:"type"`
@@ -83,8 +83,8 @@ type WorkerActivityEvent struct {
 	Timestamp  time.Time      `json:"timestamp"`
 }
 
-// PTYFrame is a framed message exchanged between open-swarmd PTY host and
-// attached clients (MyGo Ghostty terminal or `open-swarm attach`).
+// PTYFrame is a framed message exchanged between swarxd PTY host and
+// attached clients (MyGo Ghostty terminal or `swarx attach`).
 type PTYFrame struct {
 	Type      PTYFrameType `json:"type"`
 	SessionID string       `json:"session_id,omitempty"`

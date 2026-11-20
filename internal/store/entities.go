@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 // --- Workspaces ---
@@ -265,6 +265,67 @@ func (s *Store) UpdateTaskAllowedProfiles(ctx context.Context, taskID string, pr
 		return err
 	}
 	return s.execTaskUpdate(ctx, taskID, "UPDATE tasks SET allowed_profiles_json = ?, updated_at = ? WHERE id = ?", raw, formatTime(time.Now().UTC()), taskID)
+}
+
+// UpdateTaskOnReuse updates an existing placeholder task in-place while
+// preserving its task ID and attached PTY session binding.
+func (s *Store) UpdateTaskOnReuse(ctx context.Context, task protocol.Task) error {
+	if strings.TrimSpace(task.WorkspaceID) == "" {
+		return protocol.NewError(protocol.ErrInvalidArgument, "task workspace_id is required")
+	}
+	if strings.TrimSpace(task.Title) == "" {
+		return protocol.NewError(protocol.ErrInvalidArgument, "task title is required")
+	}
+	if strings.TrimSpace(task.LeadAgent) == "" {
+		return protocol.NewError(protocol.ErrInvalidArgument, "task lead_agent is required")
+	}
+	if task.LeadProfile == "" {
+		task.LeadProfile = "self"
+	}
+	if task.LeadApprovalMode == "" {
+		task.LeadApprovalMode = protocol.ApprovalManual
+	}
+	if !task.LeadApprovalMode.Valid() {
+		return protocol.Errorf(protocol.ErrInvalidArgument, "invalid lead_approval_mode %q", task.LeadApprovalMode)
+	}
+	if task.Status == "" {
+		task.Status = protocol.TaskActive
+	}
+	if !task.Status.Valid() {
+		return protocol.Errorf(protocol.ErrInvalidArgument, "invalid task status %q", task.Status)
+	}
+	if task.ActiveWorktreeMode == "" {
+		task.ActiveWorktreeMode = protocol.WorktreeAuto
+	}
+	if !task.ActiveWorktreeMode.Valid() {
+		return protocol.Errorf(protocol.ErrInvalidArgument, "invalid active_worktree_mode %q", task.ActiveWorktreeMode)
+	}
+	if task.ReworkLimit <= 0 {
+		task.ReworkLimit = protocol.DefaultReworkLimit
+	}
+	convJSON, err := marshalStringSlice(task.Conventions)
+	if err != nil {
+		return err
+	}
+	allowJSON, err := marshalStringSlice(task.AllowedProfiles)
+	if err != nil {
+		return err
+	}
+	updatedAt := task.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+	return s.execTaskUpdate(ctx, task.ID, `
+UPDATE tasks SET
+	workspace_id = ?, title = ?, goal = ?, conventions_json = ?, allowed_profiles_json = ?,
+	lead_agent = ?, lead_profile = ?, lead_approval_mode = ?, allow_lead_merge = ?,
+	status = ?, active_worktree_mode = ?, rework_limit = ?, updated_at = ?
+WHERE id = ?`,
+		task.WorkspaceID, task.Title, task.Goal, convJSON, allowJSON,
+		task.LeadAgent, task.LeadProfile, string(task.LeadApprovalMode), boolToInt(task.AllowLeadMerge),
+		string(task.Status), string(task.ActiveWorktreeMode), task.ReworkLimit, formatTime(updatedAt),
+		task.ID,
+	)
 }
 
 func (s *Store) execTaskUpdate(ctx context.Context, taskID, query string, args ...any) error {

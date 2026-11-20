@@ -1,5 +1,5 @@
 // Package worktree manages shared workspaces and on-demand isolated Git
-// worktrees for Open Swarm background workers.
+// worktrees for Swarx background workers.
 //
 // Isolated workers always commit to their own branch (`swarm/<task>/<worker>`)
 // producing an immutable commit SHA anchor for verification. Merging into the
@@ -23,7 +23,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 // Machine-readable reasons populated in protocol.MergeConflictInfo.Reason.
@@ -35,8 +35,8 @@ const (
 )
 
 const (
-	defaultAuthorName  = "Open Swarm"
-	defaultAuthorEmail = "open-swarm@local"
+	defaultAuthorName  = "Swarx"
+	defaultAuthorEmail = "swarx@local"
 )
 
 var invalidRefChars = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
@@ -831,16 +831,16 @@ func defaultWorktreeRoot(repoRoot string) string {
 	sum := sha256.Sum256([]byte(repoRoot))
 	slug := sanitizeRefSegment(filepath.Base(repoRoot), "repo") + "-" + hex.EncodeToString(sum[:4])
 
-	if stateDir := strings.TrimSpace(os.Getenv("OPEN_SWARM_STATE_DIR")); stateDir != "" {
+	if stateDir := strings.TrimSpace(os.Getenv("SWARX_STATE_DIR")); stateDir != "" {
 		return filepath.Join(stateDir, "worktrees", slug)
 	}
 	if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" {
-		return filepath.Join(xdg, "open-swarm", "worktrees", slug)
+		return filepath.Join(xdg, "swarx", "worktrees", slug)
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		return filepath.Join(home, ".local", "state", "open-swarm", "worktrees", slug)
+		return filepath.Join(home, ".local", "state", "swarx", "worktrees", slug)
 	}
-	return filepath.Join(os.TempDir(), "open-swarm-worktrees", slug)
+	return filepath.Join(os.TempDir(), "swarx-worktrees", slug)
 }
 
 func sanitizeRefSegment(raw, fallback string) string {

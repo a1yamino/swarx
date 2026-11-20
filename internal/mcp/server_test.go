@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/a1yamino/open-swarm/internal/client"
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/client"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 type recordedReq struct {
@@ -204,7 +204,7 @@ func TestHandshakeAndModeToolLists(t *testing.T) {
 	initBytes, _ := json.Marshal(initResp.Result)
 	var initRes InitializeResult
 	_ = json.Unmarshal(initBytes, &initRes)
-	if initRes.ProtocolVersion != "2025-03-26" || initRes.ServerInfo.Name != "open-swarm" || initRes.Capabilities.Tools == nil {
+	if initRes.ProtocolVersion != "2025-03-26" || initRes.ServerInfo.Name != "swarx" || initRes.Capabilities.Tools == nil {
 		t.Fatalf("unexpected initialize result: %+v", initRes)
 	}
 

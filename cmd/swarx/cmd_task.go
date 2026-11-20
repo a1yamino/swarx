@@ -2,13 +2,22 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 
-	"github.com/a1yamino/open-swarm/internal/client"
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/client"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
+
+func resolveTaskIDFlag(taskID string) string {
+	if trimmed := strings.TrimSpace(taskID); trimmed != "" {
+		return trimmed
+	}
+	return strings.TrimSpace(os.Getenv("SWARX_TASK_ID"))
+}
 
 func (a *App) cmdCreate(ctx context.Context, g *globalOpts, args []string) int {
 	var (
@@ -21,6 +30,7 @@ func (a *App) cmdCreate(ctx context.Context, g *globalOpts, args []string) int {
 		allowLeadMerge  bool
 		worktreeStr     = string(protocol.WorktreeAuto)
 		reworkLimit     int
+		reuseTaskID     = strings.TrimSpace(os.Getenv("SWARX_TASK_ID"))
 		conventions     repeatStringFlag
 		allowedProfiles stringSliceFlag
 	)
@@ -34,12 +44,18 @@ func (a *App) cmdCreate(ctx context.Context, g *globalOpts, args []string) int {
 	fs.BoolVar(&allowLeadMerge, "allow-lead-merge", false, "Authorize foreground lead to merge verified worktree branches")
 	fs.StringVar(&worktreeStr, "worktree", worktreeStr, "Worktree mode: auto | on | off")
 	fs.IntVar(&reworkLimit, "rework-limit", 0, "Max verification rework rounds before escalation (default 3)")
+	fs.StringVar(&reuseTaskID, "reuse-task", reuseTaskID, "Reuse/upgrade existing hosted task ID in-place (defaults to $SWARX_TASK_ID)")
 	fs.Var(&conventions, "convention", "Task convention/constraint (repeatable)")
 	fs.Var(&allowedProfiles, "allow-profile", "Task-scoped allowed profile IDs (repeatable or comma-separated)")
 
 	if code, ok := a.parseFlags(fs, args, g); !ok {
 		return code
 	}
+	explicit := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		explicit[f.Name] = true
+	})
+
 	if strings.TrimSpace(title) == "" {
 		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--title is required"))
 	}
@@ -55,10 +71,7 @@ func (a *App) cmdCreate(ctx context.Context, g *globalOpts, args []string) int {
 		return a.fail(*g, protocol.Errorf(protocol.ErrInvalidArgument, "invalid --worktree %q", worktreeStr))
 	}
 
-	cli := a.newClient(*g)
-	defer cli.Close()
-
-	resp, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
+	req := protocol.CreateTaskRequest{
 		WorkspacePath:    a.defaultWorkspace(workspace),
 		Title:            title,
 		Goal:             goal,
@@ -70,7 +83,26 @@ func (a *App) cmdCreate(ctx context.Context, g *globalOpts, args []string) int {
 		AllowLeadMerge:   allowLeadMerge,
 		WorktreeMode:     worktreeMode,
 		ReworkLimit:      reworkLimit,
-	})
+		ReuseTaskID:      strings.TrimSpace(reuseTaskID),
+	}
+	// When auto-upgrading a hosted session ($SWARX_TASK_ID), avoid overwriting
+	// the session's existing lead/policy settings unless explicitly passed.
+	if req.ReuseTaskID != "" {
+		if !explicit["lead-agent"] {
+			req.LeadAgent = ""
+		}
+		if !explicit["approval-mode"] {
+			req.LeadApprovalMode = ""
+		}
+		if !explicit["worktree"] {
+			req.WorktreeMode = ""
+		}
+	}
+
+	cli := a.newClient(*g)
+	defer cli.Close()
+
+	resp, err := cli.CreateTask(ctx, req)
 	if err != nil {
 		return a.fail(*g, err)
 	}
@@ -101,7 +133,8 @@ func (a *App) cmdSpawn(ctx context.Context, g *globalOpts, args []string) int {
 	if code, ok := a.parseFlags(fs, args, g); !ok {
 		return code
 	}
-	if strings.TrimSpace(taskID) == "" {
+	taskID = resolveTaskIDFlag(taskID)
+	if taskID == "" {
 		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
 	}
 	if strings.TrimSpace(name) == "" {
@@ -158,7 +191,8 @@ func (a *App) cmdWait(ctx context.Context, g *globalOpts, args []string) int {
 	if code, ok := a.parseFlags(fs, args, g); !ok {
 		return code
 	}
-	if strings.TrimSpace(taskID) == "" {
+	taskID = resolveTaskIDFlag(taskID)
+	if taskID == "" {
 		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
 	}
 
@@ -190,7 +224,8 @@ func (a *App) cmdInbox(ctx context.Context, g *globalOpts, args []string) int {
 	if code, ok := a.parseFlags(fs, args, g); !ok {
 		return code
 	}
-	if strings.TrimSpace(taskID) == "" {
+	taskID = resolveTaskIDFlag(taskID)
+	if taskID == "" {
 		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
 	}
 
@@ -242,7 +277,8 @@ func (a *App) cmdPost(ctx context.Context, g *globalOpts, args []string) int {
 	if body == "" && fs.NArg() > 0 {
 		body = strings.Join(fs.Args(), " ")
 	}
-	if strings.TrimSpace(taskID) == "" {
+	taskID = resolveTaskIDFlag(taskID)
+	if taskID == "" {
 		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
 	}
 	if strings.TrimSpace(body) == "" {
@@ -294,7 +330,8 @@ func (a *App) cmdReply(ctx context.Context, g *globalOpts, args []string) int {
 	if body == "" && fs.NArg() > 0 {
 		body = strings.Join(fs.Args(), " ")
 	}
-	if strings.TrimSpace(taskID) == "" {
+	taskID = resolveTaskIDFlag(taskID)
+	if taskID == "" {
 		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
 	}
 	if strings.TrimSpace(body) == "" {
@@ -335,6 +372,9 @@ func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) int {
 	}
 	if taskID == "" && fs.NArg() > 0 {
 		taskID = fs.Arg(0)
+	}
+	if taskID == "" && strings.TrimSpace(workspace) == "" && strings.TrimSpace(statusStr) == "" {
+		taskID = resolveTaskIDFlag(taskID)
 	}
 
 	cli := a.newClient(*g)
@@ -409,7 +449,8 @@ func (a *App) cmdBoard(ctx context.Context, g *globalOpts, args []string) int {
 	if taskID == "" && fs.NArg() > 0 {
 		taskID = fs.Arg(0)
 	}
-	if strings.TrimSpace(taskID) == "" {
+	taskID = resolveTaskIDFlag(taskID)
+	if taskID == "" {
 		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
 	}
 
@@ -458,7 +499,8 @@ func (a *App) cmdDiff(ctx context.Context, g *globalOpts, args []string) int {
 	if taskID == "" && fs.NArg() > 0 {
 		taskID = fs.Arg(0)
 	}
-	if strings.TrimSpace(taskID) == "" {
+	taskID = resolveTaskIDFlag(taskID)
+	if taskID == "" {
 		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
 	}
 
@@ -514,7 +556,8 @@ func (a *App) cmdApprove(ctx context.Context, g *globalOpts, args []string) int 
 	if code, ok := a.parseFlags(fs, args, g); !ok {
 		return code
 	}
-	if strings.TrimSpace(taskID) == "" {
+	taskID = resolveTaskIDFlag(taskID)
+	if taskID == "" {
 		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
 	}
 	if strings.TrimSpace(permID) == "" {
@@ -577,7 +620,8 @@ func (a *App) cmdApproveMode(ctx context.Context, g *globalOpts, args []string) 
 	if modeStr == "" && fs.NArg() > 0 {
 		modeStr = fs.Arg(0)
 	}
-	if strings.TrimSpace(taskID) == "" {
+	taskID = resolveTaskIDFlag(taskID)
+	if taskID == "" {
 		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
 	}
 	mode := protocol.ApprovalMode(modeStr)
@@ -623,7 +667,8 @@ func (a *App) cmdMerge(ctx context.Context, g *globalOpts, args []string) int {
 	if code, ok := a.parseFlags(fs, args, g); !ok {
 		return code
 	}
-	if strings.TrimSpace(taskID) == "" {
+	taskID = resolveTaskIDFlag(taskID)
+	if taskID == "" {
 		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
 	}
 
@@ -673,7 +718,8 @@ func (a *App) cmdSwitch(ctx context.Context, g *globalOpts, args []string) int {
 	if code, ok := a.parseFlags(fs, args, g); !ok {
 		return code
 	}
-	if strings.TrimSpace(taskID) == "" {
+	taskID = resolveTaskIDFlag(taskID)
+	if taskID == "" {
 		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
 	}
 	if strings.TrimSpace(workerID) == "" {
@@ -716,7 +762,8 @@ func (a *App) cmdComplete(ctx context.Context, g *globalOpts, args []string) int
 	if taskID == "" && fs.NArg() > 0 {
 		taskID = fs.Arg(0)
 	}
-	if strings.TrimSpace(taskID) == "" {
+	taskID = resolveTaskIDFlag(taskID)
+	if taskID == "" {
 		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
 	}
 

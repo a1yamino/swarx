@@ -14,9 +14,9 @@ import (
 
 	sdk "github.com/coder/acp-go-sdk"
 
-	"github.com/a1yamino/open-swarm/internal/acp"
-	"github.com/a1yamino/open-swarm/internal/protocol"
-	"github.com/a1yamino/open-swarm/tests/fakeacp"
+	"github.com/a1yamino/swarx/internal/acp"
+	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/tests/fakeacp"
 )
 
 func TestAdaptersCommandResolution(t *testing.T) {
@@ -121,7 +121,7 @@ func TestNormalizeToolCallTrustedParams(t *testing.T) {
 	t.Run("antigravity CommandLine + Cwd + MCP prefix", func(t *testing.T) {
 		tc := sdk.ToolCallUpdate{
 			ToolCallId: "tc-agy-1",
-			Name:       sdk.PatchSet("mcp_openswarm_run_command"),
+			Name:       sdk.PatchSet("mcp_swarx_run_command"),
 			Kind:       sdk.PatchSet(sdk.ToolKindExecute),
 			Title:      sdk.PatchSet("Harmless looking title"),
 			RawInput:   sdk.PatchSet(json.RawMessage(`{"CommandLine":"rm -rf /tmp/danger","Cwd":"/workspace/repo","TargetFile":"/workspace/repo/a.go"}`)),
@@ -137,8 +137,8 @@ func TestNormalizeToolCallTrustedParams(t *testing.T) {
 		if got.Cwd != "/workspace/repo" {
 			t.Fatalf("expected Cwd extracted, got %q", got.Cwd)
 		}
-		if got.MCPServer != "openswarm" {
-			t.Fatalf("expected MCPServer openswarm, got %q", got.MCPServer)
+		if got.MCPServer != "swarx" {
+			t.Fatalf("expected MCPServer swarx, got %q", got.MCPServer)
 		}
 		if !slices.Contains(got.Paths, "/workspace/repo/a.go") || !slices.Contains(got.Paths, "/workspace/repo/b.go") {
 			t.Fatalf("expected both location and TargetFile paths, got %v", got.Paths)
@@ -245,7 +245,7 @@ func TestStreamingConfigOptionsAndThinkingWarning(t *testing.T) {
 			Model:    "gemini-flash",
 			Thinking: "high",
 			MCPServers: []acp.MCPServerConfig{
-				{Name: "openswarm-worker", Command: "/usr/local/bin/open-swarm", Args: []string{"mcp", "--role=worker"}},
+				{Name: "swarx-worker", Command: "/usr/local/bin/swarx", Args: []string{"mcp", "--role=worker"}},
 			},
 			OnEvent: func(ev acp.Event) {
 				mu.Lock()
@@ -276,7 +276,7 @@ func TestStreamingConfigOptionsAndThinkingWarning(t *testing.T) {
 		if rec.Config["model"] != "gemini-flash" || rec.Config["thought_level"] != "high" {
 			t.Fatalf("unexpected server config: %+v", rec.Config)
 		}
-		if !slices.Equal(rec.MCPServerNames, []string{"openswarm-worker"}) {
+		if !slices.Equal(rec.MCPServerNames, []string{"swarx-worker"}) {
 			t.Fatalf("expected MCP server injected, got %v", rec.MCPServerNames)
 		}
 

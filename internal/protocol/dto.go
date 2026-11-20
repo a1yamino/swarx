@@ -2,7 +2,7 @@ package protocol
 
 import "time"
 
-// HTTP API path constants shared between open-swarmd and its clients.
+// HTTP API path constants shared between swarxd and its clients.
 const (
 	APIPrefix = "/v1"
 
@@ -17,7 +17,7 @@ const (
 	PathPTYSessions      = "/v1/pty/sessions"
 )
 
-// CLIResponse is a uniform JSON envelope emitted by `open-swarm --json ...`.
+// CLIResponse is a uniform JSON envelope emitted by `swarx --json ...`.
 type CLIResponse struct {
 	OK    bool   `json:"ok"`
 	Data  any    `json:"data,omitempty"`
@@ -80,16 +80,18 @@ type AllowProfilesRequest struct {
 
 // ValidateProfilesRequest runs profile schema & availability checks.
 type ValidateProfilesRequest struct {
-	WorkspacePath string   `json:"workspace_path,omitempty"`
-	LeadAgent     string   `json:"lead_agent,omitempty"`
-	TaskAllowlist []string `json:"task_allowlist,omitempty"`
+	WorkspacePath   string   `json:"workspace_path,omitempty"`
+	LeadAgent       string   `json:"lead_agent,omitempty"`
+	TaskAllowlist   []string `json:"task_allowlist,omitempty"`
+	IncludeUnlisted bool     `json:"include_unlisted,omitempty"` // Inspect definitions hidden by allowlists in the editor.
 }
 
 // ValidateProfilesResponse reports profile validation results.
 type ValidateProfilesResponse struct {
-	Valid    bool           `json:"valid"`
-	Profiles []ProfileView  `json:"profiles"`
-	Issues   []ProfileIssue `json:"issues,omitempty"`
+	Valid         bool           `json:"valid"`
+	Profiles      []ProfileView  `json:"profiles"`
+	Issues        []ProfileIssue `json:"issues,omitempty"`
+	RepoAllowlist *[]string      `json:"repo_allowlist,omitempty"` // Present for project configuration inspection, empty when unrestricted.
 }
 
 // CreateTaskRequest creates a new swarm task in a workspace.
@@ -105,6 +107,7 @@ type CreateTaskRequest struct {
 	AllowLeadMerge   bool         `json:"allow_lead_merge,omitempty"`
 	WorktreeMode     WorktreeMode `json:"worktree_mode,omitempty"`
 	ReworkLimit      int          `json:"rework_limit,omitempty"`
+	ReuseTaskID      string       `json:"reuse_task_id,omitempty"`
 }
 
 // CreateTaskResponse returns the newly created task.
@@ -203,15 +206,17 @@ type ListBoardResponse struct {
 	LatestSeq int64       `json:"latest_seq"`
 }
 
-// InboxResponse returns unread/actionable posts and pending permissions for a
-// member (typically "lead").
+// InboxResponse returns unread posts and actionable items for a member.
+// PendingClarifications is an explicit list for lead/user inboxes and is
+// independent of the read cursor.
 type InboxResponse struct {
-	TaskID             string              `json:"task_id"`
-	MemberID           string              `json:"member_id"`
-	Cursor             MemberCursor        `json:"cursor"`
-	UnreadPosts        []BoardPost         `json:"unread_posts,omitempty"`
-	PendingPermissions []PermissionRequest `json:"pending_permissions,omitempty"`
-	WaitingMerge       []MergeConflictInfo `json:"waiting_merge,omitempty"`
+	TaskID                string              `json:"task_id"`
+	MemberID              string              `json:"member_id"`
+	Cursor                MemberCursor        `json:"cursor"`
+	UnreadPosts           []BoardPost         `json:"unread_posts,omitempty"`
+	PendingClarifications []BoardPost         `json:"pending_clarifications"`
+	PendingPermissions    []PermissionRequest `json:"pending_permissions,omitempty"`
+	WaitingMerge          []MergeConflictInfo `json:"waiting_merge,omitempty"`
 }
 
 // ReplyRequest answers a worker's clarification request and resumes the worker.
@@ -256,9 +261,9 @@ type ReportVerifyRequest struct {
 // ReportVerifyResponse reports the post and whether escalation or merge was
 // triggered.
 type ReportVerifyResponse struct {
-	Post       BoardPost `json:"post"`
-	Escalated  bool      `json:"escalated,omitempty"`
-	ReworkNum  int       `json:"rework_num,omitempty"`
+	Post       BoardPost  `json:"post"`
+	Escalated  bool       `json:"escalated,omitempty"`
+	ReworkNum  int        `json:"rework_num,omitempty"`
 	TaskStatus TaskStatus `json:"task_status,omitempty"`
 }
 

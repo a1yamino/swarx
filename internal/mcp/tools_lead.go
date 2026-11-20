@@ -3,10 +3,18 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"strings"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
+
+func resolveMCPTaskID(taskID string) string {
+	if trimmed := strings.TrimSpace(taskID); trimmed != "" {
+		return trimmed
+	}
+	return strings.TrimSpace(os.Getenv("SWARX_TASK_ID"))
+}
 
 func (s *Server) registerLeadTools() {
 	s.registerTool(Tool{
@@ -23,7 +31,7 @@ func (s *Server) registerLeadTools() {
 
 	s.registerTool(Tool{
 		Name:        "swarm_create_task",
-		Description: "Create a new Open Swarm collaborative task in a workspace.",
+		Description: "Create a new Swarx collaborative task in a workspace.",
 		InputSchema: objectSchema(map[string]any{
 			"workspace_path":     strProp("Project root directory path (defaults to server working directory)."),
 			"title":              strProp("Short human-readable task title."),
@@ -172,6 +180,9 @@ func (s *Server) handleSwarmCreateTask(ctx context.Context, raw json.RawMessage)
 	if req.WorkspacePath == "" {
 		req.WorkspacePath = s.cfg.DefaultWorkspacePath
 	}
+	if req.ReuseTaskID == "" {
+		req.ReuseTaskID = strings.TrimSpace(os.Getenv("SWARX_TASK_ID"))
+	}
 	if req.LeadAgent == "" {
 		req.LeadAgent = s.cfg.DefaultLeadAgent
 	}
@@ -206,10 +217,11 @@ func (s *Server) handleSwarmSpawn(ctx context.Context, raw json.RawMessage) (any
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
 	}
+	args.TaskID = resolveMCPTaskID(args.TaskID)
 	if args.ProfileID == "" {
 		args.ProfileID = args.Profile
 	}
-	if strings.TrimSpace(args.TaskID) == "" {
+	if args.TaskID == "" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
 	}
 	if strings.TrimSpace(args.Name) == "" {
@@ -245,7 +257,8 @@ func (s *Server) handleSwarmWait(ctx context.Context, raw json.RawMessage) (any,
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(args.TaskID) == "" {
+	args.TaskID = resolveMCPTaskID(args.TaskID)
+	if args.TaskID == "" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
 	}
 	return s.backend.Wait(ctx, args.TaskID, protocol.WaitRequest{
@@ -262,7 +275,8 @@ func (s *Server) handleSwarmInbox(ctx context.Context, raw json.RawMessage) (any
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(args.TaskID) == "" {
+	args.TaskID = resolveMCPTaskID(args.TaskID)
+	if args.TaskID == "" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
 	}
 	if args.MemberID == "" {
@@ -283,7 +297,8 @@ func (s *Server) handleSwarmPost(ctx context.Context, raw json.RawMessage) (any,
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(args.TaskID) == "" {
+	args.TaskID = resolveMCPTaskID(args.TaskID)
+	if args.TaskID == "" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
 	}
 	if strings.TrimSpace(args.Body) == "" {
@@ -317,7 +332,8 @@ func (s *Server) handleSwarmReply(ctx context.Context, raw json.RawMessage) (any
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(args.TaskID) == "" {
+	args.TaskID = resolveMCPTaskID(args.TaskID)
+	if args.TaskID == "" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
 	}
 	if strings.TrimSpace(args.Body) == "" {
@@ -342,7 +358,8 @@ func (s *Server) handleSwarmApprove(ctx context.Context, raw json.RawMessage) (a
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(args.TaskID) == "" {
+	args.TaskID = resolveMCPTaskID(args.TaskID)
+	if args.TaskID == "" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
 	}
 	if strings.TrimSpace(args.PermissionID) == "" {
@@ -368,7 +385,8 @@ func (s *Server) handleSwarmSetApprovalMode(ctx context.Context, raw json.RawMes
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(args.TaskID) == "" {
+	args.TaskID = resolveMCPTaskID(args.TaskID)
+	if args.TaskID == "" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
 	}
 	if !args.Mode.Valid() {
@@ -391,7 +409,8 @@ func (s *Server) handleSwarmMerge(ctx context.Context, raw json.RawMessage) (any
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(args.TaskID) == "" {
+	args.TaskID = resolveMCPTaskID(args.TaskID)
+	if args.TaskID == "" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
 	}
 	// Always stamp Actor=lead (and never AllowLeadFlag) so daemon enforces
@@ -415,7 +434,8 @@ func (s *Server) handleSwarmSwitchProfile(ctx context.Context, raw json.RawMessa
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(args.TaskID) == "" {
+	args.TaskID = resolveMCPTaskID(args.TaskID)
+	if args.TaskID == "" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
 	}
 	if strings.TrimSpace(args.WorkerID) == "" {
@@ -439,7 +459,8 @@ func (s *Server) handleSwarmComplete(ctx context.Context, raw json.RawMessage) (
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(args.TaskID) == "" {
+	args.TaskID = resolveMCPTaskID(args.TaskID)
+	if args.TaskID == "" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
 	}
 	return s.backend.CompleteTask(ctx, args.TaskID, protocol.CompleteTaskRequest{

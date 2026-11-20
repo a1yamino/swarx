@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/a1yamino/open-swarm/internal/acp"
-	"github.com/a1yamino/open-swarm/internal/protocol"
-	"github.com/a1yamino/open-swarm/tests/fakeacp"
+	"github.com/a1yamino/swarx/internal/acp"
+	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/tests/fakeacp"
 )
 
 func buildFakeACPBinary(t *testing.T) string {

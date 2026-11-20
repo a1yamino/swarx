@@ -1,6 +1,6 @@
-// Package policy implements Open Swarm's deterministic permission rule engine:
-// 2-layer YAML loading (`~/.config/open-swarm/policy.yaml` ->
-// `<repo>/.open-swarm/policy.yaml`), Option A default baseline, symlink-escape
+// Package policy implements Swarx's deterministic permission rule engine:
+// 2-layer YAML loading (`~/.config/swarx/policy.yaml` ->
+// `<repo>/.swarx/policy.yaml`), Option A default baseline, symlink-escape
 // protection via EvalSymlinks (including non-existent leaf paths and dangling
 // symlinks), and integration with task approval modes (`manual`,
 // `lead_delegated`, `always_allow`) where hard `deny` rules are never bypassed.
@@ -16,7 +16,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 // ActionKind classifies the normalized operation extracted by the ACP driver
@@ -95,22 +95,22 @@ type Engine struct {
 	homeDir     string
 }
 
-// DefaultGlobalPath returns `~/.config/open-swarm/policy.yaml` (honoring
-// OPEN_SWARM_CONFIG_DIR if set).
+// DefaultGlobalPath returns `~/.config/swarx/policy.yaml` (honoring
+// SWARX_CONFIG_DIR if set).
 func DefaultGlobalPath() (string, error) {
-	if dir := strings.TrimSpace(os.Getenv("OPEN_SWARM_CONFIG_DIR")); dir != "" {
+	if dir := strings.TrimSpace(os.Getenv("SWARX_CONFIG_DIR")); dir != "" {
 		return filepath.Join(dir, "policy.yaml"), nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", fmt.Errorf("resolve home directory: %w", err)
 	}
-	return filepath.Join(home, ".config", "open-swarm", "policy.yaml"), nil
+	return filepath.Join(home, ".config", "swarx", "policy.yaml"), nil
 }
 
-// RepoConfigPath returns `<repoRoot>/.open-swarm/policy.yaml`.
+// RepoConfigPath returns `<repoRoot>/.swarx/policy.yaml`.
 func RepoConfigPath(repoRoot string) string {
-	return filepath.Join(filepath.Clean(repoRoot), ".open-swarm", "policy.yaml")
+	return filepath.Join(filepath.Clean(repoRoot), ".swarx", "policy.yaml")
 }
 
 // Load loads global and repo policy.yaml layers and constructs an Engine.

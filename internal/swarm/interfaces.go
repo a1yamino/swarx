@@ -1,4 +1,4 @@
-// Package swarm implements the Open Swarm multi-agent coordination engine:
+// Package swarm implements the Swarx multi-agent coordination engine:
 // workspace/task/profile management, background worker lifecycle & profile
 // switching, append-only message board with @mention routing and anti-duplicate
 // cursors, rework circuit-breaker state machine, @monitor stall detection,
@@ -13,10 +13,10 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/a1yamino/open-swarm/internal/policy"
-	"github.com/a1yamino/open-swarm/internal/profile"
-	"github.com/a1yamino/open-swarm/internal/protocol"
-	"github.com/a1yamino/open-swarm/internal/store"
+	"github.com/a1yamino/swarx/internal/policy"
+	"github.com/a1yamino/swarx/internal/profile"
+	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/store"
 )
 
 // MCPServerConfig describes a stdio MCP server injected into a worker session.
@@ -154,7 +154,7 @@ type WorktreeManager interface {
 }
 
 // WorkerMCPConfigFunc optionally produces MCPServerConfig entries injected into
-// newly opened worker sessions (e.g. `open-swarm mcp --mode=worker`).
+// newly opened worker sessions (e.g. `swarx mcp --mode=worker`).
 type WorkerMCPConfigFunc func(taskID, workerID, workerToken string) []MCPServerConfig
 
 // Config configures a swarm Coordinator.

@@ -5,23 +5,23 @@ import (
 	"os"
 	"strings"
 
-	"github.com/a1yamino/open-swarm/internal/client"
-	"github.com/a1yamino/open-swarm/internal/mcp"
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/client"
+	"github.com/a1yamino/swarx/internal/mcp"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 func (a *App) cmdDaemon(ctx context.Context, g *globalOpts, args []string) int {
 	cfg := DaemonConfig{
 		SocketPath: g.socketPath,
 		ConfigDir:  defaultConfigDir(),
-		StateDir:   strings.TrimSpace(os.Getenv("OPEN_SWARM_STATE_DIR")),
+		StateDir:   strings.TrimSpace(os.Getenv("SWARX_STATE_DIR")),
 		Foreground: true,
 	}
 
 	fs := a.newFlagSet("daemon", g)
 	fs.StringVar(&cfg.DBPath, "db", "", "SQLite database path (defaults to <state-dir>/state.db)")
-	fs.StringVar(&cfg.ConfigDir, "config-dir", cfg.ConfigDir, "Global configuration directory ($OPEN_SWARM_CONFIG_DIR or ~/.config/open-swarm)")
-	fs.StringVar(&cfg.StateDir, "state-dir", cfg.StateDir, "State directory ($OPEN_SWARM_STATE_DIR or derived from --socket)")
+	fs.StringVar(&cfg.ConfigDir, "config-dir", cfg.ConfigDir, "Global configuration directory ($SWARX_CONFIG_DIR or ~/.config/swarx)")
+	fs.StringVar(&cfg.StateDir, "state-dir", cfg.StateDir, "State directory ($SWARX_STATE_DIR or derived from --socket)")
 	fs.BoolVar(&cfg.Foreground, "foreground", cfg.Foreground, "Run daemon in foreground")
 
 	if code, ok := a.parseFlags(fs, args, g); !ok {
@@ -63,7 +63,7 @@ func (a *App) cmdMCP(ctx context.Context, g *globalOpts, args []string) int {
 	fs.StringVar(&modeStr, "mode", modeStr, "MCP server isolation mode: lead or worker")
 	fs.StringVar(&taskID, "task", "", "Task ID (required in worker mode)")
 	fs.StringVar(&workerID, "worker", "", "Worker ID (required in worker mode)")
-	fs.StringVar(&token, "token", token, "Worker authentication token (defaults to $OPEN_SWARM_WORKER_TOKEN)")
+	fs.StringVar(&token, "token", token, "Worker authentication token (defaults to $SWARX_WORKER_TOKEN)")
 	fs.StringVar(&workspace, "workspace", "", "Default workspace root path for lead mode")
 	fs.StringVar(&leadAgent, "lead-agent", "", "Default foreground lead agent identifier")
 

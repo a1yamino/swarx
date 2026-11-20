@@ -4,12 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/a1yamino/open-swarm/internal/profile"
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/profile"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 type workerRunner struct {
@@ -814,8 +815,8 @@ func (c *Coordinator) AskLead(ctx context.Context, taskID string, req protocol.A
 	return protocol.PostMessageResponse{Post: post}, nil
 }
 
-// ReplyClarification posts the lead/user answer to the board, transitions the
-// waiting worker out of waiting_clarification, and wakes it to continue.
+// ReplyClarification records the answer and wakes a blocked worker once all of
+// that worker's pending questions have been answered.
 func (c *Coordinator) ReplyClarification(ctx context.Context, taskID string, req protocol.ReplyRequest) (protocol.PostMessageResponse, error) {
 	if strings.TrimSpace(req.Body) == "" {
 		return protocol.PostMessageResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "reply body is required")
@@ -823,20 +824,36 @@ func (c *Coordinator) ReplyClarification(ctx context.Context, taskID string, req
 	if _, err := c.store.GetTask(ctx, taskID); err != nil {
 		return protocol.PostMessageResponse{}, err
 	}
+	author := strings.TrimSpace(req.AuthorID)
+	if author == "" {
+		author = protocol.MemberLead
+	}
+	if author != protocol.MemberLead && author != protocol.MemberUser {
+		return protocol.PostMessageResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "clarification reply author must be lead or user")
+	}
+	if req.ReplyToSeq < 0 {
+		return protocol.PostMessageResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "reply_to_seq must be positive")
+	}
 
 	var target protocol.Worker
 	var err error
+	var question protocol.BoardPost
+	if req.ReplyToSeq > 0 {
+		question, err = c.store.GetBoardPost(ctx, taskID, req.ReplyToSeq)
+		if err != nil {
+			return protocol.PostMessageResponse{}, err
+		}
+		if question.Kind != protocol.PostClarification {
+			return protocol.PostMessageResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "board post #%d is not a clarification", question.Seq)
+		}
+	}
 	if strings.TrimSpace(req.WorkerID) != "" || strings.TrimSpace(req.WorkerName) != "" {
 		target, err = c.resolveTargetWorker(ctx, taskID, req.WorkerID, req.WorkerName)
 		if err != nil {
 			return protocol.PostMessageResponse{}, err
 		}
-	} else if req.ReplyToSeq > 0 {
-		orig, gerr := c.store.GetBoardPost(ctx, taskID, req.ReplyToSeq)
-		if gerr != nil {
-			return protocol.PostMessageResponse{}, gerr
-		}
-		target, err = c.resolveTargetWorker(ctx, taskID, "", orig.AuthorID)
+	} else if question.Seq > 0 {
+		target, err = c.resolveTargetWorker(ctx, taskID, question.AuthorID, "")
 		if err != nil {
 			return protocol.PostMessageResponse{}, err
 		}
@@ -859,9 +876,8 @@ func (c *Coordinator) ReplyClarification(ctx context.Context, taskID string, req
 		}
 	}
 
-	author := strings.TrimSpace(req.AuthorID)
-	if author == "" {
-		author = protocol.MemberLead
+	if question.Seq > 0 && !clarificationMatchesWorker(question, target.ID, target.Name) {
+		return protocol.PostMessageResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "clarification #%d belongs to another worker", question.Seq)
 	}
 	meta := map[string]any{
 		"target_worker_id":   target.ID,
@@ -883,13 +899,21 @@ func (c *Coordinator) ReplyClarification(ctx context.Context, taskID string, req
 		return protocol.PostMessageResponse{}, err
 	}
 
-	if target.Status == protocol.WorkerWaitingClarification {
-		_ = c.setWorkerStatus(ctx, taskID, target.ID, protocol.WorkerIdle, "")
+	pending, err := c.listPendingClarifications(ctx, taskID)
+	canResume := err == nil && !slices.ContainsFunc(pending, func(p protocol.BoardPost) bool {
+		return clarificationMatchesWorker(p, target.ID, target.Name)
+	})
+	if canResume {
+		if target.Status == protocol.WorkerWaitingClarification {
+			_ = c.setWorkerStatus(ctx, taskID, target.ID, protocol.WorkerIdle, "")
+		}
+		c.maybeRestoreTaskActive(ctx, taskID)
 	}
-	c.maybeRestoreTaskActive(ctx, taskID)
 	c.touchTaskActivity(taskID)
 	c.events.PublishStream(protocol.StreamBoardPosted, taskID, post)
-	c.wakeAddressedWorkers(ctx, taskID, post)
+	if canResume {
+		c.wakeAddressedWorkers(ctx, taskID, post)
+	}
 
 	return protocol.PostMessageResponse{Post: post}, nil
 }
@@ -1186,7 +1210,7 @@ func (c *Coordinator) wakeAddressedWorkers(ctx context.Context, taskID string, p
 
 func buildInitialWorkerPrompt(task protocol.Task, worker protocol.Worker, brief protocol.BoardPost) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "You are background worker @%s (role: %s) in Open Swarm task %q.\n", worker.Name, worker.Role, task.Title)
+	fmt.Fprintf(&b, "You are background worker @%s (role: %s) in Swarx task %q.\n", worker.Name, worker.Role, task.Title)
 	if task.Goal != "" {
 		fmt.Fprintf(&b, "Task Goal: %s\n", task.Goal)
 	}

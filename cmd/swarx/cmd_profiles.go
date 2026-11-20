@@ -6,7 +6,7 @@ import (
 	"io"
 	"strings"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 func (a *App) cmdProfiles(ctx context.Context, g *globalOpts, args []string) int {
@@ -42,7 +42,7 @@ func (a *App) cmdProfiles(ctx context.Context, g *globalOpts, args []string) int
 
 func (a *App) printProfilesUsage(w io.Writer) {
 	fmt.Fprint(w, `Usage:
-  open-swarm profiles <list|set|allow|validate> [flags]
+  swarx profiles <list|set|allow|validate> [flags]
 
 Subcommands:
   list      List authorized profiles for a workspace/task (and optional CLI candidates)

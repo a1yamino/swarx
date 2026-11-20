@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 func initTempRepo(t *testing.T) (string, *Manager) {

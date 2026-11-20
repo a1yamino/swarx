@@ -11,7 +11,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 // SubscribeOptions configures an SSE subscription to GET /v1/events.
@@ -22,7 +22,7 @@ type SubscribeOptions struct {
 	BufferSize int
 }
 
-// EventStream delivers real-time StreamEvent messages from open-swarmd.
+// EventStream delivers real-time StreamEvent messages from swarxd.
 type EventStream struct {
 	events chan protocol.StreamEvent
 	cancel context.CancelFunc

@@ -18,27 +18,27 @@ import (
 
 	"github.com/egoist/mygo/plugins/terminal"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
-	"github.com/a1yamino/open-swarm/internal/ptyhost"
+	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/ptyhost"
 )
 
-const daemonBaseURL = "http://open-swarmd"
+const daemonBaseURL = "http://swarxd"
 
-// DefaultSocketPath resolves the open-swarmd Unix domain socket path, honoring
-// OPEN_SWARM_SOCKET first and falling back to
-// ~/.local/state/open-swarm/open-swarmd.sock.
+// DefaultSocketPath resolves the swarxd Unix domain socket path, honoring
+// SWARX_SOCKET first and falling back to
+// ~/.local/state/swarx/swarxd.sock.
 func DefaultSocketPath() string {
-	if env := strings.TrimSpace(os.Getenv("OPEN_SWARM_SOCKET")); env != "" {
+	if env := strings.TrimSpace(os.Getenv("SWARX_SOCKET")); env != "" {
 		return env
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
-		return filepath.Join(os.TempDir(), "open-swarmd.sock")
+		return filepath.Join(os.TempDir(), "swarxd.sock")
 	}
-	return filepath.Join(home, ".local", "state", "open-swarm", "open-swarmd.sock")
+	return filepath.Join(home, ".local", "state", "swarx", "swarxd.sock")
 }
 
-// DaemonClient communicates with open-swarmd over its Unix domain socket using
+// DaemonClient communicates with swarxd over its Unix domain socket using
 // internal/protocol REST endpoints, SSE streams, and upgraded PTY streams.
 type DaemonClient struct {
 	socketPath string
@@ -98,7 +98,7 @@ func (c *DaemonClient) doJSON(ctx context.Context, method, path string, reqBody,
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return protocol.WrapError(protocol.ErrDaemonUnavailable, "failed to reach open-swarmd", err)
+		return protocol.WrapError(protocol.ErrDaemonUnavailable, "failed to reach swarxd", err)
 	}
 	defer resp.Body.Close()
 
@@ -131,6 +131,19 @@ func (c *DaemonClient) ListTasks(ctx context.Context) ([]protocol.Task, error) {
 	var resp protocol.ListTasksResponse
 	err := c.doJSON(ctx, http.MethodGet, protocol.PathTasks, nil, &resp)
 	return resp.Tasks, err
+}
+
+func (c *DaemonClient) CreateTask(ctx context.Context, req protocol.CreateTaskRequest) (protocol.CreateTaskResponse, error) {
+	var resp protocol.CreateTaskResponse
+	err := c.doJSON(ctx, http.MethodPost, protocol.PathTasks, req, &resp)
+	return resp, err
+}
+
+func (c *DaemonClient) SpawnWorker(ctx context.Context, taskID string, req protocol.SpawnWorkerRequest) (protocol.SpawnWorkerResponse, error) {
+	var resp protocol.SpawnWorkerResponse
+	path := fmt.Sprintf("%s/%s/workers", protocol.PathTasks, url.PathEscape(taskID))
+	err := c.doJSON(ctx, http.MethodPost, path, req, &resp)
+	return resp, err
 }
 
 func (c *DaemonClient) GetTaskSnapshot(ctx context.Context, taskID string) (protocol.TaskSnapshot, error) {
@@ -235,10 +248,53 @@ func (c *DaemonClient) ReplyClarification(ctx context.Context, taskID string, re
 	return resp, err
 }
 
+func (c *DaemonClient) PostMessage(ctx context.Context, taskID string, req protocol.PostMessageRequest) (protocol.PostMessageResponse, error) {
+	var resp protocol.PostMessageResponse
+	path := fmt.Sprintf("%s/%s/board", protocol.PathTasks, url.PathEscape(taskID))
+	err := c.doJSON(ctx, http.MethodPost, path, req, &resp)
+	return resp, err
+}
+
+func (c *DaemonClient) CompleteTask(ctx context.Context, taskID string, req protocol.CompleteTaskRequest) (protocol.Task, error) {
+	var task protocol.Task
+	path := fmt.Sprintf("%s/%s/complete", protocol.PathTasks, url.PathEscape(taskID))
+	err := c.doJSON(ctx, http.MethodPost, path, req, &task)
+	return task, err
+}
+
+func (c *DaemonClient) CancelTask(ctx context.Context, taskID string, req protocol.CancelTaskRequest) (protocol.Task, error) {
+	var task protocol.Task
+	path := fmt.Sprintf("%s/%s/cancel", protocol.PathTasks, url.PathEscape(taskID))
+	err := c.doJSON(ctx, http.MethodPost, path, req, &task)
+	return task, err
+}
+
 func (c *DaemonClient) MergeWorker(ctx context.Context, taskID string, req protocol.MergeRequest) (protocol.MergeResponse, error) {
 	var resp protocol.MergeResponse
 	path := fmt.Sprintf("%s/%s/merge", protocol.PathTasks, url.PathEscape(taskID))
 	err := c.doJSON(ctx, http.MethodPost, path, req, &resp)
+	return resp, err
+}
+
+func (c *DaemonClient) SetLeadMergeAuthorization(ctx context.Context, taskID string, allow bool) (protocol.Task, error) {
+	var task protocol.Task
+	path := fmt.Sprintf("%s/%s/merge-authorization", protocol.PathTasks, url.PathEscape(taskID))
+	err := c.doJSON(ctx, http.MethodPost, path, map[string]bool{"allow_lead_merge": allow}, &task)
+	return task, err
+}
+
+func (c *DaemonClient) GetWorkerDiff(ctx context.Context, taskID, workerID, workerName string) (protocol.DiffResponse, error) {
+	var resp protocol.DiffResponse
+	q := url.Values{}
+	if workerID != "" {
+		q.Set("worker_id", workerID)
+	} else if workerName != "" {
+		q.Set("worker_name", workerName)
+	} else {
+		return resp, protocol.NewError(protocol.ErrInvalidArgument, "diff worker is required")
+	}
+	path := fmt.Sprintf("%s/%s/diff?%s", protocol.PathTasks, url.PathEscape(taskID), q.Encode())
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &resp)
 	return resp, err
 }
 

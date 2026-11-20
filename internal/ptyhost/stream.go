@@ -14,12 +14,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 // UpgradeProtocol is the HTTP/1.1 Upgrade token used for full-duplex NDJSON
 // protocol.PTYFrame streaming over Unix sockets with Go stdlib only.
-const UpgradeProtocol = "open-swarm-pty"
+const UpgradeProtocol = "swarx-pty"
 
 // FrameConn wraps a bidirectional stream exchanging newline-delimited JSON
 // protocol.PTYFrame messages.
@@ -177,7 +177,7 @@ func (m *Manager) ServeAttachHTTP(w http.ResponseWriter, r *http.Request, sessio
 		w.Header().Set("Upgrade", UpgradeProtocol)
 		w.WriteHeader(http.StatusUpgradeRequired)
 		_ = json.NewEncoder(w).Encode(protocol.ErrorEnvelope{
-			Error: protocol.NewError(protocol.ErrInvalidArgument, "Upgrade: open-swarm-pty header required"),
+			Error: protocol.NewError(protocol.ErrInvalidArgument, "Upgrade: swarx-pty header required"),
 		})
 		return
 	}
@@ -218,7 +218,7 @@ func DialAttach(ctx context.Context, dialFn func(context.Context) (net.Conn, err
 	}
 
 	target := fmt.Sprintf("%s/%s/attach?mode=%s", protocol.PathPTYSessions, url.PathEscape(sessionID), url.QueryEscape(string(mode)))
-	reqStr := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: open-swarmd\r\nConnection: Upgrade\r\nUpgrade: %s\r\n\r\n", target, UpgradeProtocol)
+	reqStr := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: swarxd\r\nConnection: Upgrade\r\nUpgrade: %s\r\n\r\n", target, UpgradeProtocol)
 	if _, err := io.WriteString(conn, reqStr); err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -245,7 +245,7 @@ func DialAttach(ctx context.Context, dialFn func(context.Context) (net.Conn, err
 }
 
 // ServeHTTP exposes the full /v1/pty/sessions REST + Upgrade attach API so
-// open-swarmd (and tests) can mount Manager directly onto an http.ServeMux.
+// swarxd (and tests) can mount Manager directly onto an http.ServeMux.
 func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	if path == protocol.PathPTYSessions {

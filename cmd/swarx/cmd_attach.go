@@ -10,8 +10,8 @@ import (
 	"os/signal"
 	"strings"
 
-	"github.com/a1yamino/open-swarm/internal/client"
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/client"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 func (a *App) cmdAttach(ctx context.Context, g *globalOpts, args []string) int {
@@ -110,7 +110,7 @@ func (a *App) cmdAttach(ctx context.Context, g *globalOpts, args []string) int {
 	attachCtx, cancelAttach := context.WithCancel(ctx)
 	defer cancelAttach()
 
-	// Forward SIGWINCH terminal resizes in-band to open-swarmd.
+	// Forward SIGWINCH terminal resizes in-band to swarxd.
 	if isTTY {
 		winch := make(chan os.Signal, 2)
 		if watchWinch(winch) {

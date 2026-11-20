@@ -1,4 +1,4 @@
-// Package profile manages Open Swarm's explicit-authorization member profiles
+// Package profile manages Swarx's explicit-authorization member profiles
 // (`profiles.yaml`), three-layer narrowing (global -> repo -> task allowlist),
 // automatic `self` profile synthesis, PATH-only local CLI discovery (never
 // executing unauthorized CLIs), and schema/capability validation.
@@ -10,7 +10,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 // LookPathFunc matches exec.LookPath and can be injected for deterministic tests.
@@ -116,13 +116,13 @@ func normalizeAgent(agent string) string {
 
 // ResolveOptions configures 3-layer profile loading and narrowing.
 type ResolveOptions struct {
-	// GlobalPath overrides ~/.config/open-swarm/profiles.yaml when non-empty.
+	// GlobalPath overrides ~/.config/swarx/profiles.yaml when non-empty.
 	GlobalPath string
 	// DisableGlobal skips loading the user's global profiles.yaml (useful in tests).
 	DisableGlobal bool
-	// RepoRoot is the repository root; loads <RepoRoot>/.open-swarm/profiles.yaml.
+	// RepoRoot is the repository root; loads <RepoRoot>/.swarx/profiles.yaml.
 	RepoRoot string
-	// RepoPath overrides <RepoRoot>/.open-swarm/profiles.yaml directly when non-empty.
+	// RepoPath overrides <RepoRoot>/.swarx/profiles.yaml directly when non-empty.
 	RepoPath string
 	// LeadAgent is the foreground lead CLI agent (e.g. "agy" or "codex").
 	// When set, a `self` profile with empty model/thinking is synthesized unless
@@ -168,7 +168,7 @@ func Resolve(opts ResolveOptions) (*ResolvedSet, error) {
 		}
 	}
 
-	// 2) Layer 1: Global ~/.config/open-swarm/profiles.yaml
+	// 2) Layer 1: Global ~/.config/swarx/profiles.yaml
 	if !opts.DisableGlobal {
 		globalPath := opts.GlobalPath
 		if globalPath == "" {
@@ -190,7 +190,7 @@ func Resolve(opts ResolveOptions) (*ResolvedSet, error) {
 		}
 	}
 
-	// 3) Layer 2: Repo <repo>/.open-swarm/profiles.yaml (override + optional allow_profiles narrowing)
+	// 3) Layer 2: Repo <repo>/.swarx/profiles.yaml (override + optional allow_profiles narrowing)
 	var repoAllow []string
 	repoPath := opts.RepoPath
 	if repoPath == "" && strings.TrimSpace(opts.RepoRoot) != "" {

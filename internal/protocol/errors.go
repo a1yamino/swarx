@@ -33,7 +33,7 @@ const (
 	ErrInternal               ErrorCode = "internal"
 )
 
-// Error is the structured wire error shared by open-swarmd, CLI, MCP, and GUI.
+// Error is the structured wire error shared by swarxd, CLI, MCP, and GUI.
 type Error struct {
 	Code      ErrorCode      `json:"code"`
 	Message   string         `json:"message"`
@@ -172,7 +172,7 @@ func CodeOf(err error) ErrorCode {
 	return ErrInternal
 }
 
-// ErrorEnvelope is the standard HTTP JSON error body returned by open-swarmd.
+// ErrorEnvelope is the standard HTTP JSON error body returned by swarxd.
 type ErrorEnvelope struct {
 	Error *Error `json:"error"`
 }

@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 func acquireFileLock(lockPath string) (*os.File, error) {
@@ -17,7 +17,7 @@ func acquireFileLock(lockPath string) (*os.File, error) {
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	if err != nil {
 		if os.IsExist(err) {
-			return nil, protocol.Errorf(protocol.ErrConflict, "another open-swarmd instance already holds lock %s", lockPath)
+			return nil, protocol.Errorf(protocol.ErrConflict, "another swarxd instance already holds lock %s", lockPath)
 		}
 		return nil, fmt.Errorf("open lock file %q: %w", lockPath, err)
 	}

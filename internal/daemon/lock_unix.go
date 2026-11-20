@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"syscall"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 func acquireFileLock(lockPath string) (*os.File, error) {
@@ -23,7 +23,7 @@ func acquireFileLock(lockPath string) (*os.File, error) {
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-			return nil, protocol.Errorf(protocol.ErrConflict, "another open-swarmd instance already holds lock %s", lockPath)
+			return nil, protocol.Errorf(protocol.ErrConflict, "another swarxd instance already holds lock %s", lockPath)
 		}
 		return nil, fmt.Errorf("flock %q: %w", lockPath, err)
 	}

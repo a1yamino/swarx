@@ -11,9 +11,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/a1yamino/open-swarm/internal/profile"
-	"github.com/a1yamino/open-swarm/internal/protocol"
-	"github.com/a1yamino/open-swarm/internal/store"
+	"github.com/a1yamino/swarx/internal/profile"
+	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/store"
 )
 
 const (
@@ -36,12 +36,12 @@ type Coordinator struct {
 
 	mu             sync.Mutex
 	closed         bool
-	runners        map[string]*workerRunner                       // workerID -> active runner
-	workerTokens   map[string]string                              // workerID -> bearer secret
-	pendingPerms   map[string]chan protocol.PermissionRequest     // permID -> blocked worker chan
+	runners        map[string]*workerRunner                         // workerID -> active runner
+	workerTokens   map[string]string                                // workerID -> bearer secret
+	pendingPerms   map[string]chan protocol.PermissionRequest       // permID -> blocked worker chan
 	waitingMerges  map[string]map[string]protocol.MergeConflictInfo // taskID -> workerID -> conflict
-	verifiedSHAs   map[string]string                              // workerID -> last verify_pass SHA
-	taskActivityAt map[string]time.Time                           // taskID -> last activity timestamp
+	verifiedSHAs   map[string]string                                // workerID -> last verify_pass SHA
+	taskActivityAt map[string]time.Time                             // taskID -> last activity timestamp
 	monitorStop    chan struct{}
 	wg             sync.WaitGroup
 }
@@ -226,7 +226,15 @@ func (c *Coordinator) ValidateProfiles(ctx context.Context, req protocol.Validat
 	if err != nil {
 		return protocol.ValidateProfilesResponse{}, err
 	}
-	return resolved.Validate(), nil
+	if req.IncludeUnlisted {
+		resolved.ByID = resolved.AllDefined
+	}
+	result := resolved.Validate()
+	if req.IncludeUnlisted && strings.TrimSpace(req.WorkspacePath) != "" {
+		allowlist := append([]string{}, resolved.RepoAllowlist...)
+		result.RepoAllowlist = &allowlist
+	}
+	return result, nil
 }
 
 func (c *Coordinator) profileFilePath(scope, workspacePath string) (string, error) {
@@ -289,7 +297,27 @@ func (c *Coordinator) CreateTask(ctx context.Context, req protocol.CreateTaskReq
 	if strings.TrimSpace(req.Title) == "" {
 		return protocol.CreateTaskResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "title is required")
 	}
-	if strings.TrimSpace(req.LeadAgent) == "" {
+
+	reuseID := strings.TrimSpace(req.ReuseTaskID)
+	leadAgent := strings.TrimSpace(req.LeadAgent)
+	var (
+		reusing  bool
+		existing protocol.Task
+	)
+	if reuseID != "" {
+		if t, err := c.store.GetTask(ctx, reuseID); err == nil {
+			if leadAgent == "" {
+				leadAgent = t.LeadAgent
+			}
+			if !t.Status.Terminal() {
+				if workers, wErr := c.store.ListWorkers(ctx, reuseID); wErr == nil && len(workers) == 0 {
+					reusing = true
+					existing = t
+				}
+			}
+		}
+	}
+	if leadAgent == "" {
 		return protocol.CreateTaskResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "lead_agent is required")
 	}
 
@@ -298,33 +326,70 @@ func (c *Coordinator) CreateTask(ctx context.Context, req protocol.CreateTaskReq
 		return protocol.CreateTaskResponse{}, err
 	}
 
+	conventions := cleanStringList(req.Conventions)
+	allowedProfiles := cleanStringList(req.AllowedProfiles)
+
 	// Validate requested task allowlist against configured + synthesized profiles
 	// without ever auto-authorizing other local CLIs.
-	if len(req.AllowedProfiles) > 0 {
+	if len(allowedProfiles) > 0 {
 		resolved, err := profile.Resolve(profile.ResolveOptions{
 			GlobalPath:    c.cfg.GlobalProfilesPath,
 			DisableGlobal: c.cfg.DisableGlobalConfig,
 			RepoRoot:      ws.RootPath,
-			LeadAgent:     req.LeadAgent,
+			LeadAgent:     leadAgent,
 			LookPath:      c.cfg.LookPath,
 		})
 		if err != nil {
 			return protocol.CreateTaskResponse{}, err
 		}
-		for _, pid := range req.AllowedProfiles {
+		for _, pid := range allowedProfiles {
 			if _, err := resolved.Get(pid); err != nil {
 				return protocol.CreateTaskResponse{}, err
 			}
 		}
 	}
 
+	if reusing {
+		existing.WorkspaceID = ws.ID
+		existing.Title = strings.TrimSpace(req.Title)
+		existing.Goal = strings.TrimSpace(req.Goal)
+		existing.Conventions = conventions
+		existing.AllowedProfiles = allowedProfiles
+		if strings.TrimSpace(req.LeadAgent) != "" {
+			existing.LeadAgent = leadAgent
+		}
+		if lp := strings.TrimSpace(req.LeadProfile); lp != "" {
+			existing.LeadProfile = lp
+		}
+		if req.LeadApprovalMode != "" {
+			existing.LeadApprovalMode = req.LeadApprovalMode
+		}
+		existing.AllowLeadMerge = existing.AllowLeadMerge || req.AllowLeadMerge
+		if req.WorktreeMode != "" {
+			existing.ActiveWorktreeMode = req.WorktreeMode
+		}
+		if req.ReworkLimit > 0 {
+			existing.ReworkLimit = req.ReworkLimit
+		}
+		existing.Status = protocol.TaskActive
+		existing.UpdatedAt = time.Now().UTC()
+
+		if err := c.store.UpdateTaskOnReuse(ctx, existing); err != nil {
+			return protocol.CreateTaskResponse{}, err
+		}
+		_, _ = c.store.MarkRead(ctx, existing.ID, protocol.MemberLead, 0)
+		c.touchTaskActivity(existing.ID)
+		c.events.PublishStream(protocol.StreamTaskUpdated, existing.ID, existing)
+		return protocol.CreateTaskResponse{Task: existing}, nil
+	}
+
 	task, err := c.store.CreateTask(ctx, protocol.Task{
 		WorkspaceID:        ws.ID,
 		Title:              strings.TrimSpace(req.Title),
 		Goal:               strings.TrimSpace(req.Goal),
-		Conventions:        req.Conventions,
-		AllowedProfiles:    req.AllowedProfiles,
-		LeadAgent:          strings.TrimSpace(req.LeadAgent),
+		Conventions:        conventions,
+		AllowedProfiles:    allowedProfiles,
+		LeadAgent:          leadAgent,
 		LeadProfile:        strings.TrimSpace(req.LeadProfile),
 		LeadApprovalMode:   req.LeadApprovalMode,
 		AllowLeadMerge:     req.AllowLeadMerge,
@@ -341,6 +406,22 @@ func (c *Coordinator) CreateTask(ctx context.Context, req protocol.CreateTaskReq
 	c.events.PublishStream(protocol.StreamTaskUpdated, task.ID, task)
 
 	return protocol.CreateTaskResponse{Task: task}, nil
+}
+
+func cleanStringList(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if trimmed := strings.TrimSpace(item); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func (c *Coordinator) GetTaskSnapshot(ctx context.Context, taskID string) (protocol.TaskSnapshot, error) {
@@ -575,6 +656,13 @@ func (c *Coordinator) Inbox(ctx context.Context, taskID, memberID string) (proto
 			unread = append(unread, p)
 		}
 	}
+	var pendingClarifications []protocol.BoardPost
+	if memberID == protocol.MemberLead || memberID == protocol.MemberUser {
+		pendingClarifications, err = c.listPendingClarifications(ctx, taskID)
+		if err != nil {
+			return protocol.InboxResponse{}, err
+		}
+	}
 	pendingPerms, err := c.store.ListPermissionRequests(ctx, taskID, protocol.DecisionPending)
 	if err != nil {
 		return protocol.InboxResponse{}, err
@@ -588,12 +676,13 @@ func (c *Coordinator) Inbox(ctx context.Context, taskID, memberID string) (proto
 	c.mu.Unlock()
 
 	return protocol.InboxResponse{
-		TaskID:             taskID,
-		MemberID:           memberID,
-		Cursor:             cursor,
-		UnreadPosts:        unread,
-		PendingPermissions: pendingPerms,
-		WaitingMerge:       waitingMerge,
+		TaskID:                taskID,
+		MemberID:              memberID,
+		Cursor:                cursor,
+		UnreadPosts:           unread,
+		PendingClarifications: pendingClarifications,
+		PendingPermissions:    pendingPerms,
+		WaitingMerge:          waitingMerge,
 	}, nil
 }
 
@@ -640,6 +729,18 @@ func (c *Coordinator) Wait(ctx context.Context, taskID string, sinceSeq int64, t
 }
 
 // --- Merge & Diff ---
+
+func (c *Coordinator) SetLeadMergeAuthorization(ctx context.Context, taskID string, allow bool) (protocol.Task, error) {
+	if err := c.store.UpdateTaskAllowLeadMerge(ctx, taskID, allow); err != nil {
+		return protocol.Task{}, err
+	}
+	task, err := c.store.GetTask(ctx, taskID)
+	if err != nil {
+		return protocol.Task{}, err
+	}
+	c.events.PublishStream(protocol.StreamTaskUpdated, taskID, task)
+	return task, nil
+}
 
 func (c *Coordinator) MergeWorker(ctx context.Context, taskID string, req protocol.MergeRequest) (protocol.MergeResponse, error) {
 	task, err := c.store.GetTask(ctx, taskID)

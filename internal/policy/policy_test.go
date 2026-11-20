@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 func TestOptionABaselineFilesAndSymlinkEscape(t *testing.T) {
@@ -404,21 +404,21 @@ func TestApprovalModesAndHardDenyNeverBypassed(t *testing.T) {
 
 	// 4) Background worker MCP tools: worker_* allowed, swarm_complete denied even under always_allow.
 	evWorkerMCP := eng.EvaluateWithMode(Request{
-		ToolName: "mcp_openswarm_worker_submit_verify",
+		ToolName: "mcp_swarx_worker_submit_verify",
 		Action:   ActionMCPTool,
 	}, protocol.ApprovalManual)
 	if evWorkerMCP.Decision != protocol.DecisionAllow || evWorkerMCP.DecidedBy != protocol.DecidedByPolicyAuto {
 		t.Fatalf("expected worker_submit_verify allowed, got %+v", evWorkerMCP)
 	}
 	evLeadMCP := eng.EvaluateWithMode(Request{
-		ToolName: "mcp_openswarm_swarm_complete",
+		ToolName: "mcp_swarx_swarm_complete",
 		Action:   ActionMCPTool,
 	}, protocol.ApprovalAlwaysAllow)
 	if evLeadMCP.Verdict != protocol.VerdictDeny || evLeadMCP.Decision != protocol.DecisionDeny {
 		t.Fatalf("expected swarm_complete hard-denied for workers even under always_allow, got %+v", evLeadMCP)
 	}
 	evLeadInbox := eng.EvaluateWithMode(Request{
-		ToolName: "mcp_openswarm_swarm_inbox",
+		ToolName: "mcp_swarx_swarm_inbox",
 		Action:   ActionMCPTool,
 	}, protocol.ApprovalAlwaysAllow)
 	if evLeadInbox.Verdict != protocol.VerdictDeny || evLeadInbox.Decision != protocol.DecisionDeny {

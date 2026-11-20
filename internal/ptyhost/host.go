@@ -3,7 +3,7 @@
 // Each session runs a real pseudo-terminal (via github.com/creack/pty) paired
 // with a headless Ghostty VT emulator (github.com/egoist/mygo/plugins/terminal).
 // Attached GUI clients subscribe via per-client Mirror frames (preventing TUI
-// cursor drift on resize or reconnect), while CLI `open-swarm attach` clients
+// cursor drift on resize or reconnect), while CLI `swarx attach` clients
 // can subscribe in raw byte-stream mode backed by a bounded ring buffer.
 // Detaching or closing clients never terminates the underlying PTY process.
 package ptyhost
@@ -28,7 +28,7 @@ import (
 	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 // AttachMode selects how a client consumes a hosted PTY session stream.
@@ -39,7 +39,7 @@ const (
 	// in-band resize frames whenever server dimensions change.
 	AttachModeMirror AttachMode = "mirror"
 	// AttachModeRaw streams an initial ring-buffer snapshot followed by live raw
-	// PTY output bytes (for CLI `open-swarm attach`).
+	// PTY output bytes (for CLI `swarx attach`).
 	AttachModeRaw AttachMode = "raw"
 )
 
@@ -126,7 +126,7 @@ func (p *ThemePayload) ToTerminalTheme() *terminal.Theme {
 type ManagerOption func(*Manager)
 
 // WithSessionCallback installs a hook invoked whenever a session starts,
-// resizes, or exits (used by open-swarmd to persist state and broadcast SSE).
+// resizes, or exits (used by swarxd to persist state and broadcast SSE).
 func WithSessionCallback(fn func(protocol.PTYSession)) ManagerOption {
 	return func(m *Manager) {
 		m.onSession = fn
@@ -134,7 +134,7 @@ func WithSessionCallback(fn func(protocol.PTYSession)) ManagerOption {
 }
 
 // Manager owns the lifecycle of all foreground PTY sessions hosted by
-// open-swarmd.
+// swarxd.
 type Manager struct {
 	mu        sync.RWMutex
 	sessions  map[string]*Session
@@ -1165,8 +1165,27 @@ func resolveCommand(command string, args []string) ([]string, string) {
 	return fields, command
 }
 
+var strippedPTYEnvKeys = map[string]bool{
+	"NO_COLOR":           true,
+	"CI":                 true,
+	"CODEX_CI":           true,
+	"CODEX_SHELL":        true,
+	"CODEX_TOOL_CALL_ID": true,
+	"FORCE_COLOR":        true,
+	"CLICOLOR_FORCE":     true,
+	"TERM_PROGRAM":       true,
+}
+
 func buildPTYEnv(extra map[string]string) []string {
-	env := os.Environ()
+	rawEnv := os.Environ()
+	env := make([]string, 0, len(rawEnv)+4)
+	for _, entry := range rawEnv {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok || strippedPTYEnvKeys[k] {
+			continue
+		}
+		env = append(env, entry)
+	}
 	set := func(k, v string) {
 		prefix := k + "="
 		for i, existing := range env {
@@ -1179,6 +1198,7 @@ func buildPTYEnv(extra map[string]string) []string {
 	}
 	set("TERM", "xterm-256color")
 	set("COLORTERM", "truecolor")
+	set("CLICOLOR", "1")
 	if os.Getenv("LANG") == "" && os.Getenv("LC_ALL") == "" && os.Getenv("LC_CTYPE") == "" {
 		set("LANG", "en_US.UTF-8")
 	}

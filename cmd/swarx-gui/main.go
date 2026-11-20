@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -28,9 +30,9 @@ type guiShell struct {
 }
 
 func main() {
-	socketFlag := flag.String("socket", DefaultSocketPath(), "path to open-swarmd Unix socket (default: $OPEN_SWARM_SOCKET or ~/.local/state/open-swarm/open-swarmd.sock)")
+	socketFlag := flag.String("socket", DefaultSocketPath(), "path to swarxd Unix socket (default: $SWARX_SOCKET or ~/.local/state/swarx/swarxd.sock)")
 	workspaceFlag := flag.String("workspace", "", "default workspace directory when starting a new foreground PTY session")
-	cmdFlag := flag.String("cmd", "", "default foreground CLI command for new PTY sessions (defaults to $SHELL)")
+	cmdFlag := flag.String("cmd", "", "override the foreground command (defaults to the selected task lead)")
 	verifyStartup := flag.Bool("verify-startup", false, "verify libghostty-vt loading and notification capability inside App.WhenReady, then exit")
 	bundleOut := flag.String("bundle-app", "", "build a minimal macOS .app bundle at the target path (with CFBundleIdentifier and libghostty-vt.dylib) and exit")
 	bundleID := flag.String("bundle-id", defaultBundleID, "CFBundleIdentifier used with --bundle-app")
@@ -69,13 +71,27 @@ func main() {
 		return
 	}
 
-	wsDir := *workspaceFlag
-	if wsDir == "" {
-		wsDir, _ = os.Getwd()
+	if runtime.GOOS == "darwin" {
+		// Finder launches bundles without the login shell's Homebrew paths.
+		// The hosted lead must also be able to find the matching bundled CLI.
+		paths := filepath.SplitList(os.Getenv("PATH"))
+		if cli := findSwarxBinary(); cli != "" {
+			dir := filepath.Dir(cli)
+			if !slices.Contains(paths, dir) {
+				paths = append([]string{dir}, paths...)
+			}
+		}
+		for _, dir := range []string{"/opt/homebrew/bin", "/usr/local/bin"} {
+			if !slices.Contains(paths, dir) {
+				paths = append(paths, dir)
+			}
+		}
+		if err := os.Setenv("PATH", strings.Join(paths, string(os.PathListSeparator))); err != nil {
+			log.Fatal(err)
+		}
 	}
-
 	client := NewDaemonClient(*socketFlag)
-	wb := NewWorkbench(client, wsDir, *cmdFlag)
+	wb := NewWorkbench(client, *workspaceFlag, *cmdFlag)
 	ctx, cancel := context.WithCancel(context.Background())
 
 	shell := &guiShell{
@@ -85,7 +101,7 @@ func main() {
 	}
 
 	// Keep the app alive in the menu bar / system tray when all windows close
-	// so open-swarmd, hosted PTYs, and background workers continue seamlessly.
+	// so swarxd, hosted PTYs, and background workers continue seamlessly.
 	mygo.App.OnWindowAllClosed(func() {})
 
 	// ALL mygo backend calls (NotificationsSupported, NewTray, NewWindow) MUST
@@ -119,7 +135,7 @@ func main() {
 
 		trayMenu := mygo.NewMenu([]*mygo.MenuItem{
 			{
-				Label: "显示 Open Swarm 工作台",
+				Label: "显示 Swarx 工作台",
 				Click: func(*mygo.MenuItem, *mygo.Window) {
 					shell.ensureWindow(ctx)
 				},
@@ -145,9 +161,9 @@ func main() {
 			},
 		})
 		if tray, err := mygo.NewTray(mygo.TrayOptions{
-			ID:      "io.openswarm.workbench.tray",
-			Title:   "Swarm",
-			ToolTip: "Open Swarm Desktop Workbench",
+			ID:      "io.swarx.workbench.tray",
+			Title:   "Swarx",
+			ToolTip: "Swarx Desktop Workbench",
 			Menu:    trayMenu,
 		}); err == nil {
 			shell.mu.Lock()
@@ -184,7 +200,7 @@ func (s *guiShell) ensureWindow(ctx context.Context) {
 	s.mu.Unlock()
 
 	win := mygo.NewWindow(mygo.WindowOptions{
-		Title:  "Open Swarm 工作台",
+		Title:  "Swarx 工作台",
 		Width:  1380,
 		Height: 800,
 		Content: ui.View(func(c *ui.Context) {
@@ -193,6 +209,9 @@ func (s *guiShell) ensureWindow(ctx context.Context) {
 	})
 	win.OnClosed(func() {
 		// Detach GUI terminal view only — hosted daemon PTY stays alive.
+		s.wb.mu.Lock()
+		s.wb.store.windowClosed = true
+		s.wb.mu.Unlock()
 		s.wb.DetachPTY()
 		s.mu.Lock()
 		s.win = nil
@@ -202,6 +221,9 @@ func (s *guiShell) ensureWindow(ctx context.Context) {
 	s.mu.Lock()
 	s.win = win
 	s.mu.Unlock()
+	s.wb.mu.Lock()
+	s.wb.store.windowClosed = false
+	s.wb.mu.Unlock()
 
 	// Reattach to hosted PTY and refresh task state whenever window opens.
 	go func() {
@@ -217,7 +239,7 @@ func (s *guiShell) shutdown() {
 }
 
 // maybeLazyStartDaemon makes a best-effort, non-fatal attempt to start
-// open-swarmd if the Unix socket is unreachable and an `open-swarm` binary is
+// swarxd if the Unix socket is unreachable and a `swarx` binary is
 // available alongside the GUI executable or in PATH.
 func maybeLazyStartDaemon(ctx context.Context, c *DaemonClient) {
 	if c == nil || ctx.Err() != nil {
@@ -230,7 +252,7 @@ func maybeLazyStartDaemon(ctx context.Context, c *DaemonClient) {
 		return
 	}
 
-	bin := findOpenSwarmBinary()
+	bin := findSwarxBinary()
 	if bin == "" {
 		return
 	}
@@ -248,7 +270,7 @@ func maybeLazyStartDaemon(ctx context.Context, c *DaemonClient) {
 	defer devNull.Close()
 
 	logFile := devNull
-	if lf, err := os.OpenFile(filepath.Join(sockDir, "open-swarmd.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+	if lf, err := os.OpenFile(filepath.Join(sockDir, "swarxd.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
 		logFile = lf
 		defer lf.Close()
 	}
@@ -281,8 +303,8 @@ func maybeLazyStartDaemon(ctx context.Context, c *DaemonClient) {
 	}
 }
 
-func findOpenSwarmBinary() string {
-	name := "open-swarm"
+func findSwarxBinary() string {
+	name := "swarx"
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}

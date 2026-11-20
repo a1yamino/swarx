@@ -7,7 +7,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 // Registry maps canonical driver names and aliases (e.g., "antigravity"/"agy",

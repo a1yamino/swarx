@@ -14,14 +14,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 // PTYAttachMode selects the PTY stream frame mode.
 type PTYAttachMode string
 
 const (
-	// PTYAttachRaw streams raw PTY byte output suitable for CLI `open-swarm attach`.
+	// PTYAttachRaw streams raw PTY byte output suitable for CLI `swarx attach`.
 	PTYAttachRaw PTYAttachMode = "raw"
 	// PTYAttachMirror streams server-side Ghostty mirror frames suitable for MyGo GUI.
 	PTYAttachMirror PTYAttachMode = "mirror"
@@ -35,7 +35,7 @@ type PTYAttachOptions struct {
 }
 
 // PTYConn is a bidirectional newline-delimited JSON protocol.PTYFrame stream
-// over an upgraded Unix socket connection to open-swarmd.
+// over an upgraded Unix socket connection to swarxd.
 type PTYConn struct {
 	sessionID string
 	conn      net.Conn
@@ -136,7 +136,7 @@ func (p *PTYConn) SessionID() string {
 	return p.sessionID
 }
 
-// ReadFrame blocks until the next protocol.PTYFrame arrives from open-swarmd.
+// ReadFrame blocks until the next protocol.PTYFrame arrives from swarxd.
 func (p *PTYConn) ReadFrame() (protocol.PTYFrame, error) {
 	var frame protocol.PTYFrame
 	if err := p.dec.Decode(&frame); err != nil {
@@ -148,7 +148,7 @@ func (p *PTYConn) ReadFrame() (protocol.PTYFrame, error) {
 	return frame, nil
 }
 
-// SendFrame writes a single NDJSON protocol.PTYFrame to open-swarmd.
+// SendFrame writes a single NDJSON protocol.PTYFrame to swarxd.
 func (p *PTYConn) SendFrame(frame protocol.PTYFrame) error {
 	if frame.SessionID == "" {
 		frame.SessionID = p.sessionID

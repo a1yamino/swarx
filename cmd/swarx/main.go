@@ -1,5 +1,5 @@
-// Command open-swarm is the single-binary CLI, MCP server, and daemon launcher
-// for Open Swarm.
+// Command swarx is the single-binary CLI, MCP server, and daemon launcher
+// for Swarx.
 package main
 
 import (
@@ -15,15 +15,15 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/a1yamino/open-swarm/internal/client"
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/client"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 // Version is the CLI/MCP build version string (overridable via -ldflags).
 var Version = "0.1.0"
 
 // DaemonConfig holds resolved configuration passed to DaemonRunner by
-// `open-swarm daemon`.
+// `swarx daemon`.
 type DaemonConfig struct {
 	SocketPath string
 	DBPath     string
@@ -32,13 +32,13 @@ type DaemonConfig struct {
 	Foreground bool
 }
 
-// DaemonRunner executes open-swarmd until ctx is cancelled.
+// DaemonRunner executes swarxd until ctx is cancelled.
 // Phase 3 integration registers DefaultDaemonRunner (e.g. from a separate
-// wiring file) so `cmd/open-swarm` stays decoupled from `internal/daemon`
+// wiring file) so `cmd/swarx` stays decoupled from `internal/daemon`
 // without circular dependencies.
 type DaemonRunner func(ctx context.Context, cfg DaemonConfig) error
 
-// DefaultDaemonRunner is invoked by `open-swarm daemon` when App.DaemonRunner
+// DefaultDaemonRunner is invoked by `swarx daemon` when App.DaemonRunner
 // is nil.
 var DefaultDaemonRunner DaemonRunner
 
@@ -86,7 +86,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	a.initDefaults()
 
 	var globals globalOpts
-	rootFS := flag.NewFlagSet("open-swarm", flag.ContinueOnError)
+	rootFS := flag.NewFlagSet("swarx", flag.ContinueOnError)
 	rootFS.SetOutput(io.Discard)
 	bindGlobalFlags(rootFS, &globals)
 
@@ -113,7 +113,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return 0
 	case "version":
 		return a.succeed(globals, map[string]string{"version": Version}, func(w io.Writer) {
-			fmt.Fprintf(w, "open-swarm %s\n", Version)
+			fmt.Fprintf(w, "swarx %s\n", Version)
 		})
 	case "daemon":
 		return a.cmdDaemon(ctx, &globals, subArgs)
@@ -154,7 +154,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	case "doctor":
 		return a.cmdDoctor(ctx, &globals, subArgs)
 	default:
-		return a.fail(globals, protocol.Errorf(protocol.ErrInvalidArgument, "unknown command %q (run 'open-swarm --help' for usage)", cmd))
+		return a.fail(globals, protocol.Errorf(protocol.ErrInvalidArgument, "unknown command %q (run 'swarx --help' for usage)", cmd))
 	}
 }
 
@@ -183,12 +183,12 @@ func (a *App) initDefaults() {
 
 func bindGlobalFlags(fs *flag.FlagSet, g *globalOpts) {
 	fs.BoolVar(&g.jsonOut, "json", g.jsonOut, "Emit machine-readable JSON output (protocol.CLIResponse)")
-	fs.StringVar(&g.socketPath, "socket", g.socketPath, "Override open-swarmd Unix socket path (default $OPEN_SWARM_SOCKET or ~/.local/state/open-swarm/open-swarmd.sock)")
-	fs.BoolVar(&g.noAutoStart, "no-auto-start", g.noAutoStart, "Do not lazy-start open-swarmd if unreachable")
+	fs.StringVar(&g.socketPath, "socket", g.socketPath, "Override swarxd Unix socket path (default $SWARX_SOCKET or ~/.local/state/swarx/swarxd.sock)")
+	fs.BoolVar(&g.noAutoStart, "no-auto-start", g.noAutoStart, "Do not lazy-start swarxd if unreachable")
 }
 
 func (a *App) newFlagSet(name string, g *globalOpts) *flag.FlagSet {
-	fs := flag.NewFlagSet("open-swarm "+name, flag.ContinueOnError)
+	fs := flag.NewFlagSet("swarx "+name, flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
 	bindGlobalFlags(fs, g)
 	return fs
@@ -259,13 +259,13 @@ func (a *App) fail(g globalOpts, err error) int {
 }
 
 func (a *App) printRootUsage(w io.Writer) {
-	fmt.Fprint(w, `open-swarm - Local multi-agent collaboration CLI, MCP server, and daemon launcher
+	fmt.Fprint(w, `swarx - Local multi-agent collaboration CLI, MCP server, and daemon launcher
 
 Usage:
-  open-swarm [--json] [--socket <path>] <command> [flags]
+  swarx [--json] [--socket <path>] <command> [flags]
 
 Commands:
-  daemon         Run the open-swarmd local daemon
+  daemon         Run the swarxd local daemon
   mcp            Start stdio JSON-RPC 2.0 MCP server (--mode=lead|worker)
   profiles       Manage member profiles (list | set | allow | validate)
   create         Create a new swarm task (alias: create-task)
@@ -285,7 +285,7 @@ Commands:
   attach         Attach raw terminal to a daemon-hosted foreground PTY session
   doctor         Inspect local environment, CLI availability, and daemon status
 
-Run 'open-swarm <command> --help' for subcommand flags.
+Run 'swarx <command> --help' for subcommand flags.
 `)
 }
 
@@ -354,23 +354,23 @@ func (b *optionalBoolFlag) Set(s string) error {
 }
 
 func defaultStateDir() string {
-	if v := strings.TrimSpace(os.Getenv("OPEN_SWARM_STATE_DIR")); v != "" {
+	if v := strings.TrimSpace(os.Getenv("SWARX_STATE_DIR")); v != "" {
 		return filepath.Clean(v)
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
-		return filepath.Join(os.TempDir(), "open-swarm")
+		return filepath.Join(os.TempDir(), "swarx")
 	}
-	return filepath.Join(home, ".local", "state", "open-swarm")
+	return filepath.Join(home, ".local", "state", "swarx")
 }
 
 func defaultConfigDir() string {
-	if v := strings.TrimSpace(os.Getenv("OPEN_SWARM_CONFIG_DIR")); v != "" {
+	if v := strings.TrimSpace(os.Getenv("SWARX_CONFIG_DIR")); v != "" {
 		return filepath.Clean(v)
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
-		return filepath.Join(os.TempDir(), "open-swarm-config")
+		return filepath.Join(os.TempDir(), "swarx-config")
 	}
-	return filepath.Join(home, ".config", "open-swarm")
+	return filepath.Join(home, ".config", "swarx")
 }

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 func fakeLookPath(bins map[string]string) LookPathFunc {

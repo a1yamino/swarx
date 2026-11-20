@@ -1,5 +1,5 @@
 // Package acp wraps github.com/coder/acp-go-sdk@v0.20.0 with a driver,
-// adapter, session, and client-pool abstraction for Open Swarm background
+// adapter, session, and client-pool abstraction for Swarx background
 // workers.
 //
 // Built-in ACP adapters target `agy acp --stdio` (antigravity) and `codex-acp`
@@ -16,7 +16,7 @@ import (
 
 	sdk "github.com/coder/acp-go-sdk"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 // DriverKind distinguishes ACP-speaking drivers from future non-ACP adapters

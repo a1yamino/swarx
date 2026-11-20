@@ -16,20 +16,20 @@ import (
 	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
-	"github.com/a1yamino/open-swarm/internal/ptyhost"
+	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/ptyhost"
 )
 
 func TestDefaultSocketPathEnvOverride(t *testing.T) {
-	custom := "/tmp/custom-open-swarmd.sock"
-	t.Setenv("OPEN_SWARM_SOCKET", custom)
+	custom := "/tmp/custom-swarxd.sock"
+	t.Setenv("SWARX_SOCKET", custom)
 	if got := DefaultSocketPath(); got != custom {
 		t.Fatalf("DefaultSocketPath() = %q, want %q", got, custom)
 	}
 
-	t.Setenv("OPEN_SWARM_SOCKET", "")
+	t.Setenv("SWARX_SOCKET", "")
 	got := DefaultSocketPath()
-	if !strings.HasSuffix(got, filepath.Join(".local", "state", "open-swarm", "open-swarmd.sock")) {
+	if !strings.HasSuffix(got, filepath.Join(".local", "state", "swarx", "swarxd.sock")) {
 		t.Fatalf("unexpected default socket path: %q", got)
 	}
 }
@@ -44,18 +44,18 @@ func TestBuildAppBundle(t *testing.T) {
 	}
 
 	tmp := t.TempDir()
-	fakeBin := filepath.Join(tmp, "open-swarm-gui-bin")
+	fakeBin := filepath.Join(tmp, "swarx-gui-bin")
 	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
 		t.Fatalf("write fake binary: %v", err)
 	}
 
-	outDir := filepath.Join(tmp, "OpenSwarm")
+	outDir := filepath.Join(tmp, "Swarx")
 	appDir, err := BuildAppBundle(BundleOptions{
 		OutputDir:      outDir,
 		BinaryPath:     fakeBin,
 		GhosttyLibPath: libPath,
-		BundleID:       "io.openswarm.test.workbench",
-		AppName:        "Open Swarm Test",
+		BundleID:       "io.swarx.test.workbench",
+		AppName:        "Swarx Test",
 		Version:        "0.2.0",
 	})
 	if err != nil {
@@ -72,9 +72,9 @@ func TestBuildAppBundle(t *testing.T) {
 	plist := string(plistBytes)
 	for _, want := range []string{
 		"<key>CFBundleIdentifier</key>",
-		"<string>io.openswarm.test.workbench</string>",
+		"<string>io.swarx.test.workbench</string>",
 		"<key>CFBundleExecutable</key>",
-		"<string>open-swarm-gui</string>",
+		"<string>swarx-gui</string>",
 		"<key>LSMinimumSystemVersion</key>",
 		"<string>13.0</string>",
 	} {
@@ -83,7 +83,7 @@ func TestBuildAppBundle(t *testing.T) {
 		}
 	}
 
-	execInfo, err := os.Stat(filepath.Join(appDir, "Contents", "MacOS", "open-swarm-gui"))
+	execInfo, err := os.Stat(filepath.Join(appDir, "Contents", "MacOS", "swarx-gui"))
 	if err != nil {
 		t.Fatalf("stat bundled executable: %v", err)
 	}
@@ -115,15 +115,22 @@ type testDaemonServer struct {
 	inboxes    map[string]protocol.InboxResponse
 	diffs      map[string][]protocol.BranchDiff
 	profiles   []protocol.ProfileView
+	candidates []protocol.DetectedCLI
 	sseClients map[chan protocol.StreamEvent]struct{}
 
 	stoppedWorkers  []string
 	retriedWorkers  []string
+	retryPrompts    map[string][]string
 	switchedWorkers map[string]string
 	approvedPerms   map[string]protocol.ApprovePermissionRequest
 	modeHistory     []protocol.ApprovalMode
 	replies         []protocol.ReplyRequest
+	boardPosts      []protocol.PostMessageRequest
 	merges          []protocol.MergeRequest
+	completedTasks  []string
+	cancelledTasks  []string
+	diffWorkerIDs   []string
+	failNextReply   bool
 }
 
 func startTestDaemonServer(t *testing.T) *testDaemonServer {
@@ -311,7 +318,13 @@ func startTestDaemonServer(t *testing.T) *testDaemonServer {
 			{ID: "self", Agent: protocol.AgentAntigravity, Available: true},
 			{ID: "codex-verify", Agent: protocol.AgentCodex, Available: true},
 		},
+		candidates: []protocol.DetectedCLI{
+			{Agent: protocol.AgentAntigravity, Binary: "agy", Installed: true},
+			{Agent: protocol.AgentCodex, Binary: "codex", Installed: true},
+			{Agent: "claude", Binary: "claude", Installed: true},
+		},
 		sseClients:      make(map[chan protocol.StreamEvent]struct{}),
+		retryPrompts:    make(map[string][]string),
 		switchedWorkers: make(map[string]string),
 		approvedPerms:   make(map[string]protocol.ApprovePermissionRequest),
 	}
@@ -352,11 +365,52 @@ func (d *testDaemonServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case path == protocol.PathProfiles:
 		d.mu.Lock()
 		profs := append([]protocol.ProfileView(nil), d.profiles...)
+		var cands []protocol.DetectedCLI
+		if r.URL.Query().Get("include_detect") == "true" {
+			cands = append([]protocol.DetectedCLI(nil), d.candidates...)
+		}
 		d.mu.Unlock()
-		writeTestJSON(w, http.StatusOK, protocol.ListProfilesResponse{Profiles: profs})
+		writeTestJSON(w, http.StatusOK, protocol.ListProfilesResponse{Profiles: profs, Candidates: cands})
 	case path == protocol.PathPTYSessions || strings.HasPrefix(path, protocol.PathPTYSessions+"/"):
 		d.ptyMgr.ServeHTTP(w, r)
 	case path == protocol.PathTasks:
+		if r.Method == http.MethodPost {
+			var req protocol.CreateTaskRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			now := time.Now().UTC()
+			d.mu.Lock()
+			id := fmt.Sprintf("task_created_%d", len(d.tasks)+1)
+			mode := req.LeadApprovalMode
+			if !mode.Valid() {
+				mode = protocol.ApprovalLeadDelegated
+			}
+			leadProfile := strings.TrimSpace(req.LeadProfile)
+			if leadProfile == "" {
+				leadProfile = "self"
+			}
+			task := protocol.Task{
+				ID:               id,
+				WorkspaceID:      "ws_created",
+				Title:            req.Title,
+				Goal:             req.Goal,
+				LeadAgent:        req.LeadAgent,
+				LeadProfile:      leadProfile,
+				LeadApprovalMode: mode,
+				AllowLeadMerge:   req.AllowLeadMerge,
+				Status:           protocol.TaskActive,
+				ReworkLimit:      3,
+				CreatedAt:        now,
+				UpdatedAt:        now,
+			}
+			d.tasks = append([]protocol.Task{task}, d.tasks...)
+			d.snapshots[id] = protocol.TaskSnapshot{
+				Task:      task,
+				Workspace: protocol.Workspace{ID: "ws_created", RootPath: req.WorkspacePath, CreatedAt: now},
+			}
+			d.mu.Unlock()
+			writeTestJSON(w, http.StatusCreated, protocol.CreateTaskResponse{Task: task})
+			return
+		}
 		d.mu.Lock()
 		tasks := append([]protocol.Task(nil), d.tasks...)
 		d.mu.Unlock()
@@ -421,15 +475,66 @@ func (d *testDaemonServer) serveTaskSubroute(w http.ResponseWriter, r *http.Requ
 	if len(parts) == 2 {
 		switch parts[1] {
 		case "board":
+			if r.Method == http.MethodPost {
+				var req protocol.PostMessageRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				d.boardPosts = append(d.boardPosts, req)
+				posts := d.boards[taskID]
+				seq := int64(len(posts) + 1)
+				if seq <= 4 {
+					seq = int64(len(posts) + 10)
+				}
+				post := protocol.BoardPost{
+					ID:         fmt.Sprintf("post_user_%d", seq),
+					TaskID:     taskID,
+					Seq:        seq,
+					AuthorID:   req.AuthorID,
+					Kind:       req.Kind,
+					Recipients: req.Recipients,
+					RefSHA:     req.RefSHA,
+					Body:       req.Body,
+					CreatedAt:  time.Now().UTC(),
+				}
+				d.boards[taskID] = append(posts, post)
+				writeTestJSON(w, http.StatusCreated, protocol.PostMessageResponse{Post: post})
+				return
+			}
 			writeTestJSON(w, http.StatusOK, protocol.ListBoardResponse{
 				TaskID: taskID,
 				Posts:  d.boards[taskID],
 			})
 			return
+		case "complete":
+			d.completedTasks = append(d.completedTasks, taskID)
+			snap := d.snapshots[taskID]
+			snap.Task.Status = protocol.TaskCompleted
+			d.snapshots[taskID] = snap
+			for i := range d.tasks {
+				if d.tasks[i].ID == taskID {
+					d.tasks[i].Status = protocol.TaskCompleted
+				}
+			}
+			writeTestJSON(w, http.StatusOK, snap.Task)
+			return
+		case "cancel":
+			d.cancelledTasks = append(d.cancelledTasks, taskID)
+			snap := d.snapshots[taskID]
+			snap.Task.Status = protocol.TaskCancelled
+			d.snapshots[taskID] = snap
+			for i := range d.tasks {
+				if d.tasks[i].ID == taskID {
+					d.tasks[i].Status = protocol.TaskCancelled
+				}
+			}
+			writeTestJSON(w, http.StatusOK, snap.Task)
+			return
 		case "inbox":
 			writeTestJSON(w, http.StatusOK, d.inboxes[taskID])
 			return
 		case "diff":
+			if workerID := r.URL.Query().Get("worker_id"); workerID != "" {
+				d.diffWorkerIDs = append(d.diffWorkerIDs, workerID)
+			}
 			writeTestJSON(w, http.StatusOK, protocol.DiffResponse{
 				TaskID: taskID,
 				Diffs:  d.diffs[taskID],
@@ -445,11 +550,20 @@ func (d *testDaemonServer) serveTaskSubroute(w http.ResponseWriter, r *http.Requ
 			writeTestJSON(w, http.StatusOK, protocol.SetApprovalModeResponse{Task: snap.Task})
 			return
 		case "reply":
+			if d.failNextReply {
+				d.failNextReply = false
+				writeTestJSON(w, http.StatusServiceUnavailable, protocol.NewError(protocol.ErrDaemonUnavailable, "fixture reply unavailable"))
+				return
+			}
 			var req protocol.ReplyRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			d.replies = append(d.replies, req)
 			inbox := d.inboxes[taskID]
-			inbox.UnreadPosts = nil
+			if inbox.PendingClarifications != nil {
+				inbox.PendingClarifications = make([]protocol.BoardPost, 0)
+			} else {
+				inbox.UnreadPosts = nil
+			}
 			d.inboxes[taskID] = inbox
 			post := protocol.BoardPost{
 				ID:       "post_reply_1",
@@ -462,6 +576,16 @@ func (d *testDaemonServer) serveTaskSubroute(w http.ResponseWriter, r *http.Requ
 			d.boards[taskID] = append(d.boards[taskID], post)
 			writeTestJSON(w, http.StatusOK, protocol.PostMessageResponse{Post: post})
 			return
+		case "merge-authorization":
+			var req struct {
+				AllowLeadMerge bool `json:"allow_lead_merge"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			snap := d.snapshots[taskID]
+			snap.Task.AllowLeadMerge = req.AllowLeadMerge
+			d.snapshots[taskID] = snap
+			writeTestJSON(w, http.StatusOK, snap.Task)
+			return
 		case "merge":
 			var req protocol.MergeRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
@@ -471,6 +595,9 @@ func (d *testDaemonServer) serveTaskSubroute(w http.ResponseWriter, r *http.Requ
 			d.inboxes[taskID] = inbox
 			snap := d.snapshots[taskID]
 			snap.Task.Status = protocol.TaskActive
+			if req.AllowLeadFlag != nil {
+				snap.Task.AllowLeadMerge = *req.AllowLeadFlag
+			}
 			d.snapshots[taskID] = snap
 			writeTestJSON(w, http.StatusOK, protocol.MergeResponse{
 				Merged:     true,
@@ -497,8 +624,12 @@ func (d *testDaemonServer) serveTaskSubroute(w http.ResponseWriter, r *http.Requ
 				writeTestJSON(w, http.StatusOK, protocol.WorkerActionResponse{Worker: snap.Workers[i]})
 				return
 			case "retry":
+				var req protocol.RetryWorkerRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
 				d.retriedWorkers = append(d.retriedWorkers, wid)
+				d.retryPrompts[wid] = append(d.retryPrompts[wid], req.Prompt)
 				snap.Workers[i].Status = protocol.WorkerRunning
+				snap.Workers[i].ReworkCount = 0
 				d.snapshots[taskID] = snap
 				writeTestJSON(w, http.StatusOK, protocol.WorkerActionResponse{Worker: snap.Workers[i], Resumed: true})
 				return
@@ -565,6 +696,15 @@ func waitUI(t *testing.T, tt *ui.Tester, desc string, cond func() bool) {
 
 func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 	daemon := startTestDaemonServer(t)
+	daemon.mu.Lock()
+	inbox := daemon.inboxes["task_csv"]
+	inbox.PendingClarifications = append([]protocol.BoardPost(nil), inbox.UnreadPosts...)
+	daemon.inboxes["task_csv"] = inbox
+	daemon.diffs["task_csv"] = append(daemon.diffs["task_csv"], protocol.BranchDiff{
+		WorkerID: "w_other", WorkerName: "other", BranchName: "swarm/task_csv/other",
+		Patch: "--- a/other.go\n+++ b/other.go\n@@ -1 +1 @@\n-old\n+other\n",
+	})
+	daemon.mu.Unlock()
 
 	// Start a persistent foreground PTY hosted inside the daemon's ptyhost.Manager.
 	hostedPTY, err := daemon.ptyMgr.Start(ptyhost.StartOptions{
@@ -614,7 +754,7 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 	waitUI(t, tt, "initial task tabs & terminal prompt", func() bool {
 		return tt.HasText("修复 CSV 导出") &&
 			tt.HasText("性能基准回归") &&
-			tt.HasText("open-swarmd 已连接") &&
+			tt.HasText("swarxd 已连接") &&
 			wb.uiTerm != nil &&
 			strings.Contains(wb.uiTerm.Text(), "GUI$")
 	})
@@ -724,9 +864,9 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 		return tt.HasText("Worktree 分支与 Diff 预览") && tt.HasText("Copy")
 	})
 
-	// 9. Permissions tab: Allow once, Reject, and always_allow switch.
-	if err := tt.Click("审批(2)"); err != nil {
-		t.Fatalf("click 审批 tab: %v", err)
+	// 9. Unified stream & triage tab: Allow once, Reject, and always_allow switch.
+	if err := tt.Click("协作与待办"); err != nil {
+		t.Fatalf("click 协作与待办 tab: %v", err)
 	}
 	waitUI(t, tt, "permission cards rendered", func() bool {
 		return tt.HasText("go test ./...") && tt.HasText("git push origin main")
@@ -780,10 +920,7 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 		return n >= 2 && last == protocol.ApprovalManual && tt.HasText("当前模式: manual")
 	})
 
-	// 10. Inbox tab: clarification reply & authorized branch merge.
-	if err := tt.Click("收件箱(2)"); err != nil {
-		t.Fatalf("click 收件箱 tab: %v", err)
-	}
+	// 10. Unified triage queue: failed reply recovery, scoped diff and independent merge controls.
 	waitUI(t, tt, "inbox clarification & waiting merge visible", func() bool {
 		return tt.HasText("金额列是否保留两位小数？") && tt.HasText("swarm/task_csv/fixer")
 	})
@@ -792,6 +929,16 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 		t.Fatalf("focus clarification input: %v", err)
 	}
 	tt.Type("保留两位小数即可")
+	daemon.mu.Lock()
+	daemon.failNextReply = true
+	daemon.mu.Unlock()
+	if err := tt.Click("发送答复 post_clarify_1"); err != nil {
+		t.Fatalf("click send reply for failure case: %v", err)
+	}
+	waitUI(t, tt, "failed reply leaves its card and draft", func() bool {
+		return strings.Contains(wb.uiNotice, "发送答复失败") && tt.HasText("金额列是否保留两位小数？") &&
+			wb.replyDrafts["post_clarify_1"] == "保留两位小数即可" && !wb.review.repliesPending["post_clarify_1"]
+	})
 	if err := tt.Click("发送答复 post_clarify_1"); err != nil {
 		t.Fatalf("click send reply: %v", err)
 	}
@@ -802,16 +949,93 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 		return ok && !tt.HasText("金额列是否保留两位小数？")
 	})
 
-	if err := tt.Click("授权并合入 swarm/task_csv/fixer"); err != nil {
-		t.Fatalf("click authorized merge: %v", err)
+	if err := wb.RefreshTask(ctx, "task_csv"); err != nil {
+		t.Fatal(err)
 	}
-	waitUI(t, tt, "authorized merge submitted", func() bool {
+	tt.Frame()
+	if tt.HasText("金额列是否保留两位小数？") {
+		t.Fatal("answered clarification reappeared because its unread post was retained")
+	}
+	if err := tt.Click("查看分支 Diff swarm/task_csv/fixer"); err != nil {
+		t.Fatalf("open branch diff: %v", err)
+	}
+	waitUI(t, tt, "selected branch diff loaded without another worker's changes", func() bool {
 		daemon.mu.Lock()
-		defer daemon.mu.Unlock()
-		return len(daemon.merges) == 1 &&
+		requested := len(daemon.diffWorkerIDs) == 1 && daemon.diffWorkerIDs[0] == "w_fixer"
+		daemon.mu.Unlock()
+		return requested && wb.sideTab == sideTabDiff && tt.HasText("查看全部分支") && tt.HasText("exporter.go") && !tt.HasText("other.go") &&
+			tt.HasText("提交 SHA 9f1c2ab0000001") && tt.HasText("未找到此提交的验证记录。")
+	})
+	daemon.mu.Lock()
+	daemon.boards["task_csv"] = append(daemon.boards["task_csv"],
+		protocol.BoardPost{TaskID: "task_csv", Seq: 5, Kind: protocol.PostVerifyFail, RefSHA: "9f1c2ab0000001",
+			AuthorID: "verifier", Body: "此提交的验证未通过", Metadata: map[string]any{"target_worker_id": "w_fixer"}},
+		protocol.BoardPost{TaskID: "task_csv", Seq: 6, Kind: protocol.PostVerifyPass, RefSHA: "9f1c2ab0000001",
+			AuthorID: "verifier", Body: "此提交的 CSV 回归测试通过", Metadata: map[string]any{"target_worker_id": "w_fixer"}},
+		protocol.BoardPost{TaskID: "task_csv", Seq: 7, Kind: protocol.PostVerifyFail, RefSHA: "1111111aaaaaaa",
+			AuthorID: "verifier", Body: "旧提交的验证未通过", Metadata: map[string]any{"target_worker_id": "w_fixer"}},
+		protocol.BoardPost{TaskID: "task_csv", Seq: 8, Kind: protocol.PostVerifyFail, RefSHA: "9f1c2ab0000001",
+			AuthorID: "verifier", Body: "其他成员的验证未通过", Metadata: map[string]any{"target_worker_id": "w_other"}},
+		protocol.BoardPost{TaskID: "task_csv", Seq: 9, Kind: protocol.PostProgress,
+			AuthorID: "verifier", Body: "验证巡检汇总已更新"},
+	)
+	daemon.mu.Unlock()
+	if err := wb.RefreshTask(ctx, "task_csv"); err != nil {
+		t.Fatal(err)
+	}
+	waitUI(t, tt, "latest verification belongs to the selected worker and commit", func() bool {
+		return tt.HasText("验证通过 · @verifier") && tt.HasText("此提交的 CSV 回归测试通过") && !tt.HasText("此提交的验证未通过") &&
+			!tt.HasText("旧提交的验证未通过") && !tt.HasText("其他成员的验证未通过") && !tt.HasText("未找到此提交的验证记录。")
+	})
+	if err := tt.Click("前往合入操作"); err != nil {
+		t.Fatalf("return to merge actions: %v", err)
+	}
+	daemon.mu.Lock()
+	daemon.diffs["task_csv"][0].HeadSHA = "512edf40000002"
+	daemon.mu.Unlock()
+	if err := tt.Click("查看分支 Diff swarm/task_csv/fixer"); err != nil {
+		t.Fatalf("open changed branch diff: %v", err)
+	}
+	waitUI(t, tt, "drifted version cannot replace the pending merge preview", func() bool {
+		return tt.HasText("分支版本已变化，请刷新任务后重新查看。") && tt.HasText("512edf40000002") &&
+			!tt.HasText("exporter.go") && !tt.HasText("此提交的 CSV 回归测试通过")
+	})
+	daemon.mu.Lock()
+	daemon.diffs["task_csv"][0].HeadSHA = "9f1c2ab0000001"
+	daemon.mu.Unlock()
+	if err := tt.Click("前往合入操作"); err != nil {
+		t.Fatalf("return after version change: %v", err)
+	}
+	if err := tt.Click("仅本次合入 swarm/task_csv/fixer"); err != nil {
+		t.Fatalf("click one-time merge: %v", err)
+	}
+	waitUI(t, tt, "one-time merge card has closed without enabling task-wide authorization", func() bool {
+		daemon.mu.Lock()
+		mergedOnce := len(daemon.merges) == 1 &&
 			daemon.merges[0].Actor == protocol.MemberUser &&
 			daemon.merges[0].ExpectedSHA == "9f1c2ab0000001" &&
-			daemon.merges[0].AllowLeadFlag != nil && *daemon.merges[0].AllowLeadFlag
+			daemon.merges[0].AllowLeadFlag == nil && !daemon.snapshots["task_csv"].Task.AllowLeadMerge
+		daemon.mu.Unlock()
+		// Refreshing the inbox removes the merge card and moves the authorization
+		// button. Wait for that layout before clicking the button by position.
+		return mergedOnce && len(wb.uiInbox.WaitingMerge) == 0 && tt.HasText("开启持续代合入")
+	})
+	if err := tt.Click("开启持续代合入"); err != nil {
+		t.Fatalf("enable task-wide authorization: %v", err)
+	}
+	waitUI(t, tt, "task authorization enabled via independent action", func() bool {
+		daemon.mu.Lock()
+		allowed := daemon.snapshots["task_csv"].Task.AllowLeadMerge
+		daemon.mu.Unlock()
+		return allowed && wb.uiSnap.Task.AllowLeadMerge && !wb.review.mergeAuthPending["task_csv"] && tt.HasText("关闭持续代合入")
+	})
+	if err := tt.Click("关闭持续代合入"); err != nil {
+		t.Fatalf("disable task-wide authorization: %v", err)
+	}
+	waitUI(t, tt, "task authorization restored without another merge", func() bool {
+		daemon.mu.Lock()
+		defer daemon.mu.Unlock()
+		return len(daemon.merges) == 1 && wb.uiSnap != nil && !wb.uiSnap.Task.AllowLeadMerge && !daemon.snapshots["task_csv"].Task.AllowLeadMerge
 	})
 
 	// 11. SSE WaitEvent triggers desktop notification callback.
@@ -844,9 +1068,20 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 		t.Fatalf("click second task in rail: %v", err)
 	}
 	waitUI(t, tt, "switched active task to task_bench", func() bool {
-		wb.mu.Lock()
-		defer wb.mu.Unlock()
-		return wb.store.activeTaskID == "task_bench"
+		return wb.uiTaskID == "task_bench" && wb.uiTerm == nil && tt.HasText("此任务尚未连接负责人会话")
+	})
+	if err := wb.EnsurePTYAttached(ctx, "task_bench"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if wb.uiConn != nil || hostedPTY.Metadata().Status != protocol.PTYRunning {
+		t.Fatal("switching to a task without a terminal must detach the view and keep the original process running")
+	}
+	if err := tt.Click("修复 CSV 导出"); err != nil {
+		t.Fatal(err)
+	}
+	waitUI(t, tt, "return to the original task terminal", func() bool {
+		return wb.uiSessionID == hostedPTY.Metadata().ID && wb.uiTerm != nil
 	})
 
 	cancel()
@@ -1172,7 +1407,7 @@ func TestVerticalRailBadgesAttentionRingAndOneClickJump(t *testing.T) {
 		t.Fatalf("click jump task_merge: %v", err)
 	}
 	waitUI(t, tt, "jump switched to task_merge + Inbox merge panel", func() bool {
-		return wb.uiTaskID == "task_merge" && wb.sideTab == sideTabInbox && tt.HasText("授权并合入 swarm/m/merger")
+		return wb.uiTaskID == "task_merge" && wb.sideTab == sideTabInbox && tt.HasText("仅本次合入 swarm/m/merger")
 	})
 
 	// 7. Clicking blocked worker row in rail (waiting_clarification) -> switches to task_clarify + Inbox clarification reply.
@@ -1304,7 +1539,7 @@ func TestEscalationAttentionRingRecoveryOnNonTerminalTask(t *testing.T) {
 		t.Fatalf("click jump task_rec after recovery: %v", err)
 	}
 	waitUI(t, tt, "jump landed on Inbox merge panel", func() bool {
-		return wb.sideTab == sideTabInbox && tt.HasText("授权并合入 swarm/rec/fixer")
+		return wb.sideTab == sideTabInbox && tt.HasText("仅本次合入 swarm/rec/fixer")
 	})
 
 	// 3. Second SSE EventReworkEscalated (seq=5, no SSE board event for reply) followed by
@@ -1341,4 +1576,418 @@ func TestEscalationAttentionRingRecoveryOnNonTerminalTask(t *testing.T) {
 
 	cancel()
 	<-sseDone
+}
+
+// TestUnifiedStreamInlineMergeRejectBoardFocusAndLifecycle exercises the
+// streamlined 2-tab UX end-to-end:
+// - clicking a worker in the left rail scopes the inspector to that worker;
+// - posting instructions directly from the message board composer;
+// - rejecting with review comments & merging directly inside the Diff tab without bouncing;
+// - inspecting inline rework escalation reason and submitting a guided retry;
+// - completing/cancelling tasks and filtering terminal tasks in the rail.
+func TestUnifiedStreamInlineMergeRejectBoardFocusAndLifecycle(t *testing.T) {
+	daemon := startTestDaemonServer(t)
+	now := time.Now().UTC()
+
+	daemon.mu.Lock()
+	// Clear pending perms & clarifications so triage focuses cleanly on escalation + merge,
+	// while keeping two workers and multiple board posts to test scoped focus & timeline.
+	snap := daemon.snapshots["task_csv"]
+	snap.Task.Status = protocol.TaskActive
+	snap.PendingPermissions = nil
+	snap.Workers[0].ReworkCount = 3
+	daemon.snapshots["task_csv"] = snap
+	daemon.tasks[0] = snap.Task
+
+	inbox := daemon.inboxes["task_csv"]
+	inbox.UnreadPosts = nil
+	inbox.PendingClarifications = make([]protocol.BoardPost, 0)
+	daemon.inboxes["task_csv"] = inbox
+
+	daemon.boards["task_csv"] = append(daemon.boards["task_csv"],
+		protocol.BoardPost{
+			ID: "post_fail_3", TaskID: "task_csv", Seq: 3, AuthorID: "verifier",
+			Kind: protocol.PostVerifyFail, RefSHA: "9f1c2ab0000001",
+			Body: "空订单时仍输出多余换行符", Metadata: map[string]any{"target_worker_id": "w_fixer"}, CreatedAt: now,
+		},
+		protocol.BoardPost{
+			ID: "post_verifier_old", TaskID: "task_csv", Seq: 4, AuthorID: "verifier",
+			Kind: protocol.PostProgress, Recipients: []string{protocol.MemberLead},
+			Body: "历史巡检记录仅发送给lead", CreatedAt: now,
+		},
+		protocol.BoardPost{
+			ID: "post_verifier_only", TaskID: "task_csv", Seq: 5, AuthorID: "verifier",
+			Kind: protocol.PostProgress, Recipients: []string{protocol.MemberLead},
+			Body: "验证员内部巡检记录", CreatedAt: now,
+		},
+	)
+	daemon.mu.Unlock()
+
+	client := NewDaemonClient(daemon.sockPath)
+	wb := NewWorkbench(client, t.TempDir(), "/bin/sh")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if err := wb.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll failed: %v", err)
+	}
+	tt := ui.NewTester(wb.View, 1440, 960)
+
+	waitUI(t, tt, "inline escalation reason & waiting merge visible in triage", func() bool {
+		return tt.HasText("原因摘要: 空订单时仍输出多余换行符") &&
+			tt.HasText("历史巡检记录仅发送给lead") &&
+			tt.HasText("💬 验证员内部巡检记录") &&
+			tt.HasText("仅本次合入 swarm/task_csv/fixer")
+	})
+
+	// 1. Scoped worker focus from left rail hides unrelated verifier-only posts/cards from the inspector.
+	if err := tt.Click("成员 @fixer task_csv"); err != nil {
+		t.Fatalf("click @fixer in rail: %v", err)
+	}
+	waitUI(t, tt, "inspector scoped to @fixer", func() bool {
+		return wb.focusedWorkerID == "w_fixer" &&
+			tt.HasText("当前聚焦: @fixer") &&
+			tt.HasText("请修复空订单空行和 CSV 引号转义。") &&
+			!tt.HasText("历史巡检记录仅发送给lead")
+	})
+	if err := tt.Click("查看全部成员"); err != nil {
+		t.Fatalf("click 查看全部成员: %v", err)
+	}
+	waitUI(t, tt, "inspector restored to all workers", func() bool {
+		return wb.focusedWorkerID == "" && tt.HasText("历史巡检记录仅发送给lead")
+	})
+
+	// 2. Direct message board posting from the interactive composer.
+	if err := tt.Click("填写消息板指令"); err != nil {
+		t.Fatalf("click board input: %v", err)
+	}
+	tt.Type("请先保留旧版 CSV 导出签名")
+	if err := tt.Click("发送消息板指令"); err != nil {
+		t.Fatalf("click 发送消息板指令: %v", err)
+	}
+	waitUI(t, tt, "board instruction posted and rendered", func() bool {
+		daemon.mu.Lock()
+		n := len(daemon.boardPosts)
+		var body string
+		if n > 0 {
+			body = daemon.boardPosts[n-1].Body
+		}
+		daemon.mu.Unlock()
+		return n == 1 && body == "请先保留旧版 CSV 导出签名" && tt.HasText("请先保留旧版 CSV 导出签名")
+	})
+
+	// 3. Guided retry directly from the inline circuit-breaker triage card.
+	if err := tt.Click("干预指导 fixer"); err != nil {
+		t.Fatalf("click guided retry input: %v", err)
+	}
+	tt.Type("去掉末尾多余空行")
+	if err := tt.Click("干预重试 fixer"); err != nil {
+		t.Fatalf("click 干预重试 fixer: %v", err)
+	}
+	waitUI(t, tt, "guided retry sent prompt to daemon", func() bool {
+		daemon.mu.Lock()
+		prompts := daemon.retryPrompts["w_fixer"]
+		daemon.mu.Unlock()
+		return len(prompts) == 1 && prompts[0] == "去掉末尾多余空行"
+	})
+
+	// 4. Open branch Diff and perform inline reject + inline merge without bouncing back.
+	if err := tt.Click("查看分支 Diff swarm/task_csv/fixer"); err != nil {
+		t.Fatalf("open branch diff: %v", err)
+	}
+	waitUI(t, tt, "inline reject and inline merge controls visible in Diff tab", func() bool {
+		return wb.sideTab == sideTabDiff &&
+			tt.HasText("发送打回意见") &&
+			tt.HasText("Diff 合入并开启持续代合入 swarm/task_csv/fixer")
+	})
+	if err := tt.Click("填写打回意见"); err != nil {
+		t.Fatalf("click diff reject input: %v", err)
+	}
+	tt.Type("补充空slice边界测试")
+	if err := tt.Click("发送打回意见"); err != nil {
+		t.Fatalf("click 发送打回意见: %v", err)
+	}
+	waitUI(t, tt, "diff rejection posted with RefSHA and recipient", func() bool {
+		daemon.mu.Lock()
+		defer daemon.mu.Unlock()
+		if len(daemon.boardPosts) < 2 {
+			return false
+		}
+		last := daemon.boardPosts[len(daemon.boardPosts)-1]
+		return last.RefSHA == "9f1c2ab0000001" &&
+			len(last.Recipients) == 1 && last.Recipients[0] == "fixer" &&
+			strings.Contains(last.Body, "补充空slice边界测试")
+	})
+
+	if err := tt.Click("Diff 合入并开启持续代合入 swarm/task_csv/fixer"); err != nil {
+		t.Fatalf("click inline merge-and-allow in Diff tab: %v", err)
+	}
+	waitUI(t, tt, "inline merge from Diff tab merged and authorized lead merge", func() bool {
+		daemon.mu.Lock()
+		defer daemon.mu.Unlock()
+		return len(daemon.merges) == 1 &&
+			daemon.merges[0].AllowLeadFlag != nil && *daemon.merges[0].AllowLeadFlag &&
+			daemon.snapshots["task_csv"].Task.AllowLeadMerge &&
+			len(wb.uiInbox.WaitingMerge) == 0
+	})
+
+	// 5. Switch back to unified stream, complete task_csv, test hide-terminal filter, and cancel task_bench.
+	if err := tt.Click("协作与待办"); err != nil {
+		t.Fatalf("return to 协作与待办 tab: %v", err)
+	}
+	if err := tt.Click("标记完工 task_csv"); err != nil {
+		t.Fatalf("click 标记完工 task_csv: %v", err)
+	}
+	waitUI(t, tt, "task_csv marked completed and dead worker operational buttons hidden", func() bool {
+		daemon.mu.Lock()
+		done := len(daemon.completedTasks) == 1 && daemon.completedTasks[0] == "task_csv"
+		daemon.mu.Unlock()
+		_, hasStop := tt.Access("停止 fixer")
+		_, hasRetry := tt.Access("重试 fixer")
+		_, hasSwitch := tt.Access("换预设续跑 fixer")
+		return done && wb.uiSnap != nil && wb.uiSnap.Task.Status == protocol.TaskCompleted &&
+			!hasStop && !hasRetry && !hasSwitch
+	})
+
+	if err := tt.Click("隐藏已完结"); err != nil {
+		t.Fatalf("toggle 隐藏已完结 on: %v", err)
+	}
+	waitUI(t, tt, "completed task_csv hidden in left rail", func() bool {
+		_, hasFixerRow := tt.Access("成员 @fixer task_csv")
+		return !hasFixerRow && tt.HasText("已隐藏 1")
+	})
+	if err := tt.Click("隐藏已完结"); err != nil {
+		t.Fatalf("toggle 隐藏已完结 off: %v", err)
+	}
+	waitUI(t, tt, "completed task_csv visible again", func() bool {
+		_, hasFixerRow := tt.Access("成员 @fixer task_csv")
+		return hasFixerRow
+	})
+
+	if err := tt.Click("性能基准回归"); err != nil {
+		t.Fatalf("select task_bench: %v", err)
+	}
+	waitUI(t, tt, "task_bench active", func() bool {
+		return wb.uiSnap != nil && wb.uiSnap.Task.ID == "task_bench"
+	})
+	if err := tt.Click("取消任务 task_bench"); err != nil {
+		t.Fatalf("click 取消任务 task_bench: %v", err)
+	}
+	waitUI(t, tt, "task_bench cancelled", func() bool {
+		daemon.mu.Lock()
+		cancelled := len(daemon.cancelledTasks) == 1 && daemon.cancelledTasks[0] == "task_bench"
+		daemon.mu.Unlock()
+		return cancelled && wb.uiSnap != nil && wb.uiSnap.Task.Status == protocol.TaskCancelled
+	})
+}
+
+// TestDailyMultiAgentHubQuickLaunchAutoInspectorAndWorkerConsole verifies the
+// daily multi-agent hub workflows:
+// - one-click clean terminal launch from welcome screen and left rail with Goal==""
+// - workspace-grouped parallel sessions in the left rail
+// - auto-collapsed inspector for solo sessions with manual expand/collapse toggles
+// - full worker execution console in the center pane on clicking a @worker row,
+//   including untruncated activity history, direct command input, and returning to the lead terminal.
+func TestDailyMultiAgentHubQuickLaunchAutoInspectorAndWorkerConsole(t *testing.T) {
+	daemon := startTestDaemonServer(t)
+	wsDir := t.TempDir()
+	now := time.Now().UTC()
+
+	daemon.mu.Lock()
+	daemon.tasks = nil
+	daemon.snapshots = make(map[string]protocol.TaskSnapshot)
+	daemon.boards = make(map[string][]protocol.BoardPost)
+	daemon.inboxes = make(map[string]protocol.InboxResponse)
+	daemon.diffs = make(map[string][]protocol.BranchDiff)
+	daemon.mu.Unlock()
+
+	client := NewDaemonClient(daemon.sockPath)
+	wb := NewWorkbench(client, wsDir, "/bin/sh")
+	defer wb.DetachPTY()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := wb.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll failed: %v", err)
+	}
+
+	tt := ui.NewTester(wb.View, 1380, 800)
+
+	// 1. Welcome screen offers extensible launcher without filling a task form.
+	waitUI(t, tt, "welcome hub extensible launcher visible", func() bool {
+		return tt.HasText("Swarx · 多 Agent 统一入口") &&
+			tt.HasText("选择启动类型") &&
+			tt.HasText("+ 新建会话")
+	})
+
+	// Open launcher selector and confirm extensible options (codex, agy, claude, profile, shell, custom).
+	if err := tt.Click("选择启动类型"); err != nil {
+		t.Fatalf("open welcome launcher selector: %v", err)
+	}
+	waitUI(t, tt, "extensible launcher targets listed", func() bool {
+		return tt.HasText("claude") &&
+			tt.HasText("预设: codex-verify (codex)") &&
+			tt.HasText("终端: Shell") &&
+			tt.HasText("自定义命令…")
+	})
+	// Pick default codex back from dropdown and click "+ 新建会话".
+	if err := tt.Click("codex"); err != nil {
+		t.Fatalf("select codex target: %v", err)
+	}
+	if err := tt.Click("新建会话"); err != nil {
+		t.Fatalf("click 新建会话 from welcome: %v", err)
+	}
+	waitUI(t, tt, "solo codex session launched with collapsed inspector", func() bool {
+		return wb.uiSnap != nil &&
+			wb.uiSnap.Task.LeadAgent == protocol.AgentCodex &&
+			wb.uiSnap.Task.Goal == "" &&
+			wb.uiTerm != nil &&
+			!wb.shouldShowInspector() &&
+			tt.HasText("展开侧栏") &&
+			!tt.HasText("侧栏视图")
+	})
+
+	// 1b. Workspace-level dirty fallback diff on a 0-worker solo session must NOT trigger fake diff badges or open the inspector.
+	soloTaskID := wb.uiSnap.Task.ID
+	daemon.mu.Lock()
+	daemon.diffs[soloTaskID] = []protocol.BranchDiff{{
+		BranchName: "main",
+		Stat:       " dirty.go | 3000 +++",
+		Patch:      "+dirty line\n",
+	}}
+	daemon.mu.Unlock()
+	if err := wb.RefreshTask(ctx, soloTaskID); err != nil {
+		t.Fatalf("RefreshTask solo failed: %v", err)
+	}
+	tt.Frame()
+	if len(wb.uiDiffs) != 0 || wb.shouldShowInspector() || tt.HasText("+1 / -0") {
+		t.Fatalf("0-worker solo session must ignore workspace fallback diffs: diffs=%+v show=%v", wb.uiDiffs, wb.shouldShowInspector())
+	}
+
+	// 2. Manual expand / collapse toggles for the right inspector.
+	if err := tt.Click("展开侧栏"); err != nil {
+		t.Fatalf("click 展开侧栏: %v", err)
+	}
+	waitUI(t, tt, "inspector expanded manually", func() bool {
+		return wb.shouldShowInspector() && tt.HasText("侧栏视图") && tt.HasText("收起侧栏")
+	})
+	if err := tt.Click("收起侧栏"); err != nil {
+		t.Fatalf("click 收起侧栏: %v", err)
+	}
+	waitUI(t, tt, "inspector collapsed manually", func() bool {
+		return !wb.shouldShowInspector() && !tt.HasText("侧栏视图") && tt.HasText("展开侧栏")
+	})
+
+	// 3. Switch launcher target to agy and launch a second parallel session under the project header "+ 会话".
+	if err := tt.Click("选择启动类型"); err != nil {
+		t.Fatalf("open rail launcher selector: %v", err)
+	}
+	waitUI(t, tt, "agy option visible", func() bool {
+		return tt.HasText("agy")
+	})
+	if err := tt.Click("agy"); err != nil {
+		t.Fatalf("select agy target: %v", err)
+	}
+	if err := tt.Click("在项目新建会话 " + wsDir); err != nil {
+		t.Fatalf("click 在项目新建会话: %v", err)
+	}
+	waitUI(t, tt, "second parallel session visible under workspace group", func() bool {
+		return len(wb.uiTasks) == 2 &&
+			wb.uiSnap != nil &&
+			wb.uiSnap.Task.LeadAgent == protocol.AgentAntigravity &&
+			tt.HasText("📁 "+filepath.Base(wsDir)) &&
+			tt.HasText("Codex · "+filepath.Base(wsDir)) &&
+			tt.HasText("Antigravity · "+filepath.Base(wsDir))
+	})
+
+	// 4. Add a collaborative task with a worker + 3 activities -> inspector auto-expands,
+	// clicking @fixer switches the center pane to the full Worker Execution Console.
+	coopTask := protocol.Task{
+		ID: "task_coop", WorkspaceID: "ws_created", Title: "协同重构认证",
+		Goal: "拆分模块并验证", LeadAgent: protocol.AgentAntigravity, LeadProfile: "self",
+		LeadApprovalMode: protocol.ApprovalLeadDelegated, AllowLeadMerge: true,
+		Status: protocol.TaskActive, ReworkLimit: 3, CreatedAt: now, UpdatedAt: now,
+	}
+	coopWorker := protocol.Worker{
+		ID: "w_coop_fixer", TaskID: "task_coop", Name: "fixer", Role: protocol.RoleFixer,
+		ProfileID: "self", Driver: protocol.AgentAntigravity, BranchName: "swarm/task_coop/fixer",
+		HeadSHA: "abc1234", Status: protocol.WorkerRunning, UpdatedAt: now,
+	}
+	daemon.mu.Lock()
+	daemon.tasks = append([]protocol.Task{coopTask}, daemon.tasks...)
+	daemon.snapshots["task_coop"] = protocol.TaskSnapshot{
+		Task:      coopTask,
+		Workspace: protocol.Workspace{ID: "ws_created", RootPath: wsDir, CreatedAt: now},
+		Workers:   []protocol.Worker{coopWorker},
+	}
+	daemon.boards["task_coop"] = []protocol.BoardPost{
+		{
+			ID: "b1", TaskID: "task_coop", Seq: 1, AuthorID: protocol.MemberLead,
+			Kind: protocol.PostBrief, Recipients: []string{"fixer"}, Body: "请重构 token 刷新逻辑", CreatedAt: now,
+		},
+	}
+	daemon.mu.Unlock()
+
+	wb.mu.Lock()
+	wb.store.activities["task_coop"] = []protocol.WorkerActivityEvent{
+		{TaskID: "task_coop", WorkerID: "w_coop_fixer", WorkerName: "fixer", Kind: "tool_call", ToolName: "read_file", Text: "步骤1：读取 auth.go 源码", Timestamp: now},
+		{TaskID: "task_coop", WorkerID: "w_coop_fixer", WorkerName: "fixer", Kind: "tool_call", ToolName: "edit_file", Text: "步骤2：修复并发刷新锁", Timestamp: now},
+		{TaskID: "task_coop", WorkerID: "w_coop_fixer", WorkerName: "fixer", Kind: "tool_call", ToolName: "go_test", Text: "步骤3：运行认证包测试", Timestamp: now},
+	}
+	wb.mu.Unlock()
+
+	if err := wb.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll with coop task failed: %v", err)
+	}
+	waitUI(t, tt, "task_coop visible in left rail", func() bool {
+		return tt.HasText("协同重构认证")
+	})
+	if err := tt.Click("协同重构认证"); err != nil {
+		t.Fatalf("select task_coop: %v", err)
+	}
+	waitUI(t, tt, "task_coop auto-expanded inspector with worker row", func() bool {
+		return wb.uiTaskID == "task_coop" && wb.shouldShowInspector() && tt.HasText("侧栏视图")
+	})
+
+	if err := tt.Click("成员 @fixer task_coop"); err != nil {
+		t.Fatalf("click @fixer row: %v", err)
+	}
+	waitUI(t, tt, "center pane switched to full @fixer execution console", func() bool {
+		return wb.focusedWorkerID == "w_coop_fixer" &&
+			tt.HasText("⬅ 回到主终端") &&
+			tt.HasText("完整执行流与工具调用（3 条）") &&
+			tt.HasText("步骤1：读取 auth.go 源码") &&
+			tt.HasText("步骤2：修复并发刷新锁") &&
+			tt.HasText("步骤3：运行认证包测试") &&
+			tt.HasText("请重构 token 刷新逻辑")
+	})
+
+	// Send direct instruction from the Worker Console bottom bar.
+	if err := tt.Click("向成员发指令 fixer"); err != nil {
+		t.Fatalf("click worker console input: %v", err)
+	}
+	tt.Type("顺便检查 refresh token 过期边界")
+	if err := tt.Click("发送控制台指令 fixer"); err != nil {
+		t.Fatalf("click send console command: %v", err)
+	}
+	waitUI(t, tt, "direct worker console instruction posted", func() bool {
+		daemon.mu.Lock()
+		n := len(daemon.boardPosts)
+		var posted protocol.PostMessageRequest
+		if n > 0 {
+			posted = daemon.boardPosts[n-1]
+		}
+		daemon.mu.Unlock()
+		return n == 1 && len(posted.Recipients) == 1 && posted.Recipients[0] == "fixer" &&
+			posted.Body == "顺便检查 refresh token 过期边界" &&
+			tt.HasText("顺便检查 refresh token 过期边界")
+	})
+
+	// Return to foreground lead terminal.
+	if err := tt.Click("回到主终端"); err != nil {
+		t.Fatalf("click 回到主终端: %v", err)
+	}
+	waitUI(t, tt, "center pane returned to foreground terminal", func() bool {
+		return wb.focusedWorkerID == "" && !tt.HasText("完整执行流与工具调用")
+	})
 }

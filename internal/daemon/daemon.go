@@ -1,4 +1,4 @@
-// Package daemon implements open-swarmd: the local persistent Unix domain
+// Package daemon implements swarxd: the local persistent Unix domain
 // socket server hosting HTTP/JSON REST APIs, real-time SSE event feeds,
 // upgraded full-duplex PTY streams, PID/lock file management, stale socket
 // cleanup, and graceful shutdown.
@@ -19,25 +19,25 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/a1yamino/open-swarm/internal/acp"
-	"github.com/a1yamino/open-swarm/internal/profile"
-	"github.com/a1yamino/open-swarm/internal/protocol"
-	"github.com/a1yamino/open-swarm/internal/ptyhost"
-	"github.com/a1yamino/open-swarm/internal/store"
-	"github.com/a1yamino/open-swarm/internal/swarm"
+	"github.com/a1yamino/swarx/internal/acp"
+	"github.com/a1yamino/swarx/internal/profile"
+	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/ptyhost"
+	"github.com/a1yamino/swarx/internal/store"
+	"github.com/a1yamino/swarx/internal/swarm"
 )
 
 const (
 	// EnvSocketPath overrides the default Unix domain socket path.
-	EnvSocketPath = "OPEN_SWARM_SOCKET"
-	// EnvStateDir overrides the default state directory (~/.local/state/open-swarm).
-	EnvStateDir = "OPEN_SWARM_STATE_DIR"
+	EnvSocketPath = "SWARX_SOCKET"
+	// EnvStateDir overrides the default state directory (~/.local/state/swarx).
+	EnvStateDir = "SWARX_STATE_DIR"
 
 	defaultVersion      = "0.1.0"
 	defaultSSEKeepalive = 15 * time.Second
 )
 
-// Config configures an open-swarmd Server instance.
+// Config configures a swarxd Server instance.
 type Config struct {
 	SocketPath string
 	DBPath     string
@@ -72,29 +72,29 @@ type Config struct {
 	OnShutdown func(context.Context)
 }
 
-// DefaultStateDir returns OPEN_SWARM_STATE_DIR if set, otherwise
-// ~/.local/state/open-swarm.
+// DefaultStateDir returns SWARX_STATE_DIR if set, otherwise
+// ~/.local/state/swarx.
 func DefaultStateDir() string {
 	if v := strings.TrimSpace(os.Getenv(EnvStateDir)); v != "" {
 		return filepath.Clean(v)
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
-		return filepath.Join(os.TempDir(), "open-swarm")
+		return filepath.Join(os.TempDir(), "swarx")
 	}
-	return filepath.Join(home, ".local", "state", "open-swarm")
+	return filepath.Join(home, ".local", "state", "swarx")
 }
 
-// DefaultSocketPath returns OPEN_SWARM_SOCKET if set, otherwise
-// ~/.local/state/open-swarm/open-swarmd.sock.
+// DefaultSocketPath returns SWARX_SOCKET if set, otherwise
+// ~/.local/state/swarx/swarxd.sock.
 func DefaultSocketPath() string {
 	if v := strings.TrimSpace(os.Getenv(EnvSocketPath)); v != "" {
 		return filepath.Clean(v)
 	}
-	return filepath.Join(DefaultStateDir(), "open-swarmd.sock")
+	return filepath.Join(DefaultStateDir(), "swarxd.sock")
 }
 
-// Server is a running or ready-to-start open-swarmd instance.
+// Server is a running or ready-to-start swarxd instance.
 type Server struct {
 	cfg          Config
 	socketPath   string
@@ -317,7 +317,7 @@ func (s *Server) Start(ctx context.Context) error {
 		if dialErr == nil {
 			_ = conn.Close()
 			releaseFileLock(lockFile, "")
-			return protocol.Errorf(protocol.ErrConflict, "open-swarmd is already listening on %s", s.socketPath)
+			return protocol.Errorf(protocol.ErrConflict, "swarxd is already listening on %s", s.socketPath)
 		}
 		if rmErr := os.Remove(s.socketPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 			releaseFileLock(lockFile, s.lockPath)
@@ -440,7 +440,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// Run starts open-swarmd and blocks until ctx is cancelled or SIGINT/SIGTERM
+// Run starts swarxd and blocks until ctx is cancelled or SIGINT/SIGTERM
 // arrives, then performs a clean graceful shutdown.
 func Run(ctx context.Context, cfg Config) error {
 	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)

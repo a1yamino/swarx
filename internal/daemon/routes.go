@@ -12,12 +12,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 const (
-	headerWorkerToken = "X-Open-Swarm-Worker-Token"
-	headerWorkerID    = "X-Open-Swarm-Worker-ID"
+	headerWorkerToken = "X-Swarx-Worker-Token"
+	headerWorkerID    = "X-Swarx-Worker-ID"
 	maxJSONBodyBytes  = 8 << 20
 )
 
@@ -557,6 +557,37 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, resp)
 
+	case "merge-authorization":
+		if len(segs) != 2 {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(w, http.MethodPost)
+			return
+		}
+		if err := s.rejectIfWorkerRequest(r); err != nil {
+			writeError(w, err)
+			return
+		}
+		var req struct {
+			AllowLeadMerge *bool `json:"allow_lead_merge"`
+		}
+		if err := decodeJSONBody(r, &req, false); err != nil {
+			writeError(w, err)
+			return
+		}
+		if req.AllowLeadMerge == nil {
+			writeError(w, protocol.NewError(protocol.ErrInvalidArgument, "allow_lead_merge is required"))
+			return
+		}
+		task, err := s.coord.SetLeadMergeAuthorization(r.Context(), taskID, *req.AllowLeadMerge)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, task)
+
 	case "merge":
 		if len(segs) != 2 {
 			http.NotFound(w, r)
@@ -978,7 +1009,7 @@ func (s *Server) authenticateWorkerRequest(r *http.Request, taskID string) (stri
 		return "", false, nil
 	}
 	if workerID == "" {
-		return "", true, protocol.NewError(protocol.ErrUnauthorized, "missing X-Open-Swarm-Worker-ID header")
+		return "", true, protocol.NewError(protocol.ErrUnauthorized, "missing X-Swarx-Worker-ID header")
 	}
 	w, err := s.store.GetWorker(r.Context(), workerID)
 	if err != nil {

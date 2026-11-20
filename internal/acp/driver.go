@@ -17,11 +17,11 @@ import (
 
 	sdk "github.com/coder/acp-go-sdk"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 const (
-	clientInfoName    = "open-swarm"
+	clientInfoName    = "swarx"
 	clientInfoVersion = "0.1.0"
 	maxStderrBytes    = 64 * 1024
 )

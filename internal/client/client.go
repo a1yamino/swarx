@@ -1,5 +1,5 @@
 // Package client implements a thin Go stdlib Unix domain socket client for
-// open-swarmd covering all REST endpoints, SSE event streaming, PTY frame
+// swarxd covering all REST endpoints, SSE event streaming, PTY frame
 // attachment, and daemon lazy-start with socket-ready polling.
 package client
 
@@ -20,47 +20,47 @@ import (
 	"sync"
 	"time"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 const (
-	// EnvSocketPath overrides the default Unix socket path for open-swarmd.
-	EnvSocketPath = "OPEN_SWARM_SOCKET"
+	// EnvSocketPath overrides the default Unix socket path for swarxd.
+	EnvSocketPath = "SWARX_SOCKET"
 	// EnvWorkerToken provides the worker bearer token for restricted worker calls.
-	EnvWorkerToken = "OPEN_SWARM_WORKER_TOKEN"
+	EnvWorkerToken = "SWARX_WORKER_TOKEN"
 
 	// HeaderWorkerToken authenticates restricted worker-scoped daemon requests.
-	HeaderWorkerToken = "X-Open-Swarm-Worker-Token"
+	HeaderWorkerToken = "X-Swarx-Worker-Token"
 	// HeaderWorkerID identifies the worker making a scoped daemon request.
-	HeaderWorkerID = "X-Open-Swarm-Worker-ID"
+	HeaderWorkerID = "X-Swarx-Worker-ID"
 
 	// UpgradeProtocolPTY is the HTTP Upgrade protocol name for PTY NDJSON streams.
-	UpgradeProtocolPTY = "open-swarm-pty"
+	UpgradeProtocolPTY = "swarx-pty"
 
 	defaultDialTimeout    = 5 * time.Second
 	defaultRequestTimeout = 30 * time.Second
 	defaultStartTimeout   = 5 * time.Second
-	defaultDaemonHost     = "open-swarmd"
+	defaultDaemonHost     = "swarxd"
 )
 
-// StartDaemonFunc starts open-swarmd for the given Unix socket path in the
+// StartDaemonFunc starts swarxd for the given Unix socket path in the
 // background. It is injectable for deterministic tests.
 type StartDaemonFunc func(ctx context.Context, socketPath string) error
 
-// Options configures a Client connecting to open-swarmd over a Unix socket.
+// Options configures a Client connecting to swarxd over a Unix socket.
 type Options struct {
 	// SocketPath overrides DefaultSocketPath() when non-empty.
 	SocketPath string
-	// DisableAutoStart disables lazy-starting open-swarmd when the socket is
+	// DisableAutoStart disables lazy-starting swarxd when the socket is
 	// unreachable. By default auto-start is enabled.
 	DisableAutoStart bool
 	// StartTimeout bounds how long EnsureDaemon waits for /v1/health after
-	// spawning open-swarmd. Defaults to 5s.
+	// spawning swarxd. Defaults to 5s.
 	StartTimeout time.Duration
 	// RequestTimeout is applied to normal RPC calls when the caller's context
 	// carries no deadline. Defaults to 30s.
 	RequestTimeout time.Duration
-	// DaemonBinary overrides os.Executable() when lazy-starting open-swarmd.
+	// DaemonBinary overrides os.Executable() when lazy-starting swarxd.
 	DaemonBinary string
 	// DaemonArgs overrides the default ["daemon", "--socket", socketPath] args.
 	DaemonArgs []string
@@ -68,13 +68,13 @@ type Options struct {
 	StartDaemon StartDaemonFunc
 	// WorkerToken attaches worker authentication headers to outgoing requests.
 	WorkerToken string
-	// WorkerID attaches X-Open-Swarm-Worker-ID to outgoing requests.
+	// WorkerID attaches X-Swarx-Worker-ID to outgoing requests.
 	WorkerID string
 	// DialContext optionally overrides Unix socket dialing (mainly for tests).
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
-// Client is a thin Unix domain socket client for open-swarmd.
+// Client is a thin Unix domain socket client for swarxd.
 type Client struct {
 	socketPath     string
 	autoStart      bool
@@ -91,17 +91,17 @@ type Client struct {
 	startMu    sync.Mutex
 }
 
-// DefaultSocketPath returns OPEN_SWARM_SOCKET if set, otherwise
-// ~/.local/state/open-swarm/open-swarmd.sock.
+// DefaultSocketPath returns SWARX_SOCKET if set, otherwise
+// ~/.local/state/swarx/swarxd.sock.
 func DefaultSocketPath() string {
 	if v := strings.TrimSpace(os.Getenv(EnvSocketPath)); v != "" {
 		return v
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
-		return filepath.Join(os.TempDir(), "open-swarmd.sock")
+		return filepath.Join(os.TempDir(), "swarxd.sock")
 	}
-	return filepath.Join(home, ".local", "state", "open-swarm", "open-swarmd.sock")
+	return filepath.Join(home, ".local", "state", "swarx", "swarxd.sock")
 }
 
 // New constructs a Client with the given options.
@@ -169,7 +169,7 @@ func (c *Client) Close() error {
 
 // --- Health & Workspaces ---
 
-// Health checks open-swarmd health without triggering daemon lazy-start.
+// Health checks swarxd health without triggering daemon lazy-start.
 func (c *Client) Health(ctx context.Context) (*protocol.HealthResponse, error) {
 	var resp protocol.HealthResponse
 	if err := c.doJSONNoAutoStart(ctx, http.MethodGet, protocol.PathHealth, nil, nil, &resp); err != nil {
@@ -178,7 +178,7 @@ func (c *Client) Health(ctx context.Context) (*protocol.HealthResponse, error) {
 	return &resp, nil
 }
 
-// ListWorkspaces lists known workspaces registered with open-swarmd.
+// ListWorkspaces lists known workspaces registered with swarxd.
 func (c *Client) ListWorkspaces(ctx context.Context) (*protocol.WorkspaceListResponse, error) {
 	var resp protocol.WorkspaceListResponse
 	if err := c.doJSON(ctx, http.MethodGet, protocol.PathWorkspaces, nil, nil, &resp); err != nil {
@@ -867,7 +867,7 @@ func classifyTransportError(ctx context.Context, err error, socketPath string) e
 		return protocol.WrapError(protocol.ErrTimeout, "daemon request cancelled", err)
 	}
 	if isDaemonUnreachable(err) {
-		return protocol.WrapError(protocol.ErrDaemonUnavailable, fmt.Sprintf("open-swarmd unavailable at %s", socketPath), err).WithRetryable(true)
+		return protocol.WrapError(protocol.ErrDaemonUnavailable, fmt.Sprintf("swarxd unavailable at %s", socketPath), err).WithRetryable(true)
 	}
 	return protocol.WrapError(protocol.ErrDaemonUnavailable, "daemon transport error", err).WithRetryable(true)
 }

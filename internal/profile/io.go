@@ -10,25 +10,25 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/a1yamino/open-swarm/internal/protocol"
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
-// DefaultGlobalPath returns `~/.config/open-swarm/profiles.yaml` (honoring
-// OPEN_SWARM_CONFIG_DIR if set).
+// DefaultGlobalPath returns `~/.config/swarx/profiles.yaml` (honoring
+// SWARX_CONFIG_DIR if set).
 func DefaultGlobalPath() (string, error) {
-	if dir := strings.TrimSpace(os.Getenv("OPEN_SWARM_CONFIG_DIR")); dir != "" {
+	if dir := strings.TrimSpace(os.Getenv("SWARX_CONFIG_DIR")); dir != "" {
 		return filepath.Join(dir, "profiles.yaml"), nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", fmt.Errorf("resolve home directory: %w", err)
 	}
-	return filepath.Join(home, ".config", "open-swarm", "profiles.yaml"), nil
+	return filepath.Join(home, ".config", "swarx", "profiles.yaml"), nil
 }
 
-// RepoConfigPath returns `<repoRoot>/.open-swarm/profiles.yaml`.
+// RepoConfigPath returns `<repoRoot>/.swarx/profiles.yaml`.
 func RepoConfigPath(repoRoot string) string {
-	return filepath.Join(filepath.Clean(repoRoot), ".open-swarm", "profiles.yaml")
+	return filepath.Join(filepath.Clean(repoRoot), ".swarx", "profiles.yaml")
 }
 
 // UnmarshalYAML accepts `profiles` in either canonical map form
@@ -247,7 +247,7 @@ func RemoveProfile(path string, id string) error {
 }
 
 // SetAllowProfiles updates the allow_profiles narrowing list in the YAML file
-// at path (typically `<repo>/.open-swarm/profiles.yaml`).
+// at path (typically `<repo>/.swarx/profiles.yaml`).
 func SetAllowProfiles(path string, allow []string) error {
 	cfg, err := LoadFile(path)
 	if err != nil {
