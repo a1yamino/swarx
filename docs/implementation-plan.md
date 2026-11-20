@@ -222,7 +222,7 @@ stateDiagram-v2
 
 - 实现 `internal/ptyhost`：由 `open-swarmd` 托管前台官方 CLI PTY 并维护服务端 `terminal.Terminal` + `NewMirror()`（或回退环缓冲），通过 Unix Socket 暴露流式 attach/detach 与 resize；同步支持 `open-swarm attach` 终端附着。
 - 实现 `cmd/open-swarm-gui`（MyGo Native UI，通过 `mygo build` 打包 `.app` bundle）：
-  - **主视图**：多任务标签 + 左侧 `plugins/terminal`（自定义 `Conn` + `ResizeByConn: true` 绑定 `open-swarmd` PTY/Mirror，内嵌 Ghostty 运行官方 CLI）；
+  - **主视图与垂直任务栏（吸收 `cmux` 交互体验）**：垂直任务与成员标签直接展示实时环境徽章（Git 分支 / `shared` vs `worktree` 标识、改动行数统计、当前工具动作），当任务或成员进入 `waiting_approval`、`waiting_merge`、`circuit_broken`、`quota_exhausted` 或待答复状态时亮起高对比度**阻塞注意力高亮环（Attention Ring）**并支持一键跳达；主区采用 `plugins/terminal`（自定义 `Conn` + `ResizeByConn: true` 绑定 `open-swarmd` PTY/Mirror，内嵌 Ghostty 运行官方 CLI）；
   - **右侧常驻面板**：只读成员活动流（含停止/重试/换预设续跑按钮）、消息板时间线、Worktree 分支与 Diff 预览（`ui/markdown`）、待确认权限审批卡（含“允许一次 / 拒绝 / 开启本任务持续同意”切换）与任务收件箱（可直接答复设计问题或一键合入/同步提示）；
   - **常驻体验**：系统托盘（`OnWindowAllClosed` 保活）、权限审批/熔断/合并冲突/完工原生系统通知（`.app` bundle 下启用 `UNUserNotificationCenter`）、关闭窗口保持 `open-swarmd` 与前后台进程存活。
 - **里程碑 2（扩展路径验收）**：跑通 MyGo 桌面工作台连接同一 `open-swarmd` 的完整端到端验收。

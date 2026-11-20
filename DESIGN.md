@@ -10,7 +10,7 @@ Open Swarm 是一个本地多智能体协作运行时与工作台。核心采用
 | --- | --- | --- |
 | 基础层（必选） | `SKILL.md` + `open-swarm` 单二进制（内置 `open-swarmd`、CLI 与 MCP Server） | 在用户常用的 Agent 客户端（Antigravity / Codex / Pi / Claude Code 等）里通过 `/openswarm` 或自然语言触发协作。前台客户端通过 MCP 或 JSON 输出的 CLI 子命令驱动后台，首次调用自动懒启动 `open-swarmd`。 |
 | 命令行层（内置） | `open-swarm` CLI | 查看进度（`status` / `board`）、审批待确认项、查看 Diff、或重新附着到由守护进程托管的前台终端（`attach`）。 |
-| 工作台层（扩展） | MyGo Native 桌面应用 | 独立轻量原生客户端：主视图通过 `libghostty-vt` 内嵌 Ghostty 终端运行官方 CLI，侧栏提供只读成员活动流、消息板、Diff 预览、权限审批卡片，以及系统托盘与原生通知。 |
+| 工作台层（扩展） | MyGo Native 桌面应用 | 独立轻量原生客户端：左侧提供带 Git 分支/worktree 徽章与**阻塞注意力高亮环**的垂直任务栏，主视图通过 `libghostty-vt` 内嵌 Ghostty 终端运行官方 CLI，右侧栏提供只读成员活动流、消息板、Diff 预览、权限审批卡片，支持一键跳达待处理阻塞项，以及系统托盘与原生通知。 |
 
 ## 前台对话与后台成员
 
