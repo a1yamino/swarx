@@ -64,7 +64,7 @@ type workbenchStore struct {
 	diffs        map[string][]protocol.BranchDiff
 	profiles     []protocol.ProfileView
 	activities   map[string][]protocol.WorkerActivityEvent
-	escalations  map[string]bool
+	escalations  map[string]int64 // taskID -> board seq of live SSE escalation (0 if seq unknown)
 	ptySessions  []protocol.PTYSession
 	prevMode     map[string]protocol.ApprovalMode
 
@@ -135,7 +135,7 @@ func NewWorkbench(client *DaemonClient, workspaceDir, defaultCmd string) *Workbe
 			inboxes:     make(map[string]protocol.InboxResponse),
 			diffs:       make(map[string][]protocol.BranchDiff),
 			activities:  make(map[string][]protocol.WorkerActivityEvent),
-			escalations: make(map[string]bool),
+			escalations: make(map[string]int64),
 			prevMode:    make(map[string]protocol.ApprovalMode),
 		},
 	}
@@ -281,6 +281,17 @@ func (w *Workbench) refreshTaskDetails(ctx context.Context, taskID string, loadP
 	}
 	if snap.Task.Status.Terminal() {
 		delete(w.store.escalations, taskID)
+	} else {
+		boardEsc, escSeq, _, boardResolved, resolvedSeq := boardEscalationState(boardResp.Posts)
+		if boardEsc {
+			if cur, ok := w.store.escalations[taskID]; !ok || escSeq > cur {
+				w.store.escalations[taskID] = escSeq
+			}
+		} else if boardResolved {
+			if cur, ok := w.store.escalations[taskID]; ok && (cur <= 0 || resolvedSeq == 0 || resolvedSeq >= cur) {
+				delete(w.store.escalations, taskID)
+			}
+		}
 	}
 	if len(profResp.Profiles) > 0 {
 		w.store.profiles = profResp.Profiles
@@ -471,8 +482,15 @@ func (w *Workbench) HandleStreamEvent(ctx context.Context, ev protocol.StreamEve
 			if !dup {
 				w.store.boards[taskID] = append(posts, post)
 			}
-			if post.Kind == protocol.PostEscalation {
-				w.store.escalations[taskID] = true
+			switch post.Kind {
+			case protocol.PostEscalation:
+				if cur, ok := w.store.escalations[taskID]; !ok || post.Seq >= cur {
+					w.store.escalations[taskID] = post.Seq
+				}
+			case protocol.PostReply, protocol.PostVerifyPass:
+				if cur, ok := w.store.escalations[taskID]; ok && (cur <= 0 || post.Seq == 0 || post.Seq >= cur) {
+					delete(w.store.escalations, taskID)
+				}
 			}
 			w.mu.Unlock()
 			w.requestRedraw()
@@ -488,8 +506,14 @@ func (w *Workbench) HandleStreamEvent(ctx context.Context, ev protocol.StreamEve
 		var we protocol.WaitEvent
 		if json.Unmarshal(ev.Payload, &we) == nil {
 			if we.Type == protocol.EventReworkEscalated && we.TaskID != "" {
+				escSeq := we.Seq
+				if we.Rework != nil && we.Rework.EscalationPost > 0 {
+					escSeq = we.Rework.EscalationPost
+				}
 				w.mu.Lock()
-				w.store.escalations[we.TaskID] = true
+				if cur, ok := w.store.escalations[we.TaskID]; !ok || escSeq >= cur {
+					w.store.escalations[we.TaskID] = escSeq
+				}
 				w.mu.Unlock()
 			}
 			w.notifyWaitEvent(we)
@@ -587,7 +611,8 @@ func (w *Workbench) syncUIState() {
 		envBadge, branch := TaskWorkspaceEnv(task, snapPtr, diffs)
 		diffStats := ComputeDiffStats(diffs)
 		toolAction := ActiveTaskToolSummary(snapPtr, acts, pendingPerms)
-		taskAttn := EvaluateTaskAttention(task, snapPtr, inbox, board, w.store.escalations[task.ID])
+		escSeq, escFlagged := w.store.escalations[task.ID]
+		taskAttn := EvaluateTaskAttention(task, snapPtr, inbox, board, escFlagged, escSeq)
 		if taskAttn != nil {
 			attnQueue = append(attnQueue, *taskAttn)
 		}
@@ -829,10 +854,9 @@ func (w *Workbench) renderRailTaskCard(c *ui.Context, vm railTaskVM) {
 			attn := *vm.Attention
 			ringCol := attentionColor(t, attn.Severity)
 			txtCol := attentionTextColor(t, attn.Severity)
-			ui.Row(tc.Key("ring-bar")).Padding(4, 6).Radius(5).Gap(6).AlignItems(ui.Center).
+			ui.Row(tc.Key("ring-bar")).Label("注意力环 "+vm.Task.ID).Padding(4, 6).Radius(5).Gap(6).AlignItems(ui.Center).
 				Background(ringCol).FillWidth().Children(func() {
 				ui.Text(tc.Key("ring-label"), "● "+attn.Badge).
-					Label("注意力环 " + vm.Task.ID).
 					Bold().FontSize(11).TextColor(txtCol).SingleLine().Grow(1)
 				if ui.Button(tc.Key("jump-btn"), attn.ActionLabel).
 					Label("跳转处理 " + vm.Task.ID).

@@ -932,8 +932,17 @@ func TestDiffLineStatsAndAttentionEvaluation(t *testing.T) {
 	}, protocol.InboxResponse{}, []protocol.BoardPost{
 		{Seq: 1, Kind: protocol.PostEscalation, Body: "escalated"},
 		{Seq: 2, Kind: protocol.PostVerifyPass, Body: "passed after fix"},
-	}, false); resolved != nil {
-		t.Fatalf("expected newer PostVerifyPass to supersede PostEscalation, got %+v", resolved)
+	}, true, 1); resolved != nil {
+		t.Fatalf("expected newer PostVerifyPass to supersede flagged escalation, got %+v", resolved)
+	}
+	if reEscalated := EvaluateTaskAttention(baseTask, &protocol.TaskSnapshot{
+		Task:    baseTask,
+		Workers: []protocol.Worker{{ID: "w1", Name: "fixer", Status: protocol.WorkerIdle, ReworkCount: 0}},
+	}, protocol.InboxResponse{}, []protocol.BoardPost{
+		{Seq: 1, Kind: protocol.PostEscalation, Body: "escalated"},
+		{Seq: 2, Kind: protocol.PostReply, Body: "lead replied"},
+	}, true, 5); reEscalated == nil || reEscalated.Kind != AttentionCircuitBroken {
+		t.Fatalf("expected newer SSE escalation seq=5 to override older resolved seq=2, got %+v", reEscalated)
 	}
 
 	// Quota exhausted -> sideTabActivity.
@@ -1172,6 +1181,162 @@ func TestVerticalRailBadgesAttentionRingAndOneClickJump(t *testing.T) {
 	}
 	waitUI(t, tt, "worker row jump switched to task_clarify + Inbox clarification", func() bool {
 		return wb.uiTaskID == "task_clarify" && wb.sideTab == sideTabInbox && tt.HasText("日期字段是否使用 RFC3339？")
+	})
+
+	cancel()
+	<-sseDone
+}
+
+// TestEscalationAttentionRingRecoveryOnNonTerminalTask verifies that a live SSE
+// EventReworkEscalated / PostEscalation flag does not remain stuck once
+// superseded by PostVerifyPass (revealing lower-priority waiting_merge) or
+// PostReply (returning a non-terminal active task to clean state).
+func TestEscalationAttentionRingRecoveryOnNonTerminalTask(t *testing.T) {
+	daemon := startTestDaemonServer(t)
+	now := time.Now().UTC()
+	wsDir := t.TempDir()
+
+	taskRec := protocol.Task{
+		ID: "task_rec", WorkspaceID: "ws_1", Title: "熔断恢复测试", Goal: "验证熔断后恢复不残留脏标记",
+		LeadAgent: protocol.AgentAntigravity, LeadProfile: "self", LeadApprovalMode: protocol.ApprovalManual,
+		Status: protocol.TaskActive, ActiveWorktreeMode: protocol.WorktreeOn, ReworkLimit: 3, CreatedAt: now, UpdatedAt: now,
+	}
+
+	daemon.mu.Lock()
+	daemon.tasks = []protocol.Task{taskRec}
+	daemon.snapshots = map[string]protocol.TaskSnapshot{
+		"task_rec": {
+			Task:      taskRec,
+			Workspace: protocol.Workspace{ID: "ws_1", RootPath: wsDir},
+			Workers: []protocol.Worker{{
+				ID: "w_rec", TaskID: "task_rec", Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self",
+				WorktreePath: "/tmp/wt-rec", BranchName: "swarm/rec/fixer", HeadSHA: "1234567", Status: protocol.WorkerRunning, ReworkCount: 0,
+			}},
+		},
+	}
+	daemon.boards = map[string][]protocol.BoardPost{"task_rec": {}}
+	daemon.inboxes = map[string]protocol.InboxResponse{"task_rec": {TaskID: "task_rec", MemberID: protocol.MemberLead}}
+	daemon.diffs = map[string][]protocol.BranchDiff{}
+	daemon.mu.Unlock()
+
+	client := NewDaemonClient(daemon.sockPath)
+	wb := NewWorkbench(client, wsDir, "/bin/sh")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if err := wb.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll failed: %v", err)
+	}
+	sseDone := make(chan struct{})
+	go func() {
+		defer close(sseDone)
+		wb.RunEventLoop(ctx)
+	}()
+
+	tt := ui.NewTester(wb.View, 1380, 800)
+
+	waitUI(t, tt, "SSE connected and clean task_rec rendered", func() bool {
+		daemon.mu.Lock()
+		n := len(daemon.sseClients)
+		daemon.mu.Unlock()
+		return n > 0 && tt.HasText("熔断恢复测试")
+	})
+	if _, hasRing := tt.Access("注意力环 task_rec"); hasRing {
+		t.Fatal("expected no Attention Ring before escalation")
+	}
+
+	// 1. Live SSE EventReworkEscalated + PostEscalation lights up 返工熔断 Attention Ring.
+	escPost := protocol.BoardPost{
+		ID: "p_esc_3", TaskID: "task_rec", Seq: 3, AuthorID: "verifier",
+		Kind: protocol.PostEscalation, Body: "连续 3 轮验证失败，触发熔断", CreatedAt: now,
+	}
+	daemon.mu.Lock()
+	daemon.boards["task_rec"] = append(daemon.boards["task_rec"], escPost)
+	daemon.mu.Unlock()
+
+	wePayload, _ := json.Marshal(protocol.WaitEvent{
+		Type: protocol.EventReworkEscalated, TaskID: "task_rec", Seq: 3,
+		WorkerName: "fixer", Summary: "返工熔断", Timestamp: now,
+		Rework: &protocol.ReworkEscalationInfo{WorkerID: "w_rec", WorkerName: "fixer", ReworkCount: 3, ReworkLimit: 3, EscalationPost: 3},
+	})
+	daemon.broadcastSSE(protocol.StreamEvent{Type: protocol.StreamWaitEvent, TaskID: "task_rec", Timestamp: now, Payload: wePayload})
+
+	escPayload, _ := json.Marshal(escPost)
+	daemon.broadcastSSE(protocol.StreamEvent{Type: protocol.StreamBoardPosted, TaskID: "task_rec", Timestamp: now, Payload: escPayload})
+
+	waitUI(t, tt, "circuit-breaker Attention Ring lit via SSE", func() bool {
+		_, ok := tt.Access("注意力环 task_rec")
+		return ok && tt.HasText("● 返工熔断")
+	})
+
+	// 2. Non-terminal recovery into waiting_merge + SSE PostVerifyPass:
+	// stale 返工熔断 (Priority 2) MUST clear so 等待合入 (Priority 5) surfaces cleanly.
+	passPost := protocol.BoardPost{
+		ID: "p_pass_4", TaskID: "task_rec", Seq: 4, AuthorID: "verifier",
+		Kind: protocol.PostVerifyPass, RefSHA: "1234567", Body: "复验通过", CreatedAt: now,
+	}
+	daemon.mu.Lock()
+	snap := daemon.snapshots["task_rec"]
+	snap.Task.Status = protocol.TaskWaitingMerge
+	snap.Workers[0].Status = protocol.WorkerIdle
+	snap.Workers[0].ReworkCount = 0
+	daemon.snapshots["task_rec"] = snap
+	daemon.tasks[0] = snap.Task
+	daemon.boards["task_rec"] = append(daemon.boards["task_rec"], passPost)
+	daemon.inboxes["task_rec"] = protocol.InboxResponse{
+		TaskID: "task_rec", MemberID: protocol.MemberLead,
+		WaitingMerge: []protocol.MergeConflictInfo{{
+			WorkerID: "w_rec", WorkerName: "fixer", BranchName: "swarm/rec/fixer",
+			HeadSHA: "1234567", Reason: "unauthorized", Message: "等待授权合入",
+		}},
+	}
+	daemon.mu.Unlock()
+
+	passPayload, _ := json.Marshal(passPost)
+	daemon.broadcastSSE(protocol.StreamEvent{Type: protocol.StreamBoardPosted, TaskID: "task_rec", Timestamp: now, Payload: passPayload})
+
+	waitUI(t, tt, "PostVerifyPass cleared escalation ring and revealed waiting_merge", func() bool {
+		return tt.HasText("● 等待合入") && !tt.HasText("● 返工熔断")
+	})
+
+	// Clicking one-click jump now targets Inbox merge panel (NOT Activity circuit-breaker).
+	if err := tt.Click("跳转处理 task_rec"); err != nil {
+		t.Fatalf("click jump task_rec after recovery: %v", err)
+	}
+	waitUI(t, tt, "jump landed on Inbox merge panel", func() bool {
+		return wb.sideTab == sideTabInbox && tt.HasText("授权并合入 swarm/rec/fixer")
+	})
+
+	// 3. Second SSE EventReworkEscalated (seq=5, no SSE board event for reply) followed by
+	// board PostReply (seq=6) observed via RefreshTask on a non-terminal active task ->
+	// escalation flag clears completely and Attention Ring disappears.
+	wePayload2, _ := json.Marshal(protocol.WaitEvent{
+		Type: protocol.EventReworkEscalated, TaskID: "task_rec", Seq: 5,
+		WorkerName: "fixer", Summary: "二次熔断", Timestamp: now,
+	})
+	daemon.broadcastSSE(protocol.StreamEvent{Type: protocol.StreamWaitEvent, TaskID: "task_rec", Timestamp: now, Payload: wePayload2})
+	waitUI(t, tt, "second SSE escalation lit ring", func() bool {
+		return tt.HasText("● 返工熔断")
+	})
+
+	daemon.mu.Lock()
+	snap2 := daemon.snapshots["task_rec"]
+	snap2.Task.Status = protocol.TaskActive
+	daemon.snapshots["task_rec"] = snap2
+	daemon.tasks[0] = snap2.Task
+	daemon.inboxes["task_rec"] = protocol.InboxResponse{TaskID: "task_rec", MemberID: protocol.MemberLead}
+	daemon.boards["task_rec"] = append(daemon.boards["task_rec"], protocol.BoardPost{
+		ID: "p_reply_6", TaskID: "task_rec", Seq: 6, AuthorID: protocol.MemberLead,
+		Kind: protocol.PostReply, Body: "已拍板新方案，继续推进", CreatedAt: now,
+	})
+	daemon.mu.Unlock()
+
+	if err := wb.RefreshTask(ctx, "task_rec"); err != nil {
+		t.Fatalf("RefreshTask failed: %v", err)
+	}
+	waitUI(t, tt, "PostReply via RefreshTask cleared escalation ring on active task", func() bool {
+		_, hasRing := tt.Access("注意力环 task_rec")
+		return !hasRing
 	})
 
 	cancel()

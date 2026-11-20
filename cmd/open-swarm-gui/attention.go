@@ -333,17 +333,43 @@ func EvaluateWorkerAttention(
 	return nil
 }
 
+// boardEscalationState inspects an ordered board timeline (oldest -> newest)
+// and reports whether an unresolved PostEscalation is currently active, or the
+// newest PostReply/PostVerifyPass seq that superseded an earlier escalation.
+func boardEscalationState(board []protocol.BoardPost) (active bool, escSeq int64, escBody string, resolved bool, resolvedSeq int64) {
+	for i := len(board) - 1; i >= 0; i-- {
+		p := board[i]
+		switch p.Kind {
+		case protocol.PostEscalation:
+			return true, p.Seq, p.Body, false, 0
+		case protocol.PostReply, protocol.PostVerifyPass:
+			return false, 0, "", true, p.Seq
+		}
+	}
+	return false, 0, "", false, 0
+}
+
 // EvaluateTaskAttention returns the highest-priority AttentionItem across a
 // task, its workers, pending permissions, board escalations, and inbox items.
+//
+// flaggedEscalation / flaggedSeq represent a live SSE EventReworkEscalated or
+// PostEscalation notice that may arrive ahead of a board refresh. A newer
+// PostReply or PostVerifyPass on board supersedes the escalation flag.
 func EvaluateTaskAttention(
 	task protocol.Task,
 	snap *protocol.TaskSnapshot,
 	inbox protocol.InboxResponse,
 	board []protocol.BoardPost,
 	flaggedEscalation bool,
+	flaggedSeq ...int64,
 ) *AttentionItem {
 	if task.Status.Terminal() {
 		return nil
+	}
+
+	var sseSeq int64
+	if len(flaggedSeq) > 0 {
+		sseSeq = flaggedSeq[0]
 	}
 
 	var best *AttentionItem
@@ -388,20 +414,16 @@ func EvaluateTaskAttention(
 	}
 
 	// Task-level rework escalation post or live SSE rework_escalated event.
-	// A newer PostReply or PostVerifyPass supersedes an earlier PostEscalation.
-	hasEscalationPost := flaggedEscalation
-	var escBody string
-	if !hasEscalationPost {
-		for i := len(board) - 1; i >= 0; i-- {
-			switch board[i].Kind {
-			case protocol.PostEscalation:
-				hasEscalationPost = true
-				escBody = board[i].Body
-			case protocol.PostReply, protocol.PostVerifyPass:
-			default:
-				continue
-			}
-			break
+	// Always inspect board even when flaggedEscalation is true so a newer
+	// PostReply or PostVerifyPass supersedes a stale SSE escalation flag.
+	boardEsc, _, escBody, boardResolved, resolvedSeq := boardEscalationState(board)
+	hasEscalationPost := boardEsc
+	if !hasEscalationPost && flaggedEscalation {
+		if !boardResolved {
+			hasEscalationPost = true
+		} else if sseSeq > 0 && resolvedSeq > 0 && sseSeq > resolvedSeq {
+			// A newer SSE escalation arrived after the latest resolved board post.
+			hasEscalationPost = true
 		}
 	}
 	if hasEscalationPost {
