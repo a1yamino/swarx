@@ -1,0 +1,7 @@
+# 本地讨论产物、预览和验证截图
+/outputs/
+/work/
+
+# 工具缓存和系统文件
+/.impeccable/hook.cache.json
+.DS_Store
