@@ -3,5 +3,5 @@
 /work/
 
 # 工具缓存和系统文件
-/.impeccable/hook.cache.json
+/.impeccable/
 .DS_Store
