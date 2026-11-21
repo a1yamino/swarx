@@ -95,7 +95,7 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 	}
 
 	foregroundModel := ""
-	if isSynthesizedCodexSelf(prof) {
+	if isSynthesizedSelf(prof) {
 		foregroundModel = strings.TrimSpace(req.ForegroundModel)
 	}
 
@@ -199,8 +199,8 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 	}, nil
 }
 
-func isSynthesizedCodexSelf(prof profile.Profile) bool {
-	return prof.ID == "self" && prof.Source == "synthesized" && prof.Agent == protocol.AgentCodex
+func isSynthesizedSelf(prof profile.Profile) bool {
+	return prof.ID == "self" && prof.Source == "synthesized"
 }
 
 func (c *Coordinator) StopWorker(ctx context.Context, taskID, workerID string, req protocol.StopWorkerRequest) (protocol.WorkerActionResponse, error) {
@@ -293,13 +293,13 @@ func (c *Coordinator) resumeOrSwitchWorker(
 	c.stopWorkerRunner(worker.ID)
 
 	profileChanged := targetProf.ID != worker.ProfileID || targetProf.Agent != worker.Driver
-	clearBinding := worker.ForegroundModel != "" && (profileChanged || !isSynthesizedCodexSelf(targetProf))
+	clearBinding := worker.ForegroundModel != "" && (profileChanged || !isSynthesizedSelf(targetProf))
 	if clearBinding {
 		worker.ForegroundModel = ""
 	}
-	// Loading a Codex session restores its last model. A switch to the
-	// driver's default needs a fresh session, with the task context supplied below.
-	needsDefaultModel := targetProf.Agent == protocol.AgentCodex && targetProf.Model == "" && (profileChanged || clearBinding)
+	// A restored session can retain its last model. Clear a foreground binding
+	// in a fresh session when the target preset requests the driver default.
+	needsDefaultModel := targetProf.Model == "" && (clearBinding || (targetProf.Agent == protocol.AgentCodex && profileChanged))
 	canLoad := targetProf.Agent == worker.Driver && worker.NativeSessionID != "" && !needsDefaultModel
 	handoff := "context_injection"
 

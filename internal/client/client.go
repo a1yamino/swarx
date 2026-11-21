@@ -334,7 +334,17 @@ func (c *Client) SpawnWorker(ctx context.Context, taskID string, req protocol.Sp
 		if err := c.doJSON(ctx, http.MethodGet, protocol.PathHealth, nil, nil, &health); err != nil {
 			return nil, err
 		}
-		if !health.ForegroundModelSupported {
+		supported := health.ForegroundModelForAllDrivers
+		if !supported && health.ForegroundModelSupported {
+			// Daemons predating multi-driver inheritance accept the field but
+			// only apply it to synthesized Codex workers.
+			snapshot, err := c.GetTask(ctx, taskID)
+			if err != nil {
+				return nil, err
+			}
+			supported = snapshot.Task.LeadAgent == protocol.AgentCodex || snapshot.Task.LeadAgent == "codex-acp"
+		}
+		if !supported {
 			return nil, protocol.NewError(protocol.ErrConflict, "the running swarxd cannot inherit the foreground model; restart it with the updated swarx after its active sessions finish")
 		}
 	}

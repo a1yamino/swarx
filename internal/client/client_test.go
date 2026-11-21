@@ -86,6 +86,27 @@ func TestForegroundModelRequiresSupportBeforeSpawn(t *testing.T) {
 	}
 }
 
+func TestCodexOnlyDaemonDoesNotStartAntigravityWithDefaultModel(t *testing.T) {
+	sock := shortSocketPath(t)
+	startUnixServer(t, sock, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case protocol.PathHealth:
+			writeJSON(w, http.StatusOK, protocol.HealthResponse{Status: "ok", ForegroundModelSupported: true})
+		case "/v1/tasks/agy-task":
+			writeJSON(w, http.StatusOK, protocol.TaskSnapshot{Task: protocol.Task{LeadAgent: protocol.AgentAntigravity}})
+		default:
+			t.Errorf("unexpected request to Codex-only daemon: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	cli := New(Options{SocketPath: sock, DisableAutoStart: true})
+	defer cli.Close()
+	_, err := cli.SpawnWorker(context.Background(), "agy-task", protocol.SpawnWorkerRequest{ProfileID: "self", ForegroundModel: "current-agy-model"})
+	if !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("expected upgrade conflict, got %v", err)
+	}
+}
+
 func TestClientRESTAllEndpointsAndAuthHeaders(t *testing.T) {
 	sock := shortSocketPath(t)
 	now := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)

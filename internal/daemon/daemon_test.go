@@ -508,10 +508,13 @@ func TestDaemonACPWorktreeAndPermissionIntegration(t *testing.T) {
 		ProfileID:       "self",
 		Brief:           "Test permission callback",
 		Worktree:        protocol.WorktreeOn,
-		ForegroundModel: "gpt-5.4-codex",
+		ForegroundModel: "gemini-flash",
 	})
 	if err != nil {
 		t.Fatalf("SpawnWorker: %v", err)
+	}
+	if spawnResp.Worker.ForegroundModel != "gemini-flash" {
+		t.Fatalf("expected Antigravity self to inherit gemini-flash, got %q", spawnResp.Worker.ForegroundModel)
 	}
 	if spawnResp.Worker.BranchName == "" || spawnResp.Worker.WorktreePath == "" {
 		t.Fatalf("expected isolated git worktree prepared, got %+v", spawnResp.Worker)

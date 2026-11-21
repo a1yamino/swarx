@@ -113,10 +113,12 @@ def main():
     parser = argparse.ArgumentParser(description="安装 Swarx，在 macOS 上同时安装桌面应用。")
     options = parser.add_mutually_exclusive_group()
     options.add_argument("--with-codex", dest="codex", action="store_true", help="安装技能并注册 Codex MCP")
-    options.add_argument("--without-codex", dest="codex", action="store_false", help="仅安装 Swarx")
+    options.add_argument("--without-codex", dest="codex", action="store_false", help="跳过 Codex 接入")
     parser.set_defaults(codex=None)
-    choice = parser.parse_args().codex
-    if choice is None and sys.stdin.isatty():
+    parser.add_argument("--with-agy", action="store_true", help="为 Antigravity CLI 安装 Swarx 技能")
+    args = parser.parse_args()
+    choice = args.codex
+    if choice is None and not args.with_agy and sys.stdin.isatty():
         choice = input("接入 Codex（安装技能并注册 MCP）？[y/N] ").strip().lower() in ("y", "yes", "是")
     if choice and not shutil.which("codex"):
         raise ValueError("未找到 codex。请先安装 Codex CLI，或使用 --without-codex 仅安装 Swarx。")
@@ -133,6 +135,15 @@ def main():
         install_desktop(bin_dir)
     if choice:
         configure_codex(binary, ROOT / "skills/swarx")
+    if args.with_agy:
+        link = Path.home() / ".gemini" / "config" / "skills" / "swarx"
+        skill_dir = ROOT / "skills/swarx"
+        if os.path.lexists(link) and link.resolve() != skill_dir:
+            raise ValueError(f"已有其他 Antigravity Swarx 技能，已保留。请检查 {link}")
+        if not link.exists():
+            link.parent.mkdir(parents=True, exist_ok=True)
+            link.symlink_to(skill_dir, target_is_directory=True)
+        print("Antigravity CLI 已接入 Swarx 技能。")
     if shutil.which("swarx") != str(binary):
         print(f"请确保 {bin_dir} 在 PATH 中，以便终端找到刚安装的 swarx。")
 

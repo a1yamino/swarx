@@ -56,7 +56,7 @@ func (s *Server) registerLeadTools() {
 			"name":             strProp("Short unique worker name within the task."),
 			"role":             enumProp("Worker role.", "fixer", "verifier", "general"),
 			"profile_id":       strProp("Allowlisted profile ID from swarm_list_profiles."),
-			"foreground_model": strProp("For a synthesized Codex self worker, pass the exact model ID of the active foreground turn. If the host does not supply it, use swarx spawn --foreground-model current in the foreground Codex shell."),
+			"foreground_model": strProp("For synthesized self, pass the model ID from the active foreground turn. Read it locally in the foreground shell with swarx current-model --lead-agent codex (or agy)."),
 			"brief":            strProp("Assignment brief stating ownership, boundaries, and acceptance criteria."),
 			"worktree":         enumProp("Override worktree mode for this worker.", "auto", "on", "off"),
 		}, []string{"task_id", "name", "role", "profile_id", "brief"}),

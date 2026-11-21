@@ -123,6 +123,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return a.cmdProfiles(ctx, &globals, subArgs)
 	case "create", "create-task":
 		return a.cmdCreate(ctx, &globals, subArgs)
+	case "current-model":
+		return a.cmdCurrentModel(&globals, subArgs)
 	case "spawn":
 		return a.cmdSpawn(ctx, &globals, subArgs)
 	case "wait":
@@ -271,6 +273,7 @@ Commands:
   mcp            Start stdio JSON-RPC 2.0 MCP server (--mode=lead|worker)
   profiles       Manage member profiles (list | set | allow | validate)
   create         Create a new swarm task (alias: create-task)
+  current-model  Read the model ID of the active foreground turn
   spawn          Spawn a background worker on a task
   wait           Wait for the next actionable swarm event or heartbeat
   inbox          Fetch unread events, pending permissions, and waiting merges

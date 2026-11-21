@@ -229,6 +229,11 @@ func (d *ACPDriver) Open(ctx context.Context, spec SessionSpec) (Session, error)
 			return fail(err)
 		}
 	}
+	if foregroundModel != "" {
+		if err := s.verifyForegroundModel(foregroundModel); err != nil {
+			return fail(err)
+		}
+	}
 
 	return s, nil
 }
@@ -345,10 +350,7 @@ func (s *ACPSession) SetModel(ctx context.Context, model string) error {
 }
 
 func (s *ACPSession) selectForegroundModel(ctx context.Context, model string) error {
-	category := string(sdk.SessionConfigOptionCategoryModel)
-	configID := s.adapter.ModelConfigID()
-	option, _ := s.findConfigOption(category, configID)
-	if option.CurrentValue == model {
+	if _, _, matches := s.foregroundModelReadback(model); matches {
 		return nil
 	}
 	if err := s.SetModel(ctx, model); err != nil {
@@ -356,14 +358,38 @@ func (s *ACPSession) selectForegroundModel(ctx context.Context, model string) er
 		classified.Message = fmt.Sprintf("could not select foreground model %q: %s", model, classified.Message)
 		return classified
 	}
-	option, _ = s.findConfigOption(category, configID)
-	if option.CurrentValue == "" {
+	return nil
+}
+
+func (s *ACPSession) verifyForegroundModel(model string) error {
+	selected, effort, matches := s.foregroundModelReadback(model)
+	if matches {
+		return nil
+	}
+	if selected == "" {
 		return protocol.Errorf(protocol.ErrDriverUnavailable, "driver %q did not report the selected model for requested foreground model %q", s.driverName, model)
 	}
-	if option.CurrentValue != model {
-		return protocol.Errorf(protocol.ErrDriverUnavailable, "driver %q reported model %q after selecting foreground model %q", s.driverName, option.CurrentValue, model)
+	if effort != "" {
+		return protocol.Errorf(protocol.ErrDriverUnavailable, "driver %q reported model %q with thinking %q after selecting foreground model %q", s.driverName, selected, effort, model)
 	}
-	return nil
+	return protocol.Errorf(protocol.ErrDriverUnavailable, "driver %q reported model %q after selecting foreground model %q", s.driverName, selected, model)
+}
+
+func (s *ACPSession) foregroundModelReadback(requested string) (model, effort string, matches bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	selected, _ := findConfigOption(s.configOptions, string(sdk.SessionConfigOptionCategoryModel), s.adapter.ModelConfigID())
+	if selected.CurrentValue == requested {
+		return selected.CurrentValue, "", true
+	}
+	if _, ok := s.adapter.(*AntigravityAdapter); ok && selected.CurrentValue != "" {
+		// Antigravity's CLI can include the reasoning effort in the model ID,
+		// while ACP reports the selected model and effort as distinct options.
+		thinking, _ := findConfigOption(s.configOptions, string(sdk.SessionConfigOptionCategoryThoughtLevel), s.adapter.ThoughtConfigID())
+		return selected.CurrentValue, thinking.CurrentValue,
+			thinking.CurrentValue != "" && selected.CurrentValue+"-"+thinking.CurrentValue == requested
+	}
+	return selected.CurrentValue, "", false
 }
 
 // SetThinking updates the session's thought/reasoning level via ACP
@@ -448,12 +474,16 @@ func (s *ACPSession) setConfigOptions(opts []ConfigOption) {
 func (s *ACPSession) findConfigOption(category, preferredID string) (ConfigOption, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for _, opt := range s.configOptions {
+	return findConfigOption(s.configOptions, category, preferredID)
+}
+
+func findConfigOption(options []ConfigOption, category, preferredID string) (ConfigOption, bool) {
+	for _, opt := range options {
 		if category != "" && strings.EqualFold(opt.Category, category) {
 			return opt, true
 		}
 	}
-	for _, opt := range s.configOptions {
+	for _, opt := range options {
 		if preferredID != "" && strings.EqualFold(opt.ID, preferredID) {
 			return opt, true
 		}

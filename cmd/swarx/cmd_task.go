@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/a1yamino/swarx/internal/agysession"
 	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/codexsession"
 	"github.com/a1yamino/swarx/internal/protocol"
@@ -113,6 +114,56 @@ func (a *App) cmdCreate(ctx context.Context, g *globalOpts, args []string) int {
 	})
 }
 
+func currentFrontendModel(agent string) (string, error) {
+	var model string
+	var err error
+	switch agent {
+	case protocol.AgentCodex:
+		model, err = codexsession.CurrentModel()
+	case protocol.AgentAntigravity:
+		model, err = agysession.CurrentModel()
+	default:
+		return "", protocol.NewError(protocol.ErrInvalidArgument, "reading the foreground turn requires --lead-agent codex or agy")
+	}
+	if err != nil {
+		return "", protocol.NewError(protocol.ErrInvalidArgument, err.Error())
+	}
+	return model, nil
+}
+
+// MCP clients can read the model inside the foreground shell while routing
+// daemon operations through the registered MCP connection.
+func (a *App) cmdCurrentModel(g *globalOpts, args []string) int {
+	var agent string
+	fs := a.newFlagSet("current-model", g)
+	fs.StringVar(&agent, "lead-agent", "", "Foreground client identifier (codex or agy)")
+	if code, ok := a.parseFlags(fs, args, g); !ok {
+		return code
+	}
+	model, err := currentFrontendModel(agent)
+	if err != nil {
+		return a.fail(*g, err)
+	}
+	return a.succeed(*g, map[string]string{"model": model}, func(w io.Writer) { fmt.Fprintln(w, model) })
+}
+
+// Use the task's self driver since a nested host may inherit environment
+// variables from another frontend.
+func currentSelfModel(ctx context.Context, cli *client.Client, taskID, profileID string) (string, error) {
+	if profileID == "self" {
+		roster, err := cli.ListProfiles(ctx, protocol.ListProfilesRequest{TaskID: taskID})
+		if err != nil {
+			return "", err
+		}
+		for _, p := range roster.Profiles {
+			if p.ID == "self" && p.Source == "synthesized" {
+				return currentFrontendModel(p.Agent)
+			}
+		}
+	}
+	return "", protocol.NewError(protocol.ErrInvalidArgument, "--foreground-model current requires this task's synthesized self profile")
+}
+
 func (a *App) cmdSpawn(ctx context.Context, g *globalOpts, args []string) int {
 	var (
 		taskID          string
@@ -130,7 +181,7 @@ func (a *App) cmdSpawn(ctx context.Context, g *globalOpts, args []string) int {
 	fs.StringVar(&profileID, "profile", "", "Allowlisted profile ID (required)")
 	fs.StringVar(&profileID, "profile-id", "", "Alias for --profile")
 	fs.StringVar(&brief, "brief", "", "Worker assignment brief (required)")
-	fs.StringVar(&foregroundModel, "foreground-model", "", "Model for the synthesized Codex self worker; current reads the active Codex turn")
+	fs.StringVar(&foregroundModel, "foreground-model", "", "Model for the synthesized self worker; current reads the active foreground turn")
 	fs.StringVar(&worktreeStr, "worktree", "", "Override worktree mode: auto | on | off")
 
 	if code, ok := a.parseFlags(fs, args, g); !ok {
@@ -161,17 +212,17 @@ func (a *App) cmdSpawn(ctx context.Context, g *globalOpts, args []string) int {
 		}
 	}
 
+	cli := a.newClient(*g)
+	defer cli.Close()
+
 	foregroundModel = strings.TrimSpace(foregroundModel)
 	if foregroundModel == "current" {
-		model, err := codexsession.CurrentModel()
+		model, err := currentSelfModel(ctx, cli, taskID, profileID)
 		if err != nil {
-			return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, err.Error()))
+			return a.fail(*g, err)
 		}
 		foregroundModel = model
 	}
-
-	cli := a.newClient(*g)
-	defer cli.Close()
 
 	resp, err := cli.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
 		Name:            name,

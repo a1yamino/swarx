@@ -47,14 +47,15 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, protocol.HealthResponse{
-		Status:                   "ok",
-		Version:                  s.version,
-		PID:                      os.Getpid(),
-		StartedAt:                s.startedAt,
-		SocketPath:               s.socketPath,
-		DBPath:                   s.dbPath,
-		ForegroundModelSupported: true,
-		WorkerMCPOverridesGlobal: true,
+		Status:                       "ok",
+		Version:                      s.version,
+		PID:                          os.Getpid(),
+		StartedAt:                    s.startedAt,
+		SocketPath:                   s.socketPath,
+		DBPath:                       s.dbPath,
+		ForegroundModelSupported:     true,
+		ForegroundModelForAllDrivers: true,
+		WorkerMCPOverridesGlobal:     true,
 	})
 }
 

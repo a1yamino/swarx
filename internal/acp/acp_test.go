@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"os/exec"
 	"slices"
 	"strings"
@@ -365,6 +366,112 @@ func TestStreamingConfigOptionsAndThinkingWarning(t *testing.T) {
 	})
 }
 
+type modelReadbackAgent struct {
+	*fakeacp.Server
+	requests chan string
+	options  []sdk.SessionConfigOption
+}
+
+func (a *modelReadbackAgent) SetSessionConfigOption(_ context.Context, req sdk.SetSessionConfigOptionRequest) (sdk.SetSessionConfigOptionResponse, error) {
+	if req.ValueId == nil || req.ValueId.ConfigId != "model" {
+		return sdk.SetSessionConfigOptionResponse{}, sdk.NewInvalidParams("expected a model selection")
+	}
+	a.requests <- string(req.ValueId.Value)
+	return sdk.SetSessionConfigOptionResponse{ConfigOptions: a.options}, nil
+}
+
+type modelReadbackTransport struct{ net.Conn }
+
+func (t modelReadbackTransport) Stdin() io.WriteCloser { return t.Conn }
+func (t modelReadbackTransport) Stdout() io.ReadCloser { return t.Conn }
+func (t modelReadbackTransport) Stderr() string        { return "" }
+
+func TestForegroundModelReadbackBeforePrompt(t *testing.T) {
+	const requested = "gemini-4-argon-medium"
+	cases := []struct {
+		name, requested, model, effort, wantError string
+		codex                                     bool
+	}{
+		{name: "Antigravity reports model and effort", requested: requested, model: "gemini-4-argon", effort: "medium"},
+		{name: "Antigravity reports plain model", requested: "gemini-4-argon", model: "gemini-4-argon", effort: "medium"},
+		{name: "Antigravity reports full model ID", requested: "gpt-oss-120b-medium", model: "gpt-oss-120b-medium", effort: "medium"},
+		{name: "Antigravity reports another model", requested: requested, model: "gemini-4-other", effort: "medium", wantError: `reported model "gemini-4-other" with thinking "medium"`},
+		{name: "Antigravity reports another effort", requested: requested, model: "gemini-4-argon", effort: "high", wantError: `reported model "gemini-4-argon" with thinking "high"`},
+		{name: "Antigravity omits effort", requested: requested, model: "gemini-4-argon", wantError: `reported model "gemini-4-argon"`},
+		{name: "Codex requires an exact ID", requested: "gpt-5-codex-medium", model: "gpt-5-codex", effort: "medium", codex: true, wantError: `reported model "gpt-5-codex"`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var adapter acp.Adapter = acp.NewAntigravityAdapter(acp.AntigravityOptions{})
+			dialect := fakeacp.DialectAntigravity
+			if tc.codex {
+				adapter = acp.NewCodexAdapter(acp.CodexOptions{})
+				dialect = fakeacp.DialectCodex
+			}
+			selectOption := func(id string, category sdk.SessionConfigOptionCategory, value string) sdk.SessionConfigOption {
+				choice := sdk.SessionConfigSelectOption{Value: sdk.SessionConfigValueId(value), Name: value}
+				return sdk.SessionConfigOption{Select: &sdk.SessionConfigOptionSelect{
+					Id:           sdk.SessionConfigId(id),
+					Name:         id,
+					Category:     &category,
+					CurrentValue: choice.Value,
+					Options:      sdk.SessionConfigSelectOptions{Ungrouped: &sdk.SessionConfigSelectOptionsUngrouped{choice}},
+					Type:         "select",
+				}}
+			}
+			options := []sdk.SessionConfigOption{selectOption(adapter.ModelConfigID(), sdk.SessionConfigOptionCategoryModel, tc.model)}
+			if tc.effort != "" {
+				options = append(options, selectOption(adapter.ThoughtConfigID(), sdk.SessionConfigOptionCategoryThoughtLevel, tc.effort))
+			}
+			turns := make(chan struct{}, 1)
+			agent := &modelReadbackAgent{
+				Server: fakeacp.NewServer(fakeacp.Config{
+					Dialect: dialect,
+					OnTurn: func(context.Context, *fakeacp.TurnContext) (sdk.PromptResponse, error) {
+						turns <- struct{}{}
+						return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+					},
+				}),
+				requests: make(chan string, 1),
+				options:  options,
+			}
+			driver := acp.NewACPDriver(adapter, acp.WithTransportFactory(func(context.Context, acp.SessionSpec) (acp.Transport, error) {
+				clientConn, agentConn := net.Pipe()
+				t.Cleanup(func() { _ = agentConn.Close() })
+				agent.SetConnection(sdk.NewAgentSideConnection(agent, agentConn, agentConn))
+				return modelReadbackTransport{clientConn}, nil
+			}))
+			session, err := driver.Open(ctx, acp.SessionSpec{Cwd: t.TempDir(), ForegroundModel: tc.requested})
+			select {
+			case sent := <-agent.requests:
+				if sent != tc.requested {
+					t.Fatalf("selected %q, want exact CLI model ID %q", sent, tc.requested)
+				}
+			default:
+				t.Fatalf("driver did not send a model selection (open error: %v)", err)
+			}
+			if len(turns) != 0 {
+				t.Fatal("opening the session sent a prompt before model verification")
+			}
+			if tc.wantError != "" {
+				if session != nil || !protocol.IsCode(err, protocol.ErrDriverUnavailable) || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("expected unavailable session for readback mismatch, got session=%v, error=%v", session != nil, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("open verified session: %v", err)
+			}
+			defer session.Close()
+			if _, err := session.Prompt(ctx, "verified model"); err != nil || len(turns) != 1 {
+				t.Fatalf("expected verified session to accept its first prompt: %v", err)
+			}
+		})
+	}
+}
+
 func TestRequestPermissionBlockingAllowsConcurrentWorkers(t *testing.T) {
 	ctx := context.Background()
 	cwd := t.TempDir()
@@ -702,8 +809,8 @@ func TestQuotaExhaustedAndErrorClassification(t *testing.T) {
 // stubNonACPDriver verifies the Driver extension point supports non-ACP adapters.
 type stubNonACPDriver struct{}
 
-func (stubNonACPDriver) Name() string        { return "acpx" }
-func (stubNonACPDriver) Aliases() []string   { return []string{"non-acp-stub"} }
+func (stubNonACPDriver) Name() string         { return "acpx" }
+func (stubNonACPDriver) Aliases() []string    { return []string{"non-acp-stub"} }
 func (stubNonACPDriver) Kind() acp.DriverKind { return acp.DriverKindNonACP }
 func (stubNonACPDriver) Open(context.Context, acp.SessionSpec) (acp.Session, error) {
 	return nil, protocol.NewError(protocol.ErrDriverUnavailable, "stub")

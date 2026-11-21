@@ -281,7 +281,7 @@ func TestLeadModeAllTwelveTools(t *testing.T) {
 	md, cli := startMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == protocol.PathHealth:
-			writeJSON(w, http.StatusOK, protocol.HealthResponse{Status: "ok", ForegroundModelSupported: true})
+			writeJSON(w, http.StatusOK, protocol.HealthResponse{Status: "ok", ForegroundModelForAllDrivers: true})
 		case r.Method == http.MethodPost && r.URL.Path == protocol.PathProfiles:
 			writeJSON(w, http.StatusOK, protocol.ListProfilesResponse{
 				Profiles: []protocol.ProfileView{{ID: "self", Agent: "agy", Available: true}},
