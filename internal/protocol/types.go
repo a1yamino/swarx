@@ -39,6 +39,7 @@ type Worker struct {
 	Role            WorkerRole   `json:"role"`
 	ProfileID       string       `json:"profile_id"`
 	Driver          string       `json:"driver"`
+	ForegroundModel string       `json:"foreground_model,omitempty"` // model requested for this worker's synthesized Codex self profile
 	NativeSessionID string       `json:"native_session_id,omitempty"`
 	WorktreePath    string       `json:"worktree_path,omitempty"`
 	BranchName      string       `json:"branch_name,omitempty"`

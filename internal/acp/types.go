@@ -78,6 +78,7 @@ type SessionSpec struct {
 	WorkerID        string
 	Cwd             string
 	Model           string // empty inherits official CLI default
+	ForegroundModel string // if set, select and verify this model before opening the session
 	Thinking        string // empty inherits official CLI default
 	Mode            string // optional ACP session mode
 	ResumeSessionID string // non-empty triggers cross-process session/load

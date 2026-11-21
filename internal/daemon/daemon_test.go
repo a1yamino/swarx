@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	sdk "github.com/coder/acp-go-sdk"
+
 	"github.com/a1yamino/swarx/internal/acp"
 	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/profile"
@@ -44,8 +46,8 @@ func fakeLookPath(bins map[string]string) profile.LookPathFunc {
 
 type noopSession struct{ id string }
 
-func (n *noopSession) NativeSessionID() string                      { return n.id }
-func (n *noopSession) DriverName() string                           { return "agy" }
+func (n *noopSession) NativeSessionID() string { return n.id }
+func (n *noopSession) DriverName() string      { return "agy" }
 func (n *noopSession) Prompt(context.Context, string) (swarm.TurnResult, error) {
 	return swarm.TurnResult{StopReason: "end_turn"}, nil
 }
@@ -178,6 +180,10 @@ func TestDaemonRunLifecycleAndContextCancel(t *testing.T) {
 	var healthy bool
 	for time.Now().Before(deadline) {
 		if h, err := cli.Health(context.Background()); err == nil && h.Status == "ok" {
+			if !h.WorkerMCPOverridesGlobal {
+				cancel()
+				t.Fatal("expected daemon health to advertise worker MCP overrides")
+			}
 			healthy = true
 			break
 		}
@@ -497,11 +503,12 @@ func TestDaemonACPWorktreeAndPermissionIntegration(t *testing.T) {
 	taskID := taskResp.Task.ID
 
 	spawnResp, err := cli.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
-		Name:      "fixer",
-		Role:      protocol.RoleFixer,
-		ProfileID: "self",
-		Brief:     "Test permission callback",
-		Worktree:  protocol.WorktreeOn,
+		Name:            "fixer",
+		Role:            protocol.RoleFixer,
+		ProfileID:       "self",
+		Brief:           "Test permission callback",
+		Worktree:        protocol.WorktreeOn,
+		ForegroundModel: "gpt-5.4-codex",
 	})
 	if err != nil {
 		t.Fatalf("SpawnWorker: %v", err)
@@ -556,6 +563,242 @@ func TestDaemonACPWorktreeAndPermissionIntegration(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(repoDir, "fixed.txt"))
 	if err != nil || strings.TrimSpace(string(data)) != "fixed!" {
 		t.Fatalf("expected fixed.txt merged into main repo, got %q (%v)", string(data), err)
+	}
+}
+
+func TestDaemonSynthesizedCodexSelfUsesForegroundModel(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	const foregroundModel = "gpt-5.4-codex"
+	const defaultModel = "gpt-5-codex"
+	const presetModel = "o4-mini"
+	const taskGoal = "Verify the ACP prompt model"
+	turns := make(chan *fakeacp.TurnContext, 8)
+	sessionStore := fakeacp.NewSessionStore("")
+	reg := acp.NewRegistry()
+	driver := acp.NewACPDriver(acp.NewCodexAdapter(acp.CodexOptions{}),
+		acp.WithTransportFactory(func(_ context.Context, spec acp.SessionSpec) (acp.Transport, error) {
+			fake := fakeacp.NewServerWithStore(fakeacp.Config{
+				Dialect:            fakeacp.DialectCodex,
+				IgnoreModelChanges: spec.ForegroundModel == presetModel,
+				OnTurn: func(turnCtx context.Context, turn *fakeacp.TurnContext) (sdk.PromptResponse, error) {
+					select {
+					case turns <- turn:
+					case <-turnCtx.Done():
+						return sdk.PromptResponse{}, turnCtx.Err()
+					}
+					return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+				},
+			}, sessionStore)
+			return fakeacp.NewPipeTransport(fake), nil
+		}),
+	)
+	if err := reg.Register(driver); err != nil {
+		t.Fatalf("register fake Codex driver: %v", err)
+	}
+	srv, cli, repoDir := startTestDaemon(t, func(cfg *Config) {
+		cfg.Runtime = nil
+		cfg.ACPPool = acp.NewClientPool(reg)
+		cfg.WorkerMCPConfig = func(string, string, string) []swarm.MCPServerConfig { return nil }
+	})
+	initGitRepo(t, repoDir)
+	task, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: repoDir, Title: "Pin foreground model", Goal: taskGoal,
+		LeadAgent: protocol.AgentCodex, WorktreeMode: protocol.WorktreeOff,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	taskID := task.Task.ID
+	setProfile := func(id, model string) {
+		t.Helper()
+		if _, err := cli.SetProfile(ctx, protocol.SetProfileRequest{ID: id, Agent: protocol.AgentCodex, Model: model}); err != nil {
+			t.Fatalf("SetProfile %s: %v", id, err)
+		}
+	}
+	spawnSelf := func(name, model string) protocol.Worker {
+		t.Helper()
+		spawn, err := cli.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+			Name: name, ProfileID: "self", ForegroundModel: model,
+		})
+		if err != nil {
+			t.Fatalf("SpawnWorker %s: %v", name, err)
+		}
+		return spawn.Worker
+	}
+	wantTurnModel := func(want string) *fakeacp.TurnContext {
+		t.Helper()
+		select {
+		case turn := <-turns:
+			if got := turn.Config["model"]; got != want {
+				t.Fatalf("ACP prompt ran on %q, want %q", got, want)
+			}
+			return turn
+		case <-ctx.Done():
+			t.Fatalf("waiting for prompt on %q: %v", want, ctx.Err())
+			return nil
+		}
+	}
+	switchProfile := func(workerID, profileID, wantHandoff string) {
+		t.Helper()
+		switched, err := cli.SwitchProfile(ctx, taskID, workerID, protocol.SwitchProfileRequest{ProfileID: profileID})
+		if err != nil || switched.Handoff != wantHandoff || switched.Worker.ForegroundModel != "" {
+			t.Fatalf("expected switch to %s to use %s and clear foreground model, got %+v (%v)", profileID, wantHandoff, switched, err)
+		}
+	}
+	wantFreshDefaultTurn := func(previousSession sdk.SessionId) {
+		t.Helper()
+		turn := wantTurnModel(defaultModel)
+		if turn.SessionID == previousSession || !strings.Contains(turn.PromptText, taskGoal) {
+			t.Fatalf("expected a fresh session with the task goal, got session %q with prompt %q", turn.SessionID, turn.PromptText)
+		}
+	}
+
+	worker := spawnSelf("bound", foregroundModel)
+	initialTurn := wantTurnModel(foregroundModel)
+	resumed, err := cli.RetryWorker(ctx, taskID, worker.ID, protocol.RetryWorkerRequest{})
+	if err != nil || resumed.Handoff != "session_load" || resumed.Worker.ForegroundModel != foregroundModel {
+		t.Fatalf("expected retry to load the existing session and keep the foreground model, got %+v (%v)", resumed, err)
+	}
+	if retryTurn := wantTurnModel(foregroundModel); retryTurn.SessionID != initialTurn.SessionID {
+		t.Fatalf("expected retry to keep session %q, got %q", initialTurn.SessionID, retryTurn.SessionID)
+	}
+
+	setProfile("different", presetModel)
+	switchProfile(worker.ID, "different", "session_load")
+	presetTurn := wantTurnModel(presetModel)
+	if presetTurn.SessionID != initialTurn.SessionID {
+		t.Fatalf("expected switch to an explicit model to keep session %q, got %q", initialTurn.SessionID, presetTurn.SessionID)
+	}
+	switchProfile(worker.ID, "self", "context_injection")
+	wantFreshDefaultTurn(presetTurn.SessionID)
+
+	setProfile("driver-default", "")
+	bound := spawnSelf("bound-to-default", foregroundModel)
+	boundTurn := wantTurnModel(foregroundModel)
+	switchProfile(bound.ID, "driver-default", "context_injection")
+	wantFreshDefaultTurn(boundTurn.SessionID)
+
+	for _, step := range []struct{ model, wantError string }{
+		{"missing-model", `could not select foreground model "missing-model"`},
+		{presetModel, `reported model "gpt-5-codex" after selecting foreground model "o4-mini"`},
+	} {
+		failed := spawnSelf(step.model, step.model)
+		ticker := time.NewTicker(10 * time.Millisecond)
+		for failed.Status != protocol.WorkerFailed {
+			select {
+			case turn := <-turns:
+				t.Fatalf("ACP prompted on %q without verifying requested model %q", turn.Config["model"], step.model)
+			case <-ticker.C:
+				failed, err = srv.store.GetWorker(ctx, failed.ID)
+				if err != nil {
+					t.Fatalf("GetWorker: %v", err)
+				}
+			case <-ctx.Done():
+				t.Fatalf("did not see a worker failure for model %q: %v", step.model, ctx.Err())
+			}
+		}
+		ticker.Stop()
+		if !strings.Contains(failed.LastError, step.wantError) || failed.NativeSessionID != "" {
+			t.Fatalf("expected model error before opening a session for prompt, got %+v", failed)
+		}
+	}
+
+	setProfile("self", presetModel) // A user-defined self preset keeps its own model.
+	configured := spawnSelf("configured", foregroundModel)
+	if configured.ForegroundModel != "" {
+		t.Fatalf("configured self took a foreground model override: %+v", configured)
+	}
+	wantTurnModel(presetModel)
+}
+
+func TestACPRuntimeScopesCodexWorkerMCPOverride(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	const filterEnv = "DISABLE_MCP_CONFIG_FILTERING"
+	dir := t.TempDir()
+	fakeBinary := filepath.Join(dir, "fakeacp")
+	if out, err := exec.CommandContext(ctx, "go", "build", "-o", fakeBinary, "../../tests/fakeacp/cmd/fakeacp").CombinedOutput(); err != nil {
+		t.Fatalf("build fake ACP: %v\n%s", err, out)
+	}
+	launcher := filepath.Join(dir, "acp-launcher")
+	if err := os.WriteFile(launcher, []byte(`#!/bin/sh
+set -eu
+printf '%s' "$DISABLE_MCP_CONFIG_FILTERING" > "$SWARX_TEST_ACP_ENV"
+exec "$SWARX_TEST_ACP_BINARY"
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	workerMCP := DefaultWorkerMCPConfig(filepath.Join(dir, "daemon.sock"), "/unused/swarx")("task-1", "worker-1", "fixture-token")
+	customMCP := swarm.MCPServerConfig{Name: "swarx", Command: "/unused/swarx", Args: []string{"mcp", "--mode=lead"}}
+	for _, tc := range []struct {
+		name, agent, want string
+		servers           []swarm.MCPServerConfig
+		fallback, resume  bool
+	}{
+		{name: "Codex worker direct", agent: protocol.AgentCodex, servers: workerMCP, want: "true"},
+		{name: "Codex worker fallback and resume", agent: protocol.AgentCodex, servers: workerMCP, want: "true", fallback: true, resume: true},
+		{name: "Codex without injection", agent: protocol.AgentCodex, want: "false"},
+		{name: "Codex with custom injection", agent: protocol.AgentCodex, servers: []swarm.MCPServerConfig{customMCP}, want: "false"},
+		{name: "Codex with multiple injections", agent: protocol.AgentCodex, servers: []swarm.MCPServerConfig{workerMCP[0], {Name: "custom", Command: "/unused/custom"}}, want: "false"},
+		{name: "Antigravity worker", agent: protocol.AgentAntigravity, servers: workerMCP, want: "false"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lookPath := map[string]string{"agy": launcher, "codex-acp": launcher}
+			if tc.fallback {
+				delete(lookPath, "codex-acp")
+				lookPath["npx"] = launcher
+			}
+			var adapter acp.Adapter = acp.NewCodexAdapter(acp.CodexOptions{})
+			if tc.agent == protocol.AgentAntigravity {
+				adapter = acp.NewAntigravityAdapter(acp.AntigravityOptions{})
+			}
+			reg := acp.NewRegistry()
+			if err := reg.Register(acp.NewACPDriver(adapter, acp.WithLookPath(acp.LookPathFunc(fakeLookPath(lookPath))))); err != nil {
+				t.Fatalf("register fake ACP launcher: %v", err)
+			}
+			rt := NewACPRuntime(acp.NewClientPool(reg))
+			cwd := t.TempDir()
+			capture := filepath.Join(cwd, "launch-env")
+			cfg := swarm.SessionConfig{
+				TaskID: "task-1", WorkerID: "worker-1", Cwd: cwd,
+				Profile: profile.Profile{Agent: tc.agent}, MCPServers: tc.servers,
+				Env: map[string]string{
+					filterEnv:               "false",
+					"SWARX_TEST_ACP_ENV":    capture,
+					"SWARX_TEST_ACP_BINARY": fakeBinary,
+					"FAKEACP_CONFIG_FILE":   "",
+					"FAKEACP_CONFIG_JSON":   `{"dialect":"codex"}`,
+					"FAKEACP_STATE_FILE":    filepath.Join(cwd, "session.json"),
+				},
+			}
+			openSession := func() string {
+				t.Helper()
+				sess, err := rt.OpenSession(ctx, cfg)
+				if err != nil {
+					t.Fatalf("open ACP session: %v", err)
+				}
+				defer sess.Close()
+				got, err := os.ReadFile(capture)
+				if err != nil || string(got) != tc.want {
+					t.Fatalf("launcher received %s=%q, want %q (%v)", filterEnv, got, tc.want, err)
+				}
+				if cfg.Env[filterEnv] != "false" {
+					t.Fatal("open session modified the caller's environment")
+				}
+				return sess.NativeSessionID()
+			}
+			firstID := openSession()
+			if tc.resume {
+				if err := os.Remove(capture); err != nil {
+					t.Fatal(err)
+				}
+				cfg.ResumeSessionID = firstID
+				if resumedID := openSession(); resumedID != firstID {
+					t.Fatalf("resumed session %q, want %q", resumedID, firstID)
+				}
+			}
+		})
 	}
 }
 

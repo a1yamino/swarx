@@ -55,6 +55,7 @@ type SessionConfig struct {
 	WorkerID        string
 	WorkerName      string
 	Profile         profile.Profile
+	ForegroundModel string
 	Cwd             string
 	ResumeSessionID string // non-empty prefers cross-process session/load
 	MCPServers      []MCPServerConfig

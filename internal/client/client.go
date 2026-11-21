@@ -328,6 +328,16 @@ func (c *Client) SpawnWorker(ctx context.Context, taskID string, req protocol.Sp
 	if err := requireID("task_id", taskID); err != nil {
 		return nil, err
 	}
+	// Older daemons ignore unrecognized JSON fields and would start the default model.
+	if req.ForegroundModel != "" {
+		var health protocol.HealthResponse
+		if err := c.doJSON(ctx, http.MethodGet, protocol.PathHealth, nil, nil, &health); err != nil {
+			return nil, err
+		}
+		if !health.ForegroundModelSupported {
+			return nil, protocol.NewError(protocol.ErrConflict, "the running swarxd cannot inherit the foreground model; restart it with the updated swarx after its active sessions finish")
+		}
+	}
 	var resp protocol.SpawnWorkerResponse
 	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "workers"), nil, req, &resp); err != nil {
 		return nil, err

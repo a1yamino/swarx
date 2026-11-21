@@ -61,9 +61,9 @@ func (a *App) cmdProfilesList(ctx context.Context, g *globalOpts, args []string)
 		includeDetect bool
 	)
 	fs := a.newFlagSet("profiles list", g)
-	fs.StringVar(&workspace, "workspace", "", "Workspace root path (defaults to cwd)")
-	fs.StringVar(&taskID, "task", "", "Optional task ID")
-	fs.StringVar(&leadAgent, "lead-agent", "", "Foreground lead agent identifier")
+	fs.StringVar(&workspace, "workspace", "", "Workspace root path (defaults to the task workspace, or cwd without a task)")
+	fs.StringVar(&taskID, "task", "", "Task ID (defaults to $SWARX_TASK_ID)")
+	fs.StringVar(&leadAgent, "lead-agent", "", "Foreground client identifier for the self profile (defaults to the task's lead)")
 	fs.Var(&allowlist, "allow", "Task-level allowlist profile IDs (repeatable or comma-separated)")
 	fs.BoolVar(&includeDetect, "detect", false, "Include locally installed unauthorized CLI candidates")
 
@@ -74,8 +74,12 @@ func (a *App) cmdProfilesList(ctx context.Context, g *globalOpts, args []string)
 	cli := a.newClient(*g)
 	defer cli.Close()
 
+	taskID = resolveTaskIDFlag(taskID)
+	if taskID == "" {
+		workspace = a.defaultWorkspace(workspace)
+	}
 	resp, err := cli.ListProfiles(ctx, protocol.ListProfilesRequest{
-		WorkspacePath: a.defaultWorkspace(workspace),
+		WorkspacePath: workspace,
 		TaskID:        taskID,
 		LeadAgent:     leadAgent,
 		TaskAllowlist: allowlist,

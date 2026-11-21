@@ -26,12 +26,14 @@ type CLIResponse struct {
 
 // HealthResponse is returned by GET /v1/health.
 type HealthResponse struct {
-	Status     string    `json:"status"` // "ok"
-	Version    string    `json:"version,omitempty"`
-	PID        int       `json:"pid"`
-	StartedAt  time.Time `json:"started_at"`
-	SocketPath string    `json:"socket_path,omitempty"`
-	DBPath     string    `json:"db_path,omitempty"`
+	Status                   string    `json:"status"` // "ok"
+	Version                  string    `json:"version,omitempty"`
+	PID                      int       `json:"pid"`
+	StartedAt                time.Time `json:"started_at"`
+	SocketPath               string    `json:"socket_path,omitempty"`
+	DBPath                   string    `json:"db_path,omitempty"`
+	ForegroundModelSupported bool      `json:"foreground_model_supported,omitempty"`
+	WorkerMCPOverridesGlobal bool      `json:"worker_mcp_overrides_global,omitempty"`
 }
 
 // EnsureWorkspaceRequest registers or looks up a workspace by root_path.
@@ -152,11 +154,12 @@ type CancelTaskRequest struct {
 // SpawnWorkerRequest spawns a background worker on a task using an allowlisted
 // profile ID.
 type SpawnWorkerRequest struct {
-	Name      string       `json:"name"`
-	Role      WorkerRole   `json:"role"`
-	ProfileID string       `json:"profile_id"`
-	Brief     string       `json:"brief"`
-	Worktree  WorktreeMode `json:"worktree,omitempty"`
+	Name            string       `json:"name"`
+	Role            WorkerRole   `json:"role"`
+	ProfileID       string       `json:"profile_id"`
+	Brief           string       `json:"brief"`
+	Worktree        WorktreeMode `json:"worktree,omitempty"`
+	ForegroundModel string       `json:"foreground_model,omitempty"` // synthesized Codex self only
 }
 
 // SpawnWorkerResponse returns the spawned worker and its initial brief post.

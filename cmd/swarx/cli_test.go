@@ -314,8 +314,8 @@ func TestProfilesAndTaskSubcommandsJSONAndHuman(t *testing.T) {
 	runJSON("--json", "profiles", "validate")
 
 	// Both `create` and `create-task` (from SKILL.md) work.
-	runJSON("--json", "create", "--title", "Fix CSV", "--goal", "Fix export", "--approval-mode", "lead_delegated", "--allow-lead-merge")
-	runJSON("--json", "create-task", "--title", "Fix CSV", "--goal", "Fix export")
+	runJSON("--json", "create", "--title", "Fix CSV", "--goal", "Fix export", "--lead-agent", "codex", "--approval-mode", "lead_delegated", "--allow-lead-merge")
+	runJSON("--json", "create-task", "--title", "Fix CSV", "--goal", "Fix export", "--lead-agent", "codex")
 
 	runJSON("--json", "spawn", "--task", "t-1", "--name", "fixer", "--role", "fixer", "--profile", "self", "--brief", "fix exporter.go")
 	runJSON("--json", "wait", "--task", "t-1", "--since-seq", "1", "--timeout", "5")

@@ -112,7 +112,7 @@ swarx/
 
 ### 2. Profiles 配置与默认策略
 
-- **默认安全策略**：未配置额外预设时，自动合成与当前前台负责人相等的 `self` 预设（`model`/`thinking` 留空继承官方默认），**绝不静默动用本机其他已装 CLI 的订阅**。
+- **默认安全策略**：未配置额外预设时，自动合成与当前前台负责人相等的 `self` 预设（预设保留空值；Codex 前台派出合成的 `self` 时，随启动请求传递当前回合模型，推理档位沿用驱动默认），**绝不静默动用本机其他已装 CLI 的订阅**。
 - **合并层级**：`全局 ~/.config/swarx/profiles.yaml` → `项目 <repo>/.swarx/profiles.yaml`（可补充角色或通过 `allow_profiles` 收窄白名单）→ `单次任务白名单`。
 - **校验命令**：`swarx profiles validate` 校验 schema、检查对应驱动二进制/适配可用性（`codex-acp` 优先查 `PATH`，缺失时校验 `npx` 回退可用性），并对不支持 `thinking` 档位的驱动输出明确警告。
 

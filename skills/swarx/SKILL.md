@@ -24,14 +24,22 @@ Swarx 提供两套等价入口，**优先使用 MCP 工具**；若当前客户�
 | 配置与诊断 | — | `swarx profiles set` / `allow` / `validate`、`status`、`board`、`diff`、`doctor` |
 
 > 如需确认子命令参数，执行 `swarx <subcommand> --help`；严禁向任何终端 PTY 盲注字符或抓取屏幕输出。
-> 若你运行在 Swarx 桌面端打开的终端中（环境变量含 `SWARX_TASK_ID`），调用 `swarx create-task` / `swarm_create_task` 会自动升级当前会话为协作任务，使后台成员与当前终端留在同一张任务卡中；后续 `spawn` / `wait` / `inbox` / `post` / `reply` / `complete` 等子命令也可直接省略 `--task`。
+> 若前台终端设置了 `SWARX_TASK_ID` 或 `SWARX_SOCKET`，本次协作统一使用该终端中的 JSON CLI。Codex 启动全局 MCP 服务时默认不转发这两个变量。CLI 会连接终端指定的后台；有 `SWARX_TASK_ID` 时，`create-task` 会升级当前任务，后续派工和收件也可省略 `--task`。
 
 ## 2. 第一步：查名册与 L1 自然语言配置（显式授权红线）
 
 派工前**必须**先调用 `swarm_list_profiles`（或 `swarx --json profiles list`）获取当前任务已授权且本机可用的成员名册及各自 `best_for` 描述。
 
+普通会话首次唤起时，由前台 Agent 在查名册和新建任务两次调用中都传入自己的客户端标识。Codex 使用 `codex`，Antigravity 使用 `agy`。例如在 Codex 中：
+
+- CLI：先调用 `swarx --json profiles list --lead-agent codex`，再调用 `swarx --json create-task --lead-agent codex --title "…" --goal "…"`，标题和目标取自用户任务。
+- MCP：在 `swarm_list_profiles` 和 `swarm_create_task` 中传入当前项目的绝对路径 `workspace_path` 和 `"lead_agent": "codex"`。全局 MCP 服务的启动目录可能与当前项目不同。
+
+已有任务时，按任务 ID 查名册。在带 `SWARX_TASK_ID` 的托管终端中，CLI 查名册和升级任务都可省略任务 ID 和负责人，沿用原任务记录。
+
 - **严格防幻觉与显式授权**：
-  - 仅凭 `swarm_list_profiles` 返回的具名 `profile` ID 派工；未配置其他预设时，默认仅有与前台自身同配置的 `self` 预设。
+  - 仅凭名册中的具名 `profile` ID 派工。在 Codex 中，默认派出一个合成的 `self` 成员（名册的 `source` 为 `synthesized`），使用当前回合的模型。已配置的具名预设沿用其配置。
+  - 派出默认 Codex 成员时，在当前 Codex 终端执行 `swarx --json spawn --task <任务ID> --name self-worker --profile self --brief "<具体任务>" --foreground-model current`。命令读取当前回合的模型 ID；用户无需填写模型，也无需修改预设。如果宿主已经向你提供了本回合的确切模型 ID，也可调用 `swarm_spawn`，把该 ID 放入 `foreground_model`。读取失败时向用户报告原因，禁止猜测模型或省略参数后重试。
   - **绝对禁止**未经用户明确同意就静默动用本机已安装的其他官方 CLI（如 `codex`、`pi`、`claude` 等）或其订阅配额。
 - **L1 自然语言增量配置**：
   - 当用户在对话里口头要求新增或调整成员（如“把 codex 也加进来负责验证”“加一个高思考档位的 codex”“只允许在这个项目用 self 和 codex-verify”）时，无需让用户手写 YAML。
@@ -40,7 +48,7 @@ Swarx 提供两套等价入口，**优先使用 MCP 工具**；若当前客户�
 
 ## 3. 授权确认：审批模式与分支合入
 
-在创建任务（`swarm_create_task`）或派工前，若用户尚未明确偏好，用简短一句话确认两项授权边界（均遵循“默认保守、显式授权、随时可变更”）：
+普通派工直接使用默认的 `manual` 和 `allow_lead_merge=false`。需要扩大审批或合入权限时，再向用户确认：
 
 1. **权限审批模式（`lead_approval_mode`）**：
    - `manual`（默认）：工作区/worktree 内读写、本地测试/构建与只读 Git 由规则引擎自动放行；命中 `ask` 的越界/高危操作暂停等待用户本人审批（CLI `swarx approve` 或桌面端审批卡片）。

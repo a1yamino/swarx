@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/a1yamino/swarx/internal/client"
+	"github.com/a1yamino/swarx/internal/codexsession"
 	"github.com/a1yamino/swarx/internal/protocol"
 )
 
@@ -24,7 +25,7 @@ func (a *App) cmdCreate(ctx context.Context, g *globalOpts, args []string) int {
 		workspace       string
 		title           string
 		goal            string
-		leadAgent       = protocol.AgentAntigravity
+		leadAgent       string
 		leadProfile     string
 		approvalModeStr = string(protocol.ApprovalManual)
 		allowLeadMerge  bool
@@ -38,7 +39,7 @@ func (a *App) cmdCreate(ctx context.Context, g *globalOpts, args []string) int {
 	fs.StringVar(&workspace, "workspace", "", "Workspace root path (defaults to cwd)")
 	fs.StringVar(&title, "title", "", "Task title (required)")
 	fs.StringVar(&goal, "goal", "", "Task goal and acceptance criteria (required)")
-	fs.StringVar(&leadAgent, "lead-agent", leadAgent, "Foreground lead agent identifier")
+	fs.StringVar(&leadAgent, "lead-agent", "", "Foreground client identifier (required for new tasks, e.g. codex or agy)")
 	fs.StringVar(&leadProfile, "lead-profile", "", "Optional foreground lead profile ID")
 	fs.StringVar(&approvalModeStr, "approval-mode", approvalModeStr, "Approval mode: manual | lead_delegated | always_allow")
 	fs.BoolVar(&allowLeadMerge, "allow-lead-merge", false, "Authorize foreground lead to merge verified worktree branches")
@@ -61,6 +62,9 @@ func (a *App) cmdCreate(ctx context.Context, g *globalOpts, args []string) int {
 	}
 	if strings.TrimSpace(goal) == "" {
 		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--goal is required"))
+	}
+	if strings.TrimSpace(reuseTaskID) == "" && strings.TrimSpace(leadAgent) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--lead-agent is required for a new task; pass the foreground client identifier (e.g. codex or agy)"))
 	}
 	approvalMode := protocol.ApprovalMode(approvalModeStr)
 	if !approvalMode.Valid() {
@@ -86,11 +90,8 @@ func (a *App) cmdCreate(ctx context.Context, g *globalOpts, args []string) int {
 		ReuseTaskID:      strings.TrimSpace(reuseTaskID),
 	}
 	// When auto-upgrading a hosted session ($SWARX_TASK_ID), avoid overwriting
-	// the session's existing lead/policy settings unless explicitly passed.
+	// the session's existing policy settings unless explicitly passed.
 	if req.ReuseTaskID != "" {
-		if !explicit["lead-agent"] {
-			req.LeadAgent = ""
-		}
 		if !explicit["approval-mode"] {
 			req.LeadApprovalMode = ""
 		}
@@ -114,12 +115,13 @@ func (a *App) cmdCreate(ctx context.Context, g *globalOpts, args []string) int {
 
 func (a *App) cmdSpawn(ctx context.Context, g *globalOpts, args []string) int {
 	var (
-		taskID      string
-		name        string
-		roleStr     = string(protocol.RoleGeneral)
-		profileID   string
-		brief       string
-		worktreeStr string
+		taskID          string
+		name            string
+		roleStr         = string(protocol.RoleGeneral)
+		profileID       string
+		foregroundModel string
+		brief           string
+		worktreeStr     string
 	)
 	fs := a.newFlagSet("spawn", g)
 	fs.StringVar(&taskID, "task", "", "Task ID (required)")
@@ -128,6 +130,7 @@ func (a *App) cmdSpawn(ctx context.Context, g *globalOpts, args []string) int {
 	fs.StringVar(&profileID, "profile", "", "Allowlisted profile ID (required)")
 	fs.StringVar(&profileID, "profile-id", "", "Alias for --profile")
 	fs.StringVar(&brief, "brief", "", "Worker assignment brief (required)")
+	fs.StringVar(&foregroundModel, "foreground-model", "", "Model for the synthesized Codex self worker; current reads the active Codex turn")
 	fs.StringVar(&worktreeStr, "worktree", "", "Override worktree mode: auto | on | off")
 
 	if code, ok := a.parseFlags(fs, args, g); !ok {
@@ -158,15 +161,25 @@ func (a *App) cmdSpawn(ctx context.Context, g *globalOpts, args []string) int {
 		}
 	}
 
+	foregroundModel = strings.TrimSpace(foregroundModel)
+	if foregroundModel == "current" {
+		model, err := codexsession.CurrentModel()
+		if err != nil {
+			return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, err.Error()))
+		}
+		foregroundModel = model
+	}
+
 	cli := a.newClient(*g)
 	defer cli.Close()
 
 	resp, err := cli.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
-		Name:      name,
-		Role:      role,
-		ProfileID: profileID,
-		Brief:     brief,
-		Worktree:  wt,
+		Name:            name,
+		Role:            role,
+		ProfileID:       profileID,
+		ForegroundModel: foregroundModel,
+		Brief:           brief,
+		Worktree:        wt,
 	})
 	if err != nil {
 		return a.fail(*g, err)

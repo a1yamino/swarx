@@ -74,6 +74,7 @@ type Config struct {
 	AgentName             string            `json:"agent_name,omitempty"`
 	AgentVersion          string            `json:"agent_version,omitempty"`
 	DisableLoadSession    bool              `json:"disable_load_session,omitempty"`
+	IgnoreModelChanges    bool              `json:"ignore_model_changes,omitempty"`
 	StateFile             string            `json:"state_file,omitempty"`
 	FailRounds            int               `json:"fail_rounds,omitempty"`
 	QuotaTurn             int               `json:"quota_turn,omitempty"`
@@ -498,6 +499,9 @@ func (s *Server) SetSessionConfigOption(_ context.Context, params sdk.SetSession
 	}
 
 	rec, ok := s.store.update(sid, func(r *SessionRecord) {
+		if cid == "model" && s.cfg.IgnoreModelChanges {
+			return
+		}
 		if r.Config == nil {
 			r.Config = make(map[string]string)
 		}

@@ -2,6 +2,12 @@
 
 Swarx uses Go for its local multi-agent runtime and native desktop workbench. See the [design](DESIGN.md), [implementation plan](docs/implementation-plan.md), and [guide to how Swarm works](docs/google-swarm.md) for the architecture and implementation baseline.
 
+## Pitfalls
+
+- Before each authorized commit, read the [pitfall log](docs/pitfalls.md). Review the staged changes for the same mistaken assumptions, including in other features. For each relevant entry, identify a case where the change could look correct while the user gets the wrong result. Check the evidence that distinguishes those outcomes.
+- For each default introduced or changed, check what happens when the caller omits the value. The choice must follow from the product contract, user configuration, or the current context. If a required choice cannot be determined, report the missing input before acting. Leave optional choices unset when appropriate.
+- When a user or reviewer identifies an error, the responsible agent must append an entry. Explain the mistaken decision, why the available checks let it pass, and how a future reviewer can catch the same mistake in a different change. Anchor the lesson in the observed case, give a counterexample and a reproducible check, and distinguish verified fixes from open work. Mark unknown causes explicitly.
+
 ## Linear Git history
 
 Keep `main` linear, including changes from agent worktrees. Every commit after the root must have exactly one parent.
@@ -23,28 +29,9 @@ After executable changes to the CLI, daemon, MCP server, or desktop app pass fin
 
 ```bash
 set -euo pipefail
-SWARX_WORKTREE_ROOT="$(git rev-parse --show-toplevel)"
-cd "$SWARX_WORKTREE_ROOT"
-
-# Install the CLI and desktop executable on PATH.
-CGO_ENABLED=0 go install ./cmd/swarx ./cmd/swarx-gui
-
-BIN_DIR="$(go env GOBIN)"
-if [ -z "$BIN_DIR" ]; then
-  BIN_DIR="$(go env GOPATH)/bin"
-fi
-
-# Assemble, sign, and install the standalone app.
-STAGE="$(mktemp -d /tmp/swarx-app-stage.XXXXXX)"
-trap 'rm -rf "$STAGE"' EXIT
-
-"$BIN_DIR/swarx-gui" --bundle-app "$STAGE/Swarx.app"
-cp "$BIN_DIR/swarx" "$STAGE/Swarx.app/Contents/MacOS/swarx"
-chmod 0755 "$STAGE/Swarx.app/Contents/MacOS/swarx"
-codesign --force --deep --sign - "$STAGE/Swarx.app"
-
-rm -rf /Applications/Swarx.app
-cp -R "$STAGE/Swarx.app" /Applications/Swarx.app
+cd "$(git rev-parse --show-toplevel)"
+./install.py --without-codex
+# Use --with-codex when the user selects the Codex skill and MCP integration.
 
 # Verify the installed binaries, startup, and signature.
 which swarx swarx-gui

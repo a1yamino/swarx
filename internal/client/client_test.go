@@ -69,6 +69,23 @@ func TestDefaultSocketPath(t *testing.T) {
 	}
 }
 
+func TestForegroundModelRequiresSupportBeforeSpawn(t *testing.T) {
+	sock := shortSocketPath(t)
+	startUnixServer(t, sock, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != protocol.PathHealth {
+			t.Errorf("old daemon received unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		writeJSON(w, http.StatusOK, protocol.HealthResponse{Status: "ok"})
+	}))
+	cli := New(Options{SocketPath: sock, DisableAutoStart: true})
+	defer cli.Close()
+	_, err := cli.SpawnWorker(context.Background(), "task", protocol.SpawnWorkerRequest{ProfileID: "self", ForegroundModel: "chosen-model"})
+	var reason *protocol.Error
+	if !errors.As(err, &reason) || reason.Code != protocol.ErrConflict {
+		t.Fatalf("expected an upgrade conflict before spawning the worker, got %v", err)
+	}
+}
+
 func TestClientRESTAllEndpointsAndAuthHeaders(t *testing.T) {
 	sock := shortSocketPath(t)
 	now := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)

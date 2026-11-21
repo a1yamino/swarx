@@ -23,7 +23,7 @@ func (s *Server) registerLeadTools() {
 		InputSchema: objectSchema(map[string]any{
 			"workspace_path": strProp("Project root directory path."),
 			"task_id":        strProp("Optional task ID to apply task-level profile allowlist."),
-			"lead_agent":     strProp("Foreground lead agent identifier (e.g. agy, codex)."),
+			"lead_agent":     strProp("Pass the foreground client identifier (e.g. codex or agy) to include self before creating a task. For an existing task, omit to use its lead."),
 			"task_allowlist": strArrayProp("Optional profile ID allowlist filter."),
 			"include_detect": boolProp("Include locally installed unauthorized CLI candidates."),
 		}, nil),
@@ -34,11 +34,12 @@ func (s *Server) registerLeadTools() {
 		Description: "Create a new Swarx collaborative task in a workspace.",
 		InputSchema: objectSchema(map[string]any{
 			"workspace_path":     strProp("Project root directory path (defaults to server working directory)."),
+			"reuse_task_id":      strProp("Existing hosted task ID to upgrade on this daemon. Defaults to SWARX_TASK_ID if forwarded to the MCP process."),
 			"title":              strProp("Short human-readable task title."),
 			"goal":               strProp("Detailed task goal and acceptance criteria."),
 			"conventions":        strArrayProp("Project conventions and constraints workers must follow."),
 			"allowed_profiles":   strArrayProp("Task-scoped profile ID allowlist."),
-			"lead_agent":         strProp("Foreground lead agent identifier (e.g. agy, codex)."),
+			"lead_agent":         strProp("Pass the foreground client identifier (e.g. codex or agy) for a new task unless configured on the MCP server. Omit when upgrading a hosted task to keep its lead."),
 			"lead_profile":       strProp("Optional foreground lead profile ID."),
 			"lead_approval_mode": enumProp("Permission approval mode for policy 'ask' verdicts.", "manual", "lead_delegated", "always_allow"),
 			"allow_lead_merge":   boolProp("Whether the user explicitly authorized the lead to merge verified worktree branches."),
@@ -51,12 +52,13 @@ func (s *Server) registerLeadTools() {
 		Name:        "swarm_spawn",
 		Description: "Spawn a background worker on a task using an allowlisted profile ID.",
 		InputSchema: objectSchema(map[string]any{
-			"task_id":    strProp("Task ID."),
-			"name":       strProp("Short unique worker name within the task."),
-			"role":       enumProp("Worker role.", "fixer", "verifier", "general"),
-			"profile_id": strProp("Allowlisted profile ID from swarm_list_profiles."),
-			"brief":      strProp("Assignment brief stating ownership, boundaries, and acceptance criteria."),
-			"worktree":   enumProp("Override worktree mode for this worker.", "auto", "on", "off"),
+			"task_id":          strProp("Task ID."),
+			"name":             strProp("Short unique worker name within the task."),
+			"role":             enumProp("Worker role.", "fixer", "verifier", "general"),
+			"profile_id":       strProp("Allowlisted profile ID from swarm_list_profiles."),
+			"foreground_model": strProp("For a synthesized Codex self worker, pass the exact model ID of the active foreground turn. If the host does not supply it, use swarx spawn --foreground-model current in the foreground Codex shell."),
+			"brief":            strProp("Assignment brief stating ownership, boundaries, and acceptance criteria."),
+			"worktree":         enumProp("Override worktree mode for this worker.", "auto", "on", "off"),
 		}, []string{"task_id", "name", "role", "profile_id", "brief"}),
 	}, s.handleSwarmSpawn)
 
@@ -163,11 +165,14 @@ func (s *Server) handleSwarmListProfiles(ctx context.Context, raw json.RawMessag
 	if err := decodeArgs(raw, &req); err != nil {
 		return nil, err
 	}
-	if req.WorkspacePath == "" {
-		req.WorkspacePath = s.cfg.DefaultWorkspacePath
-	}
-	if req.LeadAgent == "" {
-		req.LeadAgent = s.cfg.DefaultLeadAgent
+	req.TaskID = resolveMCPTaskID(req.TaskID)
+	if req.TaskID == "" {
+		if req.WorkspacePath == "" {
+			req.WorkspacePath = s.cfg.DefaultWorkspacePath
+		}
+		if req.LeadAgent == "" {
+			req.LeadAgent = s.cfg.DefaultLeadAgent
+		}
 	}
 	return s.backend.ListProfiles(ctx, req)
 }
@@ -180,10 +185,8 @@ func (s *Server) handleSwarmCreateTask(ctx context.Context, raw json.RawMessage)
 	if req.WorkspacePath == "" {
 		req.WorkspacePath = s.cfg.DefaultWorkspacePath
 	}
-	if req.ReuseTaskID == "" {
-		req.ReuseTaskID = strings.TrimSpace(os.Getenv("SWARX_TASK_ID"))
-	}
-	if req.LeadAgent == "" {
+	req.ReuseTaskID = resolveMCPTaskID(req.ReuseTaskID)
+	if req.ReuseTaskID == "" && req.LeadAgent == "" {
 		req.LeadAgent = s.cfg.DefaultLeadAgent
 	}
 	if strings.TrimSpace(req.WorkspacePath) == "" {
@@ -206,13 +209,14 @@ func (s *Server) handleSwarmCreateTask(ctx context.Context, raw json.RawMessage)
 
 func (s *Server) handleSwarmSpawn(ctx context.Context, raw json.RawMessage) (any, error) {
 	var args struct {
-		TaskID    string                `json:"task_id"`
-		Name      string                `json:"name"`
-		Role      protocol.WorkerRole   `json:"role"`
-		ProfileID string                `json:"profile_id"`
-		Profile   string                `json:"profile"` // ergonomic alias
-		Brief     string                `json:"brief"`
-		Worktree  protocol.WorktreeMode `json:"worktree"`
+		TaskID          string                `json:"task_id"`
+		Name            string                `json:"name"`
+		Role            protocol.WorkerRole   `json:"role"`
+		ProfileID       string                `json:"profile_id"`
+		Profile         string                `json:"profile"` // ergonomic alias
+		ForegroundModel string                `json:"foreground_model"`
+		Brief           string                `json:"brief"`
+		Worktree        protocol.WorktreeMode `json:"worktree"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
@@ -240,11 +244,12 @@ func (s *Server) handleSwarmSpawn(ctx context.Context, raw json.RawMessage) (any
 		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "invalid worktree mode %q", args.Worktree)
 	}
 	return s.backend.SpawnWorker(ctx, args.TaskID, protocol.SpawnWorkerRequest{
-		Name:      args.Name,
-		Role:      args.Role,
-		ProfileID: args.ProfileID,
-		Brief:     args.Brief,
-		Worktree:  args.Worktree,
+		Name:            args.Name,
+		Role:            args.Role,
+		ProfileID:       args.ProfileID,
+		ForegroundModel: strings.TrimSpace(args.ForegroundModel),
+		Brief:           args.Brief,
+		Worktree:        args.Worktree,
 	})
 }
 

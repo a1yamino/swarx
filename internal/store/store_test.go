@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
@@ -44,8 +45,8 @@ func TestOpenWALForeignKeysAndIdempotentMigrations(t *testing.T) {
 		t.Fatalf("expected foreign_keys=ON, got enabled=%v err=%v", fk, err)
 	}
 	v, err := s.SchemaVersion(ctx)
-	if err != nil || v != 1 {
-		t.Fatalf("expected schema version 1, got v=%d err=%v", v, err)
+	if err != nil || v != 2 {
+		t.Fatalf("expected schema version 2, got v=%d err=%v", v, err)
 	}
 
 	// Verify all 7 required tables exist.
@@ -83,8 +84,42 @@ func TestOpenWALForeignKeysAndIdempotentMigrations(t *testing.T) {
 		t.Fatalf("re-open: %v", err)
 	}
 	defer s2.Close()
-	if v2, err := s2.SchemaVersion(ctx); err != nil || v2 != 1 {
-		t.Fatalf("expected schema version 1 on reopen, got %d (%v)", v2, err)
+	if v2, err := s2.SchemaVersion(ctx); err != nil || v2 != 2 {
+		t.Fatalf("expected schema version 2 on reopen, got %d (%v)", v2, err)
+	}
+}
+
+func TestForegroundModelMigrationPreservesLegacyWorker(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "v1.db")
+	legacy, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open legacy fixture: %v", err)
+	}
+	defer legacy.Close()
+	if _, err := legacy.ExecContext(ctx, migrations[0].sql+`
+CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
+INSERT INTO schema_migrations VALUES (1, 'initial_schema', '2026-01-01T00:00:00Z');
+INSERT INTO workspaces VALUES ('ws-1', '/legacy', '2026-01-01T00:00:00Z');
+INSERT INTO tasks (id, workspace_id, title, goal, lead_agent, lead_profile, created_at, updated_at)
+VALUES ('task-1', 'ws-1', 'Existing task', 'Existing goal', 'codex', '', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+INSERT INTO workers (id, task_id, name, role, profile_id, driver, native_session_id, updated_at)
+VALUES ('worker-1', 'task-1', 'Existing worker', 'general', 'self', 'codex', 'session-1', '2026-01-01T00:00:00Z');
+`); err != nil {
+		t.Fatalf("seed legacy fixture: %v", err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatalf("close legacy fixture: %v", err)
+	}
+
+	s, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("migrate legacy database: %v", err)
+	}
+	defer s.Close()
+	worker, err := s.GetWorker(ctx, "worker-1")
+	if err != nil || worker.NativeSessionID != "session-1" || worker.ForegroundModel != "" {
+		t.Fatalf("expected legacy worker to keep its session with no model override, got %+v (%v)", worker, err)
 	}
 }
 
@@ -173,7 +208,7 @@ func TestWorkspacesTasksWorkersAndPTYCRUD(t *testing.T) {
 	if err := s.UpdateWorkerGitState(ctx, w.ID, "/tmp/wt/fixer", "swarm/task/fixer", "aaaa", "bbbb"); err != nil {
 		t.Fatalf("UpdateWorkerGitState: %v", err)
 	}
-	if err := s.UpdateWorkerSession(ctx, w.ID, "sess-123", "codex", protocol.AgentCodex); err != nil {
+	if err := s.UpdateWorkerSession(ctx, w.ID, "sess-123", "codex", protocol.AgentCodex, ""); err != nil {
 		t.Fatalf("UpdateWorkerSession: %v", err)
 	}
 	c1, err := s.IncrementWorkerRework(ctx, w.ID)

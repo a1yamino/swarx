@@ -94,6 +94,11 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 		return protocol.SpawnWorkerResponse{}, err
 	}
 
+	foregroundModel := ""
+	if isSynthesizedCodexSelf(prof) {
+		foregroundModel = strings.TrimSpace(req.ForegroundModel)
+	}
+
 	existingWorkers, err := c.store.ListWorkers(ctx, taskID)
 	if err != nil {
 		return protocol.SpawnWorkerResponse{}, err
@@ -127,12 +132,13 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 	}
 
 	worker, err := c.store.CreateWorker(ctx, protocol.Worker{
-		TaskID:    taskID,
-		Name:      name,
-		Role:      role,
-		ProfileID: prof.ID,
-		Driver:    prof.Agent,
-		Status:    initialStatus,
+		TaskID:          taskID,
+		Name:            name,
+		Role:            role,
+		ProfileID:       prof.ID,
+		Driver:          prof.Agent,
+		ForegroundModel: foregroundModel,
+		Status:          initialStatus,
 	})
 	if err != nil {
 		return protocol.SpawnWorkerResponse{}, err
@@ -191,6 +197,10 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 		Worker:    worker,
 		BriefPost: &briefPost,
 	}, nil
+}
+
+func isSynthesizedCodexSelf(prof profile.Profile) bool {
+	return prof.ID == "self" && prof.Source == "synthesized" && prof.Agent == protocol.AgentCodex
 }
 
 func (c *Coordinator) StopWorker(ctx context.Context, taskID, workerID string, req protocol.StopWorkerRequest) (protocol.WorkerActionResponse, error) {
@@ -282,7 +292,15 @@ func (c *Coordinator) resumeOrSwitchWorker(
 	// Stop any active runner for this worker cleanly before re-opening.
 	c.stopWorkerRunner(worker.ID)
 
-	sameDriver := targetProf.Agent == worker.Driver && worker.NativeSessionID != ""
+	profileChanged := targetProf.ID != worker.ProfileID || targetProf.Agent != worker.Driver
+	clearBinding := worker.ForegroundModel != "" && (profileChanged || !isSynthesizedCodexSelf(targetProf))
+	if clearBinding {
+		worker.ForegroundModel = ""
+	}
+	// Loading a Codex session restores its last model. A switch to the
+	// driver's default needs a fresh session, with the task context supplied below.
+	needsDefaultModel := targetProf.Agent == protocol.AgentCodex && targetProf.Model == "" && (profileChanged || clearBinding)
+	canLoad := targetProf.Agent == worker.Driver && worker.NativeSessionID != "" && !needsDefaultModel
 	handoff := "context_injection"
 
 	c.mu.Lock()
@@ -305,7 +323,7 @@ func (c *Coordinator) resumeOrSwitchWorker(
 	if c.runtime != nil {
 		// Same driver: prefer cross-process session/load first; fall back to
 		// context injection if session/load is unsupported or fails.
-		if sameDriver {
+		if canLoad {
 			sess, openErr := c.openSessionForWorker(ctx, worker, targetProf, cwd, worker.NativeSessionID, token)
 			if openErr == nil {
 				preOpened = sess
@@ -335,12 +353,12 @@ func (c *Coordinator) resumeOrSwitchWorker(
 			handoff = "context_injection"
 			promptText = c.buildHandoffPrompt(ctx, task, ws, worker, targetProf, reason, extraPrompt)
 		}
-	} else if sameDriver {
+	} else if canLoad {
 		handoff = "session_load"
 		resumeID = worker.NativeSessionID
 	}
 
-	if err := c.store.UpdateWorkerSession(ctx, worker.ID, resumeID, targetProf.ID, targetProf.Agent); err != nil {
+	if err := c.store.UpdateWorkerSession(ctx, worker.ID, resumeID, targetProf.ID, targetProf.Agent, worker.ForegroundModel); err != nil {
 		if preOpened != nil {
 			_ = preOpened.Close()
 		}
@@ -1012,6 +1030,7 @@ func (c *Coordinator) openSessionForWorker(
 		WorkerID:        worker.ID,
 		WorkerName:      worker.Name,
 		Profile:         prof,
+		ForegroundModel: worker.ForegroundModel,
 		Cwd:             cwd,
 		ResumeSessionID: resumeSessionID,
 		MCPServers:      mcpServers,
@@ -1084,7 +1103,7 @@ func (r *workerRunner) run() {
 		r.mu.Unlock()
 
 		if nativeID := opened.NativeSessionID(); nativeID != "" {
-			_ = r.coord.store.UpdateWorkerSession(context.Background(), r.workerID, nativeID, r.profile.ID, r.profile.Agent)
+			_ = r.coord.store.UpdateWorkerSession(context.Background(), r.workerID, nativeID, r.profile.ID, r.profile.Agent, w.ForegroundModel)
 		}
 	}
 

@@ -417,11 +417,11 @@ func (s *Store) CreateWorker(ctx context.Context, w protocol.Worker) (protocol.W
 	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
 		_, err := conn.ExecContext(ctx, `
 INSERT INTO workers(
-	id, task_id, name, role, profile_id, driver, native_session_id,
+	id, task_id, name, role, profile_id, driver, foreground_model, native_session_id,
 	worktree_path, branch_name, base_sha, head_sha,
 	status, rework_count, last_error, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			w.ID, w.TaskID, w.Name, string(w.Role), w.ProfileID, w.Driver, w.NativeSessionID,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			w.ID, w.TaskID, w.Name, string(w.Role), w.ProfileID, w.Driver, w.ForegroundModel, w.NativeSessionID,
 			w.WorktreePath, w.BranchName, w.BaseSHA, w.HeadSHA,
 			string(w.Status), w.ReworkCount, w.LastError, formatTime(w.UpdatedAt),
 		)
@@ -438,7 +438,7 @@ INSERT INTO workers(
 
 func (s *Store) GetWorker(ctx context.Context, id string) (protocol.Worker, error) {
 	row := s.db.QueryRowContext(ctx, `
-SELECT id, task_id, name, role, profile_id, driver, native_session_id,
+SELECT id, task_id, name, role, profile_id, driver, foreground_model, native_session_id,
        worktree_path, branch_name, base_sha, head_sha,
        status, rework_count, last_error, updated_at
 FROM workers WHERE id = ?`, id)
@@ -451,7 +451,7 @@ FROM workers WHERE id = ?`, id)
 
 func (s *Store) GetWorkerByName(ctx context.Context, taskID, name string) (protocol.Worker, error) {
 	row := s.db.QueryRowContext(ctx, `
-SELECT id, task_id, name, role, profile_id, driver, native_session_id,
+SELECT id, task_id, name, role, profile_id, driver, foreground_model, native_session_id,
        worktree_path, branch_name, base_sha, head_sha,
        status, rework_count, last_error, updated_at
 FROM workers WHERE task_id = ? AND name = ?`, taskID, name)
@@ -464,7 +464,7 @@ FROM workers WHERE task_id = ? AND name = ?`, taskID, name)
 
 func (s *Store) ListWorkers(ctx context.Context, taskID string) ([]protocol.Worker, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, task_id, name, role, profile_id, driver, native_session_id,
+SELECT id, task_id, name, role, profile_id, driver, foreground_model, native_session_id,
        worktree_path, branch_name, base_sha, head_sha,
        status, rework_count, last_error, updated_at
 FROM workers WHERE task_id = ? ORDER BY name ASC`, taskID)
@@ -495,11 +495,11 @@ func (s *Store) UpdateWorker(ctx context.Context, w protocol.Worker) (protocol.W
 	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, `
 UPDATE workers
-SET role = ?, profile_id = ?, driver = ?, native_session_id = ?,
+SET role = ?, profile_id = ?, driver = ?, foreground_model = ?, native_session_id = ?,
     worktree_path = ?, branch_name = ?, base_sha = ?, head_sha = ?,
     status = ?, rework_count = ?, last_error = ?, updated_at = ?
 WHERE id = ?`,
-			string(w.Role), w.ProfileID, w.Driver, w.NativeSessionID,
+			string(w.Role), w.ProfileID, w.Driver, w.ForegroundModel, w.NativeSessionID,
 			w.WorktreePath, w.BranchName, w.BaseSHA, w.HeadSHA,
 			string(w.Status), w.ReworkCount, w.LastError, formatTime(w.UpdatedAt),
 			w.ID,
@@ -536,11 +536,11 @@ func (s *Store) UpdateWorkerStatus(ctx context.Context, workerID string, status 
 	})
 }
 
-func (s *Store) UpdateWorkerSession(ctx context.Context, workerID, nativeSessionID, profileID, driver string) error {
+func (s *Store) UpdateWorkerSession(ctx context.Context, workerID, nativeSessionID, profileID, driver, foregroundModel string) error {
 	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx,
-			"UPDATE workers SET native_session_id = ?, profile_id = ?, driver = ?, updated_at = ? WHERE id = ?",
-			nativeSessionID, profileID, driver, formatTime(time.Now().UTC()), workerID,
+			"UPDATE workers SET native_session_id = ?, profile_id = ?, driver = ?, foreground_model = ?, updated_at = ? WHERE id = ?",
+			nativeSessionID, profileID, driver, foregroundModel, formatTime(time.Now().UTC()), workerID,
 		)
 		if err != nil {
 			return err
@@ -594,7 +594,7 @@ func scanWorker(sc scanner) (protocol.Worker, error) {
 	var w protocol.Worker
 	var roleRaw, statusRaw, updatedRaw string
 	if err := sc.Scan(
-		&w.ID, &w.TaskID, &w.Name, &roleRaw, &w.ProfileID, &w.Driver, &w.NativeSessionID,
+		&w.ID, &w.TaskID, &w.Name, &roleRaw, &w.ProfileID, &w.Driver, &w.ForegroundModel, &w.NativeSessionID,
 		&w.WorktreePath, &w.BranchName, &w.BaseSHA, &w.HeadSHA,
 		&statusRaw, &w.ReworkCount, &w.LastError, &updatedRaw,
 	); err != nil {

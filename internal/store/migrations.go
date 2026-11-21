@@ -128,6 +128,11 @@ CREATE INDEX IF NOT EXISTS idx_pty_sessions_workspace_status
 	ON pty_sessions(workspace_id, status, created_at);
 `,
 	},
+	{
+		version: 2,
+		name:    "worker_foreground_model",
+		sql:     `ALTER TABLE workers ADD COLUMN foreground_model TEXT NOT NULL DEFAULT '';`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

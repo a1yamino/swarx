@@ -213,8 +213,14 @@ func (d *ACPDriver) Open(ctx context.Context, spec SessionSpec) (Session, error)
 	}
 
 	// Empty model/thinking intentionally stays unset to inherit official CLI defaults.
-	if model := strings.TrimSpace(spec.Model); model != "" {
+	foregroundModel := strings.TrimSpace(spec.ForegroundModel)
+	if model := strings.TrimSpace(spec.Model); model != "" && foregroundModel == "" {
 		if err := s.SetModel(ctx, model); err != nil {
+			return fail(err)
+		}
+	}
+	if foregroundModel != "" {
+		if err := s.selectForegroundModel(ctx, foregroundModel); err != nil {
 			return fail(err)
 		}
 	}
@@ -253,10 +259,10 @@ type ACPSession struct {
 	done      chan struct{}
 }
 
-func (s *ACPSession) DriverName() string               { return s.driverName }
-func (s *ACPSession) NativeSessionID() string          { return string(s.sessionID) }
+func (s *ACPSession) DriverName() string                { return s.driverName }
+func (s *ACPSession) NativeSessionID() string           { return string(s.sessionID) }
 func (s *ACPSession) Capabilities() SessionCapabilities { return s.caps }
-func (s *ACPSession) Done() <-chan struct{}            { return s.done }
+func (s *ACPSession) Done() <-chan struct{}             { return s.done }
 
 func (s *ACPSession) ConfigOptions() []ConfigOption {
 	s.mu.RLock()
@@ -334,6 +340,28 @@ func (s *ACPSession) SetModel(ctx context.Context, model string) error {
 	}
 	if len(resp.ConfigOptions) > 0 {
 		s.setConfigOptions(convertConfigOptions(resp.ConfigOptions))
+	}
+	return nil
+}
+
+func (s *ACPSession) selectForegroundModel(ctx context.Context, model string) error {
+	category := string(sdk.SessionConfigOptionCategoryModel)
+	configID := s.adapter.ModelConfigID()
+	option, _ := s.findConfigOption(category, configID)
+	if option.CurrentValue == model {
+		return nil
+	}
+	if err := s.SetModel(ctx, model); err != nil {
+		classified := ClassifyError(s.driverName, err, s.transport.Stderr())
+		classified.Message = fmt.Sprintf("could not select foreground model %q: %s", model, classified.Message)
+		return classified
+	}
+	option, _ = s.findConfigOption(category, configID)
+	if option.CurrentValue == "" {
+		return protocol.Errorf(protocol.ErrDriverUnavailable, "driver %q did not report the selected model for requested foreground model %q", s.driverName, model)
+	}
+	if option.CurrentValue != model {
+		return protocol.Errorf(protocol.ErrDriverUnavailable, "driver %q reported model %q after selecting foreground model %q", s.driverName, option.CurrentValue, model)
 	}
 	return nil
 }

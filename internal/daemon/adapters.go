@@ -3,8 +3,10 @@ package daemon
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -46,6 +48,7 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 		WorkerID:        cfg.WorkerID,
 		Cwd:             cfg.Cwd,
 		Model:           cfg.Profile.Model,
+		ForegroundModel: cfg.ForegroundModel,
 		Thinking:        cfg.Profile.Thinking,
 		ResumeSessionID: cfg.ResumeSessionID,
 		MCPServers:      mcpServers,
@@ -85,6 +88,19 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 			}
 			return acp.PermissionResolution{Outcome: acp.PermissionRejectOnce}, nil
 		},
+	}
+	// Codex ACP otherwise discards the restricted worker server when Codex
+	// already has a server with the same name. Scope the override to the
+	// worker subprocess and its single Swarx injection.
+	if cfg.Profile.Agent == protocol.AgentCodex && len(mcpServers) == 1 {
+		server := mcpServers[0]
+		socketPath := server.Env["SWARX_SOCKET"]
+		if server.Name == "swarx" && server.Command != "" && socketPath != "" && server.Env["SWARX_WORKER_TOKEN"] != "" &&
+			slices.Equal(server.Args, swarxWorkerMCPArgs(socketPath, cfg.TaskID, cfg.WorkerID)) {
+			spec.Env = make(map[string]string, len(cfg.Env)+1)
+			maps.Copy(spec.Env, cfg.Env)
+			spec.Env["DISABLE_MCP_CONFIG_FILTERING"] = "true"
+		}
 	}
 
 	sess, err := a.pool.Open(ctx, cfg.Profile.Agent, spec)
@@ -347,18 +363,21 @@ func DefaultWorkerMCPConfig(socketPath string, binaryPath string) swarm.WorkerMC
 			{
 				Name:    "swarx",
 				Command: binaryPath,
-				Args: []string{
-					"--socket", socketPath,
-					"mcp",
-					"--mode=worker",
-					"--task", taskID,
-					"--worker", workerID,
-				},
+				Args:    swarxWorkerMCPArgs(socketPath, taskID, workerID),
 				Env: map[string]string{
 					"SWARX_SOCKET":       socketPath,
 					"SWARX_WORKER_TOKEN": workerToken,
 				},
 			},
 		}
+	}
+}
+
+func swarxWorkerMCPArgs(socketPath, taskID, workerID string) []string {
+	return []string{
+		"--socket", socketPath,
+		"mcp", "--mode=worker",
+		"--task", taskID,
+		"--worker", workerID,
 	}
 }
