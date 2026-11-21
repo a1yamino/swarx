@@ -424,9 +424,9 @@ func (w *Workbench) renderProfileEditor(c *ui.Context) {
 					return
 				}
 				if e.scope == profileScopeGlobal {
-					ui.Text(c, "全局预设会用于各项目，项目可按同一 ID 覆盖。现有项目与任务白名单继续生效。").FontSize(12).TextColor(t.TextMuted)
+					ui.Text(c, "全局预设会用于各项目，项目可按同一 ID 覆盖。项目和对话的授权仍然生效。").FontSize(12).TextColor(t.TextMuted)
 				} else {
-					ui.Text(c, "项目预设保存在该目录内，受项目与任务白名单约束。").FontSize(12).TextColor(t.TextMuted)
+					ui.Text(c, "项目预设保存在该目录内，遵循项目和对话的授权范围。").FontSize(12).TextColor(t.TextMuted)
 				}
 				if recs := w.recommendedDriverPresets(); len(recs) > 0 {
 					ui.Column(c.Key("profile-recs")).Padding(10).Radius(8).Background(t.Surface).Border(1, t.Border).Gap(6).FillWidth().Children(func() {
@@ -512,7 +512,7 @@ func (w *Workbench) renderProjectProfileGrant(c *ui.Context, p protocol.ProfileV
 	case allowlist == nil:
 		ui.Text(c, "项目派工权限未知 · 守护进程未返回白名单").FontSize(12).TextColor(t.Warning)
 	case len(*allowlist) == 0 || slices.Contains(*allowlist, p.ID):
-		ui.Text(c, "本项目允许派工 · 仍受任务白名单限制").FontSize(12).TextColor(t.TextMuted)
+		ui.Text(c, "本项目允许派工 · 仍需此对话授权").FontSize(12).TextColor(t.TextMuted)
 	default:
 		ui.Row(c).Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "本项目不允许派工 · 未列入项目白名单").FontSize(12).TextColor(t.Warning)

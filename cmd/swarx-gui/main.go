@@ -26,7 +26,6 @@ type guiShell struct {
 	win            *mygo.Window
 	tray           *mygo.Tray
 	cancel         context.CancelFunc
-	libPath        string
 	ready          bool
 	pendingTaskID  string
 	pendingNotifID string
@@ -117,7 +116,6 @@ func main() {
 	shell := &guiShell{
 		wb:            wb,
 		cancel:        cancel,
-		libPath:       libPath,
 		pendingTaskID: strings.TrimSpace(*taskFlag),
 	}
 
@@ -174,7 +172,6 @@ func main() {
 	// execute strictly inside App.WhenReady after App.Run initializes the backend.
 	mygo.App.WhenReady(func() {
 		notifySupported := mygo.NotificationsSupported()
-		wb.SetRuntimeInfo(libPath, notifySupported)
 
 		mygo.App.SetMenu(buildAppMenu(
 			wb,

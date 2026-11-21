@@ -93,9 +93,9 @@ func (w *Workbench) setLeadMergeAuthorization(taskID string, allow bool) {
 			w.store.bump()
 			w.mu.Unlock()
 			if task.AllowLeadMerge {
-				w.setNotice("已开启本任务持续代合入")
+				w.setNotice("已开启本次协作持续代合入")
 			} else {
-				w.setNotice("已关闭本任务持续代合入")
+				w.setNotice("已关闭本次协作持续代合入")
 			}
 		}
 		w.postUI(func() { delete(w.review.mergeAuthPending, taskID) })
@@ -133,11 +133,11 @@ func (w *Workbench) showMergeDiff(taskID string, item protocol.MergeConflictInfo
 					continue
 				}
 				if diff.HeadSHA == "" {
-					preview.problem = "无法确认分支提交，请刷新任务后重新查看。"
+					preview.problem = "无法确认分支提交，请刷新后重新查看。"
 					return
 				}
 				if item.HeadSHA != "" && diff.HeadSHA != item.HeadSHA {
-					preview.problem = fmt.Sprintf("分支版本已变化，请刷新任务后重新查看。\n待合入提交 %s\n当前提交 %s", item.HeadSHA, diff.HeadSHA)
+					preview.problem = fmt.Sprintf("分支版本已变化，请刷新后重新查看。\n待合入提交 %s\n当前提交 %s", item.HeadSHA, diff.HeadSHA)
 					return
 				}
 				preview.diffs = []protocol.BranchDiff{diff}
@@ -266,7 +266,7 @@ func (w *Workbench) sendDiffRejection(taskID, targetWorker, branch, refSHA, reas
 	})
 }
 
-func (w *Workbench) sendBoardInstruction(taskID, recipient, body string) {
+func (w *Workbench) sendBoardInstruction(taskID, recipient, body string, onSent func()) {
 	trimmed := strings.TrimSpace(body)
 	if w.boardSending || trimmed == "" {
 		return
@@ -286,7 +286,7 @@ func (w *Workbench) sendBoardInstruction(taskID, recipient, body string) {
 		w.postUI(func() {
 			w.boardSending = false
 			if err == nil {
-				w.boardDraft = ""
+				onSent()
 			}
 		})
 		if err != nil {
@@ -326,7 +326,7 @@ func (w *Workbench) completeTaskAction(taskID string) {
 		delete(w.store.escalations, taskID)
 		w.store.bump()
 		w.mu.Unlock()
-		w.setNotice("任务已标记完工：" + task.Title)
+		w.setNotice("协作已结束：" + task.Title)
 		_ = w.RefreshAll(ctx)
 	})
 }
@@ -347,7 +347,7 @@ func (w *Workbench) cancelTaskAction(taskID string) {
 			}
 		})
 		if err != nil {
-			w.setNotice(fmt.Sprintf("取消任务失败: %v", err))
+			w.setNotice(fmt.Sprintf("取消协作失败: %v", err))
 			return
 		}
 		w.mu.Lock()
@@ -359,7 +359,7 @@ func (w *Workbench) cancelTaskAction(taskID string) {
 		delete(w.store.escalations, taskID)
 		w.store.bump()
 		w.mu.Unlock()
-		w.setNotice("任务已取消：" + task.Title)
+		w.setNotice("协作已取消：" + task.Title)
 		_ = w.RefreshAll(ctx)
 	})
 }

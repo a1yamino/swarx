@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -16,7 +17,7 @@ import (
 	"github.com/a1yamino/swarx/internal/swarm"
 )
 
-func TestWorkbenchCreateAndDispatchForms(t *testing.T) {
+func TestWorkbenchConversationAndDispatchForms(t *testing.T) {
 	ctx := context.Background()
 	state, err := os.MkdirTemp("/tmp", "swarx-forms-")
 	if err != nil {
@@ -81,36 +82,34 @@ func TestWorkbenchCreateAndDispatchForms(t *testing.T) {
 			t.Fatalf("click %q: %v (visible %q)", label, err, tester.Texts())
 		}
 	}
-	click("开始任务")
-	click("创建并打开会话")
+	click("新对话")
+	click("开始对话")
 	if !tester.HasText("请选择项目目录或输入绝对路径") {
 		t.Fatalf("empty workspace was not rejected: %q", tester.Texts())
 	}
 	click("项目目录路径")
 	tester.Type(project)
-	click("Codex")
-	goal := "修复 CSV 导出\n保留 RFC 4180 转义"
-	click("填写任务目标")
-	tester.Type(goal)
 	if tasks, err := client.ListTasks(ctx); err != nil || len(tasks) != 0 {
 		t.Fatalf("editing draft created tasks: %+v (%v)", tasks, err)
 	}
-	click("创建并打开会话")
-	waitUI(t, tester, "created task selected after foreground launch failure", func() bool {
-		return wb.page == pageWorkbench && wb.uiSnap != nil && wb.uiSnap.Task.Goal == goal
+	click("开始对话")
+	waitUI(t, tester, "created conversation selected after foreground launch failure", func() bool {
+		return wb.page == pageWorkbench && wb.uiSnap != nil && wb.uiSnap.Task.Title == "Codex"
 	})
-	if !tester.HasText("任务已创建，负责人会话未能打开") {
+	if !tester.HasText("对话已创建，终端未能打开") {
 		t.Fatalf("missing foreground failure feedback: %q", tester.Texts())
 	}
 	snap, err := client.GetTaskSnapshot(ctx, wb.uiSnap.Task.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snap.Workspace.RootPath != project || snap.Task.Title != "修复 CSV 导出" ||
-		snap.Task.LeadAgent != protocol.AgentCodex || snap.Task.LeadApprovalMode != protocol.ApprovalLeadDelegated || !snap.Task.AllowLeadMerge {
-		t.Fatalf("unexpected task or high-fluidity defaults: %+v", snap)
+	if snap.Workspace.RootPath != project || snap.Task.Goal != "" || len(snap.Workers) != 0 ||
+		snap.Task.LeadAgent != protocol.AgentCodex || snap.Task.LeadApprovalMode != protocol.ApprovalLeadDelegated || snap.Task.AllowLeadMerge {
+		t.Fatalf("unexpected conversation defaults: %+v", snap)
 	}
 
+	click("展开侧栏")
+	click("Members")
 	click("派出成员")
 	waitUI(t, tester, "authorized profile dropdown", func() bool {
 		return tester.HasText("选择授权预设")
@@ -153,23 +152,33 @@ func TestWorkbenchCreateAndDispatchForms(t *testing.T) {
 	if err != nil || len(board.Posts) != 1 || board.Posts[0].Kind != protocol.PostBrief || board.Posts[0].Body != brief {
 		t.Fatalf("expected the assignment on the task board, got %+v (%v)", board.Posts, err)
 	}
-	click("开始任务")
-	if wb.page != pageNewTask || wb.taskComposer.workspace != project || wb.taskComposer.goal != "" || wb.taskComposer.automation != "auto" {
-		t.Fatalf("new task did not prefill active project and high-fluidity preset: %+v", wb.taskComposer)
+	tester.Key(ui.Cmd, ui.KeyN)
+	if wb.page != pageNewTask || wb.taskComposer.workspace != project {
+		t.Fatalf("new conversation did not prefill active project: %+v", wb.taskComposer)
 	}
-	// Verify switching automation preset to manual also persists through CreateTask.
-	click("手动把关")
-	click("填写任务目标")
-	tester.Type("手动模式任务")
-	click("创建并打开会话")
-	waitUI(t, tester, "manual task created", func() bool {
-		return wb.page == pageWorkbench && wb.uiSnap != nil && wb.uiSnap.Task.Title == "手动模式任务"
+	click("开始对话")
+	waitUI(t, tester, "second conversation distinguished in the same project", func() bool {
+		return wb.page == pageWorkbench && wb.uiSnap != nil && wb.uiSnap.Task.Title == "Codex 2"
 	})
-	manualSnap, err := client.GetTaskSnapshot(ctx, wb.uiSnap.Task.ID)
-	if err != nil {
-		t.Fatal(err)
+	otherProject := t.TempDir()
+	tester.Key(ui.Cmd, ui.KeyN)
+	waitUI(t, tester, "conversation presets loaded for the active project", func() bool {
+		return slices.Contains(wb.conversationLaunchOptions(), "预设: verify (codex)")
+	})
+	click("选择 Agent")
+	click("预设: verify (codex)")
+	click("项目目录路径")
+	tester.Key(ui.Cmd, ui.KeyA)
+	tester.Type(otherProject)
+	waitUI(t, tester, "conversation presets loaded for the new project", func() bool {
+		profiles := wb.taskComposer.launchProfiles
+		return profiles != nil && profiles.project == otherProject && !profiles.loading
+	})
+	click("开始对话")
+	if !tester.HasText("请选择当前项目可用的 Agent") {
+		t.Fatalf("old project preset did not prompt for a new selection: %q", tester.Texts())
 	}
-	if manualSnap.Task.LeadApprovalMode != protocol.ApprovalManual || manualSnap.Task.AllowLeadMerge {
-		t.Fatalf("expected manual approval mode without lead merge, got %+v", manualSnap.Task)
+	if tasks, err := client.ListTasks(ctx); err != nil || len(tasks) != 2 {
+		t.Fatalf("expired preset started a conversation: %+v (%v)", tasks, err)
 	}
 }

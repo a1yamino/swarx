@@ -760,8 +760,6 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 		notified = append(notified, id+":"+title+":"+body)
 		notifyMu.Unlock()
 	})
-	wb.SetRuntimeInfo("/tmp/libghostty-vt.dylib", false)
-
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	defer wb.DetachPTY()
@@ -778,11 +776,10 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 
 	tt := ui.NewTester(wb.View, 1380, 800)
 
-	// 1. Verify initial multi-task tabs, daemon badge, and attached Ghostty terminal prompt.
-	waitUI(t, tt, "initial task tabs & terminal prompt", func() bool {
+	// 1. Verify the conversation list and the attached Ghostty terminal prompt.
+	waitUI(t, tt, "initial conversations and terminal prompt", func() bool {
 		return tt.HasText("修复 CSV 导出") &&
 			tt.HasText("性能基准回归") &&
-			tt.HasText("swarxd 已连接") &&
 			wb.uiTerm != nil &&
 			strings.Contains(wb.uiTerm.Text(), "GUI$")
 	})
@@ -802,7 +799,22 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 		return c != origCols || r != origRows
 	})
 
-	// 4. ClearScreen button forwards clear to server VT and clears old text.
+	// 4. Search the actual terminal output, then clear it through the terminal's menu.
+	tt.Key(ui.Cmd, ui.KeyF)
+	waitUI(t, tt, "terminal find opened by shortcut", func() bool {
+		return wb.termFindOpen
+	})
+	tt.Type("工作台内嵌终端_OK")
+	waitUI(t, tt, "Ghostty terminal found the query", func() bool {
+		return wb.termSearchStatus.Total > 0
+	})
+	tt.Key(0, ui.KeyEscape)
+	waitUI(t, tt, "terminal find dismissed", func() bool {
+		return !wb.termFindOpen
+	})
+	if err := tt.Click("终端操作"); err != nil {
+		t.Fatalf("open terminal actions: %v", err)
+	}
 	if err := tt.Click("清屏"); err != nil {
 		t.Fatalf("click 清屏: %v", err)
 	}
@@ -824,6 +836,15 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 	})
 
 	// 6. Test live SSE worker activity stream & Stop / Retry / Switch-Profile-Resume actions.
+	if err := tt.Click("跳转处理 task_csv"); err != nil {
+		t.Fatalf("open CSV blocker: %v", err)
+	}
+	if err := tt.Click("Members"); err != nil {
+		t.Fatalf("open Members: %v", err)
+	}
+	if err := tt.Click("成员 @fixer task_csv"); err != nil {
+		t.Fatalf("select @fixer in Members: %v", err)
+	}
 	actPayload, _ := json.Marshal(protocol.WorkerActivityEvent{
 		TaskID:     "task_csv",
 		WorkerID:   "w_fixer",
@@ -886,11 +907,11 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 	})
 
 	// 7. Message board timeline tab.
-	if r, ok := tt.Find("消息板"); ok && r.Y+r.H > 760 {
-		tt.Scroll(1100, 400, 0, r.Y+r.H-560)
+	if err := tt.Click("回到主终端"); err != nil {
+		t.Fatalf("return to lead terminal: %v", err)
 	}
-	if err := tt.Click("消息板"); err != nil {
-		t.Fatalf("click 消息板 tab: %v", err)
+	if err := tt.Click("Board"); err != nil {
+		t.Fatalf("open Board: %v", err)
 	}
 	waitUI(t, tt, "board posts visible", func() bool {
 		return tt.HasText("请修复空订单空行和 CSV 引号转义。") && tt.HasText("已提交修复分支，请复验。")
@@ -904,9 +925,9 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 		return tt.HasText("Worktree 分支与 Diff 预览") && tt.HasText("Copy")
 	})
 
-	// 9. Unified stream & triage tab: Allow once, Reject, and always_allow switch.
-	if err := tt.Click("协作与待办"); err != nil {
-		t.Fatalf("click 协作与待办 tab: %v", err)
+	// 9. Board triage: Allow once, Reject, and always_allow switch.
+	if err := tt.Click("Board"); err != nil {
+		t.Fatalf("return to Board: %v", err)
 	}
 	waitUI(t, tt, "permission cards rendered", func() bool {
 		return tt.HasText("go test ./...") && tt.HasText("git push origin main")
@@ -939,7 +960,7 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 		t.Fatalf("open policy popover: %v", err)
 	}
 	waitUI(t, tt, "policy popover opened", func() bool {
-		return tt.HasText("任务协作策略") && tt.HasText("持续同意")
+		return tt.HasText("协作设置") && tt.HasText("持续同意")
 	})
 	if err := tt.Click("持续同意"); err != nil {
 		t.Fatalf("toggle always_allow on: %v", err)
@@ -970,7 +991,7 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 	})
 	tt.Key(0, ui.KeyEscape)
 	waitUI(t, tt, "policy popover dismissed", func() bool {
-		return !tt.HasText("任务协作策略")
+		return !tt.HasText("协作设置")
 	})
 
 	// 10. Unified triage queue: failed reply recovery, scoped diff and independent merge controls.
@@ -1050,7 +1071,7 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 		t.Fatalf("open changed branch diff: %v", err)
 	}
 	waitUI(t, tt, "drifted version cannot replace the pending merge preview", func() bool {
-		return tt.HasText("分支版本已变化，请刷新任务后重新查看。") && tt.HasText("512edf40000002") &&
+		return tt.HasText("分支版本已变化，请刷新后重新查看。") && tt.HasText("512edf40000002") &&
 			!tt.HasText("exporter.go") && !tt.HasText("此提交的 CSV 回归测试通过")
 	})
 	daemon.mu.Lock()
@@ -1096,7 +1117,7 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 	})
 	tt.Key(0, ui.KeyEscape)
 	waitUI(t, tt, "policy popover dismissed after merge toggle", func() bool {
-		return !tt.HasText("任务协作策略")
+		return !tt.HasText("协作设置")
 	})
 
 	// 11. SSE WaitEvent triggers desktop notification callback.
@@ -1129,7 +1150,7 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 		t.Fatalf("click second task in rail: %v", err)
 	}
 	waitUI(t, tt, "switched active task to task_bench", func() bool {
-		return wb.uiTaskID == "task_bench" && wb.uiTerm == nil && tt.HasText("此任务尚未连接负责人会话")
+		return wb.uiTaskID == "task_bench" && wb.uiTerm == nil && tt.HasText("终端未连接")
 	})
 	if err := wb.EnsurePTYAttached(ctx, "task_bench"); err != nil {
 		t.Fatal(err)
@@ -1272,13 +1293,13 @@ func TestDiffLineStatsAndAttentionEvaluation(t *testing.T) {
 	}
 }
 
-func TestVerticalRailBadgesAttentionRingAndOneClickJump(t *testing.T) {
+func TestConversationRailBlockerNavigation(t *testing.T) {
 	daemon := startTestDaemonServer(t)
 	now := time.Now().UTC()
 	wsDir := t.TempDir()
 
-	// Seed 6 tasks spanning clean running + all 5 Attention Ring blocking states,
-	// with both worktree and shared badges, Git branches, and +N / -M diff stats.
+	// Include a clean conversation and each blocking state, with worktree and
+	// diff metadata that used to clutter the conversation list.
 	tClean := protocol.Task{
 		ID: "task_clean", WorkspaceID: "ws_1", Title: "常规巡检任务", Goal: "运行基线检查",
 		LeadAgent: protocol.AgentAntigravity, LeadProfile: "self", LeadApprovalMode: protocol.ApprovalManual,
@@ -1397,31 +1418,28 @@ func TestVerticalRailBadgesAttentionRingAndOneClickJump(t *testing.T) {
 		wb.RunEventLoop(ctx)
 	}()
 
-	// Tall viewport so all 6 vertical rail cards fit in view without scrolling.
-	tt := ui.NewTester(wb.View, 1440, 1280)
+	tt := ui.NewTester(wb.View, 1440, 960)
 
-	// 1. Verify active task starts at task_clean (no attention ring), while rail
-	// displays live environment badges (worktree, shared, git branches, +N / -M).
-	waitUI(t, tt, "vertical rail badges rendered", func() bool {
-		return tt.HasText("任务与成员") &&
-			tt.HasText("worktree") &&
-			tt.HasText("shared") &&
-			tt.HasText("swarm/perm/fixer") &&
-			tt.HasText("+3 / -1") &&
-			tt.HasText("+2 / -1")
+	waitUI(t, tt, "clean conversation active in the project list", func() bool {
+		_, hasClean := tt.AccessByRole(ui.RoleButton, "常规巡检任务")
+		_, hasMerge := tt.AccessByRole(ui.RoleButton, "待合入任务")
+		return hasClean && hasMerge && wb.uiTaskID == "task_clean"
 	})
+	if tt.HasText("swarm/perm/fixer") || tt.HasText("+3 / -1") || tt.HasText("@scout") {
+		t.Fatal("conversation list exposed member, branch or diff details")
+	}
 
-	// Clean task must NOT have an Attention Ring; all 5 blocked tasks MUST have one.
-	if _, hasCleanRing := tt.Access("注意力环 task_clean"); hasCleanRing {
-		t.Fatal("unexpected Attention Ring on clean running task_clean")
+	// Only blocked conversations offer a jump button.
+	if _, hasCleanJump := tt.Access("跳转处理 task_clean"); hasCleanJump {
+		t.Fatal("unexpected blocker action on clean running conversation")
 	}
 	for _, blockedID := range []string{"task_perm", "task_quota", "task_circuit", "task_clarify", "task_merge"} {
-		if _, ok := tt.Access("注意力环 " + blockedID); !ok {
-			t.Fatalf("expected high-contrast Attention Ring for %s", blockedID)
+		if _, ok := tt.AccessByRole(ui.RoleButton, "跳转处理 "+blockedID); !ok {
+			t.Fatalf("expected a blocker action for %s", blockedID)
 		}
 	}
 
-	// 2. Broadcast live SSE WorkerActivityEvent for background task_perm -> rail tool summary updates live.
+	// A background tool event remains available in that member's console.
 	waitUI(t, tt, "SSE subscriber connected", func() bool {
 		daemon.mu.Lock()
 		n := len(daemon.sseClients)
@@ -1435,59 +1453,68 @@ func TestVerticalRailBadgesAttentionRingAndOneClickJump(t *testing.T) {
 	daemon.broadcastSSE(protocol.StreamEvent{
 		Type: protocol.StreamWorkerActivity, TaskID: "task_perm", Timestamp: time.Now().UTC(), Payload: actPayload,
 	})
-	waitUI(t, tt, "live tool action summary on vertical rail", func() bool {
-		return tt.HasText("go_test · 运行 CSV 回归测试")
-	})
-
-	// 3. Global header one-click jump from task_clean -> jumps to highest-priority blocker (task_perm + Permissions tab).
+	// Global navigation opens the highest-priority blocker in Board.
 	if err := tt.Click("跳至下一个阻塞项"); err != nil {
 		t.Fatalf("click global attention jump: %v", err)
 	}
-	waitUI(t, tt, "global jump switched to task_perm + Permissions tab", func() bool {
-		return wb.uiTaskID == "task_perm" && wb.sideTab == sideTabPermissions && tt.HasText("待确认权限请求（1）")
+	waitUI(t, tt, "global jump opened task_perm permissions in Board", func() bool {
+		return wb.uiTaskID == "task_perm" && wb.sideTab == sideTabBoard && tt.HasText("待确认权限请求（1）")
+	})
+	if tt.HasText("运行 CSV 回归测试") {
+		t.Fatal("background member activity appeared outside its member console")
+	}
+	if err := tt.Click("Members"); err != nil {
+		t.Fatalf("open Members: %v", err)
+	}
+	if err := tt.Click("成员 @fixer task_perm"); err != nil {
+		t.Fatalf("select @fixer in Members: %v", err)
+	}
+	waitUI(t, tt, "background SSE activity available in the member console", func() bool {
+		return wb.focusedWorkerID == "w_perm" && tt.HasText("运行 CSV 回归测试")
 	})
 
-	// 4. Rail one-click jump on quota_exhausted task -> switches to task_quota + Activity tab (with Switch-Profile button).
+	// Quota blockers open their switch-profile intervention in Board.
 	if err := tt.Click("跳转处理 task_quota"); err != nil {
 		t.Fatalf("click jump task_quota: %v", err)
 	}
-	waitUI(t, tt, "jump switched to task_quota + Activity tab", func() bool {
-		return wb.uiTaskID == "task_quota" && wb.sideTab == sideTabActivity && tt.HasText("换预设续跑 runner")
+	waitUI(t, tt, "quota jump opened the profile intervention in Board", func() bool {
+		_, canSwitch := tt.Access("干预换预设 runner")
+		return wb.uiTaskID == "task_quota" && wb.sideTab == sideTabBoard && canSwitch
 	})
 
-	// 5. Rail one-click jump on circuit_broken task -> switches to task_circuit + Activity tab.
+	// Circuit breaker shows the rework count in Board.
 	if err := tt.Click("跳转处理 task_circuit"); err != nil {
 		t.Fatalf("click jump task_circuit: %v", err)
 	}
-	waitUI(t, tt, "jump switched to task_circuit + Activity tab", func() bool {
-		return wb.uiTaskID == "task_circuit" && wb.sideTab == sideTabActivity && tt.HasText("返工 3/3")
+	waitUI(t, tt, "circuit breaker jump opened the rework intervention in Board", func() bool {
+		return wb.uiTaskID == "task_circuit" && wb.sideTab == sideTabBoard && tt.HasText("返工 3/3")
 	})
 
-	// 6. Rail one-click jump on waiting_merge task -> switches to task_merge + Inbox tab (authorized merge).
+	// Waiting merge opens the corresponding branch controls in Board.
 	if err := tt.Click("跳转处理 task_merge"); err != nil {
 		t.Fatalf("click jump task_merge: %v", err)
 	}
-	waitUI(t, tt, "jump switched to task_merge + Inbox merge panel", func() bool {
-		return wb.uiTaskID == "task_merge" && wb.sideTab == sideTabInbox && tt.HasText("仅本次合入 swarm/m/merger")
+	waitUI(t, tt, "merge jump opened the branch authorization in Board", func() bool {
+		return wb.uiTaskID == "task_merge" && wb.sideTab == sideTabBoard && tt.HasText("仅本次合入 swarm/m/merger")
 	})
 
-	// 7. Clicking blocked worker row in rail (waiting_clarification) -> switches to task_clarify + Inbox clarification reply.
-	if err := tt.Click("成员 @analyst task_clarify"); err != nil {
-		t.Fatalf("click blocked worker row @analyst: %v", err)
+	// The clarification jump opens the pending question on Board.
+	if err := tt.Click("跳转处理 task_clarify"); err != nil {
+		t.Fatalf("click jump task_clarify: %v", err)
 	}
-	waitUI(t, tt, "worker row jump switched to task_clarify + Inbox clarification", func() bool {
-		return wb.uiTaskID == "task_clarify" && wb.sideTab == sideTabInbox && tt.HasText("日期字段是否使用 RFC3339？")
+	waitUI(t, tt, "blocker jump opened task_clarify clarification in Board", func() bool {
+		return wb.uiTaskID == "task_clarify" && wb.sideTab == sideTabBoard && tt.HasText("日期字段是否使用 RFC3339？")
 	})
 
 	cancel()
 	<-sseDone
 }
 
-// TestEscalationAttentionRingRecoveryOnNonTerminalTask verifies that a live SSE
+// TestEscalationBlockerRecoveryOnNonTerminalTask verifies that a live SSE
 // EventReworkEscalated / PostEscalation flag does not remain stuck once
 // superseded by PostVerifyPass (revealing lower-priority waiting_merge) or
 // PostReply (returning a non-terminal active task to clean state).
-func TestEscalationAttentionRingRecoveryOnNonTerminalTask(t *testing.T) {
+func TestEscalationBlockerRecoveryOnNonTerminalTask(t *testing.T) {
 	daemon := startTestDaemonServer(t)
 	now := time.Now().UTC()
 	wsDir := t.TempDir()
@@ -1537,8 +1564,8 @@ func TestEscalationAttentionRingRecoveryOnNonTerminalTask(t *testing.T) {
 		daemon.mu.Unlock()
 		return n > 0 && tt.HasText("熔断恢复测试")
 	})
-	if _, hasRing := tt.Access("注意力环 task_rec"); hasRing {
-		t.Fatal("expected no Attention Ring before escalation")
+	if _, hasJump := tt.Access("跳转处理 task_rec"); hasJump {
+		t.Fatal("expected no blocker action before escalation")
 	}
 
 	// 1. Live SSE EventReworkEscalated + PostEscalation lights up 返工熔断 Attention Ring.
@@ -1560,9 +1587,9 @@ func TestEscalationAttentionRingRecoveryOnNonTerminalTask(t *testing.T) {
 	escPayload, _ := json.Marshal(escPost)
 	daemon.broadcastSSE(protocol.StreamEvent{Type: protocol.StreamBoardPosted, TaskID: "task_rec", Timestamp: now, Payload: escPayload})
 
-	waitUI(t, tt, "circuit-breaker Attention Ring lit via SSE", func() bool {
-		_, ok := tt.Access("注意力环 task_rec")
-		return ok && tt.HasText("● 返工熔断")
+	waitUI(t, tt, "circuit-breaker action appeared via SSE", func() bool {
+		_, ok := tt.Access("跳转处理 task_rec")
+		return ok && tt.HasText("处理熔断")
 	})
 
 	// 2. Non-terminal recovery into waiting_merge + SSE PostVerifyPass:
@@ -1591,16 +1618,16 @@ func TestEscalationAttentionRingRecoveryOnNonTerminalTask(t *testing.T) {
 	passPayload, _ := json.Marshal(passPost)
 	daemon.broadcastSSE(protocol.StreamEvent{Type: protocol.StreamBoardPosted, TaskID: "task_rec", Timestamp: now, Payload: passPayload})
 
-	waitUI(t, tt, "PostVerifyPass cleared escalation ring and revealed waiting_merge", func() bool {
-		return tt.HasText("● 等待合入") && !tt.HasText("● 返工熔断")
+	waitUI(t, tt, "PostVerifyPass cleared escalation and revealed waiting_merge", func() bool {
+		return tt.HasText("处理合入") && !tt.HasText("处理熔断")
 	})
 
-	// Clicking one-click jump now targets Inbox merge panel (NOT Activity circuit-breaker).
+	// The recovered conversation's action now targets the merge panel.
 	if err := tt.Click("跳转处理 task_rec"); err != nil {
 		t.Fatalf("click jump task_rec after recovery: %v", err)
 	}
-	waitUI(t, tt, "jump landed on Inbox merge panel", func() bool {
-		return wb.sideTab == sideTabInbox && tt.HasText("仅本次合入 swarm/rec/fixer")
+	waitUI(t, tt, "jump landed on the Board merge panel", func() bool {
+		return wb.sideTab == sideTabBoard && tt.HasText("仅本次合入 swarm/rec/fixer")
 	})
 
 	// 3. Second SSE EventReworkEscalated (seq=5, no SSE board event for reply) followed by
@@ -1611,8 +1638,8 @@ func TestEscalationAttentionRingRecoveryOnNonTerminalTask(t *testing.T) {
 		WorkerName: "fixer", Summary: "二次熔断", Timestamp: now,
 	})
 	daemon.broadcastSSE(protocol.StreamEvent{Type: protocol.StreamWaitEvent, TaskID: "task_rec", Timestamp: now, Payload: wePayload2})
-	waitUI(t, tt, "second SSE escalation lit ring", func() bool {
-		return tt.HasText("● 返工熔断")
+	waitUI(t, tt, "second SSE escalation restored its blocker action", func() bool {
+		return tt.HasText("处理熔断")
 	})
 
 	daemon.mu.Lock()
@@ -1630,23 +1657,18 @@ func TestEscalationAttentionRingRecoveryOnNonTerminalTask(t *testing.T) {
 	if err := wb.RefreshTask(ctx, "task_rec"); err != nil {
 		t.Fatalf("RefreshTask failed: %v", err)
 	}
-	waitUI(t, tt, "PostReply via RefreshTask cleared escalation ring on active task", func() bool {
-		_, hasRing := tt.Access("注意力环 task_rec")
-		return !hasRing
+	waitUI(t, tt, "PostReply via RefreshTask cleared the blocker action on an active task", func() bool {
+		_, hasJump := tt.Access("跳转处理 task_rec")
+		return !hasJump
 	})
 
 	cancel()
 	<-sseDone
 }
 
-// TestUnifiedStreamInlineMergeRejectBoardFocusAndLifecycle exercises the
-// streamlined 2-tab UX end-to-end:
-// - clicking a worker in the left rail scopes the inspector to that worker;
-// - posting instructions directly from the message board composer;
-// - rejecting with review comments & merging directly inside the Diff tab without bouncing;
-// - inspecting inline rework escalation reason and submitting a guided retry;
-// - completing/cancelling tasks and filtering terminal tasks in the rail.
-func TestUnifiedStreamInlineMergeRejectBoardFocusAndLifecycle(t *testing.T) {
+// TestSwarmBoardMemberDiffAndLifecycle exercises member-scoped history,
+// Board instructions and interventions, inline Diff review, and task lifecycle.
+func TestSwarmBoardMemberDiffAndLifecycle(t *testing.T) {
 	daemon := startTestDaemonServer(t)
 	now := time.Now().UTC()
 
@@ -1694,27 +1716,35 @@ func TestUnifiedStreamInlineMergeRejectBoardFocusAndLifecycle(t *testing.T) {
 	}
 	tt := ui.NewTester(wb.View, 1440, 960)
 
+	if err := tt.Click("跳转处理 task_csv"); err != nil {
+		t.Fatalf("open the CSV blocker in Board: %v", err)
+	}
 	waitUI(t, tt, "inline escalation reason & waiting merge visible in triage", func() bool {
 		return tt.HasText("原因摘要: 空订单时仍输出多余换行符") &&
 			tt.HasText("历史巡检记录仅发送给lead") &&
-			tt.HasText("💬 验证员内部巡检记录") &&
+			tt.HasText("验证员内部巡检记录") &&
 			tt.HasText("仅本次合入 swarm/task_csv/fixer")
 	})
 
-	// 1. Scoped worker focus from left rail hides unrelated verifier-only posts/cards from the inspector.
-	if err := tt.Click("成员 @fixer task_csv"); err != nil {
-		t.Fatalf("click @fixer in rail: %v", err)
+	// 1. The member console scopes history to @fixer while Board shows the task history.
+	if err := tt.Click("Members"); err != nil {
+		t.Fatalf("open Members: %v", err)
 	}
-	waitUI(t, tt, "inspector scoped to @fixer", func() bool {
+	if err := tt.Click("成员 @fixer task_csv"); err != nil {
+		t.Fatalf("select @fixer in Members: %v", err)
+	}
+	waitUI(t, tt, "member console scoped to @fixer", func() bool {
 		return wb.focusedWorkerID == "w_fixer" &&
-			tt.HasText("当前聚焦: @fixer") &&
 			tt.HasText("请修复空订单空行和 CSV 引号转义。") &&
 			!tt.HasText("历史巡检记录仅发送给lead")
 	})
-	if err := tt.Click("查看全部成员"); err != nil {
-		t.Fatalf("click 查看全部成员: %v", err)
+	if err := tt.Click("回到主终端"); err != nil {
+		t.Fatalf("return to lead terminal: %v", err)
 	}
-	waitUI(t, tt, "inspector restored to all workers", func() bool {
+	if err := tt.Click("Board"); err != nil {
+		t.Fatalf("return to Board: %v", err)
+	}
+	waitUI(t, tt, "Board restored full task history", func() bool {
 		return wb.focusedWorkerID == "" && tt.HasText("历史巡检记录仅发送给lead")
 	})
 
@@ -1792,44 +1822,43 @@ func TestUnifiedStreamInlineMergeRejectBoardFocusAndLifecycle(t *testing.T) {
 			len(wb.uiInbox.WaitingMerge) == 0
 	})
 
-	// 5. Switch back to unified stream, complete task_csv, test hide-terminal filter, and cancel task_bench.
-	if err := tt.Click("协作与待办"); err != nil {
-		t.Fatalf("return to 协作与待办 tab: %v", err)
+	// 5. Complete task_csv and verify its history is still accessible, then cancel task_bench.
+	if err := tt.Click("Board"); err != nil {
+		t.Fatalf("return to Board: %v", err)
+	}
+	if err := tt.Click("审批与合入策略"); err != nil {
+		t.Fatalf("open CSV conversation policy: %v", err)
 	}
 	if err := tt.Click("标记完工 task_csv"); err != nil {
 		t.Fatalf("click 标记完工 task_csv: %v", err)
 	}
 	waitUI(t, tt, "complete task confirmation dialog shown", func() bool {
-		return tt.HasText("确认标记任务完工？") && tt.HasText("仍标记完工")
+		return tt.HasText("确认结束协作？") && tt.HasText("仍标记完工")
 	})
 	if err := tt.Click("仍标记完工"); err != nil {
 		t.Fatalf("confirm complete task_csv: %v", err)
 	}
-	waitUI(t, tt, "task_csv marked completed and hidden under active rail filter", func() bool {
+	waitUI(t, tt, "completed conversation remains in the list", func() bool {
 		daemon.mu.Lock()
 		done := len(daemon.completedTasks) == 1 && daemon.completedTasks[0] == "task_csv"
 		daemon.mu.Unlock()
+		_, hasConversation := tt.AccessByRole(ui.RoleButton, "修复 CSV 导出")
+		return done && wb.uiSnap != nil && wb.uiSnap.Task.Status == protocol.TaskCompleted && hasConversation
+	})
+
+	if err := tt.Click("Members"); err != nil {
+		t.Fatalf("open completed conversation's Members: %v", err)
+	}
+	if err := tt.Click("成员 @fixer task_csv"); err != nil {
+		t.Fatalf("view completed @fixer history: %v", err)
+	}
+	waitUI(t, tt, "completed member keeps its history and hides execution actions", func() bool {
 		_, hasStop := tt.Access("停止 fixer")
 		_, hasRetry := tt.Access("重试 fixer")
 		_, hasSwitch := tt.Access("换预设续跑 fixer")
-		_, hasFixerRow := tt.Access("成员 @fixer task_csv")
-		return done && wb.uiSnap != nil && wb.uiSnap.Task.Status == protocol.TaskCompleted &&
-			!hasStop && !hasRetry && !hasSwitch && !hasFixerRow && tt.HasText("已隐藏 1 项已完结")
-	})
-
-	if err := tt.Click("全部"); err != nil {
-		t.Fatalf("switch rail filter to 全部: %v", err)
-	}
-	waitUI(t, tt, "completed task_csv visible again under 全部", func() bool {
-		_, hasFixerRow := tt.Access("成员 @fixer task_csv")
-		return hasFixerRow
-	})
-	if err := tt.Click("进行中"); err != nil {
-		t.Fatalf("switch rail filter back to 进行中: %v", err)
-	}
-	waitUI(t, tt, "completed task_csv hidden again under 进行中", func() bool {
-		_, hasFixerRow := tt.Access("成员 @fixer task_csv")
-		return !hasFixerRow
+		_, hasSend := tt.Access("发送控制台指令 fixer")
+		return wb.focusedWorkerID == "w_fixer" && tt.HasText("请修复空订单空行和 CSV 引号转义。") &&
+			!hasStop && !hasRetry && !hasSwitch && !hasSend
 	})
 
 	if err := tt.Click("性能基准回归"); err != nil {
@@ -1838,11 +1867,20 @@ func TestUnifiedStreamInlineMergeRejectBoardFocusAndLifecycle(t *testing.T) {
 	waitUI(t, tt, "task_bench active", func() bool {
 		return wb.uiSnap != nil && wb.uiSnap.Task.ID == "task_bench"
 	})
-	if err := tt.Click("取消任务 task_bench"); err != nil {
-		t.Fatalf("click 取消任务 task_bench: %v", err)
+	if err := tt.Click("展开侧栏"); err != nil {
+		t.Fatalf("open Swarm for task_bench: %v", err)
+	}
+	if err := tt.Click("Board"); err != nil {
+		t.Fatalf("open task_bench Board: %v", err)
+	}
+	if err := tt.Click("审批与合入策略"); err != nil {
+		t.Fatalf("open task_bench policy: %v", err)
+	}
+	if err := tt.Click("取消协作 task_bench"); err != nil {
+		t.Fatalf("click 取消协作 task_bench: %v", err)
 	}
 	waitUI(t, tt, "cancel task confirmation dialog shown", func() bool {
-		return tt.HasText("确认取消任务？") && tt.HasText("确认取消")
+		return tt.HasText("确认取消协作？") && tt.HasText("确认取消")
 	})
 	if err := tt.Click("确认取消"); err != nil {
 		t.Fatalf("confirm cancel task_bench: %v", err)
@@ -1855,14 +1893,9 @@ func TestUnifiedStreamInlineMergeRejectBoardFocusAndLifecycle(t *testing.T) {
 	})
 }
 
-// TestDailyMultiAgentHubQuickLaunchAutoInspectorAndWorkerConsole verifies the
-// daily multi-agent hub workflows:
-// - one-click clean terminal launch from welcome screen and left rail with Goal==""
-// - workspace-grouped parallel sessions in the left rail
-// - auto-collapsed inspector for solo sessions with manual expand/collapse toggles
-// - full worker execution console in the center pane on clicking a @worker row,
-//   including untruncated activity history, direct command input, and returning to the lead terminal.
-func TestDailyMultiAgentHubQuickLaunchAutoInspectorAndWorkerConsole(t *testing.T) {
+// TestConversationLaunchProjectGroupingAndWorkerConsole exercises both launch
+// entries, switching independent terminals, and opening the member console.
+func TestConversationLaunchProjectGroupingAndWorkerConsole(t *testing.T) {
 	daemon := startTestDaemonServer(t)
 	wsDir := t.TempDir()
 	now := time.Now().UTC()
@@ -1887,16 +1920,19 @@ func TestDailyMultiAgentHubQuickLaunchAutoInspectorAndWorkerConsole(t *testing.T
 
 	tt := ui.NewTester(wb.View, 1380, 800)
 
-	// 1. Welcome screen offers extensible launcher without filling a task form.
-	waitUI(t, tt, "welcome hub extensible launcher visible", func() bool {
-		return tt.HasText("Swarx · 多 Agent 统一入口") &&
-			tt.HasText("选择启动类型") &&
-			tt.HasText("+ 新建会话")
+	// 1. Start a conversation from the welcome screen.
+	if err := tt.Click("新对话"); err != nil {
+		t.Fatalf("open the welcome conversation composer: %v", err)
+	}
+	waitUI(t, tt, "welcome opens a project and Agent selector", func() bool {
+		project, hasProject := tt.Access("项目目录路径")
+		_, hasAgent := tt.Access("选择 Agent")
+		profiles := wb.taskComposer.launchProfiles
+		return hasProject && project.Value == wsDir && hasAgent && profiles != nil && !profiles.loading
 	})
 
-	// Open launcher selector and confirm extensible options (codex, agy, claude, profile, shell, custom).
-	if err := tt.Click("选择启动类型"); err != nil {
-		t.Fatalf("open welcome launcher selector: %v", err)
+	if err := tt.Click("选择 Agent"); err != nil {
+		t.Fatalf("open welcome Agent selector: %v", err)
 	}
 	waitUI(t, tt, "extensible launcher targets listed", func() bool {
 		return tt.HasText("claude") &&
@@ -1904,57 +1940,89 @@ func TestDailyMultiAgentHubQuickLaunchAutoInspectorAndWorkerConsole(t *testing.T
 			tt.HasText("终端: Shell") &&
 			tt.HasText("自定义命令…")
 	})
-	// Pick default codex back from dropdown and click "+ 新建会话".
 	if err := tt.Click("codex"); err != nil {
 		t.Fatalf("select codex target: %v", err)
 	}
-	if err := tt.Click("新建会话"); err != nil {
-		t.Fatalf("click 新建会话 from welcome: %v", err)
+	if err := tt.Click("开始对话"); err != nil {
+		t.Fatalf("start the welcome conversation: %v", err)
 	}
 	waitUI(t, tt, "solo codex session launched with collapsed inspector", func() bool {
+		_, canExpand := tt.Access("展开侧栏")
 		return wb.uiSnap != nil &&
 			wb.uiSnap.Task.LeadAgent == protocol.AgentCodex &&
 			wb.uiSnap.Task.Goal == "" &&
+			wb.uiSnap.Task.LeadApprovalMode == protocol.ApprovalLeadDelegated &&
+			!wb.uiSnap.Task.AllowLeadMerge &&
 			wb.uiTerm != nil &&
 			!wb.shouldShowInspector() &&
-			tt.HasText("展开侧栏") &&
-			!tt.HasText("侧栏视图")
+			canExpand &&
+			tt.HasText("Swarm") &&
+			!tt.HasText("Members")
 	})
 
-	// 1b. Workspace-level dirty fallback diff on a 0-worker solo session must NOT trigger fake diff badges or open the inspector.
+	// Shared workspace changes stay available on demand for a solo conversation.
 	soloTaskID := wb.uiSnap.Task.ID
 	daemon.mu.Lock()
 	daemon.diffs[soloTaskID] = []protocol.BranchDiff{{
 		BranchName: "main",
-		Stat:       " dirty.go | 3000 +++",
-		Patch:      "+dirty line\n",
+		Stat:       " dirty.go | 1 +",
+		Patch:      "--- a/dirty.go\n+++ b/dirty.go\n@@ -1 +1,2 @@\n existing line\n+dirty line\n",
 	}}
 	daemon.mu.Unlock()
 	if err := wb.RefreshTask(ctx, soloTaskID); err != nil {
 		t.Fatalf("RefreshTask solo failed: %v", err)
 	}
 	tt.Frame()
-	if len(wb.uiDiffs) != 0 || wb.shouldShowInspector() || tt.HasText("+1 / -0") {
-		t.Fatalf("0-worker solo session must ignore workspace fallback diffs: diffs=%+v show=%v", wb.uiDiffs, wb.shouldShowInspector())
+	if wb.shouldShowInspector() || tt.HasText("dirty.go") {
+		t.Fatal("a workspace change opened Swarm for a solo conversation")
 	}
+	soloSessionID, soloTitle := wb.uiSessionID, wb.uiSnap.Task.Title
 
 	// 2. Manual expand / collapse toggles for the right inspector.
 	if err := tt.Click("展开侧栏"); err != nil {
 		t.Fatalf("click 展开侧栏: %v", err)
 	}
 	waitUI(t, tt, "inspector expanded manually", func() bool {
-		return wb.shouldShowInspector() && tt.HasText("侧栏视图") && tt.HasText("收起侧栏")
+		_, canCollapse := tt.Access("收起侧栏")
+		return wb.shouldShowInspector() && tt.HasText("Board") && tt.HasText("Members") && tt.HasText("Diff") && canCollapse
+	})
+	if err := tt.Click("Diff"); err != nil {
+		t.Fatalf("open the shared workspace Diff: %v", err)
+	}
+	waitUI(t, tt, "solo conversation shows the workspace patch on demand", func() bool {
+		return tt.HasText("dirty.go") && tt.HasText("+dirty line")
 	})
 	if err := tt.Click("收起侧栏"); err != nil {
 		t.Fatalf("click 收起侧栏: %v", err)
 	}
 	waitUI(t, tt, "inspector collapsed manually", func() bool {
-		return !wb.shouldShowInspector() && !tt.HasText("侧栏视图") && tt.HasText("展开侧栏")
+		_, canExpand := tt.Access("展开侧栏")
+		return !wb.shouldShowInspector() && !tt.HasText("Members") && canExpand
 	})
 
-	// 3. Switch launcher target to agy and launch a second parallel session under the project header "+ 会话".
-	if err := tt.Click("选择启动类型"); err != nil {
-		t.Fatalf("open rail launcher selector: %v", err)
+	// 3. Both left-rail launch entries open the same selector.
+	if err := tt.Click("新对话"); err != nil {
+		t.Fatalf("open the global conversation composer: %v", err)
+	}
+	waitUI(t, tt, "global entry offers project and Agent selection", func() bool {
+		_, hasProject := tt.Access("项目目录路径")
+		_, hasAgent := tt.Access("选择 Agent")
+		return hasProject && hasAgent
+	})
+	if err := tt.Click("返回"); err != nil {
+		t.Fatalf("dismiss the global conversation composer: %v", err)
+	}
+	if err := tt.Click("在项目新建对话 " + wsDir); err != nil {
+		t.Fatalf("open new conversation from its project: %v", err)
+	}
+	waitUI(t, tt, "project uses the same conversation composer", func() bool {
+		project, hasProject := tt.Access("项目目录路径")
+		_, hasAgent := tt.Access("选择 Agent")
+		_, canStart := tt.Access("开始对话")
+		return len(wb.uiTasks) == 1 && hasProject && project.Value == wsDir && hasAgent && canStart
+	})
+	if err := tt.Click("选择 Agent"); err != nil {
+		t.Fatalf("open project Agent selector: %v", err)
 	}
 	waitUI(t, tt, "agy option visible", func() bool {
 		return tt.HasText("agy")
@@ -1962,20 +2030,39 @@ func TestDailyMultiAgentHubQuickLaunchAutoInspectorAndWorkerConsole(t *testing.T
 	if err := tt.Click("agy"); err != nil {
 		t.Fatalf("select agy target: %v", err)
 	}
-	if err := tt.Click("在项目新建会话 " + wsDir); err != nil {
-		t.Fatalf("click 在项目新建会话: %v", err)
+	if err := tt.Click("开始对话"); err != nil {
+		t.Fatalf("start the project's second conversation: %v", err)
 	}
 	waitUI(t, tt, "second parallel session visible under workspace group", func() bool {
+		_, hasProject := tt.AccessByRole(ui.RoleButton, "折叠项目 "+wsDir)
+		_, hasCodex := tt.AccessByRole(ui.RoleButton, soloTitle)
+		_, hasAgy := tt.AccessByRole(ui.RoleButton, "Antigravity")
 		return len(wb.uiTasks) == 2 &&
 			wb.uiSnap != nil &&
 			wb.uiSnap.Task.LeadAgent == protocol.AgentAntigravity &&
-			tt.HasText("📁 "+filepath.Base(wsDir)) &&
-			tt.HasText("Codex · "+filepath.Base(wsDir)) &&
-			tt.HasText("Antigravity · "+filepath.Base(wsDir))
+			wb.uiSessionID != "" && wb.uiSessionID != soloSessionID &&
+			hasProject && hasCodex && hasAgy
+	})
+	secondSessionID, secondTitle := wb.uiSessionID, wb.uiSnap.Task.Title
+	if err := tt.Click("折叠项目 " + wsDir); err != nil {
+		t.Fatalf("collapse the project: %v", err)
+	}
+	waitUI(t, tt, "collapsing the project hides its rows and keeps the selected terminal", func() bool {
+		_, hasCodex := tt.AccessByRole(ui.RoleButton, soloTitle)
+		_, hasAgy := tt.AccessByRole(ui.RoleButton, secondTitle)
+		return !hasCodex && !hasAgy && wb.uiSessionID == secondSessionID
+	})
+	if err := tt.Click("展开项目 " + wsDir); err != nil {
+		t.Fatalf("expand the project: %v", err)
+	}
+	if err := tt.Click(soloTitle); err != nil {
+		t.Fatalf("switch to the first conversation: %v", err)
+	}
+	waitUI(t, tt, "first conversation reattached to its original terminal", func() bool {
+		return wb.uiTaskID == soloTaskID && wb.uiSessionID == soloSessionID && wb.uiTerm != nil
 	})
 
-	// 4. Add a collaborative task with a worker + 3 activities -> inspector auto-expands,
-	// clicking @fixer switches the center pane to the full Worker Execution Console.
+	// 4. Open the member console from a collaborative conversation's Members tab.
 	coopTask := protocol.Task{
 		ID: "task_coop", WorkspaceID: "ws_created", Title: "协同重构认证",
 		Goal: "拆分模块并验证", LeadAgent: protocol.AgentAntigravity, LeadProfile: "self",
@@ -2019,10 +2106,13 @@ func TestDailyMultiAgentHubQuickLaunchAutoInspectorAndWorkerConsole(t *testing.T
 	if err := tt.Click("协同重构认证"); err != nil {
 		t.Fatalf("select task_coop: %v", err)
 	}
-	waitUI(t, tt, "task_coop auto-expanded inspector with worker row", func() bool {
-		return wb.uiTaskID == "task_coop" && wb.shouldShowInspector() && tt.HasText("侧栏视图")
+	waitUI(t, tt, "collaborative conversation opens Swarm", func() bool {
+		return wb.uiTaskID == "task_coop" && wb.shouldShowInspector() && tt.HasText("Members")
 	})
 
+	if err := tt.Click("Members"); err != nil {
+		t.Fatalf("open collaborative conversation Members: %v", err)
+	}
 	if err := tt.Click("成员 @fixer task_coop"); err != nil {
 		t.Fatalf("click @fixer row: %v", err)
 	}

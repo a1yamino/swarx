@@ -119,7 +119,7 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 			return nil
 		}
 		if !hasTask {
-			return fmt.Errorf("请先选择协作任务")
+			return fmt.Errorf("请先选择对话")
 		}
 		req, err := w.leadTerminalRequest(snap, action == resumeTerminal)
 		if err != nil {
@@ -217,7 +217,7 @@ func (w *Workbench) terminalHooks(taskID, sessionID string) terminalAttachHooks 
 		},
 		OnCopy: func(text string, _ terminal.CopySource) {
 			if strings.TrimSpace(text) != "" {
-				w.setStatusHint("已复制终端文本")
+				w.setNotice("已复制终端文本")
 			}
 		},
 		OnSearch: func(s terminal.SearchStatus) {

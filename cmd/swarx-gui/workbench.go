@@ -19,15 +19,14 @@ import (
 )
 
 const (
-	sideTabStream = 0
-	sideTabDiff   = 1
+	sideTabBoard = iota
+	sideTabMembers
+	sideTabDiff
 
-	// Semantic aliases routing all blocking attention items to the unified
-	// "协作与待办" stream & triage panel.
-	sideTabActivity    = sideTabStream
-	sideTabBoard       = sideTabStream
-	sideTabPermissions = sideTabStream
-	sideTabInbox       = sideTabStream
+	sideTabStream      = sideTabBoard
+	sideTabActivity    = sideTabBoard
+	sideTabPermissions = sideTabBoard
+	sideTabInbox       = sideTabBoard
 
 	defaultRailWidth  = 264
 	defaultSplitWidth = 520
@@ -39,24 +38,11 @@ const (
 // inside App.WhenReady so tests and unbundled binaries never hit needsApp).
 type NotifyFunc func(id, title, subtitle, body string)
 
-type railWorkerVM struct {
-	Worker     protocol.Worker
-	EnvBadge   string
-	Branch     string
-	DiffStats  DiffLineStats
-	ToolAction string
-	Attention  *AttentionItem
-}
-
 type railTaskVM struct {
 	Task          protocol.Task
 	WorkspacePath string
-	EnvBadge      string
 	Branch        string
-	DiffStats     DiffLineStats
-	ToolAction    string
 	Attention     *AttentionItem
-	Workers       []railWorkerVM
 }
 
 type taskProfileList struct {
@@ -92,8 +78,6 @@ type workbenchStore struct {
 
 	lastNotice    string
 	pendingToasts []ui.Toast
-	libPath       string
-	notifyCap     bool
 }
 
 func (s *workbenchStore) bump() {
@@ -103,9 +87,10 @@ func (s *workbenchStore) bump() {
 // Workbench holds the state and MyGo UI rendering tree for the Swarx
 // native desktop workbench.
 type Workbench struct {
-	client       *DaemonClient
-	workspaceDir string
-	defaultCmd   string
+	visibleDiffTask string
+	client          *DaemonClient
+	workspaceDir    string
+	defaultCmd      string
 
 	mu           sync.Mutex
 	ptyMu        sync.Mutex // Serialize creation, reconnect and detach of this window's PTY view.
@@ -127,48 +112,48 @@ type Workbench struct {
 	selectedWorkspace    string
 	quickLaunchTarget    string
 	quickLaunchCustomCmd string
-	quickLaunchBusy      bool
+	collapsedProjects    map[string]bool
 	focusTerminal        bool
 	railW                float32
 	splitW               float32
 	sideTab              int
 	alwaysAllow          bool
 	focusedWorkerID      string
-	railSearch           string
-	railFilter           int
-	streamFilter         int
-	inspectorOverride    map[string]bool   // taskID -> explicit user show/hide override
-	workerConsoleDraft   map[string]string // workerID -> direct console command draft
-	mdOpts               markdown.Options
-	boardMDOpts          markdown.Options
-	switchChoice         map[string]string // workerID -> selected profile ID
-	replyDrafts          map[string]string // postID -> draft reply text
-	retryDrafts          map[string]string // workerID -> retry guidance draft
-	boardRecipient       string
-	boardDraft           string
-	boardSending         bool
-	diffRejectDraft      string
-	diffRejectPending    bool
-	permRawOpen          map[string]*bool
-	policyPopoverOpen    bool
-	confirmDialog        confirmDialogState
-	renameDialog         renameDialogState
-	cmdPalette           cmdPaletteState
-	termFindOpen         bool
-	termFindQuery        string
-	termSearchStatus     terminal.SearchStatus
-	termSearchCurrent    int
-	termLastQuery        string
-	diffCache            map[string]cachedParsedDiff
-	diffFileOpen         map[string]*bool
-	review               reviewActions
+
+	boardScroll        ui.ScrollState
+	inspectorOverride  map[string]bool   // taskID -> explicit user show/hide override
+	workerConsoleDraft map[string]string // workerID -> direct console command draft
+	mdOpts             markdown.Options
+	boardMDOpts        markdown.Options
+	switchChoice       map[string]string // workerID -> selected profile ID
+	replyDrafts        map[string]string // postID -> draft reply text
+	retryDrafts        map[string]string // workerID -> retry guidance draft
+	boardRecipient     string
+	boardDrafts        map[string]string
+	boardSending       bool
+	diffRejectDraft    string
+	diffRejectPending  bool
+	diffRawPatch       string
+	permRawOpen        map[string]*bool
+	policyPopoverOpen  bool
+	confirmDialog      confirmDialogState
+	renameDialog       renameDialogState
+	cmdPalette         cmdPaletteState
+	termFindOpen       bool
+	termFindQuery      string
+	termSearchStatus   terminal.SearchStatus
+	termSearchCurrent  int
+	termLastQuery      string
+	diffCache          map[string]cachedParsedDiff
+	diffFileOpen       map[string]*bool
+	review             reviewActions
 
 	prefsPath       string
 	prefsLoaded     bool
 	prefsSaveAt     time.Time
 	lastSavedRailW  float32
 	lastSavedSplitW float32
-	lastSavedFilter int
+
 	lastSavedTarget string
 	lastOSBadge     int
 	lastOSTitle     string
@@ -200,8 +185,6 @@ type Workbench struct {
 	uiSessionID        string
 	uiNotice           string
 	uiPendingToasts    []ui.Toast
-	uiLibPath          string
-	uiNotifyCap        bool
 }
 
 func NewWorkbench(client *DaemonClient, workspaceDir, defaultCmd string) *Workbench {
@@ -213,7 +196,9 @@ func NewWorkbench(client *DaemonClient, workspaceDir, defaultCmd string) *Workbe
 		splitW:             defaultSplitWidth,
 		mdOpts:             markdown.Options{WrapCode: true},
 		inspectorOverride:  make(map[string]bool),
+		collapsedProjects:  make(map[string]bool),
 		workerConsoleDraft: make(map[string]string),
+		boardDrafts:        make(map[string]string),
 		switchChoice:       make(map[string]string),
 		replyDrafts:        make(map[string]string),
 		retryDrafts:        make(map[string]string),
@@ -291,10 +276,10 @@ func (w *Workbench) copyText(text, desc string) {
 	w.mu.Unlock()
 	if fn != nil {
 		fn(text)
-		w.setStatusHint("已复制" + desc)
+		w.setNotice("已复制" + desc)
 		return
 	}
-	w.setStatusHint(desc + ": " + text)
+	w.setNotice(desc + ": " + text)
 }
 
 func (w *Workbench) openLocalPath(path string) error {
@@ -302,7 +287,7 @@ func (w *Workbench) openLocalPath(path string) error {
 	fn := w.openPathFn
 	w.mu.Unlock()
 	if fn == nil {
-		w.setStatusHint("打开路径: " + path)
+		w.setNotice("打开路径: " + path)
 		return nil
 	}
 	return fn(path)
@@ -316,19 +301,10 @@ func (w *Workbench) revealLocalPath(path string) {
 	fn := w.revealPathFn
 	w.mu.Unlock()
 	if fn == nil {
-		w.setStatusHint("目录位置: " + path)
+		w.setNotice("目录位置: " + path)
 		return
 	}
 	fn(path)
-}
-
-func (w *Workbench) SetRuntimeInfo(libPath string, notificationsSupported bool) {
-	w.mu.Lock()
-	w.store.libPath = libPath
-	w.store.notifyCap = notificationsSupported
-	w.store.bump()
-	w.mu.Unlock()
-	w.requestRedraw()
 }
 
 func (w *Workbench) requestRedraw() {
@@ -347,13 +323,6 @@ func (w *Workbench) sendNotification(id, title, subtitle, body string) {
 	if fn != nil {
 		fn(id, title, subtitle, body)
 	}
-}
-
-func (w *Workbench) setStatusHint(msg string) {
-	w.mu.Lock()
-	w.store.lastNotice = msg
-	w.mu.Unlock()
-	w.requestRedraw()
 }
 
 func (w *Workbench) setNotice(msg string) {
@@ -408,7 +377,7 @@ func (w *Workbench) RefreshAll(ctx context.Context) error {
 
 	tasks, err := w.client.ListTasks(ctx)
 	if err != nil {
-		w.setNotice(fmt.Sprintf("拉取任务列表失败: %v", err))
+		w.setNotice(fmt.Sprintf("读取对话列表失败: %v", err))
 		return err
 	}
 	sessions, _ := w.client.ListPTYSessions(ctx)
@@ -498,14 +467,15 @@ func (w *Workbench) refreshTaskDetails(ctx context.Context, taskID string, loadP
 			w.store.bump()
 			w.mu.Unlock()
 		}
-		w.setNotice(fmt.Sprintf("拉取任务 %s 失败: %v", taskID, err))
+		w.setNotice(fmt.Sprintf("读取对话 %s 失败: %v", taskID, err))
 		return err
 	}
 	boardResp, _ := w.client.ListBoard(ctx, taskID, 0)
 	inboxResp, _ := w.client.GetInbox(ctx, taskID, protocol.MemberLead)
 	var diffResp protocol.DiffResponse
+	var diffErr error
 	if fetchDiff {
-		diffResp, _ = w.client.GetDiff(ctx, taskID)
+		diffResp, diffErr = w.client.GetDiff(ctx, taskID)
 	}
 
 	var profResp protocol.ListProfilesResponse
@@ -523,8 +493,8 @@ func (w *Workbench) refreshTaskDetails(ctx context.Context, taskID string, loadP
 	w.store.snapshots[taskID] = snap
 	w.store.boards[taskID] = boardResp.Posts
 	w.store.inboxes[taskID] = inboxResp
-	if fetchDiff {
-		w.store.diffs[taskID] = diffResp.Diffs
+	if fetchDiff && diffErr == nil {
+		w.store.diffs[taskID] = visibleDiffs(diffResp.Diffs)
 	}
 	if len(snap.RecentActivities) > 0 {
 		w.store.activities[taskID] = mergeWorkerActivities(w.store.activities[taskID], snap.RecentActivities)
@@ -795,8 +765,6 @@ func (w *Workbench) syncUIState() {
 	w.uiConnected = w.store.connected
 	w.uiConnError = w.store.connError
 	w.uiNotice = w.store.lastNotice
-	w.uiLibPath = w.store.libPath
-	w.uiNotifyCap = w.store.notifyCap
 
 	ver := w.store.version
 	activeID := w.store.activeTaskID
@@ -834,47 +802,12 @@ func (w *Workbench) syncUIState() {
 			}
 			inbox := w.store.inboxes[task.ID]
 			board := w.store.boards[task.ID]
-			diffs := effectiveTaskDiffs(snapPtr, w.store.diffs[task.ID])
-			acts := w.store.activities[task.ID]
-			pendingPerms := collectPendingPerms(snapPtr, inbox)
-
-			envBadge, branch := TaskWorkspaceEnv(task, snapPtr, diffs)
-			diffStats := ComputeDiffStats(diffs)
-			toolAction := ActiveTaskToolSummary(snapPtr, acts, pendingPerms)
-			if toolAction == "前台待命" || strings.HasSuffix(toolAction, "名成员待命") {
-				if reply := LatestTaskBoardSummary(board); reply != "" {
-					toolAction = reply
-				}
-			}
+			diffs := w.store.diffs[task.ID]
+			_, branch := TaskWorkspaceEnv(task, snapPtr, diffs)
 			escSeq, escFlagged := w.store.escalations[task.ID]
 			taskAttn := EvaluateTaskAttention(task, snapPtr, inbox, board, escFlagged, escSeq)
 			if taskAttn != nil {
 				attnQueue = append(attnQueue, *taskAttn)
-			}
-
-			var workerVMs []railWorkerVM
-			if snapPtr != nil {
-				workerVMs = make([]railWorkerVM, 0, len(snapPtr.Workers))
-				for _, wk := range snapPtr.Workers {
-					wEnv := "shared"
-					if IsWorktreeWorker(wk) {
-						wEnv = "worktree"
-					}
-					wAction := ActiveWorkerToolSummary(wk, acts, pendingPerms)
-					if wAction == "待命" || wAction == "已停止" {
-						if reply := LatestWorkerBoardSummary(wk, board); reply != "" {
-							wAction = reply
-						}
-					}
-					workerVMs = append(workerVMs, railWorkerVM{
-						Worker:     wk,
-						EnvBadge:   wEnv,
-						Branch:     wk.BranchName,
-						DiffStats:  WorkerDiffStats(wk, diffs),
-						ToolAction: wAction,
-						Attention:  EvaluateWorkerAttention(task, wk, pendingPerms, inbox),
-					})
-				}
 			}
 
 			wsPath := ""
@@ -888,12 +821,8 @@ func (w *Workbench) syncUIState() {
 			rail = append(rail, railTaskVM{
 				Task:          task,
 				WorkspacePath: wsPath,
-				EnvBadge:      envBadge,
 				Branch:        branch,
-				DiffStats:     diffStats,
-				ToolAction:    toolAction,
 				Attention:     taskAttn,
-				Workers:       workerVMs,
 			})
 		}
 
@@ -914,6 +843,15 @@ func (w *Workbench) syncUIState() {
 		w.railBuildCount++
 	}
 
+	if w.uiTaskID != activeID {
+		if snap, ok := w.store.snapshots[activeID]; ok {
+			key := snap.Task.WorkspaceID
+			if key == "" {
+				key = snap.Workspace.RootPath
+			}
+			delete(w.collapsedProjects, key)
+		}
+	}
 	if railDirty || w.uiSyncedVer != ver || w.uiTaskID != activeID {
 		w.uiTaskID = activeID
 		profiles, loaded := w.store.profiles[w.uiTaskID]
@@ -941,26 +879,34 @@ func (w *Workbench) syncUIState() {
 		inbox.PendingPermissions = slices.Clone(inbox.PendingPermissions)
 		inbox.WaitingMerge = slices.Clone(inbox.WaitingMerge)
 		w.uiInbox = inbox
-		w.uiDiffs = slices.Clone(effectiveTaskDiffs(w.uiSnap, w.store.diffs[w.uiTaskID]))
+		w.uiDiffs = slices.Clone(w.store.diffs[w.uiTaskID])
 		w.uiActivities = slices.Clone(w.store.activities[w.uiTaskID])
 		w.uiSyncedVer = ver
 	}
 }
 
-func effectiveTaskDiffs(snap *protocol.TaskSnapshot, diffs []protocol.BranchDiff) []protocol.BranchDiff {
-	if len(diffs) == 0 {
-		return nil
+func (w *Workbench) refreshOpenDiff(taskID string) {
+	if taskID == "" {
+		return
 	}
-	if snap == nil || len(snap.Workers) == 0 {
-		var out []protocol.BranchDiff
-		for _, d := range diffs {
-			if strings.TrimSpace(d.WorkerID) != "" || strings.TrimSpace(d.WorkerName) != "" {
-				out = append(out, d)
-			}
+	w.runAction(func(ctx context.Context) {
+		resp, err := w.client.GetDiff(ctx, taskID)
+		if err != nil {
+			w.setNotice(fmt.Sprintf("读取 Diff 失败：%v", err))
+			return
 		}
-		return out
-	}
-	return diffs
+		w.mu.Lock()
+		w.store.diffs[taskID] = visibleDiffs(resp.Diffs)
+		w.store.bump()
+		w.mu.Unlock()
+		w.requestRedraw()
+	})
+}
+
+func visibleDiffs(diffs []protocol.BranchDiff) []protocol.BranchDiff {
+	return slices.DeleteFunc(diffs, func(d protocol.BranchDiff) bool {
+		return d.WorkerID == "" && d.WorkerName == "" && d.BranchName == "" && d.Patch == "" && d.Stat == "" && len(d.ChangedFiles) == 0
+	})
 }
 
 func (w *Workbench) runAction(fn func(ctx context.Context)) {
@@ -983,7 +929,9 @@ func (w *Workbench) selectTask(taskID string) {
 	if changed {
 		w.focusedWorkerID = ""
 		w.boardRecipient = ""
+		w.boardScroll.Y = 0
 		w.diffRejectDraft = ""
+		w.diffRawPatch = ""
 		w.termFindOpen = false
 		w.termLastQuery = ""
 		w.requestRedraw()
@@ -999,12 +947,13 @@ func (w *Workbench) selectTask(taskID string) {
 func (w *Workbench) jumpToAttention(item AttentionItem) {
 	w.page = pageWorkbench
 	w.sideTab = item.TargetTab
+	w.boardScroll.Y = 0
 	w.selectTask(item.TaskID)
 	w.focusedWorkerID = ""
 	if item.TaskID != "" {
 		w.inspectorOverride[item.TaskID] = true
 	}
-	w.setStatusHint(fmt.Sprintf("已跳至阻塞项: %s · %s", item.TaskTitle, item.Badge))
+	w.setNotice(fmt.Sprintf("已跳至阻塞项: %s · %s", item.TaskTitle, item.Badge))
 }
 
 func (w *Workbench) hasWorkspaceView() bool {
@@ -1047,13 +996,13 @@ func (w *Workbench) pushOSChrome() {
 }
 
 func (w *Workbench) activeWorkspacePath() string {
-	if p := strings.TrimSpace(w.selectedWorkspace); p != "" {
-		if _, err := projectDirectory(p); err == nil {
+	if w.uiSnap != nil {
+		if p := strings.TrimSpace(w.uiSnap.Workspace.RootPath); p != "" {
 			return p
 		}
 	}
-	if w.uiSnap != nil {
-		if p := strings.TrimSpace(w.uiSnap.Workspace.RootPath); p != "" {
+	if p := strings.TrimSpace(w.selectedWorkspace); p != "" {
+		if _, err := projectDirectory(p); err == nil {
 			return p
 		}
 	}
@@ -1072,19 +1021,10 @@ func (w *Workbench) shouldShowInspector() bool {
 			return ov
 		}
 	}
-	if w.focusedWorkerID != "" {
-		return true
-	}
 	if w.uiSnap != nil && len(w.uiSnap.Workers) > 0 {
 		return true
 	}
-	if len(w.uiDiffs) > 0 {
-		return true
-	}
-	if w.collectTriageData(nil).total > 0 {
-		return true
-	}
-	return false
+	return w.collectTriageData(nil).total > 0
 }
 
 func attentionColor(t *ui.Theme, sev AttentionSeverity) ui.Color {
@@ -1101,12 +1041,18 @@ func attentionTextColor(t *ui.Theme, sev AttentionSeverity) ui.Color {
 	return t.Background
 }
 
-// View renders the full native MyGo desktop workbench with a cmux-inspired
-// left vertical task & member rail, center embedded Ghostty terminal, and
-// right-side inspector/drawer panel.
+// View renders project conversations, the selected terminal, and its optional Swarm panel.
 func (w *Workbench) View(c *ui.Context) {
 	w.applyUIActions()
 	w.syncUIState()
+	if w.page == pageWorkbench && w.shouldShowInspector() && w.sideTab == sideTabDiff {
+		if w.visibleDiffTask != w.uiTaskID {
+			w.visibleDiffTask = w.uiTaskID
+			w.refreshOpenDiff(w.uiTaskID)
+		}
+	} else {
+		w.visibleDiffTask = ""
+	}
 	if len(w.uiPendingToasts) > 0 {
 		for _, toast := range w.uiPendingToasts {
 			c.AddToast(toast)
@@ -1120,7 +1066,7 @@ func (w *Workbench) View(c *ui.Context) {
 	t := c.Theme()
 
 	ui.Column(c).Fill().Background(t.Background).Children(func() {
-		w.renderTopBar(c)
+
 		if !w.uiConnected {
 			w.renderReconnectBanner(c)
 		}
@@ -1128,7 +1074,7 @@ func (w *Workbench) View(c *ui.Context) {
 		if !w.hasWorkspaceView() {
 			switch w.page {
 			case pageNewTask:
-				w.renderTaskComposer(c)
+				w.renderConversationComposer(c)
 			case pageMember:
 				w.renderMemberComposer(c)
 			case pageProfiles:
@@ -1162,7 +1108,7 @@ func (w *Workbench) View(c *ui.Context) {
 					ui.Column(c.Key(fmt.Sprintf("page-modal-box-%d", w.page))).MaxWidth(680).MinWidth(460).MaxHeight(720).Children(func() {
 						switch w.page {
 						case pageNewTask:
-							w.renderTaskComposer(c.Key("page-new-task"))
+							w.renderConversationComposer(c.Key("page-new-task"))
 						case pageMember:
 							w.renderMemberComposer(c.Key("page-member"))
 						case pageProfiles:
@@ -1176,7 +1122,6 @@ func (w *Workbench) View(c *ui.Context) {
 			}
 		}
 
-		w.renderStatusBar(c)
 		w.renderCommandPalette(c)
 		w.renderRenameDialog(c)
 		w.renderConfirmDialog(c)
@@ -1235,529 +1180,116 @@ func (w *Workbench) renderReconnectBanner(c *ui.Context) {
 	})
 }
 
-func (w *Workbench) renderTopBar(c *ui.Context) {
-	t := c.Theme()
-	ui.Row(c).Padding(8, 12).Gap(10).AlignItems(ui.Center).
-		BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
-		ui.Text(c, "Swarx").Bold().FontSize(14)
-
-		if w.uiSnap != nil {
-			ui.Text(c, "· "+w.uiSnap.Task.Title).FontSize(13).TextColor(t.TextMuted).SingleLine().Grow(1)
-		} else {
-			ui.Text(c, "多智能体原生工作台").FontSize(12).TextColor(t.TextMuted).SingleLine().Grow(1)
-		}
-
-		if ui.Button(c.Key("top-palette"), "⌘K").Label("打开命令面板").Padding(2, 8).FontSize(11).Clicked() {
-			w.toggleCommandPalette()
-		}
-
-		// Global one-click jump pill to the highest-priority blocking attention item.
-		if w.page == pageWorkbench && len(w.uiAttentionQueue) > 0 {
-			top := w.uiAttentionQueue[0]
-			ringCol := attentionColor(t, top.Severity)
-			txtCol := attentionTextColor(t, top.Severity)
-			cta := fmt.Sprintf("阻塞(%d) · %s: %s", len(w.uiAttentionQueue), top.TaskTitle, top.ActionLabel)
-			if ui.Button(c.Key("global-jump"), cta).
-				Label("跳至下一个阻塞项").
-				Background(ringCol).
-				TextColor(txtCol).
-				Border(1, ringCol).
-				Clicked() {
-				w.jumpToAttention(top)
-			}
-		}
-
-		if w.hasWorkspaceView() {
-			if ui.Button(c.Key("profiles"), "成员配置").Clicked() {
-				w.openWorkspaceProfiles()
-			}
-		}
-		if w.uiConnected {
-			ui.Badge(c, "swarxd 已连接").Background(t.Success).TextColor(t.Background)
-		} else {
-			ui.Badge(c, "未连接 daemon").Background(t.Danger).TextColor(t.AccentText)
-		}
-	})
-}
-
-const (
-	launchTargetShell  = "终端: Shell"
-	launchTargetCustom = "自定义命令…"
-)
-
-func (w *Workbench) launchTargetOptions() []string {
-	opts := make([]string, 0, 8)
-	seen := make(map[string]bool)
-	add := func(v string) {
-		v = strings.TrimSpace(v)
-		if v == "" || seen[v] {
-			return
-		}
-		seen[v] = true
-		opts = append(opts, v)
-	}
-
-	add(protocol.AgentCodex)
-	add(protocol.AgentAntigravity)
-	for _, cand := range w.uiCandidates {
-		if cand.Installed && cand.Agent != "" {
-			add(cand.Agent)
-		}
-	}
-	profiles := w.uiProfiles
-	if len(profiles) == 0 {
-		w.mu.Lock()
-		profiles = slices.Clone(w.store.baseProfiles)
-		w.mu.Unlock()
-	}
-	for _, p := range profiles {
-		if p.Available && p.ID != "" && p.ID != "self" {
-			add(fmt.Sprintf("预设: %s (%s)", p.ID, p.Agent))
-		}
-	}
-	add(launchTargetShell)
-	add(launchTargetCustom)
-
-	if w.quickLaunchTarget == "" || !slices.Contains(opts, w.quickLaunchTarget) {
-		w.quickLaunchTarget = opts[0]
-	}
-	return opts
-}
-
-func (w *Workbench) resolveLaunchTarget() (leadAgent, leadProfile string, err error) {
-	opts := w.launchTargetOptions()
-	target := w.quickLaunchTarget
-	if target == "" && len(opts) > 0 {
-		target = opts[0]
-	}
-	switch {
-	case target == launchTargetCustom:
-		cmd := strings.TrimSpace(w.quickLaunchCustomCmd)
-		if cmd == "" {
-			return "", "", fmt.Errorf("请先输入自定义启动命令")
-		}
-		return cmd, "", nil
-	case target == launchTargetShell:
-		return "shell", "", nil
-	case strings.HasPrefix(target, "预设: "):
-		rest := strings.TrimPrefix(target, "预设: ")
-		if idx := strings.LastIndex(rest, " ("); idx > 0 && strings.HasSuffix(rest, ")") {
-			profileID := strings.TrimSpace(rest[:idx])
-			agent := strings.TrimSpace(strings.TrimSuffix(rest[idx+2:], ")"))
-			if agent == "" {
-				agent = protocol.AgentCodex
-			}
-			return agent, profileID, nil
-		}
-		return rest, "", nil
-	default:
-		return target, "", nil
-	}
-}
-
-func (w *Workbench) renderQuickLaunchControls(c *ui.Context, keyPrefix, targetDir string, compact bool) {
-	kc := c.Key(keyPrefix + "-launcher")
-	opts := w.launchTargetOptions()
-	ui.Column(kc).Gap(4).FillWidth().Children(func() {
-		ui.Row(kc.Key("row")).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
-			ui.Select(kc.Key("target"), &w.quickLaunchTarget, opts).
-				Label("选择启动类型").Grow(1)
-			btn := ui.PrimaryButton(kc.Key("launch"), "+ 新建会话").
-				Label("新建会话").Disabled(w.quickLaunchBusy)
-			if compact {
-				btn.Padding(3, 8).FontSize(11)
-			}
-			if btn.Clicked() {
-				w.quickLaunchSelected(targetDir)
-			}
-		})
-		if w.quickLaunchTarget == launchTargetCustom {
-			in := ui.TextInput(kc.Key("custom"), &w.quickLaunchCustomCmd).
-				Placeholder("输入命令或路径，例如 claude、pi、codex -m o3").
-				Label("自定义启动命令").Disabled(w.quickLaunchBusy).FillWidth()
-			if in.Submitted() {
-				w.quickLaunchSelected(targetDir)
-			}
-		}
-	})
-}
-
 type railWorkspaceGroup struct {
 	WorkspacePath string
 	Label         string
 	Tasks         []railTaskVM
 }
 
-func railTaskMatchesQuery(vm railTaskVM, query string) bool {
-	q := strings.ToLower(strings.TrimSpace(query))
-	if q == "" {
-		return true
-	}
-	check := func(s string) bool {
-		return s != "" && strings.Contains(strings.ToLower(s), q)
-	}
-	if check(vm.Task.Title) || check(vm.Task.ID) || check(vm.Task.LeadAgent) ||
-		check(vm.Branch) || check(filepath.Base(vm.WorkspacePath)) {
-		return true
-	}
-	for _, wvm := range vm.Workers {
-		if check(wvm.Worker.Name) || check(wvm.Worker.ProfileID) || check(wvm.Branch) {
-			return true
-		}
-	}
-	return false
-}
-
-func (w *Workbench) visibleRailTasks() []railTaskVM {
-	out := make([]railTaskVM, 0, len(w.uiRailTasks))
-	for _, vm := range w.uiRailTasks {
-		switch w.railFilter {
-		case railFilterActive:
-			if vm.Task.Status.Terminal() {
-				continue
-			}
-		case railFilterBlocked:
-			if vm.Attention == nil {
-				continue
-			}
-		}
-		if !railTaskMatchesQuery(vm, w.railSearch) {
-			continue
-		}
-		out = append(out, vm)
-	}
-	return out
-}
-
-func (w *Workbench) requestCompleteTaskByID(taskID string) {
-	w.mu.Lock()
-	snap, ok := w.store.snapshots[taskID]
-	inbox := w.store.inboxes[taskID]
-	w.mu.Unlock()
-	if !ok {
-		for _, t := range w.uiTasks {
-			if t.ID == taskID {
-				snap = protocol.TaskSnapshot{Task: t}
-				ok = true
-				break
-			}
-		}
-	}
-	if ok {
-		w.requestCompleteTask(&snap, inbox)
-	}
-}
-
-// renderLeftRail renders the workspace-grouped left vertical session & worker
-// rail with one-click clean Agent launch buttons, live Git branch / worktree
-// badges, +N/-M diff stats, active tool summaries, and high-contrast Attention Rings.
 func (w *Workbench) renderLeftRail(c *ui.Context) {
 	t := c.Theme()
-	activeDir := w.activeWorkspacePath()
-
-	ui.Column(c).Fill().Background(t.Background).
-		BorderWidth(0, 1, 0, 0).BorderColor(t.Border).Children(func() {
-		// Rail header + one-click Agent launcher + filter/search.
-		ui.Column(c).Padding(8, 10).Gap(6).
-			BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
-			ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
-				ui.Text(c, "任务与成员").Bold().FontSize(12).Grow(1)
-				ui.Badge(c, fmt.Sprintf("%d", len(w.uiRailTasks)))
-				if len(w.uiAttentionQueue) > 0 {
-					top := w.uiAttentionQueue[0]
-					ui.Badge(c, fmt.Sprintf("阻塞 %d", len(w.uiAttentionQueue))).
-						Background(attentionColor(t, top.Severity)).
-						TextColor(attentionTextColor(t, top.Severity))
-				}
-			})
-
-			// Quick clean terminal launcher for daily multi-Agent usage.
-			ui.Row(c.Key("quick-launch-dir")).Gap(4).AlignItems(ui.Center).FillWidth().Children(func() {
-				dirName := "未选择目录"
-				if activeDir != "" {
-					dirName = filepath.Base(activeDir)
-				}
-				ui.Text(c, "项目: "+dirName).FontSize(11).TextColor(t.TextMuted).SingleLine().Grow(1)
-				if ui.Button(c.Key("rail-pick-dir"), "切换").Label("切换启动目录").Padding(2, 6).FontSize(10).Disabled(w.quickLaunchBusy).Clicked() {
-					if picked, err := w.pickProjectDir(activeDir); err == nil && picked != "" {
-						w.selectedWorkspace = picked
-						w.requestRedraw()
-					}
-				}
-			})
-			w.renderQuickLaunchControls(c, "rail", activeDir, true)
-			if ui.Button(c.Key("rail-new-task"), "协作任务").Label("开始任务").Padding(3, 8).FontSize(11).FillWidth().Clicked() {
-				w.openTaskComposer()
+	ui.Column(c).Fill().BorderWidth(0, 1, 0, 0).BorderColor(t.Border).Children(func() {
+		ui.Row(c).Padding(8, 10).Gap(4).AlignItems(ui.Center).FillWidth().Children(func() {
+			ui.Text(c, "项目").Bold().Grow(1)
+			if ui.Button(c.Key("palette"), "搜索").Label("打开命令面板").Clicked() {
+				w.toggleCommandPalette()
 			}
-
-			ui.SearchField(c.Key("rail-search"), &w.railSearch).
-				Placeholder("筛选任务 / 分支 / 成员…").
-				Label("搜索任务栏").
-				FillWidth()
-			ui.Segmented(c.Key("rail-filter"), &w.railFilter, "进行中", "阻塞", "全部").
-				FillEqually().
-				Label("任务状态筛选")
+			if ui.Button(c.Key("new"), "新对话").Clicked() {
+				w.openConversationComposer(w.activeWorkspacePath())
+			}
 		})
-
-		hiddenCount := 0
+		if len(w.uiAttentionQueue) > 0 {
+			if ui.Button(c.Key("global-jump"), fmt.Sprintf("%d 个对话待处理", len(w.uiAttentionQueue))).Label("跳至下一个阻塞项").FillWidth().Clicked() {
+				w.jumpToAttention(w.uiAttentionQueue[0])
+			}
+		}
+		groups := make([]railWorkspaceGroup, 0)
+		indices := make(map[string]int)
 		for _, vm := range w.uiRailTasks {
-			if vm.Task.Status.Terminal() {
-				hiddenCount++
+			path := vm.WorkspacePath
+			key := vm.Task.WorkspaceID
+			if key == "" {
+				key = path
 			}
+			i, ok := indices[key]
+			if !ok {
+				i = len(groups)
+				indices[key] = i
+				label := filepath.Base(path)
+				if path == "" {
+					label = "项目"
+				}
+				groups = append(groups, railWorkspaceGroup{WorkspacePath: path, Label: label})
+			}
+			groups[i].Tasks = append(groups[i].Tasks, vm)
 		}
-
 		ui.Scroll(c).Grow(1).FillWidth().Padding(8).Children(func() {
-			ui.Column(c).Gap(8).FillWidth().Children(func() {
-				if len(w.uiRailTasks) == 0 {
-					ui.Text(c, "暂无进行中任务").FontSize(12).TextColor(t.TextMuted)
-					return
-				}
-
-				visible := w.visibleRailTasks()
-				groups := make([]railWorkspaceGroup, 0)
-				groupIdx := make(map[string]int)
-				for _, vm := range visible {
-					wsKey := vm.WorkspacePath
-					idx, ok := groupIdx[wsKey]
-					if !ok {
-						label := filepath.Base(wsKey)
-						if wsKey == "" || label == "." || label == string(filepath.Separator) {
-							label = "默认项目"
+			ui.Column(c).FillWidth().Gap(5).Children(func() {
+				for _, g := range groups {
+					path := g.WorkspacePath
+					groupKey := g.Tasks[0].Task.WorkspaceID
+					if groupKey == "" {
+						groupKey = path
+					}
+					gc := c.Key("project-" + groupKey)
+					ui.Row(gc).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+						arrow, action := "▾  ", "折叠项目 "
+						if w.collapsedProjects[groupKey] {
+							arrow, action = "▸  ", "展开项目 "
 						}
-						idx = len(groups)
-						groupIdx[wsKey] = idx
-						groups = append(groups, railWorkspaceGroup{
-							WorkspacePath: wsKey,
-							Label:         label,
-						})
-					}
-					groups[idx].Tasks = append(groups[idx].Tasks, vm)
-				}
-
-				if len(groups) == 0 {
-					switch {
-					case strings.TrimSpace(w.railSearch) != "":
-						ui.Text(c, "没有匹配当前搜索词的任务或成员。").FontSize(11).TextColor(t.TextMuted).Wrap()
-					case w.railFilter == railFilterBlocked:
-						ui.Text(c, "当前没有需要处理的阻塞项。").FontSize(11).TextColor(t.TextMuted).Wrap()
-					default:
-						ui.Column(c.Key("rail-empty-terminal")).Gap(6).FillWidth().Children(func() {
-							ui.Text(c, fmt.Sprintf("当前仅有 %d 项已完结任务。", hiddenCount)).FontSize(11).TextColor(t.TextMuted).Wrap()
-							if hiddenCount > 0 && ui.Button(c.Key("rail-empty-show-all"), "查看全部").Padding(2, 8).FontSize(11).Clicked() {
-								w.railFilter = railFilterAll
-								w.requestRedraw()
-							}
-						})
-					}
-					return
-				}
-
-				for gi, grp := range groups {
-					gc := c.Key(fmt.Sprintf("ws-group-%d-%s", gi, grp.Label))
-					ui.Column(gc).Gap(6).FillWidth().Children(func() {
-						ui.Row(gc.Key("hdr")).Gap(4).AlignItems(ui.Center).FillWidth().Children(func() {
-							ui.Text(gc.Key("name"), "📁 "+grp.Label).Bold().FontSize(11).TextColor(t.TextMuted).SingleLine().Grow(1)
-							if grp.WorkspacePath != "" {
-								wsDir := grp.WorkspacePath
-								if ui.Button(gc.Key("add-session"), "+ 会话").Label("在项目新建会话 "+wsDir).Padding(1, 6).FontSize(10).Disabled(w.quickLaunchBusy).Clicked() {
-									w.quickLaunchSelected(wsDir)
-								}
-							}
-						})
-						for _, vm := range grp.Tasks {
-							w.renderRailTaskCard(gc, vm)
+						folder := ui.ButtonBase(gc.Key("fold")).Grow(1).Justify(ui.Start).Padding(4, 3).Label(action + path)
+						folder.Children(func() { ui.Text(gc, arrow+g.Label).SingleLine().Bold().FontSize(12) })
+						if folder.Clicked() {
+							w.collapsedProjects[groupKey] = !w.collapsedProjects[groupKey]
+						}
+						if path != "" && ui.Button(gc.Key("add"), "＋").Label("在项目新建对话 "+path).Padding(2, 6).Clicked() {
+							w.openConversationComposer(path)
 						}
 					})
-				}
-
-				if w.railFilter == railFilterActive && hiddenCount > 0 {
-					ui.Row(c.Key("rail-hidden-footer")).Padding(4, 2).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
-						ui.Text(c, fmt.Sprintf("已隐藏 %d 项已完结", hiddenCount)).FontSize(11).TextColor(t.TextMuted).Grow(1)
-						if ui.Button(c.Key("rail-show-all"), "查看全部").Padding(2, 6).FontSize(10).Clicked() {
-							w.railFilter = railFilterAll
-							w.requestRedraw()
+					if !w.collapsedProjects[groupKey] {
+						for _, vm := range g.Tasks {
+							w.renderConversationRow(gc, vm)
 						}
-					})
+					}
 				}
 			})
 		})
 	})
 }
 
-func (w *Workbench) renderRailTaskCard(c *ui.Context, vm railTaskVM) {
+func (w *Workbench) renderConversationRow(c *ui.Context, vm railTaskVM) {
 	t := c.Theme()
-	tc := c.Key("rail-task-" + vm.Task.ID)
-	isActive := vm.Task.ID == w.uiTaskID
-
-	card := ui.Column(tc).Padding(8).Radius(8).Gap(6).FillWidth()
-	if isActive {
-		card.Background(t.Surface)
-	}
-	// High-contrast Attention Ring when task or any worker is blocked.
-	if vm.Attention != nil {
-		ringCol := attentionColor(t, vm.Attention.Severity)
-		card.Border(2, ringCol)
-		if !isActive {
-			card.Background(t.Surface)
+	id := vm.Task.ID
+	c = c.Key("conversation-" + id)
+	ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+		row := ui.ButtonBase(c.Key("select")).Grow(1).Justify(ui.Start).Padding(6, 14).Radius(5).Label(vm.Task.Title)
+		if id == w.uiTaskID {
+			row.Background(t.Surface).Border(1, t.Accent)
 		}
-	} else if isActive {
-		card.Border(1.5, t.Accent)
-	} else {
-		card.Border(1, t.Border)
-	}
-
-	card.Children(func() {
-		// High-contrast Attention Ring banner + one-click jump CTA.
-		if vm.Attention != nil {
-			attn := *vm.Attention
-			ringCol := attentionColor(t, attn.Severity)
-			txtCol := attentionTextColor(t, attn.Severity)
-			ui.Row(tc.Key("ring-bar")).Label("注意力环 "+vm.Task.ID).Padding(4, 6).Radius(5).Gap(6).AlignItems(ui.Center).
-				Background(ringCol).FillWidth().Children(func() {
-				ui.Text(tc.Key("ring-label"), "● "+attn.Badge).
-					Bold().FontSize(11).TextColor(txtCol).SingleLine().Grow(1)
-				if ui.Button(tc.Key("jump-btn"), attn.ActionLabel).
-					Label("跳转处理 "+vm.Task.ID).
-					Padding(2, 6).FontSize(11).Clicked() {
-					w.jumpToAttention(attn)
-				}
-			})
-		}
-
-		// Clickable task title header (selects task and resets worker scope).
-		header := ui.ButtonBase(tc.Key("select")).Label(vm.Task.Title).
-			Padding(2, 2).Radius(4).Gap(6).AlignItems(ui.Center).FillWidth()
-		header.Children(func() {
-			ui.Text(tc.Key("title"), vm.Task.Title).Bold().FontSize(12).SingleLine().Grow(1)
-			if vm.Attention == nil {
-				stBadge := ui.Badge(tc.Key("status"), taskStatusLabel(vm.Task.Status))
-				switch vm.Task.Status {
-				case protocol.TaskWaitingConfirmation, protocol.TaskWaitingMerge:
-					stBadge.Background(t.Warning).TextColor(t.Background)
-				case protocol.TaskCompleted:
-					stBadge.Background(t.Success).TextColor(t.Background)
-				case protocol.TaskFailed:
-					stBadge.Background(t.Danger).TextColor(t.AccentText)
-				}
-			}
-		})
-		if header.Clicked() {
+		row.Children(func() { ui.Text(c, vm.Task.Title).SingleLine().FontSize(12) })
+		if row.Clicked() {
 			w.focusedWorkerID = ""
-			w.selectTask(vm.Task.ID)
+			w.boardRecipient = ""
+			w.selectTask(id)
+			w.focusTerminal = true
 		}
-
-		// Environment badges: worktree vs shared, Git branch, and +N / -M diff line stats.
-		ui.Row(tc.Key("env-row")).Gap(4).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
-			envBadge := ui.Badge(tc.Key("env"), vm.EnvBadge)
-			if vm.EnvBadge == "worktree" {
-				envBadge.Background(t.Accent).TextColor(t.AccentText)
+		row.ContextMenu(func(m *ui.Menu) {
+			if m.Item("重命名对话").Chosen() {
+				w.openRenameDialog(id, vm.Task.Title)
 			}
-			if vm.Branch != "" {
-				ui.Badge(tc.Key("branch"), truncateRunes(vm.Branch, 22))
+			if m.Item("在 Finder 中打开目录").Disabled(vm.WorkspacePath == "").Chosen() {
+				w.revealLocalPath(vm.WorkspacePath)
 			}
-			if !vm.DiffStats.Empty() {
-				ui.Badge(tc.Key("diffstat"), vm.DiffStats.Format())
+			if m.Item("复制终端连接命令").Chosen() {
+				w.copyText("swarx attach --task "+id, "连接命令")
 			}
 		})
-
-		// Live active tool action summary.
-		ui.Text(tc.Key("tool"), "动作: "+vm.ToolAction).FontSize(11).TextColor(t.TextMuted).SingleLine()
-
-		// Nested worker rows inside the vertical rail.
-		if len(vm.Workers) > 0 {
-			ui.Column(tc.Key("workers")).Gap(4).Padding(4, 0, 0, 0).
-				BorderWidth(1, 0, 0, 0).BorderColor(t.Border).FillWidth().Children(func() {
-				for _, wvm := range vm.Workers {
-					w.renderRailWorkerRow(tc, vm.Task, wvm)
-				}
-			})
-		}
-	})
-
-	card.ContextMenu(func(m *ui.Menu) {
-		if m.Item("重命名任务").Chosen() {
-			w.openRenameDialog(vm.Task.ID, vm.Task.Title)
-		}
-		if m.Item("在 Finder 中打开目录").Disabled(vm.WorkspacePath == "").Chosen() {
-			w.revealLocalPath(vm.WorkspacePath)
-		}
-		if m.Item("复制任务 ID").Chosen() {
-			w.copyText(vm.Task.ID, "任务 ID")
-		}
-		if m.Item("复制 swarx attach 命令").Chosen() {
-			w.copyText("swarx attach --task "+vm.Task.ID, "attach 命令")
-		}
-		if !vm.Task.Status.Terminal() {
-			m.Separator()
-			busy := w.review.taskLifecyclePending[vm.Task.ID]
-			if m.Item("标记完工").Disabled(busy).Chosen() {
-				w.requestCompleteTaskByID(vm.Task.ID)
-			}
-			if m.Item("取消任务").Disabled(busy).Chosen() {
-				w.requestCancelTask(vm.Task.ID, vm.Task.Title)
+		if a := vm.Attention; a != nil {
+			if ui.Button(c.Key("attention"), a.ActionLabel).Label("跳转处理 "+id).Padding(2, 5).FontSize(11).Clicked() {
+				w.jumpToAttention(*a)
 			}
 		}
 	})
-}
-
-func (w *Workbench) renderRailWorkerRow(c *ui.Context, task protocol.Task, wvm railWorkerVM) {
-	t := c.Theme()
-	wk := wvm.Worker
-	wc := c.Key("rail-worker-" + wk.ID)
-	isFocused := w.uiTaskID == task.ID && w.focusedWorkerID == wk.ID
-
-	row := ui.ButtonBase(wc).
-		Label("成员 @"+wk.Name+" "+task.ID).
-		Padding(5, 6).Radius(6).FillWidth()
-	if wvm.Attention != nil {
-		row.Border(2, attentionColor(t, wvm.Attention.Severity)).Background(t.Background)
-	} else if isFocused {
-		row.Border(2, t.Accent).Background(t.Surface)
-	} else {
-		row.Border(1, t.Border).Background(t.Background)
-	}
-
-	row.Children(func() {
-		ui.Column(wc.Key("col")).Gap(3).FillWidth().Children(func() {
-			ui.Row(wc.Key("top")).Gap(4).AlignItems(ui.Center).FillWidth().Children(func() {
-				if wk.Status == protocol.WorkerRunning || wk.Status == protocol.WorkerStarting {
-					ui.Spinner(wc.Key("spin")).FontSize(10).Label("成员运行中")
-				}
-				ui.Text(wc.Key("name"), "@"+wk.Name).Bold().FontSize(11).SingleLine().Grow(1)
-				ui.Badge(wc.Key("wenv"), wvm.EnvBadge)
-				if wvm.Attention != nil {
-					ui.Badge(wc.Key("wattn"), wvm.Attention.Badge).
-						Background(attentionColor(t, wvm.Attention.Severity)).
-						TextColor(attentionTextColor(t, wvm.Attention.Severity))
-				} else {
-					ui.Badge(wc.Key("wst"), workerStatusLabel(wk.Status))
-				}
-			})
-			ui.Row(wc.Key("meta")).Gap(4).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
-				if wvm.Branch != "" {
-					ui.Text(wc.Key("wbr"), truncateRunes(wvm.Branch, 20)).FontSize(10).TextColor(t.TextMuted).SingleLine()
-				}
-				if !wvm.DiffStats.Empty() {
-					ui.Badge(wc.Key("wdiff"), wvm.DiffStats.Format())
-				}
-			})
-			ui.Text(wc.Key("wtool"), wvm.ToolAction).FontSize(10).TextColor(t.TextMuted).SingleLine()
-		})
-	})
-
-	if row.Clicked() {
-		w.selectTask(task.ID)
-		w.focusedWorkerID = wk.ID
-		w.boardRecipient = wk.Name
-		w.inspectorOverride[task.ID] = true
-		if wvm.Attention != nil {
-			w.sideTab = wvm.Attention.TargetTab
-			w.setStatusHint(fmt.Sprintf("已聚焦 @%s · %s", wk.Name, wvm.Attention.Badge))
-		} else {
-			w.sideTab = sideTabStream
-			w.setStatusHint(fmt.Sprintf("已聚焦成员 @%s", wk.Name))
-		}
-	}
 }
 
 func (w *Workbench) renderTerminalPane(c *ui.Context) {
@@ -1765,69 +1297,51 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 	ui.Column(c).Fill().Children(func() {
 		ui.Row(c).Padding(6, 10).Gap(6).Wrap().AlignItems(ui.Center).
 			BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
-			label := "前台终端"
+			label := "终端"
 			if w.uiSnap != nil {
-				label = fmt.Sprintf("%s · %s · %s", w.uiSnap.Task.LeadAgent, filepath.Base(w.uiSnap.Workspace.RootPath), w.uiSnap.Task.Title)
+				label = formatAgentName(w.uiSnap.Task.LeadAgent)
 			}
 			ui.Text(c, label).Bold().FontSize(12).SingleLine().Grow(1)
-
-			if w.uiSnap != nil && w.uiSnap.UnreadLeadCount > 0 {
-				ui.Badge(c, fmt.Sprintf("未读 %d", w.uiSnap.UnreadLeadCount)).
-					Background(t.Warning).TextColor(t.Background)
-			}
 			taskID := w.uiTaskID
-			if !w.shouldShowInspector() && w.uiSnap != nil && !w.uiSnap.Task.Status.Terminal() {
-				if ui.Button(c.Key("term-add-member"), "派出成员").Padding(2, 6).FontSize(11).Clicked() {
-					w.openMemberComposer()
-				}
-				lifecycleBusy := w.review.taskLifecyclePending[taskID]
-				if ui.Button(c.Key("term-complete"), "完工").Label("标记完工 " + taskID).Padding(2, 6).FontSize(11).Disabled(lifecycleBusy).Clicked() {
-					w.requestCompleteTask(w.uiSnap, w.uiInbox)
-				}
-				if ui.Button(c.Key("term-cancel"), "取消").Label("取消任务 " + taskID).Padding(2, 6).FontSize(11).Disabled(lifecycleBusy).Clicked() {
-					w.requestCancelTask(taskID, w.uiSnap.Task.Title)
-				}
-			}
 			if w.uiSnap != nil {
-				if w.shouldShowInspector() {
-					if ui.Button(c.Key("toggle-inspector"), "收起侧栏").Padding(2, 6).FontSize(11).Clicked() {
-						if w.page != pageWorkbench {
-							w.closePage()
-						}
-						w.inspectorOverride[taskID] = false
-						w.requestRedraw()
-					}
-				} else {
-					if ui.Button(c.Key("toggle-inspector"), "展开侧栏").Padding(2, 6).FontSize(11).Clicked() {
-						w.inspectorOverride[taskID] = true
-						w.requestRedraw()
-					}
+				toggleLabel := "展开侧栏"
+				shown := w.shouldShowInspector()
+				if shown {
+					toggleLabel = "收起侧栏"
+				}
+				if ui.Button(c.Key("toggle-inspector"), "Swarm").Label(toggleLabel).Padding(3, 8).Clicked() {
+					w.inspectorOverride[taskID] = !shown
+					w.requestRedraw()
 				}
 			}
-			if w.uiTerm != nil {
-				if ui.Button(c.Key("term-search-btn"), "搜索").Label("终端内搜索").Padding(2, 6).FontSize(11).Clicked() {
+			ui.PopoverMenuButton(c.Key("terminal-tools"), "⋯", func(m *ui.Menu) {
+				if m.Item("搜索终端").Disabled(w.uiTerm == nil).Chosen() {
 					w.toggleTerminalFind()
 				}
-			}
-			if w.uiConn != nil {
-				if ui.Button(c, "清屏").Padding(2, 6).FontSize(11).Clicked() {
+				if m.Item("清屏").Disabled(w.uiConn == nil).Chosen() {
 					conn := w.uiConn
 					w.runAction(func(_ context.Context) {
 						if err := conn.ClearScreen(); err != nil {
-							w.setNotice(fmt.Sprintf("清屏失败: %v", err))
+							w.setNotice(fmt.Sprintf("清屏失败：%v", err))
 						}
 					})
 				}
-			}
-			if w.uiSessionID != "" {
-				if ui.Button(c, "重连终端").Padding(2, 6).FontSize(11).Clicked() {
+				if m.Item("重连终端").Disabled(w.uiSessionID == "").Chosen() {
 					w.runAction(func(ctx context.Context) {
 						if err := w.connectTaskTerminal(ctx, taskID, reconnectTerminal); err != nil {
 							w.setNotice(fmt.Sprintf("重连终端失败：%v", err))
 						}
 					})
 				}
-			}
+				if m.Item("查看 Diff").Disabled(taskID == "").Chosen() {
+					w.inspectorOverride[taskID] = true
+					w.sideTab = sideTabDiff
+					w.requestRedraw()
+				}
+				if m.Item("成员配置").Chosen() {
+					w.openWorkspaceProfiles()
+				}
+			}).Label("终端操作").Padding(3, 6)
 		})
 
 		if w.uiTerm != nil {
@@ -1862,10 +1376,10 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 		} else {
 			ui.Column(c).Grow(1).FillWidth().Padding(24).Gap(10).AlignItems(ui.Center).Justify(ui.Center).Children(func() {
 				if w.uiSnap != nil {
-					ui.Text(c, "此任务尚未连接负责人会话").Bold().FontSize(14)
+					ui.Text(c, "终端未连接").Bold().FontSize(14)
 					ui.Text(c, w.uiSnap.Workspace.RootPath).TextColor(t.TextMuted).FontSize(12)
 					if !w.uiSnap.Task.Status.Terminal() {
-						if ui.PrimaryButton(c.Key("center-open-lead"), "打开负责人会话").Padding(6, 16).Clicked() {
+						if ui.PrimaryButton(c.Key("center-open-lead"), "打开终端").Padding(6, 16).Clicked() {
 							w.openLead(w.uiSnap.Task.ID)
 						}
 					}
@@ -1880,7 +1394,7 @@ func (w *Workbench) renderWorkerConsolePane(c *ui.Context, wk protocol.Worker) {
 	taskID := w.uiSnap.Task.ID
 	stats := WorkerDiffStats(wk, w.uiDiffs)
 
-	ui.Column(c.Key("worker-console-"+wk.ID)).Fill().Children(func() {
+	ui.Column(c.Key("worker-console-" + wk.ID)).Fill().Children(func() {
 		// Console header bar with prominent return-to-lead-terminal CTA.
 		ui.Row(c.Key("console-hdr")).Padding(6, 10).Gap(6).Wrap().AlignItems(ui.Center).
 			BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
@@ -2010,7 +1524,7 @@ func (w *Workbench) renderWorkerConsolePane(c *ui.Context, wk protocol.Worker) {
 				BorderWidth(1, 0, 0, 0).BorderColor(t.Border).FillWidth().Children(func() {
 				draft := w.workerConsoleDraft[wk.ID]
 				in := ui.TextInput(c.Key("console-input"), &draft).
-					Placeholder("直接对 @"+wk.Name+" 下达指令（回车发送并唤醒）").
+					Placeholder("直接对 @" + wk.Name + " 下达指令（回车发送并唤醒）").
 					Label("向成员发指令 " + wk.Name).
 					Disabled(w.boardSending).
 					Grow(1)
@@ -2019,8 +1533,7 @@ func (w *Workbench) renderWorkerConsolePane(c *ui.Context, wk protocol.Worker) {
 					Label("发送控制台指令 "+wk.Name).
 					Disabled(w.boardSending || strings.TrimSpace(draft) == "").
 					Clicked() || in.Submitted() {
-					w.workerConsoleDraft[wk.ID] = ""
-					w.sendBoardInstruction(taskID, wk.Name, draft)
+					w.sendBoardInstruction(taskID, wk.Name, draft, func() { delete(w.workerConsoleDraft, wk.ID) })
 				}
 			})
 		}
@@ -2128,115 +1641,60 @@ func (w *Workbench) renderSidePanel(c *ui.Context) {
 	triage := w.collectTriageData(nil)
 
 	ui.Column(c).Fill().Children(func() {
-		ui.Row(c).Padding(8, 10).Gap(8).AlignItems(ui.Center).
+		ui.Row(c.Key("side-tabs")).Padding(8, 10).Gap(8).Wrap().AlignItems(ui.Center).FillWidth().
 			BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
-			ui.Segmented(c, &w.sideTab, "协作与待办", "Diff").
+			ui.Segmented(c.Key("side-tab-picker"), &w.sideTab, "Board", "Members", "Diff").
 				FillEqually().Label("侧栏视图").Grow(1)
-			if triage.total > 0 {
-				ui.Badge(c, fmt.Sprintf("待办 %d", triage.total)).
-					Background(t.Warning).TextColor(t.Background)
+			if triage.total > 0 && w.sideTab != sideTabBoard {
+				if ui.Button(c.Key("side-tasks"), fmt.Sprintf("待办 %d", triage.total)).
+					Padding(2, 6).FontSize(11).TextColor(t.Warning).Clicked() {
+					w.openBoardTriage()
+				}
+			}
+			if w.uiSnap != nil && !w.uiSnap.Task.Status.Terminal() {
+				w.renderPolicyControl(c, w.uiSnap)
 			}
 		})
 
 		ui.Column(c).Grow(1).FillWidth().Children(func() {
 			switch w.sideTab {
+			case sideTabMembers:
+				w.renderMembersTab(c)
 			case sideTabDiff:
 				w.renderDiffTab(c)
 			default:
-				ui.Scroll(c.Key("stream-scroll")).Grow(1).FillWidth().Padding(12).Children(func() {
-					w.renderStreamTab(c)
-				})
+				w.renderBoardTab(c, triage)
 			}
 		})
 	})
 }
 
-func (w *Workbench) renderStreamTab(c *ui.Context) {
+func (w *Workbench) openBoardTriage() {
+	w.sideTab = sideTabBoard
+	w.boardScroll.Y = 0
+	w.requestRedraw()
+}
+
+func (w *Workbench) renderBoardTab(c *ui.Context, triage triageBundle) {
 	t := c.Theme()
-	ui.Column(c).Gap(12).FillWidth().Children(func() {
-		if w.uiSnap == nil {
-			ui.Text(c, "请在左侧任务栏选择一个协作任务以查看协作与待办。").TextColor(t.TextMuted)
-			return
-		}
-		taskID := w.uiSnap.Task.ID
-		focused := w.focusedWorker()
-
-		if focused != nil {
-			ui.Row(c.Key("focus-banner")).Padding(8, 10).Radius(8).Gap(8).Wrap().AlignItems(ui.Center).
-				Background(t.Surface).Border(1.5, t.Accent).FillWidth().Children(func() {
-				ui.Text(c, "当前聚焦: @"+focused.Name).Bold().FontSize(12).Grow(1)
-				ui.Badge(c, workerRoleLabel(focused.Role))
-				ui.Badge(c, workerStatusLabel(focused.Status))
-				if focused.BranchName != "" || !WorkerDiffStats(*focused, w.uiDiffs).Empty() {
-					if ui.Button(c.Key("focus-diff"), "查看成员 Diff").Padding(2, 8).FontSize(11).Clicked() {
-						w.showWorkerDiff(taskID, *focused)
-					}
-				}
-				if ui.Button(c.Key("clear-focus"), "查看全部成员").Padding(2, 8).FontSize(11).Clicked() {
-					w.focusedWorkerID = ""
-					w.boardRecipient = ""
-					w.requestRedraw()
-				}
-			})
-		} else if len(w.uiSnap.Workers) > 0 || w.uiSnap.Task.Status.Terminal() {
-			w.renderTaskStageStrip(c)
-		}
-
-		triage := w.collectTriageData(focused)
-
-		// 1. Unified Triage Queue (permissions, clarifications, merges, circuit-breakers/quota).
-		w.renderTriageSection(c, taskID, focused)
-
-		// 2. Task strategy, approval mode, merge auth, and task completion/cancel controls.
-		w.renderTaskPolicyCard(c)
-
-		if focused != nil {
-			// Center pane already owns the full worker transcript & compose bar.
-			w.renderWorkersSection(c, focused)
-			return
-		}
-
-		if triage.total == 0 {
-			// When nothing blocks triage, elevate the message board conversation above worker cards.
-			w.renderTimelineSection(c, nil)
-			w.renderWorkersSection(c, nil)
-		} else {
-			// Keep live worker controls directly accessible beneath triage alerts.
-			w.renderWorkersSection(c, nil)
-			w.renderTimelineSection(c, nil)
-		}
+	if w.uiSnap == nil {
+		ui.Text(c, "正在读取对话…").Padding(12).TextColor(t.TextMuted)
+		return
+	}
+	taskID := w.uiSnap.Task.ID
+	if !w.uiSnap.Task.Status.Terminal() {
+		w.renderBoardComposer(c.Key("board-compose"), taskID)
+	}
+	ui.Scroll(c.Key("board-scroll-" + taskID)).TrackScroll(&w.boardScroll).Grow(1).FillWidth().Padding(12).Children(func() {
+		ui.Column(c.Key("board-content")).Gap(12).FillWidth().Children(func() {
+			w.renderTriageSection(c, taskID, triage)
+			w.renderBoardPosts(c, triage.clarifications)
+		})
 	})
 }
 
-func (w *Workbench) renderTaskStageStrip(c *ui.Context) {
+func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, triage triageBundle) {
 	t := c.Theme()
-	step, labels, detail := taskStageProgress(w.uiSnap, w.uiInbox, w.uiBoard)
-	ui.Row(c.Key("stage-strip")).Padding(6, 10).Radius(8).Background(t.Surface).Border(1, t.Border).
-		Gap(4).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
-		for i, lbl := range labels {
-			if i > 0 {
-				ui.Text(c, "→").FontSize(10).TextColor(t.TextMuted)
-			}
-			b := ui.Badge(c.Key(fmt.Sprintf("stage-%d", i)), lbl)
-			if i < step {
-				b.Background(t.Success).TextColor(t.Background)
-			} else if i == step {
-				if w.uiSnap != nil && (w.uiSnap.Task.Status == protocol.TaskFailed || w.uiSnap.Task.Status == protocol.TaskCancelled) {
-					b.Background(t.Danger).TextColor(t.AccentText)
-				} else {
-					b.Background(t.Accent).TextColor(t.AccentText)
-				}
-			}
-		}
-		if detail != "" {
-			ui.Text(c, detail).FontSize(11).TextColor(t.TextMuted).Grow(1)
-		}
-	})
-}
-
-func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, focused *protocol.Worker) {
-	t := c.Theme()
-	triage := w.collectTriageData(focused)
 	if triage.total == 0 {
 		return
 	}
@@ -2254,10 +1712,7 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, focused *p
 
 	ui.Column(c.Key("triage-section")).Padding(8).Radius(8).Gap(5).
 		Background(t.Surface).Border(1.5, t.Warning).FillWidth().Children(func() {
-		ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
-			ui.Text(c, fmt.Sprintf("待你拍板（%d）", triage.total)).Bold().FontSize(12).Grow(1)
-			ui.Badge(c, "需处理").Background(t.Warning).TextColor(t.Background)
-		})
+		ui.Text(c, fmt.Sprintf("待处理（%d）", triage.total)).Bold().FontSize(12)
 
 		// 1a. Pending permissions.
 		if len(triage.perms) > 0 {
@@ -2316,7 +1771,7 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, focused *p
 						})
 					}
 					ui.Row(pc).Gap(6).Wrap().Children(func() {
-						if ui.PrimaryButton(pc.Key("allow"), "允许一次").Label("允许一次 " + pr.ID).Padding(2, 8).FontSize(11).Disabled(permBusy).Clicked() {
+						if ui.PrimaryButton(pc.Key("allow"), "允许一次").Label("允许一次 "+pr.ID).Padding(2, 8).FontSize(11).Disabled(permBusy).Clicked() {
 							w.review.permsPending[pr.ID] = true
 							w.removePendingPermissionLocal(taskID, pr.ID)
 							w.runAction(func(ctx context.Context) {
@@ -2338,7 +1793,7 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, focused *p
 							})
 						}
 						if !pr.NonDelegable && curMode != protocol.ApprovalAlwaysAllow {
-							if ui.Button(pc.Key("allow-always"), "允许并持续同意").Label("允许并持续同意 " + pr.ID).Padding(2, 8).FontSize(11).Disabled(permBusy).Clicked() {
+							if ui.Button(pc.Key("allow-always"), "允许并持续同意").Label("允许并持续同意 "+pr.ID).Padding(2, 8).FontSize(11).Disabled(permBusy).Clicked() {
 								w.review.permsPending[pr.ID] = true
 								w.removePendingPermissionLocal(taskID, pr.ID)
 								w.runAction(func(ctx context.Context) {
@@ -2365,13 +1820,13 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, focused *p
 									if modeErr != nil {
 										w.setNotice(fmt.Sprintf("已允许 %s，但开启持续同意失败: %v", pr.ToolName, modeErr))
 									} else {
-										w.setNotice(fmt.Sprintf("已允许 %s 并开启本任务持续同意", pr.ToolName))
+										w.setNotice(fmt.Sprintf("已允许 %s 并开启本次协作持续同意", pr.ToolName))
 									}
 									_ = w.RefreshTask(ctx, taskID)
 								})
 							}
 						}
-						if ui.Button(pc.Key("deny"), "拒绝").Label("拒绝 " + pr.ID).Padding(2, 8).FontSize(11).Disabled(permBusy).Clicked() {
+						if ui.Button(pc.Key("deny"), "拒绝").Label("拒绝 "+pr.ID).Padding(2, 8).FontSize(11).Disabled(permBusy).Clicked() {
 							w.review.permsPending[pr.ID] = true
 							w.removePendingPermissionLocal(taskID, pr.ID)
 							w.runAction(func(ctx context.Context) {
@@ -2445,15 +1900,15 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, focused *p
 						ui.Text(mc, "冲突文件: "+strings.Join(m.ConflictedFiles, ", ")).FontSize(10).TextColor(t.Danger)
 					}
 					ui.Row(mc).Gap(6).Wrap().Children(func() {
-						if ui.PrimaryButton(mc.Key("merge"), "仅本次合入").Label("仅本次合入 " + m.BranchName).Padding(2, 8).FontSize(11).Disabled(merging).Clicked() {
+						if ui.PrimaryButton(mc.Key("merge"), "仅本次合入").Label("仅本次合入 "+m.BranchName).Padding(2, 8).FontSize(11).Disabled(merging).Clicked() {
 							w.mergeBranch(taskID, m, false)
 						}
 						if !w.uiSnap.Task.AllowLeadMerge {
-							if ui.Button(mc.Key("merge-allow"), "合入并开启持续代合入").Label("合入并开启持续代合入 " + m.BranchName).Padding(2, 8).FontSize(11).Disabled(merging).Clicked() {
+							if ui.Button(mc.Key("merge-allow"), "合入并开启持续代合入").Label("合入并开启持续代合入 "+m.BranchName).Padding(2, 8).FontSize(11).Disabled(merging).Clicked() {
 								w.mergeBranch(taskID, m, true)
 							}
 						}
-						if ui.Button(mc.Key("viewdiff"), "查看分支 Diff").Label("查看分支 Diff " + m.BranchName).Padding(2, 8).FontSize(11).Clicked() {
+						if ui.Button(mc.Key("viewdiff"), "查看分支 Diff").Label("查看分支 Diff "+m.BranchName).Padding(2, 8).FontSize(11).Clicked() {
 							w.showMergeDiff(taskID, m)
 						}
 					})
@@ -2471,7 +1926,7 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, focused *p
 					ui.Row(ic).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
 						ui.Text(ic, "@"+witem.Name).Bold().FontSize(12)
 						if witem.ReworkCount >= limit {
-							ui.Badge(ic, fmt.Sprintf("熔断 %d/%d", witem.ReworkCount, limit)).Background(t.Danger).TextColor(t.AccentText)
+							ui.Badge(ic, fmt.Sprintf("返工 %d/%d", witem.ReworkCount, limit)).Background(t.Danger).TextColor(t.AccentText)
 						}
 						if witem.Status == protocol.WorkerQuotaExhausted {
 							ui.Badge(ic, "配额耗尽").Background(t.Danger).TextColor(t.AccentText)
@@ -2489,7 +1944,7 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, focused *p
 						Label("干预指导 " + witem.Name).FillWidth()
 					w.retryDrafts[witem.ID] = guide
 					ui.Row(ic).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-						if ui.PrimaryButton(ic.Key("retry"), "附言重试").Label("干预重试 " + witem.Name).Clicked() || in.Submitted() {
+						if ui.PrimaryButton(ic.Key("retry"), "附言重试").Label("干预重试 "+witem.Name).Clicked() || in.Submitted() {
 							prompt := strings.TrimSpace(guide)
 							w.retryDrafts[witem.ID] = ""
 							w.triggerWorkerRetry(taskID, witem, prompt)
@@ -2518,55 +1973,6 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, focused *p
 				})
 			}
 		}
-	})
-}
-
-func (w *Workbench) renderTaskPolicyCard(c *ui.Context) {
-	t := c.Theme()
-	snap := w.uiSnap
-	taskID := snap.Task.ID
-
-	ui.Column(c.Key("task-policy")).Padding(8).Radius(8).Background(t.Surface).Border(1, t.Border).Gap(5).FillWidth().Children(func() {
-		ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
-			ui.Text(c, snap.Task.Title).Bold().FontSize(12).SingleLine().Grow(1)
-			stBadge := ui.Badge(c, taskStatusLabel(snap.Task.Status))
-			switch snap.Task.Status {
-			case protocol.TaskWaitingConfirmation, protocol.TaskWaitingMerge:
-				stBadge.Background(t.Warning).TextColor(t.Background)
-			case protocol.TaskCompleted:
-				stBadge.Background(t.Success).TextColor(t.Background)
-			case protocol.TaskFailed:
-				stBadge.Background(t.Danger).TextColor(t.AccentText)
-			}
-			if ui.Button(c.Key("rename-task"), "重命名").Label("重命名任务").Padding(2, 6).FontSize(11).Clicked() {
-				w.openRenameDialog(taskID, snap.Task.Title)
-			}
-			if !snap.Task.Status.Terminal() {
-				lifecycleBusy := w.review.taskLifecyclePending[taskID]
-				if ui.Button(c.Key("review-lead"), "终端").Label("回到负责人会话").Padding(2, 6).FontSize(11).Clicked() {
-					w.openLead(taskID)
-				}
-				if ui.PrimaryButton(c.Key("complete-task"), "完工").Label("标记完工 " + taskID).Padding(2, 6).FontSize(11).Disabled(lifecycleBusy).Clicked() {
-					w.requestCompleteTask(snap, w.uiInbox)
-				}
-				if ui.Button(c.Key("cancel-task"), "取消").Label("取消任务 " + taskID).Padding(2, 6).FontSize(11).Disabled(lifecycleBusy).Clicked() {
-					w.requestCancelTask(taskID, snap.Task.Title)
-				}
-			}
-		})
-		if strings.TrimSpace(snap.Task.Goal) != "" {
-			ui.Text(c, snap.Task.Goal).FontSize(11).TextColor(t.TextMuted).SingleLine()
-		}
-
-		// Compact approval mode + merge authorization Popover control.
-		ui.Row(c).Gap(6).AlignItems(ui.Center).Wrap().FillWidth().Children(func() {
-			ui.Badge(c, "负责人: "+snap.Task.LeadAgent)
-			if !snap.Task.Status.Terminal() {
-				w.renderPolicyControl(c, snap.Task)
-			} else {
-				ui.Badge(c, "审批模式: "+approvalModeLabel(snap.Task.LeadApprovalMode))
-			}
-		})
 	})
 }
 
@@ -2668,223 +2074,171 @@ func (w *Workbench) triggerSwitchProfile(taskID string, wk protocol.Worker, targ
 	})
 }
 
-func (w *Workbench) renderWorkersSection(c *ui.Context, focused *protocol.Worker) {
+func (w *Workbench) renderMembersTab(c *ui.Context) {
 	t := c.Theme()
-	taskID := w.uiSnap.Task.ID
-	profileIDs := make([]string, 0, len(w.uiProfiles))
-	for _, p := range availableMemberProfiles(w.uiProfiles) {
-		profileIDs = append(profileIDs, p.ID)
-	}
-
-	ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
-		ui.Text(c, fmt.Sprintf("本任务成员（%d）", len(w.uiSnap.Workers))).Bold().FontSize(13).Grow(1)
-		if !w.uiSnap.Task.Status.Terminal() && ui.Button(c.Key("add-member"), "派出成员").Clicked() {
-			w.openMemberComposer()
-		}
-	})
-	if len(w.uiSnap.Workers) == 0 {
-		ui.Text(c, "尚未派出后台成员（也可直接在左侧终端让负责人自动拆解派工）。").TextColor(t.TextMuted).FontSize(12).Wrap()
+	if w.uiSnap == nil {
+		ui.Text(c, "正在读取对话…").Padding(12).TextColor(t.TextMuted)
 		return
 	}
 
-	for _, worker := range w.uiSnap.Workers {
-		if focused != nil && worker.ID != focused.ID {
-			continue
-		}
-		wk := worker
-		wc := c.Key("worker-" + wk.ID)
-		isTerminal := w.uiSnap.Task.Status.Terminal()
-		cardGap := float32(6)
-		cardPad := float32(9)
-		if isTerminal {
-			cardGap = 4
-			cardPad = 7
-		}
-		ui.Column(wc).Padding(cardPad).Radius(8).Background(t.Surface).Border(1, t.Border).Gap(cardGap).FillWidth().Children(func() {
-			ui.Row(wc).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-				if wk.Status == protocol.WorkerRunning || wk.Status == protocol.WorkerStarting {
-					ui.Spinner(wc.Key("spin")).FontSize(11).Label("成员运行中")
-				}
-				ui.Text(wc, "@"+wk.Name).Bold()
-				ui.Badge(wc, workerRoleLabel(wk.Role))
-				ui.Badge(wc, wk.ProfileID)
-				stBadge := ui.Badge(wc, workerStatusLabel(wk.Status))
-				switch wk.Status {
-				case protocol.WorkerRunning:
-					stBadge.Background(t.Accent).TextColor(t.AccentText)
-				case protocol.WorkerWaitingPermission, protocol.WorkerWaitingClarification:
-					stBadge.Background(t.Warning).TextColor(t.Background)
-				case protocol.WorkerFailed, protocol.WorkerQuotaExhausted:
-					stBadge.Background(t.Danger).TextColor(t.AccentText)
-				}
-				if wk.ReworkCount > 0 {
-					rw := ui.Badge(wc, fmt.Sprintf("返工 %d/%d", wk.ReworkCount, w.uiSnap.Task.ReworkLimit))
-					if w.uiSnap.Task.ReworkLimit > 0 && wk.ReworkCount >= w.uiSnap.Task.ReworkLimit {
-						rw.Background(t.Danger).TextColor(t.AccentText)
-					}
-				}
-			})
-
-			if wk.BranchName != "" {
-				meta := "分支: " + wk.BranchName
-				if wk.HeadSHA != "" {
-					meta += " · SHA " + shortSHA(wk.HeadSHA)
-				}
-				ui.Text(wc, meta).FontSize(11).TextColor(t.TextMuted)
-			}
-			if wk.LastError != "" {
-				ui.Text(wc, "最近错误: "+wk.LastError).FontSize(11).TextColor(t.Danger)
-			}
-
-			// Inline recent 2 tool activities for this worker, falling back to latest board reply.
-			if recent := RecentWorkerActivities(wk, w.uiActivities, 2); len(recent) > 0 {
-				for idx, act := range recent {
-					line := fmt.Sprintf("· [%s] %s", act.Timestamp.Format("15:04:05"), formatActivitySummary(act))
-					ui.Text(wc.Key(fmt.Sprintf("recent-%d", idx)), line).FontSize(11).TextColor(t.TextMuted)
-				}
-			} else if reply := LatestWorkerBoardSummary(wk, w.uiBoard); reply != "" {
-				ui.Text(wc.Key("board-reply"), reply).FontSize(11).TextColor(t.TextMuted).SingleLine()
-			}
-
-			hasDiffBtn := wk.BranchName != "" || !WorkerDiffStats(wk, w.uiDiffs).Empty()
-			workerBusy := w.review.workerOpsPending[wk.ID]
-			// Hide dead Stop/Retry/Switch operational controls on terminal tasks.
-			if !isTerminal || hasDiffBtn {
-				ui.Row(wc).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-					if !isTerminal {
-						if ui.Button(wc.Key("stop"), "停止").Label("停止 " + wk.Name).Disabled(workerBusy).Clicked() {
-							w.requestStopWorker(taskID, wk)
-						}
-						if ui.Button(wc.Key("retry"), "重试").Label("重试 " + wk.Name).Disabled(workerBusy).Clicked() {
-							prompt := strings.TrimSpace(w.retryDrafts[wk.ID])
-							w.retryDrafts[wk.ID] = ""
-							w.triggerWorkerRetry(taskID, wk, prompt)
-						}
-
-						if len(profileIDs) > 0 {
-							chosen := w.selectSwitchTarget(wk, profileIDs)
-							ui.Select(wc.Key("sel"), &chosen, profileIDs).Label("目标预设 " + wk.Name)
-							w.switchChoice[wk.ID] = chosen
-
-							targetProfile := chosen
-							if ui.PrimaryButton(wc.Key("switch"), "换预设续跑").Label("换预设续跑 " + wk.Name).Disabled(workerBusy).Clicked() {
-								w.triggerSwitchProfile(taskID, wk, targetProfile)
-							}
-						}
-					}
-					if hasDiffBtn {
-						if ui.Button(wc.Key("wdiff"), "查看分支 Diff").Label("查看成员 Diff " + wk.Name).Clicked() {
-							w.showWorkerDiff(taskID, wk)
-						}
-					}
-				})
+	task := w.uiSnap.Task
+	if !task.Status.Terminal() {
+		ui.Row(c.Key("members-tools")).Padding(8, 12).FillWidth().
+			BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
+			if ui.Button(c.Key("add-member"), "派出成员").Padding(2, 8).FontSize(11).Clicked() {
+				w.openMemberComposer()
 			}
 		})
+	}
+	ui.Scroll(c.Key("members-scroll-" + task.ID)).Grow(1).FillWidth().Padding(12).Children(func() {
+		ui.Column(c.Key("members-list")).Gap(6).FillWidth().Children(func() {
+			if len(w.uiSnap.Workers) == 0 {
+				ui.Text(c, "尚未派出成员。").TextColor(t.TextMuted).FontSize(12)
+			}
+			for _, wk := range w.uiSnap.Workers {
+				w.renderMemberRow(c.Key("member-"+wk.ID), task, wk)
+			}
+		})
+	})
+}
+
+func (w *Workbench) renderMemberRow(c *ui.Context, task protocol.Task, wk protocol.Worker) {
+	t := c.Theme()
+	selected := w.focusedWorkerID == wk.ID
+	row := ui.ButtonBase(c).Label("成员 @"+wk.Name+" "+task.ID).
+		Padding(6, 8).Radius(6).FillWidth()
+	if selected {
+		row.Background(t.Surface).Border(1, t.Accent)
+	} else {
+		row.Background(t.Background).Border(1, t.Border)
+	}
+	row.Children(func() {
+		ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
+			if wk.Status == protocol.WorkerStarting || wk.Status == protocol.WorkerRunning {
+				ui.Spinner(c.Key("running")).FontSize(10).Label("成员运行中")
+			}
+			ui.Column(c.Key("identity")).Gap(2).Grow(1).Children(func() {
+				ui.Text(c, "@"+wk.Name).Bold().FontSize(12).SingleLine()
+				if wk.ProfileID != "" {
+					ui.Text(c, wk.ProfileID).FontSize(10).TextColor(t.TextMuted).SingleLine()
+				}
+			})
+			status := ui.Badge(c.Key("status"), workerStatusLabel(wk.Status))
+			switch wk.Status {
+			case protocol.WorkerWaitingPermission, protocol.WorkerWaitingClarification:
+				status.Background(t.Warning).TextColor(t.Background)
+			case protocol.WorkerFailed, protocol.WorkerQuotaExhausted:
+				status.Background(t.Danger).TextColor(t.AccentText)
+			}
+		})
+	})
+	if row.Clicked() {
+		w.focusedWorkerID = wk.ID
+		w.boardRecipient = wk.Name
+		w.requestRedraw()
+	}
+	if selected {
+		w.renderMemberActions(c, task, wk)
 	}
 }
 
-func (w *Workbench) renderTimelineSection(c *ui.Context, focused *protocol.Worker) {
-	t := c.Theme()
-	taskID := w.uiSnap.Task.ID
-
-	ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().FillWidth().Children(func() {
-		ui.Text(c, "协作消息板与实时活动").Bold().FontSize(13).Grow(1)
-		ui.Segmented(c.Key("stream-filter"), &w.streamFilter, "全部", "消息板", "工具流").Label("动态过滤")
+func (w *Workbench) renderMemberActions(c *ui.Context, task protocol.Task, wk protocol.Worker) {
+	active := !task.Status.Terminal()
+	hasDiff := wk.BranchName != "" || !WorkerDiffStats(wk, w.uiDiffs).Empty()
+	hasTriage := w.collectTriageData(&wk).total > 0
+	if !active && !hasDiff && !hasTriage {
+		return
+	}
+	busy := w.review.workerOpsPending[wk.ID]
+	ui.Row(c.Key("actions")).Padding(4, 8).Gap(6).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
+		if hasTriage && ui.Button(c.Key("triage"), "处理待办").Padding(2, 8).FontSize(11).Clicked() {
+			w.openBoardTriage()
+		}
+		if hasDiff && ui.Button(c.Key("diff"), "查看 Diff").Label("查看成员 Diff "+wk.Name).
+			Padding(2, 8).FontSize(11).Clicked() {
+			w.showWorkerDiff(task.ID, wk)
+		}
+		if !active {
+			return
+		}
+		if ui.Button(c.Key("stop"), "停止").Label("停止 "+wk.Name).Padding(2, 8).FontSize(11).Disabled(busy).Clicked() {
+			w.requestStopWorker(task.ID, wk)
+		}
+		if ui.Button(c.Key("retry"), "重试").Label("重试 "+wk.Name).Padding(2, 8).FontSize(11).Disabled(busy).Clicked() {
+			prompt := strings.TrimSpace(w.retryDrafts[wk.ID])
+			w.retryDrafts[wk.ID] = ""
+			w.triggerWorkerRetry(task.ID, wk, prompt)
+		}
+		var profileIDs []string
+		for _, p := range availableMemberProfiles(w.uiProfiles) {
+			profileIDs = append(profileIDs, p.ID)
+		}
+		if len(profileIDs) > 0 {
+			chosen := w.selectSwitchTarget(wk, profileIDs)
+			ui.Select(c.Key("profile"), &chosen, profileIDs).Label("目标预设 " + wk.Name)
+			w.switchChoice[wk.ID] = chosen
+			if ui.Button(c.Key("switch"), "换预设续跑").Label("换预设续跑 "+wk.Name).
+				Padding(2, 8).FontSize(11).Disabled(busy).Clicked() {
+				w.triggerSwitchProfile(task.ID, wk, chosen)
+			}
+		}
 	})
+}
 
-	// Interactive message board composer.
-	if !w.uiSnap.Task.Status.Terminal() {
-		recipients := []string{protocol.MemberLead, protocol.MemberAll}
-		for _, wk := range w.uiSnap.Workers {
-			if wk.Name != "" && !slices.Contains(recipients, wk.Name) {
-				recipients = append(recipients, wk.Name)
-			}
+func (w *Workbench) renderBoardComposer(c *ui.Context, taskID string) {
+	recipients := []string{protocol.MemberLead, protocol.MemberAll}
+	for _, wk := range w.uiSnap.Workers {
+		if wk.Name != "" && !slices.Contains(recipients, wk.Name) {
+			recipients = append(recipients, wk.Name)
 		}
-		if w.boardRecipient == "" || !slices.Contains(recipients, w.boardRecipient) {
-			if focused != nil && slices.Contains(recipients, focused.Name) {
-				w.boardRecipient = focused.Name
-			} else {
-				w.boardRecipient = protocol.MemberLead
-			}
+	}
+	if !slices.Contains(recipients, w.boardRecipient) {
+		w.boardRecipient = protocol.MemberLead
+	}
+	ui.Row(c.Key("board-composer")).Padding(8, 12).Gap(6).AlignItems(ui.Center).FillWidth().
+		BorderWidth(0, 0, 1, 0).BorderColor(c.Theme().Border).Children(func() {
+		ui.Select(c.Key("board-to"), &w.boardRecipient, recipients).Label("消息板收件人")
+		draft := w.boardDrafts[taskID]
+		in := ui.TextInput(c.Key("board-input-"+taskID), &draft).
+			Placeholder("写一条消息…").
+			Label("填写消息板指令").
+			Disabled(w.boardSending).
+			Grow(1)
+		w.boardDrafts[taskID] = draft
+		if ui.PrimaryButton(c.Key("board-send"), "发送").
+			Label("发送消息板指令").
+			Disabled(w.boardSending || strings.TrimSpace(draft) == "").
+			Clicked() || in.Submitted() {
+			w.sendBoardInstruction(taskID, w.boardRecipient, draft, func() { delete(w.boardDrafts, taskID) })
 		}
-		ui.Row(c.Key("board-composer")).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
-			ui.Select(c.Key("board-to"), &w.boardRecipient, recipients).Label("消息板收件人")
-			in := ui.TextInput(c.Key("board-input"), &w.boardDraft).
-				Placeholder("向消息板发送指令（可唤醒指定成员）").
-				Label("填写消息板指令").
-				Disabled(w.boardSending).
-				Grow(1)
-			if ui.PrimaryButton(c.Key("board-send"), "发送指令").
-				Label("发送消息板指令").
-				Disabled(w.boardSending || strings.TrimSpace(w.boardDraft) == "").
-				Clicked() || in.Submitted() {
-				w.sendBoardInstruction(taskID, w.boardRecipient, w.boardDraft)
-			}
+	})
+}
+
+func (w *Workbench) renderBoardPosts(c *ui.Context, pending []protocol.BoardPost) {
+	t := c.Theme()
+	if len(w.uiBoard) == 0 {
+		ui.Text(c, "暂无消息。").TextColor(t.TextMuted).FontSize(12)
+		return
+	}
+	for i := len(w.uiBoard) - 1; i >= 0; i-- {
+		post := w.uiBoard[i]
+		if slices.ContainsFunc(pending, func(p protocol.BoardPost) bool { return p.ID == post.ID }) {
+			continue
+		}
+		pc := c.Key(fmt.Sprintf("post-%d-%s", post.Seq, post.ID))
+		ui.Column(pc).Padding(8).Radius(6).Background(t.Surface).Border(1, t.Border).Gap(4).FillWidth().Children(func() {
+			ui.Row(pc).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+				ui.Text(pc, "@"+post.AuthorID).Bold().FontSize(12)
+				ui.Badge(pc, boardPostKindLabel(post.Kind))
+				if len(post.Recipients) > 0 {
+					ui.Text(pc, "→ @"+strings.Join(post.Recipients, ", @")).FontSize(11).TextColor(t.TextMuted)
+				}
+				if post.RefSHA != "" {
+					ui.Badge(pc, "SHA "+shortSHA(post.RefSHA))
+				}
+			})
+			markdown.View(pc.Key("md"), post.Body, &w.boardMDOpts)
 		})
-	}
-
-	// Board posts (filtered if a worker is focused).
-	if w.streamFilter == 0 || w.streamFilter == 1 {
-		var posts []protocol.BoardPost
-		for i := len(w.uiBoard) - 1; i >= 0; i-- {
-			p := w.uiBoard[i]
-			if focused != nil && !boardPostMatchesWorker(p, *focused) {
-				continue
-			}
-			posts = append(posts, p)
-		}
-		ui.Text(c, fmt.Sprintf("消息板记录（%d 条）", len(posts))).Bold().FontSize(12)
-		if len(posts) == 0 {
-			ui.Text(c, "暂无消息板记录。").TextColor(t.TextMuted).FontSize(12)
-		} else {
-			for _, post := range posts {
-				pc := c.Key(fmt.Sprintf("post-%d-%s", post.Seq, post.ID))
-				ui.Column(pc).Padding(8).Radius(8).Background(t.Surface).Border(1, t.Border).Gap(4).FillWidth().Children(func() {
-					ui.Row(pc).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-						ui.Text(pc, fmt.Sprintf("#%d", post.Seq)).Bold().FontSize(12)
-						ui.Badge(pc, boardPostKindLabel(post.Kind))
-						ui.Text(pc, "@"+post.AuthorID).Bold().FontSize(12)
-						if len(post.Recipients) > 0 {
-							ui.Text(pc, "→ @"+strings.Join(post.Recipients, ", @")).FontSize(11).TextColor(t.TextMuted)
-						}
-						if post.RefSHA != "" {
-							ui.Badge(pc, "SHA "+shortSHA(post.RefSHA))
-						}
-					})
-					markdown.View(pc.Key("md"), post.Body, &w.boardMDOpts)
-				})
-			}
-		}
-	}
-
-	// Live worker activity stream (filtered if a worker is focused).
-	if w.streamFilter == 0 || w.streamFilter == 2 {
-		var acts []protocol.WorkerActivityEvent
-		for i := len(w.uiActivities) - 1; i >= 0 && len(acts) < 30; i-- {
-			act := w.uiActivities[i]
-			if focused != nil && act.WorkerID != focused.ID && act.WorkerName != focused.Name {
-				continue
-			}
-			acts = append(acts, act)
-		}
-		ui.Text(c, fmt.Sprintf("实时工具流（%d 条）", len(acts))).Bold().FontSize(12)
-		if len(acts) == 0 {
-			ui.Text(c, "等待后台成员活动事件...").TextColor(t.TextMuted).FontSize(12)
-		} else {
-			for i, act := range acts {
-				ac := c.Key(fmt.Sprintf("act-%d-%s", i, act.Timestamp.Format("150405.000")))
-				ui.Column(ac).Padding(8).Radius(6).Border(1, t.Border).Gap(2).FillWidth().Children(func() {
-					header := fmt.Sprintf("[%s] @%s · %s", act.Timestamp.Format("15:04:05"), act.WorkerName, act.Kind)
-					if act.ToolName != "" {
-						header += " (" + act.ToolName + ")"
-					}
-					ui.Text(ac, header).FontSize(11).TextColor(t.TextMuted)
-					if act.Text != "" {
-						ui.Text(ac, act.Text).FontSize(12).Wrap()
-					}
-				})
-			}
-		}
 	}
 }
 
@@ -2904,28 +2258,6 @@ func boardPostMatchesWorker(p protocol.BoardPost, wk protocol.Worker) bool {
 		return true
 	}
 	return false
-}
-
-func (w *Workbench) renderStatusBar(c *ui.Context) {
-	t := c.Theme()
-	ui.Row(c).Padding(6, 12).Gap(12).AlignItems(ui.Center).
-		BorderWidth(1, 0, 0, 0).BorderColor(t.Border).Children(func() {
-		status := w.uiNotice
-		if status == "" {
-			if w.uiConnError != "" {
-				status = "连接异常: " + w.uiConnError
-			} else {
-				status = fmt.Sprintf("Socket: %s", w.client.SocketPath())
-			}
-		}
-		ui.Text(c, status).FontSize(11).TextColor(t.TextMuted).SingleLine().Grow(1)
-		ui.Text(c, "⌘K 命令面板 · ⌘J 下个阻塞 · ⌘\\ 侧栏 · ⌘F 搜索").FontSize(10).TextColor(t.TextMuted)
-		notifyText := "系统通知: 需 .app 打包"
-		if w.uiNotifyCap {
-			notifyText = "系统通知: 已启用"
-		}
-		ui.Text(c, notifyText).FontSize(11).TextColor(t.TextMuted)
-	})
 }
 
 func (w *Workbench) removeClarificationLocal(taskID, postID string) {

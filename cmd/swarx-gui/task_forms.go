@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -16,10 +17,9 @@ import (
 // taskComposer is owned by the UI thread. While a request is in flight its
 // inputs are disabled and the request uses a copy of the submitted values.
 type taskComposer struct {
-	workspace  string
-	lead       string
-	automation string
-	goal       string
+	workspace      string
+	launchTarget   string
+	launchProfiles *conversationProfiles
 
 	taskID        string
 	name          string
@@ -31,39 +31,65 @@ type taskComposer struct {
 	issue string
 }
 
-func (w *Workbench) openTaskComposer() {
+type conversationProfiles struct {
+	project string
+	items   []protocol.ProfileView
+	loading bool
+	err     error
+}
+
+func (w *Workbench) openConversationComposer(projectPath string) {
 	if w.taskComposer.busy || w.page == pageNewTask {
 		return
 	}
 	w.cmdPalette.open = false
 	w.policyPopoverOpen = false
-	workspace := w.workspaceDir
-	if w.uiSnap != nil {
-		workspace = w.uiSnap.Workspace.RootPath
-	} else if len(w.uiRecentWorkspaces) > 0 && workspace == "" {
-		workspace = w.uiRecentWorkspaces[0]
+	if projectPath == "" {
+		projectPath = w.activeWorkspacePath()
 	}
-	workspace, _ = projectDirectory(workspace)
 	w.taskComposer = taskComposer{
-		workspace:  workspace,
-		lead:       protocol.AgentAntigravity,
-		automation: "auto",
+		workspace:    projectPath,
+		launchTarget: w.quickLaunchTarget,
 	}
 	w.page = pageNewTask
+	w.refreshConversationProfiles()
+	w.requestRedraw()
 }
 
-func (w *Workbench) renderTaskComposer(c *ui.Context) {
+func (w *Workbench) refreshConversationProfiles() {
 	draft := &w.taskComposer
-	t := c.Theme()
-	c = c.Key("new-task")
-	if draft.automation == "" {
-		draft.automation = "auto"
+	project, _ := projectDirectory(draft.workspace)
+	if project == "" {
+		draft.launchProfiles = nil
+		return
 	}
-	renderComposer(c, "开始任务", func() {
+	if current := draft.launchProfiles; current != nil && current.project == project {
+		return
+	}
+	loading := &conversationProfiles{project: project, loading: true}
+	draft.launchProfiles = loading
+	w.runAction(func(ctx context.Context) {
+		profiles, err := w.client.ListProfiles(ctx, protocol.ListProfilesRequest{WorkspacePath: project})
+		w.postUI(func() {
+			loading.items = profiles.Profiles
+			loading.loading = false
+			loading.err = err
+		})
+	})
+}
+
+func (w *Workbench) renderConversationComposer(c *ui.Context) {
+	draft := &w.taskComposer
+	c = c.Key("new-conversation")
+	renderComposer(c, "新对话", func() {
 		ui.Text(c, "项目目录").Bold()
 		ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
-			ui.TextInput(c.Key("workspace"), &draft.workspace).Label("项目目录路径").
+			pathInput := ui.TextInput(c.Key("workspace"), &draft.workspace).Label("项目目录路径").
 				Placeholder("输入绝对路径或选择目录").Disabled(draft.busy).Grow(1)
+			if pathInput.Changed() {
+				draft.issue = ""
+				w.refreshConversationProfiles()
+			}
 			if ui.Button(c.Key("choose"), "选择目录").Disabled(draft.busy).Clicked() {
 				path, err := w.pickProjectDir(draft.workspace)
 				if err != nil {
@@ -71,64 +97,51 @@ func (w *Workbench) renderTaskComposer(c *ui.Context) {
 				} else if path != "" {
 					draft.workspace = path
 					draft.issue = ""
+					w.refreshConversationProfiles()
 				}
 				w.requestRedraw()
 			}
 		})
 		if len(w.uiRecentWorkspaces) > 0 {
 			ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "最近目录:").FontSize(11).TextColor(t.TextMuted)
+				ui.Text(c, "最近目录").FontSize(11).TextColor(c.Theme().TextMuted)
 				for i, dir := range w.uiRecentWorkspaces {
-					d := dir
-					if ui.Button(c.Key(fmt.Sprintf("recent-%d", i)), filepath.Base(d)).
-						Label("使用目录 " + d).Padding(2, 6).FontSize(11).Disabled(draft.busy).Clicked() {
-						draft.workspace = d
+					if ui.Button(c.Key(fmt.Sprintf("recent-%d", i)), filepath.Base(dir)).
+						Label("使用目录 "+dir).Padding(2, 6).FontSize(11).Disabled(draft.busy).Clicked() {
+						draft.workspace = dir
 						draft.issue = ""
+						w.refreshConversationProfiles()
 					}
 				}
 			})
 		}
 
-		ui.Text(c, "负责人 / 启动命令").Bold().Margin(4, 0, 0, 0)
-		ui.Row(c.Key("lead")).Gap(6).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
-			for i, item := range w.composerLeadPresets() {
-				p := item
-				btn := ui.Button(c.Key(fmt.Sprintf("lead-preset-%d", i)), p.label).
-					Label(p.label).Padding(3, 8).FontSize(11).Disabled(draft.busy)
-				if strings.EqualFold(strings.TrimSpace(draft.lead), p.agent) {
-					btn.Border(1.5, t.Accent).Background(t.Surface)
-				}
-				if btn.Clicked() {
-					draft.lead = p.agent
-					draft.issue = ""
-				}
-			}
-		})
-		ui.TextInput(c.Key("lead-custom"), &draft.lead).
-			Label("负责人命令或名称").
-			Placeholder("输入任意 CLI / 启动命令，例如 codex、agy、claude、shell").
-			Disabled(draft.busy).FillWidth()
-
-		ui.Text(c, "协作流畅度").Bold().Margin(4, 0, 0, 0)
-		ui.RadioGroup(c.Key("automation"), func() {
-			ui.Radio(c.Key("auto"), &draft.automation, "auto", "自动推进（推荐）").Disabled(draft.busy)
-			ui.Radio(c.Key("always"), &draft.automation, "always", "全速持续同意").Disabled(draft.busy)
-			ui.Radio(c.Key("manual"), &draft.automation, "manual", "手动把关").Disabled(draft.busy)
-		}).Label("协作流畅度").Row().Gap(12)
-		switch draft.automation {
-		case "always":
-			ui.Text(c, "非红线权限自动放行 + 验证通过自动合入（红线命令仍由你确认）。").FontSize(11).TextColor(t.TextMuted).Wrap()
-		case "manual":
-			ui.Text(c, "越界权限与分支合入均由你手动确认，强控制感。").FontSize(11).TextColor(t.TextMuted).Wrap()
-		default:
-			ui.Text(c, "委托负责人审批常规操作 + 验证通过自动合入（高流畅度，负责人不重复反问）。").FontSize(11).TextColor(t.TextMuted).Wrap()
+		ui.Text(c, "Agent").Bold().Margin(4, 0, 0, 0)
+		options := w.conversationLaunchOptions()
+		if draft.launchTarget == "" {
+			draft.launchTarget = options[0]
 		}
-
-		ui.Text(c, "任务目标（选填）").Bold().Margin(4, 0, 0, 0)
-		ui.TextArea(c.Key("goal"), &draft.goal).Label("填写任务目标").
-			Placeholder("留空直接打开干净交互终端；填写则自动附带任务目标启动").Disabled(draft.busy).FillWidth().Height(96)
-
-		w.renderComposerActions(c, "创建并打开会话", "正在创建任务…", false, w.submitTaskComposer)
+		if ui.Select(c.Key("target"), &draft.launchTarget, options).Label("选择 Agent").Disabled(draft.busy).FillWidth().Changed() {
+			draft.issue = ""
+		}
+		waitingForPreset := false
+		if profiles := draft.launchProfiles; profiles != nil {
+			waitingForPreset = profiles.loading && strings.HasPrefix(draft.launchTarget, "预设: ")
+			switch {
+			case waitingForPreset:
+				ui.Text(c, "正在加载项目预设…").TextColor(c.Theme().TextMuted)
+			case profiles.err != nil:
+				ui.Text(c, "加载 Agent 预设失败："+profiles.err.Error()).TextColor(c.Theme().Danger).Wrap()
+			}
+		}
+		if draft.launchTarget == launchTargetCustom {
+			input := ui.TextInput(c.Key("custom"), &w.quickLaunchCustomCmd).Label("自定义启动命令").
+				Placeholder("输入命令或路径，例如 codex -m o3").Disabled(draft.busy).FillWidth()
+			if input.Submitted() {
+				w.submitConversationComposer()
+			}
+		}
+		w.renderComposerActions(c, "开始对话", "正在打开对话…", waitingForPreset, w.submitConversationComposer)
 	})
 }
 
@@ -153,199 +166,126 @@ func formatAgentName(agent string) string {
 	}
 }
 
-type leadPresetOption struct {
-	agent string
-	label string
-}
+const (
+	launchTargetShell  = "终端: Shell"
+	launchTargetCustom = "自定义命令…"
+)
 
-func (w *Workbench) composerLeadPresets() []leadPresetOption {
-	presets := []leadPresetOption{
-		{agent: protocol.AgentAntigravity, label: "Antigravity"},
-		{agent: protocol.AgentCodex, label: "Codex"},
-	}
-	seen := map[string]bool{
-		protocol.AgentAntigravity: true,
-		protocol.AgentCodex:       true,
-	}
-	for _, cand := range w.uiCandidates {
-		if !cand.Installed || cand.Agent == "" {
-			continue
+func (w *Workbench) conversationLaunchOptions() []string {
+	options := []string{protocol.AgentCodex, protocol.AgentAntigravity}
+	for _, candidate := range w.uiCandidates {
+		if candidate.Installed && candidate.Agent != "" && !slices.Contains(options, candidate.Agent) {
+			options = append(options, candidate.Agent)
 		}
-		key := strings.ToLower(cand.Agent)
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		presets = append(presets, leadPresetOption{
-			agent: cand.Agent,
-			label: formatAgentName(cand.Agent),
-		})
 	}
-	presets = append(presets, leadPresetOption{agent: "shell", label: "Shell"})
-	return presets
-}
-
-func defaultSessionTitle(workspace, leadAgent, leadProfile string) string {
-	label := formatAgentName(leadAgent)
-	if strings.TrimSpace(leadProfile) != "" {
-		label = strings.TrimSpace(leadProfile)
-	}
-	base := filepath.Base(workspace)
-	if base == "" || base == "." || base == string(filepath.Separator) {
-		return label
-	}
-	return fmt.Sprintf("%s · %s", label, base)
-}
-
-func (w *Workbench) quickLaunchSelected(workspacePath string) {
-	leadAgent, leadProfile, err := w.resolveLaunchTarget()
-	if err != nil {
-		w.setNotice(err.Error())
-		return
-	}
-	w.quickLaunchSessionWithProfile(workspacePath, leadAgent, leadProfile)
-}
-
-func (w *Workbench) quickLaunchSession(workspacePath, leadAgent string) {
-	w.quickLaunchSessionWithProfile(workspacePath, leadAgent, "")
-}
-
-func (w *Workbench) quickLaunchSessionWithProfile(workspacePath, leadAgent, leadProfile string) {
-	if w.quickLaunchBusy {
-		return
-	}
-	dir := strings.TrimSpace(workspacePath)
-	if dir == "" {
-		dir = w.activeWorkspacePath()
-	}
-	checkedDir, err := projectDirectory(dir)
-	if err != nil {
-		picked, pickErr := w.pickProjectDir("")
-		if pickErr != nil || picked == "" {
-			w.openTaskComposer()
-			w.taskComposer.lead = leadAgent
-			if pickErr != nil {
-				w.taskComposer.issue = fmt.Sprintf("选择项目目录失败：%v", pickErr)
-			} else {
-				w.taskComposer.issue = "请先选择项目目录"
+	if profiles := w.taskComposer.launchProfiles; profiles != nil {
+		for _, p := range profiles.items {
+			if p.Available && p.ID != "" && p.ID != "self" {
+				options = append(options, launchProfileLabel(p))
 			}
-			return
-		}
-		checkedDir, err = projectDirectory(picked)
-		if err != nil {
-			w.setNotice(err.Error())
-			return
 		}
 	}
-
-	w.selectedWorkspace = checkedDir
-	w.quickLaunchBusy = true
-	title := defaultSessionTitle(checkedDir, leadAgent, leadProfile)
-	w.setStatusHint(fmt.Sprintf("正在打开 %s 终端…", title))
-	req := protocol.CreateTaskRequest{
-		WorkspacePath:    checkedDir,
-		Title:            title,
-		Goal:             "",
-		LeadAgent:        strings.TrimSpace(leadAgent),
-		LeadProfile:      strings.TrimSpace(leadProfile),
-		LeadApprovalMode: protocol.ApprovalLeadDelegated,
-		AllowLeadMerge:   true,
-	}
-	w.runAction(func(ctx context.Context) {
-		created, err := w.client.CreateTask(ctx, req)
-		var launchErr error
-		if err == nil {
-			launchErr = w.openCreatedTask(ctx, created.Task)
-		}
-		w.postUI(func() {
-			w.quickLaunchBusy = false
-			if err != nil {
-				w.setNotice(fmt.Sprintf("启动会话失败：%v", err))
-				return
-			}
-			w.page = pageWorkbench
-			w.focusedWorkerID = ""
-			if launchErr != nil {
-				w.setNotice(fmt.Sprintf("会话已创建，终端未能打开：%v", launchErr))
-			} else {
-				w.setStatusHint("已启动会话：" + created.Task.Title)
-			}
-		})
-	})
+	return append(options, launchTargetShell, launchTargetCustom)
 }
 
-func (w *Workbench) submitTaskComposer() {
+func launchProfileLabel(p protocol.ProfileView) string {
+	return fmt.Sprintf("预设: %s (%s)", p.ID, p.Agent)
+}
+
+func (w *Workbench) resolveConversationAgent() (agent, profile string, err error) {
+	draft := &w.taskComposer
+	switch draft.launchTarget {
+	case launchTargetCustom:
+		cmd := strings.TrimSpace(w.quickLaunchCustomCmd)
+		if cmd == "" {
+			return "", "", errors.New("请输入自定义启动命令")
+		}
+		return cmd, "", nil
+	case launchTargetShell:
+		return "shell", "", nil
+	}
+	if strings.HasPrefix(draft.launchTarget, "预设: ") {
+		if profiles := draft.launchProfiles; profiles != nil {
+			if profiles.loading {
+				return "", "", errors.New("正在加载项目预设，请稍后重试")
+			}
+			for _, p := range profiles.items {
+				if p.Available && launchProfileLabel(p) == draft.launchTarget {
+					return p.Agent, p.ID, nil
+				}
+			}
+		}
+		return "", "", errors.New("请选择当前项目可用的 Agent")
+	}
+	if !slices.Contains(w.conversationLaunchOptions(), draft.launchTarget) {
+		return "", "", errors.New("请选择可用的 Agent")
+	}
+	return draft.launchTarget, "", nil
+}
+
+func (w *Workbench) conversationTitle(project, agent, profile string) string {
+	title := profile
+	if title == "" {
+		title = formatAgentName(agent)
+	}
+	titles := make(map[string]bool)
+	for _, item := range w.uiRailTasks {
+		if item.WorkspacePath == project {
+			titles[item.Task.Title] = true
+		}
+	}
+	candidate := title
+	for number := 2; titles[candidate]; number++ {
+		candidate = fmt.Sprintf("%s %d", title, number)
+	}
+	return candidate
+}
+
+func (w *Workbench) submitConversationComposer() {
 	draft := &w.taskComposer
 	if draft.busy {
 		return
 	}
-	req, err := draft.newTaskRequest()
+	project, err := projectDirectory(draft.workspace)
 	if err != nil {
 		draft.issue = err.Error()
 		return
 	}
+	agent, profile, err := w.resolveConversationAgent()
+	if err != nil {
+		draft.issue = err.Error()
+		return
+	}
+	req := protocol.CreateTaskRequest{
+		WorkspacePath:    project,
+		Title:            w.conversationTitle(project, agent, profile),
+		LeadAgent:        agent,
+		LeadProfile:      profile,
+		LeadApprovalMode: protocol.ApprovalLeadDelegated,
+	}
 	draft.busy = true
 	draft.issue = ""
+	w.quickLaunchTarget = draft.launchTarget
 	w.runAction(func(ctx context.Context) {
 		created, err := w.client.CreateTask(ctx, req)
 		if err != nil {
 			w.postUI(func() {
 				draft.busy = false
-				draft.issue = fmt.Sprintf("创建任务失败：%v", err)
+				draft.issue = fmt.Sprintf("创建对话失败：%v", err)
 			})
 			return
 		}
 		launchErr := w.openCreatedTask(ctx, created.Task)
 		w.postUI(func() {
 			draft.busy = false
+			w.selectedWorkspace = project
+			w.focusedWorkerID = ""
 			w.closePage()
 			if launchErr != nil {
-				w.setNotice(fmt.Sprintf("任务已创建，负责人会话未能打开：%v", launchErr))
+				w.setNotice(fmt.Sprintf("对话已创建，终端未能打开：%v", launchErr))
 			}
 		})
 	})
-}
-
-func (draft *taskComposer) newTaskRequest() (protocol.CreateTaskRequest, error) {
-	workspace, err := projectDirectory(draft.workspace)
-	if err != nil {
-		return protocol.CreateTaskRequest{}, err
-	}
-	lead := strings.TrimSpace(draft.lead)
-	if lead == "" {
-		return protocol.CreateTaskRequest{}, errors.New("请选择或输入负责人命令")
-	}
-	goal := strings.TrimSpace(draft.goal)
-	var title string
-	if goal == "" {
-		title = defaultSessionTitle(workspace, lead, "")
-	} else {
-		firstLine, _, _ := strings.Cut(goal, "\n")
-		titleRunes := []rune(strings.TrimSpace(firstLine))
-		if len(titleRunes) > 48 {
-			title = string(titleRunes[:47]) + "…"
-		} else {
-			title = string(titleRunes)
-		}
-	}
-	approvalMode := protocol.ApprovalLeadDelegated
-	allowLeadMerge := true
-	switch draft.automation {
-	case "always":
-		approvalMode = protocol.ApprovalAlwaysAllow
-		allowLeadMerge = true
-	case "manual":
-		approvalMode = protocol.ApprovalManual
-		allowLeadMerge = false
-	}
-	return protocol.CreateTaskRequest{
-		WorkspacePath:    workspace,
-		Title:            title,
-		Goal:             goal,
-		LeadAgent:        lead,
-		LeadApprovalMode: approvalMode,
-		AllowLeadMerge:   allowLeadMerge,
-	}, nil
 }
 
 func projectDirectory(input string) (string, error) {
@@ -394,7 +334,7 @@ func (w *Workbench) renderMemberComposer(c *ui.Context) {
 	c = c.Key("new-member")
 	renderComposer(c, "派出成员", func() {
 		if w.uiSnap == nil || w.uiSnap.Task.ID != draft.taskID || w.uiSnap.Task.Status.Terminal() {
-			ui.Text(c, "当前任务已切换或结束").TextColor(c.Theme().TextMuted)
+			ui.Text(c, "对话已切换或协作已结束").TextColor(c.Theme().TextMuted)
 			w.renderComposerActions(c, "确认派出", "正在派出成员…", true, w.submitMemberComposer)
 			return
 		}
@@ -417,9 +357,9 @@ func (w *Workbench) renderMemberComposer(c *ui.Context) {
 				}
 			})
 		} else if !w.uiProfilesLoaded {
-			ui.Text(c, "正在加载本任务的成员预设…").TextColor(c.Theme().TextMuted)
+			ui.Text(c, "正在加载成员预设…").TextColor(c.Theme().TextMuted)
 		} else if len(profiles) == 0 {
-			ui.Text(c, "本任务暂无可用的授权预设。可在管理预设中检查授权和驱动状态。").TextColor(c.Theme().TextMuted).Wrap()
+			ui.Text(c, "当前对话暂无可用的授权预设。可在管理预设中检查授权和驱动状态。").TextColor(c.Theme().TextMuted).Wrap()
 		} else {
 			renderMemberProfile(c, draft, profiles)
 		}
@@ -518,7 +458,7 @@ func (w *Workbench) submitMemberComposer() {
 			}
 			w.closePage()
 			if refreshErr != nil {
-				w.setNotice(fmt.Sprintf("已派出成员 %s，刷新任务失败：%v", spawned.Worker.Name, refreshErr))
+				w.setNotice(fmt.Sprintf("已派出成员 %s，刷新对话失败：%v", spawned.Worker.Name, refreshErr))
 			} else {
 				w.setNotice("已派出成员 " + spawned.Worker.Name)
 			}
@@ -535,7 +475,7 @@ func (draft *taskComposer) spawnWorkerRequest(profiles []protocol.ProfileView) (
 		}
 	}
 	if profileID == "" {
-		return protocol.SpawnWorkerRequest{}, errors.New("请选择本任务可用的授权预设")
+		return protocol.SpawnWorkerRequest{}, errors.New("请选择当前对话可用的授权预设")
 	}
 	name := strings.TrimSpace(draft.name)
 	if name == "" {

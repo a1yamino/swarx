@@ -17,7 +17,6 @@ import (
 type guiPrefs struct {
 	RailWidth         float32 `json:"rail_width,omitempty"`
 	SplitWidth        float32 `json:"split_width,omitempty"`
-	RailFilter        int     `json:"rail_filter,omitempty"`
 	QuickLaunchTarget string  `json:"quick_launch_target,omitempty"`
 }
 
@@ -60,15 +59,11 @@ func (w *Workbench) loadPrefs() {
 	if p.SplitWidth >= 280 && p.SplitWidth <= 900 {
 		w.splitW = p.SplitWidth
 	}
-	if p.RailFilter >= railFilterActive && p.RailFilter <= railFilterAll {
-		w.railFilter = p.RailFilter
-	}
 	if strings.TrimSpace(p.QuickLaunchTarget) != "" {
 		w.quickLaunchTarget = p.QuickLaunchTarget
 	}
 	w.lastSavedRailW = w.railW
 	w.lastSavedSplitW = w.splitW
-	w.lastSavedFilter = w.railFilter
 	w.lastSavedTarget = w.quickLaunchTarget
 	w.prefsLoaded = true
 }
@@ -79,7 +74,6 @@ func (w *Workbench) maybeSavePrefs() {
 	}
 	if w.railW == w.lastSavedRailW &&
 		w.splitW == w.lastSavedSplitW &&
-		w.railFilter == w.lastSavedFilter &&
 		w.quickLaunchTarget == w.lastSavedTarget {
 		return
 	}
@@ -90,13 +84,11 @@ func (w *Workbench) maybeSavePrefs() {
 	w.prefsSaveAt = now
 	w.lastSavedRailW = w.railW
 	w.lastSavedSplitW = w.splitW
-	w.lastSavedFilter = w.railFilter
 	w.lastSavedTarget = w.quickLaunchTarget
 
 	p := guiPrefs{
 		RailWidth:         w.railW,
 		SplitWidth:        w.splitW,
-		RailFilter:        w.railFilter,
 		QuickLaunchTarget: w.quickLaunchTarget,
 	}
 	path := w.prefsPath
@@ -145,7 +137,7 @@ func (w *Workbench) toggleCommandPalette() {
 
 func (w *Workbench) jumpToNextAttention() {
 	if len(w.uiAttentionQueue) == 0 {
-		w.setStatusHint("当前没有待处理的阻塞项")
+		w.setNotice("当前没有待处理的阻塞项")
 		return
 	}
 	w.jumpToAttention(w.uiAttentionQueue[0])
@@ -194,12 +186,11 @@ func (w *Workbench) toggleTerminalFind() {
 }
 
 func (w *Workbench) selectRailTaskByIndex(idx int) {
-	visible := w.visibleRailTasks()
-	if idx < 0 || idx >= len(visible) {
+	if idx < 0 || idx >= len(w.uiRailTasks) {
 		return
 	}
 	w.focusedWorkerID = ""
-	w.selectTask(visible[idx].Task.ID)
+	w.selectTask(w.uiRailTasks[idx].Task.ID)
 	w.focusTerminal = true
 	w.requestRedraw()
 }
@@ -251,11 +242,8 @@ func (w *Workbench) handleAppShortcut(mods ui.Modifiers, key ui.Key) bool {
 	case key == ui.KeyBackslash && !hasShift:
 		w.toggleInspector()
 		return true
-	case key == ui.KeyN && hasShift:
-		w.openTaskComposer()
-		return true
 	case key == ui.KeyN && !hasShift:
-		w.quickLaunchSelected(w.activeWorkspacePath())
+		w.openConversationComposer("")
 		return true
 	case key == ui.KeyD && hasShift:
 		w.toggleDiffTab()
@@ -283,7 +271,6 @@ func (w *Workbench) registerWindowShortcuts(c *ui.Context) {
 	c.OnWindowShortcut(ui.Cmd, ui.KeyJ, func() { w.handleAppShortcut(ui.Cmd, ui.KeyJ) })
 	c.OnWindowShortcut(ui.Cmd, ui.KeyBackslash, func() { w.handleAppShortcut(ui.Cmd, ui.KeyBackslash) })
 	c.OnWindowShortcut(ui.Cmd, ui.KeyN, func() { w.handleAppShortcut(ui.Cmd, ui.KeyN) })
-	c.OnWindowShortcut(ui.Cmd|ui.Shift, ui.KeyN, func() { w.handleAppShortcut(ui.Cmd|ui.Shift, ui.KeyN) })
 	c.OnWindowShortcut(ui.Cmd|ui.Shift, ui.KeyD, func() { w.handleAppShortcut(ui.Cmd|ui.Shift, ui.KeyD) })
 	c.OnWindowShortcut(ui.Cmd, ui.KeyF, func() { w.handleAppShortcut(ui.Cmd, ui.KeyF) })
 	c.OnWindowShortcut(ui.Cmd, ui.KeyComma, func() { w.handleAppShortcut(ui.Cmd, ui.KeyComma) })
@@ -351,24 +338,16 @@ func (w *Workbench) buildCommandPaletteEntries(query string) []paletteEntry {
 	// 3. Built-in workbench commands.
 	cmds := []paletteEntry{
 		{
-			id:       "cmd-quick-launch",
-			badge:    "⌘N",
-			title:    "新建会话（当前项目）",
-			subtitle: w.activeWorkspacePath(),
-			run:      func() { w.quickLaunchSelected(w.activeWorkspacePath()) },
-		},
-		{
-			id:       "cmd-new-task",
-			badge:    "⌘⇧N",
-			title:    "开始协作任务（填写目标与策略）",
-			subtitle: "打开完整新建任务表单",
-			run:      func() { w.openTaskComposer() },
+			id:    "cmd-new-conversation",
+			badge: "⌘N",
+			title: "新对话",
+			run:   func() { w.openConversationComposer("") },
 		},
 		{
 			id:       "cmd-profiles",
 			badge:    "⌘,",
-			title:    "打开成员预设配置",
-			subtitle: "管理全局与项目 Agent 预设及白名单",
+			title:    "设置",
+			subtitle: "管理 Agent 预设及授权",
 			run:      func() { w.openWorkspaceProfiles() },
 		},
 		{
@@ -381,32 +360,30 @@ func (w *Workbench) buildCommandPaletteEntries(query string) []paletteEntry {
 		{
 			id:       "cmd-toggle-inspector",
 			badge:    `⌘\`,
-			title:    "展开 / 收起右侧检查器",
+			title:    "展开 / 收起侧栏",
 			subtitle: "在专注终端与协作审阅视图间切换",
 			run:      func() { w.toggleInspector() },
 		},
 		{
-			id:       "cmd-toggle-diff",
-			badge:    "⌘⇧D",
-			title:    "切换右侧 Diff 审阅视图",
-			subtitle: "查看当前任务或成员的代码差异",
-			run:      func() { w.toggleDiffTab() },
+			id:    "cmd-toggle-diff",
+			badge: "⌘⇧D",
+			title: "查看代码差异",
+			run:   func() { w.toggleDiffTab() },
 		},
 	}
 	if w.uiSnap != nil && !w.uiSnap.Task.Status.Terminal() {
 		snap := w.uiSnap
 		cmds = append(cmds,
 			paletteEntry{
-				id:       "cmd-spawn-member",
-				badge:    "协作",
-				title:    "派出后台成员",
-				subtitle: "向当前任务派出修复 / 验证 / 通用成员",
-				run:      func() { w.openMemberComposer() },
+				id:    "cmd-spawn-member",
+				badge: "协作",
+				title: "派出成员",
+				run:   func() { w.openMemberComposer() },
 			},
 			paletteEntry{
 				id:       "cmd-rename-task",
 				badge:    "重命名",
-				title:    "重命名当前任务",
+				title:    "重命名当前对话",
 				subtitle: snap.Task.Title,
 				run:      func() { w.openRenameDialog(snap.Task.ID, snap.Task.Title) },
 			},
@@ -474,8 +451,8 @@ func (w *Workbench) renderCommandPalette(c *ui.Context) {
 				ui.Text(c, "↑↓ 选择 · Enter 执行 · Esc 关闭").FontSize(11).TextColor(t.TextMuted)
 			})
 			in := ui.TextInput(c.Key("cmd-palette-input"), &w.cmdPalette.query).
-				Label("搜索任务、成员或命令").
-				Placeholder("输入任务名、项目名、阻塞状态或命令…").
+				Label("搜索对话或命令").
+				Placeholder("搜索对话、项目或命令…").
 				FillWidth()
 			if w.cmdPalette.needFocus {
 				in.Focus()
@@ -492,14 +469,14 @@ func (w *Workbench) renderCommandPalette(c *ui.Context) {
 			ui.Scroll(c.Key("cmd-palette-list")).MaxHeight(340).FillWidth().Children(func() {
 				ui.Column(c).Gap(4).FillWidth().Children(func() {
 					if len(entries) == 0 {
-						ui.Text(c, "没有匹配的任务或命令。").FontSize(12).TextColor(t.TextMuted).Padding(12)
+						ui.Text(c, "没有匹配的对话或命令。").FontSize(12).TextColor(t.TextMuted).Padding(12)
 						return
 					}
 					for i, entry := range entries {
 						e := entry
 						isSel := i == w.cmdPalette.selected
-						row := ui.ButtonBase(c.Key("pal-" + e.id)).
-							Label("执行 " + e.title).
+						row := ui.ButtonBase(c.Key("pal-"+e.id)).
+							Label("执行 "+e.title).
 							Padding(7, 10).Radius(6).FillWidth()
 						if isSel {
 							row.Background(t.Surface).Border(1.5, t.Accent)
@@ -544,7 +521,7 @@ func buildAppMenu(wb *Workbench, onOpenWindow func(), onQuit func()) *mygo.Menu 
 				{Role: mygo.RoleAbout},
 				mygo.Separator(),
 				{
-					Label:       "成员配置…",
+					Label:       "设置…",
 					Accelerator: "CmdOrCtrl+,",
 					Click:       func(*mygo.MenuItem, *mygo.Window) { dispatch(ui.Cmd, ui.KeyComma) },
 				},
@@ -556,28 +533,23 @@ func buildAppMenu(wb *Workbench, onOpenWindow func(), onQuit func()) *mygo.Menu 
 				{Role: mygo.RoleUnhide},
 				mygo.Separator(),
 				{
-					Label:       "退出工作台（保持 daemon 运行）",
+					Label:       "退出 Swarx",
 					Accelerator: "CmdOrCtrl+Q",
 					Click:       func(*mygo.MenuItem, *mygo.Window) { onQuit() },
 				},
 			},
 		},
 		{
-			Label: "任务",
+			Label: "对话",
 			Submenu: []*mygo.MenuItem{
 				{
-					Label:       "新建默认会话",
+					Label:       "新对话",
 					Accelerator: "CmdOrCtrl+N",
 					Click:       func(*mygo.MenuItem, *mygo.Window) { dispatch(ui.Cmd, ui.KeyN) },
 				},
-				{
-					Label:       "开始协作任务…",
-					Accelerator: "CmdOrCtrl+Shift+N",
-					Click:       func(*mygo.MenuItem, *mygo.Window) { dispatch(ui.Cmd|ui.Shift, ui.KeyN) },
-				},
 				mygo.Separator(),
 				{
-					Label:       "命令与任务切换面板",
+					Label:       "命令面板",
 					Accelerator: "CmdOrCtrl+K",
 					Click:       func(*mygo.MenuItem, *mygo.Window) { dispatch(ui.Cmd, ui.KeyK) },
 				},
@@ -599,12 +571,12 @@ func buildAppMenu(wb *Workbench, onOpenWindow func(), onQuit func()) *mygo.Menu 
 			Label: "视图",
 			Submenu: []*mygo.MenuItem{
 				{
-					Label:       "展开 / 收起右侧检查器",
+					Label:       "展开 / 收起侧栏",
 					Accelerator: "CmdOrCtrl+\\",
 					Click:       func(*mygo.MenuItem, *mygo.Window) { dispatch(ui.Cmd, ui.KeyBackslash) },
 				},
 				{
-					Label:       "切换 Diff 审阅",
+					Label:       "查看代码差异",
 					Accelerator: "CmdOrCtrl+Shift+D",
 					Click:       func(*mygo.MenuItem, *mygo.Window) { dispatch(ui.Cmd|ui.Shift, ui.KeyD) },
 				},

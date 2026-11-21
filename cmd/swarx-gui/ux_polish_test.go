@@ -91,10 +91,13 @@ func TestDestructiveConfirmationDialogsCancelAndConfirm(t *testing.T) {
 	}
 	tt := ui.NewTester(wb.View, 1380, 800)
 	waitUI(t, tt, "task_csv ready", func() bool {
-		return tt.HasText("停止 fixer") && tt.HasText("标记完工 task_csv")
+		return wb.uiTaskID == "task_csv" && tt.HasText("Members")
 	})
-	if r, ok := tt.Find("停止 fixer"); !ok || r.H == 0 || r.Y+r.H > 760 {
-		tt.Scroll(1100, 400, 0, 350)
+	if err := tt.Click("Members"); err != nil {
+		t.Fatalf("open members tab: %v", err)
+	}
+	if err := tt.Click("成员 @fixer task_csv"); err != nil {
+		t.Fatalf("select fixer: %v", err)
 	}
 
 	// 1. Cancel stopping running worker leaves daemon untouched.
@@ -134,20 +137,20 @@ func TestDestructiveConfirmationDialogsCancelAndConfirm(t *testing.T) {
 	})
 
 	// 3. Complete task with unmerged branch warns -> cancel leaves task active.
-	if r, ok := tt.Find("标记完工 task_csv"); !ok || r.H == 0 || r.Y < 80 {
-		tt.Scroll(1100, 400, 0, -350)
+	if err := tt.Click("审批与合入策略"); err != nil {
+		t.Fatalf("open task_csv policy: %v", err)
 	}
 	if err := tt.Click("标记完工 task_csv"); err != nil {
 		t.Fatalf("click 标记完工 task_csv: %v", err)
 	}
 	waitUI(t, tt, "complete confirmation shown for unmerged branch", func() bool {
-		return tt.HasText("确认标记任务完工？") && tt.HasText("暂不完工")
+		return tt.HasText("确认结束协作？") && tt.HasText("暂不完工")
 	})
 	if err := tt.Click("暂不完工"); err != nil {
 		t.Fatalf("click 暂不完工: %v", err)
 	}
 	waitUI(t, tt, "complete dialog closed", func() bool {
-		return !tt.HasText("确认标记任务完工？")
+		return !tt.HasText("确认结束协作？")
 	})
 	daemon.mu.Lock()
 	compN := len(daemon.completedTasks)
@@ -161,19 +164,27 @@ func TestDestructiveConfirmationDialogsCancelAndConfirm(t *testing.T) {
 		t.Fatalf("select task_bench: %v", err)
 	}
 	waitUI(t, tt, "task_bench active", func() bool {
-		return wb.uiTaskID == "task_bench" && tt.HasText("取消任务 task_bench")
+		return wb.uiTaskID == "task_bench"
 	})
-	if err := tt.Click("取消任务 task_bench"); err != nil {
-		t.Fatalf("click 取消任务 task_bench: %v", err)
+	if !wb.shouldShowInspector() {
+		if err := tt.Click("展开侧栏"); err != nil {
+			t.Fatalf("show task_bench sidebar: %v", err)
+		}
+	}
+	if err := tt.Click("审批与合入策略"); err != nil {
+		t.Fatalf("open task_bench policy: %v", err)
+	}
+	if err := tt.Click("取消协作 task_bench"); err != nil {
+		t.Fatalf("click 取消协作 task_bench: %v", err)
 	}
 	waitUI(t, tt, "cancel dialog shown", func() bool {
-		return tt.HasText("确认取消任务？") && tt.HasText("保留任务")
+		return tt.HasText("确认取消协作？") && tt.HasText("继续协作")
 	})
-	if err := tt.Click("保留任务"); err != nil {
-		t.Fatalf("click 保留任务: %v", err)
+	if err := tt.Click("继续协作"); err != nil {
+		t.Fatalf("click 继续协作: %v", err)
 	}
 	waitUI(t, tt, "cancel dialog closed", func() bool {
-		return !tt.HasText("确认取消任务？")
+		return !tt.HasText("确认取消协作？")
 	})
 	daemon.mu.Lock()
 	cancelN := len(daemon.cancelledTasks)
@@ -181,8 +192,11 @@ func TestDestructiveConfirmationDialogsCancelAndConfirm(t *testing.T) {
 	if cancelN != 0 {
 		t.Fatalf("expected 0 cancel calls when dismissed, got %d", cancelN)
 	}
-	if err := tt.Click("取消任务 task_bench"); err != nil {
-		t.Fatalf("click 取消任务 task_bench again: %v", err)
+	if err := tt.Click("审批与合入策略"); err != nil {
+		t.Fatalf("reopen task_bench policy: %v", err)
+	}
+	if err := tt.Click("取消协作 task_bench"); err != nil {
+		t.Fatalf("click 取消协作 task_bench again: %v", err)
 	}
 	waitUI(t, tt, "cancel confirm shown", func() bool {
 		return tt.HasText("确认取消")
@@ -231,6 +245,20 @@ func TestKeyboardShortcutsCommandPaletteAndPrefsPersistence(t *testing.T) {
 		return !tt.HasText("快速跳转与命令") && wb.uiTaskID == "task_bench"
 	})
 
+	tt.Key(ui.Cmd, ui.KeyK)
+	tt.Type("新对话")
+	waitUI(t, tt, "new conversation command visible", func() bool {
+		return tt.HasText("执行 新对话")
+	})
+	tt.Key(0, ui.KeyEnter)
+	waitUI(t, tt, "palette opens the conversation composer", func() bool {
+		return wb.page == pageNewTask && tt.HasText("选择 Agent") && !tt.HasText("任务目标")
+	})
+	tt.Key(0, ui.KeyEscape)
+	waitUI(t, tt, "Escape closed the conversation composer", func() bool {
+		return wb.page == pageWorkbench
+	})
+
 	// Cmd+J jumps straight back to highest-priority blocked task.
 	tt.Key(ui.Cmd, ui.KeyJ)
 	waitUI(t, tt, "Cmd+J jumped to blocker", func() bool {
@@ -258,6 +286,9 @@ func TestKeyboardShortcutsCommandPaletteAndPrefsPersistence(t *testing.T) {
 	})
 
 	// Focus worker -> Escape returns to foreground pane.
+	if err := tt.Click("Members"); err != nil {
+		t.Fatalf("open members tab: %v", err)
+	}
 	if err := tt.Click("成员 @fixer task_csv"); err != nil {
 		t.Fatalf("click @fixer row: %v", err)
 	}
@@ -270,11 +301,9 @@ func TestKeyboardShortcutsCommandPaletteAndPrefsPersistence(t *testing.T) {
 	})
 
 	// Mutate prefs & trigger frame; prefs file persists and reloads into a fresh Workbench.
-	if err := tt.Click("全部"); err != nil {
-		t.Fatalf("switch rail filter to 全部: %v", err)
-	}
 	wb.railW = 312
 	wb.splitW = 544
+	wb.quickLaunchTarget = launchTargetShell
 	tt.Frame()
 	waitUI(t, tt, "prefs persisted on disk", func() bool {
 		b, err := os.ReadFile(prefsPath)
@@ -283,9 +312,9 @@ func TestKeyboardShortcutsCommandPaletteAndPrefsPersistence(t *testing.T) {
 
 	wb2 := NewWorkbench(client, "", "")
 	wb2.EnablePrefs(prefsPath)
-	if wb2.railW != 312 || wb2.splitW != 544 || wb2.railFilter != railFilterAll {
-		t.Fatalf("expected persisted prefs (312, 544, %d), got (%v, %v, %d)",
-			railFilterAll, wb2.railW, wb2.splitW, wb2.railFilter)
+	if wb2.railW != 312 || wb2.splitW != 544 || wb2.quickLaunchTarget != launchTargetShell {
+		t.Fatalf("expected persisted prefs (312, 544, %q), got (%v, %v, %q)",
+			launchTargetShell, wb2.railW, wb2.splitW, wb2.quickLaunchTarget)
 	}
 }
 
@@ -312,7 +341,7 @@ func TestTaskRenameAndContextMenu(t *testing.T) {
 	if err := tt.RightClick("修复 CSV 导出"); err != nil {
 		t.Fatalf("right click task card: %v", err)
 	}
-	if err := tt.ChooseMenuItem("复制 swarx attach 命令"); err != nil {
+	if err := tt.ChooseMenuItem("复制终端连接命令"); err != nil {
 		t.Fatalf("choose copy attach command from context menu: %v", err)
 	}
 	if len(copied) != 1 || copied[0] != "swarx attach --task task_csv" {
@@ -323,11 +352,11 @@ func TestTaskRenameAndContextMenu(t *testing.T) {
 	if err := tt.RightClick("修复 CSV 导出"); err != nil {
 		t.Fatalf("right click task card for rename: %v", err)
 	}
-	if err := tt.ChooseMenuItem("重命名任务"); err != nil {
+	if err := tt.ChooseMenuItem("重命名对话"); err != nil {
 		t.Fatalf("choose rename from context menu: %v", err)
 	}
 	waitUI(t, tt, "rename modal open", func() bool {
-		return tt.HasText("保存名称") && tt.HasText("新任务名称")
+		return tt.HasText("保存名称") && tt.HasText("对话名称")
 	})
 	tt.Key(ui.Cmd, ui.KeyA)
 	tt.Type("新版 CSV 转义修复")
@@ -490,6 +519,36 @@ func TestPerFileDiffCollapsibleAndStickyHeader(t *testing.T) {
 	waitUI(t, tt, "alpha.go collapsed cleanly", func() bool {
 		return !tt.HasText("newLine1") && tt.HasText("betaAdded") && tt.HasText("前往合入操作")
 	})
+	if err := tt.Click("alpha.go (+2/-1)"); err != nil {
+		t.Fatalf("jump to alpha.go: %v", err)
+	}
+	waitUI(t, tt, "file link reopened its patch", func() bool { return tt.HasText("newLine1") })
+
+	daemon.mu.Lock()
+	updated := daemon.diffs["task_csv"][0]
+	updated.Patch = strings.Replace(updated.Patch, "newLine1", "newLine3", 1)
+	updated.ChangedFiles = append(updated.ChangedFiles, "notes.txt")
+	daemon.diffs["task_csv"][0] = updated
+	daemon.mu.Unlock()
+	if err := tt.Click("刷新 Diff"); err != nil {
+		t.Fatalf("refresh updated diff: %v", err)
+	}
+	waitUI(t, tt, "same-length patch and file list refreshed", func() bool {
+		return tt.HasText("newLine3") && !tt.HasText("newLine1") && tt.HasText("notes.txt")
+	})
+
+	if err := tt.Click("查看完整 Diff"); err != nil {
+		t.Fatalf("open complete patch: %v", err)
+	}
+	if err := tt.Click("复制完整 Diff"); err != nil {
+		t.Fatalf("copy complete patch: %v", err)
+	}
+	if got := tt.Clipboard(); got != updated.Patch {
+		t.Fatalf("copied incomplete patch: %q", got)
+	}
+	if err := tt.Click("关闭"); err != nil {
+		t.Fatalf("close complete patch: %v", err)
+	}
 }
 
 // Keep unused-import guards clear when compiling with all test helpers.

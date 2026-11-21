@@ -66,7 +66,7 @@ func TestProfileEditorScopeThroughDaemon(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	click("成员配置")
+	tt.Key(ui.Cmd, ui.KeyComma)
 	waitUI(t, tt, "unlisted project profile", func() bool { return tt.HasText("hidden") })
 	click("编辑预设 hidden")
 	waitUI(t, tt, "profile fallback and unavailable driver", func() bool {
@@ -98,7 +98,7 @@ func TestProfileEditorScopeThroughDaemon(t *testing.T) {
 	}
 	click("加入项目派工白名单")
 	waitUI(t, tt, "explicitly authorized project profile", func() bool {
-		return tt.HasText("项目已允许派工 hidden") && tt.HasText("本项目允许派工 · 仍受任务白名单限制")
+		return tt.HasText("项目已允许派工 hidden") && tt.HasText("本项目允许派工 · 仍需此对话授权")
 	})
 	roster, err = cli.ListProfiles(ctx, protocol.ListProfilesRequest{WorkspacePath: repo, TaskID: created.Task.ID})
 	if err != nil || len(roster.Profiles) != 1 || roster.Profiles[0].ID != "visible" {
@@ -170,9 +170,7 @@ func TestProfileEditorQuickAuthorizeDetectedDrivers(t *testing.T) {
 	}
 	tt := ui.NewTester(wb.View, 1100, 840)
 
-	if err := tt.Click("成员配置"); err != nil {
-		t.Fatalf("click 成员配置: %v", err)
-	}
+	tt.Key(ui.Cmd, ui.KeyComma)
 	waitUI(t, tt, "detected driver recommendation cards rendered", func() bool {
 		return tt.HasText("本机已探测可用驱动（需显式授权添加）") &&
 			tt.HasText("授权添加 codex-verify") &&

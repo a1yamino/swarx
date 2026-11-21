@@ -65,8 +65,8 @@ func (w *Workbench) requestCancelTask(taskID, title string) {
 	if taskID == "" || w.review.taskLifecyclePending[taskID] {
 		return
 	}
-	msg := fmt.Sprintf("取消任务「%s」将停止所有运行中后台成员，但会保留未合入的 Git worktree 分支供后续检查。", title)
-	w.openConfirmDialog("确认取消任务？", msg, "保留任务", "确认取消", func() {
+	msg := fmt.Sprintf("取消协作「%s」将停止所有运行中后台成员，但会保留未合入的 Git worktree 分支供后续检查。", title)
+	w.openConfirmDialog("确认取消协作？", msg, "继续协作", "确认取消", func() {
 		w.cancelTaskAction(taskID)
 	})
 }
@@ -109,7 +109,7 @@ func (w *Workbench) requestCompleteTask(snap *protocol.TaskSnapshot, inbox proto
 			parts = append(parts, fmt.Sprintf("仍有 %d 个 worktree 分支待合入", unmergedCount))
 		}
 		msg := strings.Join(parts, "，且") + "。直接完工将停止成员并清理可安全清理的临时 worktree。"
-		w.openConfirmDialog("确认标记任务完工？", msg, "暂不完工", "仍标记完工", func() {
+		w.openConfirmDialog("确认结束协作？", msg, "暂不完工", "仍标记完工", func() {
 			w.completeTaskAction(taskID)
 		})
 		return
@@ -156,7 +156,7 @@ func (w *Workbench) submitRenameDialog() {
 	}
 	title := strings.TrimSpace(d.draft)
 	if title == "" {
-		d.err = "任务名称不能为空"
+		d.err = "对话名称不能为空"
 		return
 	}
 	taskID := d.taskID
@@ -195,10 +195,9 @@ func (w *Workbench) renderRenameDialog(c *ui.Context) {
 	ui.Modal(c.Key("rename-modal"), &w.renameDialog.open, func() {
 		d := &w.renameDialog
 		ui.Column(c.Key("rename-body")).MaxWidth(440).MinWidth(320).Gap(10).Children(func() {
-			ui.Text(c, "重命名任务").Bold().FontSize(15)
-			ui.Text(c, "为同项目的多个并行会话设置清晰名称，便于在左侧栏与 ⌘K 中区分。").FontSize(12).TextColor(t.TextMuted).Wrap()
+			ui.Text(c, "重命名对话").Bold().FontSize(15)
 			in := ui.TextInput(c.Key("rename-input"), &d.draft).
-				Label("新任务名称").
+				Label("对话名称").
 				Placeholder("例如：修复 CSV 导出引号转义").
 				Disabled(d.busy).
 				FillWidth()
@@ -225,8 +224,9 @@ func (w *Workbench) renderRenameDialog(c *ui.Context) {
 	})
 }
 
-func (w *Workbench) renderPolicyControl(c *ui.Context, task protocol.Task) {
+func (w *Workbench) renderPolicyControl(c *ui.Context, snap *protocol.TaskSnapshot) {
 	t := c.Theme()
+	task := snap.Task
 	mergeText := "手动合入"
 	if task.AllowLeadMerge {
 		mergeText = "自动合入"
@@ -242,7 +242,7 @@ func (w *Workbench) renderPolicyControl(c *ui.Context, task protocol.Task) {
 
 	ui.Popover(c.Key("policy-popover"), anchor, &w.policyPopoverOpen, func() {
 		ui.Column(c.Key("policy-pop-body")).Width(320).Padding(10).Gap(8).Children(func() {
-			ui.Text(c, "任务协作策略").Bold().FontSize(13)
+			ui.Text(c, "协作设置").Bold().FontSize(13)
 			ui.Text(c, "权限审批模式").FontSize(11).TextColor(t.TextMuted)
 			modeIdx := approvalModeIndex(task.LeadApprovalMode)
 			if ui.Segmented(c.Key("mode-seg"), &modeIdx, "手动把关", "委托负责人", "持续同意").
@@ -270,6 +270,19 @@ func (w *Workbench) renderPolicyControl(c *ui.Context, task protocol.Task) {
 					Disabled(w.review.mergeAuthPending[task.ID]).
 					Changed() {
 					w.setLeadMergeAuthorization(task.ID, allowMerge)
+				}
+			})
+
+			ui.Divider(c)
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				busy := w.review.taskLifecyclePending[task.ID]
+				if ui.Button(c.Key("complete-task"), "标记完工").Label("标记完工 " + task.ID).Disabled(busy).Clicked() {
+					w.policyPopoverOpen = false
+					w.requestCompleteTask(snap, w.uiInbox)
+				}
+				if ui.Button(c.Key("cancel-task"), "取消协作").Label("取消协作 " + task.ID).Disabled(busy).Clicked() {
+					w.policyPopoverOpen = false
+					w.requestCancelTask(task.ID, task.Title)
 				}
 			})
 		})

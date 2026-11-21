@@ -115,6 +115,7 @@ func (w *Workbench) HandleNotificationClick(notificationID string) {
 	}
 	w.page = pageWorkbench
 	w.sideTab = targetTab
+	w.boardScroll.Y = 0
 	w.focusedWorkerID = ""
 	w.inspectorOverride[taskID] = true
 	w.selectTask(taskID)
@@ -132,35 +133,11 @@ func (w *Workbench) pickProjectDir(current string) (string, error) {
 }
 
 func (w *Workbench) renderWelcome(c *ui.Context) {
-	t := c.Theme()
-	activeDir := w.activeWorkspacePath()
 	ui.Column(c).Grow(1).FillWidth().AlignItems(ui.Center).Justify(ui.Center).Gap(12).Children(func() {
-		ui.Text(c, "Swarx · 多 Agent 统一入口").Bold().FontSize(22)
-		ui.Text(c, "支持任意 CLI / 成员预设 / 本地 Shell；先直开交互终端，需要协作时随时派出后台成员。").TextColor(t.TextMuted).Wrap()
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			dirText := "尚未选择项目目录（点击下方按钮可直接选目录启动）"
-			if activeDir != "" {
-				dirText = "当前目录: " + activeDir
-			}
-			ui.Text(c, dirText).FontSize(12).TextColor(t.TextMuted)
-			if ui.Button(c.Key("welcome-pick"), "切换目录").Padding(2, 8).FontSize(11).Clicked() {
-				if dir, err := w.pickProjectDir(activeDir); err == nil && dir != "" {
-					w.selectedWorkspace = dir
-					w.requestRedraw()
-				}
-			}
-		})
-		ui.Column(c.Key("welcome-launch-box")).MaxWidth(480).Gap(8).AlignItems(ui.Center).Children(func() {
-			w.renderQuickLaunchControls(c, "welcome", activeDir, false)
-			ui.Row(c).Gap(10).Wrap().Children(func() {
-				if ui.Button(c.Key("start"), "开始任务").Clicked() {
-					w.openTaskComposer()
-				}
-				if ui.Button(c.Key("profiles"), "成员配置").Clicked() {
-					w.openWorkspaceProfiles()
-				}
-			})
-		})
+		ui.Text(c, "Swarx").Bold().FontSize(22)
+		if ui.PrimaryButton(c.Key("start"), "新对话").Clicked() {
+			w.openConversationComposer("")
+		}
 	})
 }
 
@@ -172,7 +149,7 @@ func (w *Workbench) openLead(taskID string) {
 	}
 	w.runAction(func(ctx context.Context) {
 		if err := w.ResumeAndAttachPTY(ctx, taskID); err != nil {
-			w.setNotice(fmt.Sprintf("打开负责人会话失败：%v", err))
+			w.setNotice(fmt.Sprintf("打开对话失败：%v", err))
 		}
 	})
 }
@@ -196,7 +173,7 @@ func (w *Workbench) openCreatedTask(ctx context.Context, task protocol.Task) err
 	w.store.rememberTask(task)
 	w.mu.Unlock()
 	if err := w.RefreshTask(ctx, task.ID); err != nil {
-		return fmt.Errorf("读取任务失败：%w", err)
+		return fmt.Errorf("读取对话失败：%w", err)
 	}
 	return w.StartAndAttachPTY(ctx, task.ID)
 }
