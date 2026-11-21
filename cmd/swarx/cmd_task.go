@@ -173,6 +173,7 @@ func (a *App) cmdSpawn(ctx context.Context, g *globalOpts, args []string) int {
 		foregroundModel string
 		brief           string
 		worktreeStr     string
+		verifier        string
 	)
 	fs := a.newFlagSet("spawn", g)
 	fs.StringVar(&taskID, "task", "", "Task ID (required)")
@@ -183,6 +184,7 @@ func (a *App) cmdSpawn(ctx context.Context, g *globalOpts, args []string) int {
 	fs.StringVar(&brief, "brief", "", "Worker assignment brief (required)")
 	fs.StringVar(&foregroundModel, "foreground-model", "", "Model for the synthesized self worker; current reads the active foreground turn")
 	fs.StringVar(&worktreeStr, "worktree", "", "Override worktree mode: auto | on | off")
+	fs.StringVar(&verifier, "verifier", "", "Optional paired verifier worker name")
 
 	if code, ok := a.parseFlags(fs, args, g); !ok {
 		return code
@@ -231,6 +233,7 @@ func (a *App) cmdSpawn(ctx context.Context, g *globalOpts, args []string) int {
 		ForegroundModel: foregroundModel,
 		Brief:           brief,
 		Worktree:        wt,
+		Verifier:        strings.TrimSpace(verifier),
 	})
 	if err != nil {
 		return a.fail(*g, err)
@@ -761,6 +764,80 @@ func (a *App) cmdMerge(ctx context.Context, g *globalOpts, args []string) int {
 		} else {
 			fmt.Fprintf(w, "Merge paused (status=%s, reason=%s): %s\n", resp.TaskStatus, resp.WaitingReason, resp.Message)
 		}
+	})
+}
+
+func (a *App) cmdStop(ctx context.Context, g *globalOpts, args []string) int {
+	var (
+		taskID   string
+		workerID string
+		reason   string
+	)
+	fs := a.newFlagSet("stop", g)
+	fs.StringVar(&taskID, "task", "", "Task ID (required)")
+	fs.StringVar(&workerID, "worker", "", "Worker ID or name (required)")
+	fs.StringVar(&workerID, "worker-id", "", "Alias for --worker")
+	fs.StringVar(&reason, "reason", "", "Optional reason for stopping the worker")
+
+	if code, ok := a.parseFlags(fs, args, g); !ok {
+		return code
+	}
+	taskID = resolveTaskIDFlag(taskID)
+	if taskID == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
+	}
+	if strings.TrimSpace(workerID) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--worker is required"))
+	}
+
+	cli := a.newClient(*g)
+	defer cli.Close()
+
+	resp, err := cli.StopWorker(ctx, taskID, workerID, protocol.StopWorkerRequest{
+		Reason: reason,
+	})
+	if err != nil {
+		return a.fail(*g, err)
+	}
+	return a.succeed(*g, resp, func(w io.Writer) {
+		fmt.Fprintf(w, "Stopped worker %s (status=%s)\n", resp.Worker.ID, resp.Worker.Status)
+	})
+}
+
+func (a *App) cmdRetry(ctx context.Context, g *globalOpts, args []string) int {
+	var (
+		taskID   string
+		workerID string
+		prompt   string
+	)
+	fs := a.newFlagSet("retry", g)
+	fs.StringVar(&taskID, "task", "", "Task ID (required)")
+	fs.StringVar(&workerID, "worker", "", "Worker ID or name (required)")
+	fs.StringVar(&workerID, "worker-id", "", "Alias for --worker")
+	fs.StringVar(&prompt, "prompt", "", "Optional prompt when retrying the worker")
+
+	if code, ok := a.parseFlags(fs, args, g); !ok {
+		return code
+	}
+	taskID = resolveTaskIDFlag(taskID)
+	if taskID == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
+	}
+	if strings.TrimSpace(workerID) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--worker is required"))
+	}
+
+	cli := a.newClient(*g)
+	defer cli.Close()
+
+	resp, err := cli.RetryWorker(ctx, taskID, workerID, protocol.RetryWorkerRequest{
+		Prompt: prompt,
+	})
+	if err != nil {
+		return a.fail(*g, err)
+	}
+	return a.succeed(*g, resp, func(w io.Writer) {
+		fmt.Fprintf(w, "Retried worker %s (resumed=%v, status=%s)\n", resp.Worker.ID, resp.Resumed, resp.Worker.Status)
 	})
 }
 

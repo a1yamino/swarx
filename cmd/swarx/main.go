@@ -147,6 +147,10 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return a.cmdApproveMode(ctx, &globals, subArgs)
 	case "merge":
 		return a.cmdMerge(ctx, &globals, subArgs)
+	case "stop":
+		return a.cmdStop(ctx, &globals, subArgs)
+	case "retry":
+		return a.cmdRetry(ctx, &globals, subArgs)
 	case "switch":
 		return a.cmdSwitch(ctx, &globals, subArgs)
 	case "complete":
@@ -285,6 +289,8 @@ Commands:
   approve        Approve or deny a pending permission request
   approve-mode   Toggle task approval mode (manual | lead_delegated | always_allow)
   merge          Merge a verified worktree branch into main workspace
+  stop           Stop a running or waiting worker
+  retry          Retry a failed, stopped, or quota-exhausted worker
   switch         Switch a worker to another allowlisted profile
   complete       Complete a task after final review
   attach         Attach raw terminal to a daemon-hosted foreground PTY session

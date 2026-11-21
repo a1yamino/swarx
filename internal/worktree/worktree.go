@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -339,26 +340,26 @@ func (m *Manager) Prepare(ctx context.Context, opts PrepareOptions) (Handle, err
 // worktree to its dedicated branch, returning an immutable commit SHA anchor.
 //
 // In shared workspace mode, it does not create a commit on the user's active
-// branch; instead it returns the current HEAD SHA and working-tree diff summary.
+// branch; instead it returns a content-hashed anchor (HEAD SHA when clean, or
+// HEAD+patch:<hash> when dirty) and working-tree diff summary.
 func (m *Manager) CommitAnchor(ctx context.Context, handle Handle, commitMessage string) (Anchor, error) {
 	if strings.TrimSpace(handle.Path) == "" {
 		return Anchor{}, protocol.NewError(protocol.ErrInvalidArgument, "worktree handle path is required")
 	}
 	if handle.Shared {
-		headSHA, err := runGit(ctx, handle.Path, "rev-parse", "HEAD")
+		anchor, _, err := sharedWorkspaceAnchor(ctx, handle.Path)
 		if err != nil {
-			return Anchor{}, protocol.WrapError(protocol.ErrInternal, "read shared workspace HEAD", err)
+			return Anchor{}, err
 		}
-		headSHA = strings.TrimSpace(headSHA)
 		diff, err := m.Diff(ctx, handle)
 		if err != nil {
 			return Anchor{}, err
 		}
 		return Anchor{
 			BaseSHA:      handle.BaseSHA,
-			HeadSHA:      headSHA,
+			HeadSHA:      anchor,
 			Committed:    false,
-			HasChanges:   len(diff.ChangedFiles) > 0 || headSHA != handle.BaseSHA,
+			HasChanges:   anchor != handle.BaseSHA || len(diff.ChangedFiles) > 0,
 			ChangedFiles: diff.ChangedFiles,
 			Stat:         diff.Stat,
 			PatchSummary: truncateSummary(diff.Patch, 4096),
@@ -429,13 +430,17 @@ func (m *Manager) VerifyAnchor(ctx context.Context, handle Handle, expectedSHA s
 		return protocol.NewError(protocol.ErrInvalidArgument, "expected SHA is required")
 	}
 	if handle.Shared {
-		cur, err := runGit(ctx, handle.Path, "rev-parse", "HEAD")
-		if err != nil {
-			return protocol.WrapError(protocol.ErrInternal, "read HEAD SHA", err)
+		repoPath := strings.TrimSpace(handle.Path)
+		if repoPath == "" {
+			repoPath = m.repoRoot
 		}
-		if strings.TrimSpace(cur) != expectedSHA {
-			return protocol.Errorf(protocol.ErrSHADrift, "HEAD drifted from %s to %s", expectedSHA, strings.TrimSpace(cur)).
-				WithDetails(map[string]any{"expected_sha": expectedSHA, "actual_sha": strings.TrimSpace(cur)})
+		actual, _, err := sharedWorkspaceAnchor(ctx, repoPath)
+		if err != nil {
+			return err
+		}
+		if actual != expectedSHA {
+			return protocol.Errorf(protocol.ErrSHADrift, "shared workspace drifted from %s to %s", expectedSHA, actual).
+				WithDetails(map[string]any{"expected_sha": expectedSHA, "actual_sha": actual})
 		}
 		return nil
 	}
@@ -921,7 +926,95 @@ func splitNonEmptyLines(s string) []string {
 	return out
 }
 
+func sharedWorkspaceAnchor(ctx context.Context, repoPath string) (anchor string, headSHA string, err error) {
+	headBytes, err := runGitBytes(ctx, repoPath, "rev-parse", "HEAD")
+	if err != nil {
+		return "", "", protocol.WrapError(protocol.ErrInternal, "read shared workspace HEAD", err)
+	}
+	headSHA = strings.TrimSpace(string(headBytes))
+
+	diffBytes, err := runGitBytes(ctx, repoPath, "diff", "--binary", "--no-ext-diff", "--no-color", "HEAD")
+	if err != nil {
+		return "", "", protocol.WrapError(protocol.ErrInternal, "read shared workspace diff", err)
+	}
+
+	untrackedRaw, err := runGitBytes(ctx, repoPath, "ls-files", "--others", "--exclude-standard", "-z")
+	if err != nil {
+		return "", "", protocol.WrapError(protocol.ErrInternal, "list shared workspace untracked files", err)
+	}
+
+	var untracked []string
+	for _, entry := range bytes.Split(untrackedRaw, []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		untracked = append(untracked, string(entry))
+	}
+	slices.Sort(untracked)
+
+	if len(diffBytes) == 0 && len(untracked) == 0 {
+		return headSHA, headSHA, nil
+	}
+
+	sumHash := sha256.New()
+	var lenBuf [8]byte
+	writeChunk := func(data []byte) {
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(data)))
+		sumHash.Write(lenBuf[:])
+		sumHash.Write(data)
+	}
+
+	writeChunk([]byte(headSHA))
+	sumHash.Write([]byte("\x00diff\x00"))
+	writeChunk(diffBytes)
+	sumHash.Write([]byte("\x00untracked\x00"))
+	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(untracked)))
+	sumHash.Write(lenBuf[:])
+
+	for _, relPath := range untracked {
+		fullPath := filepath.Join(repoPath, filepath.FromSlash(relPath))
+		info, lstatErr := os.Lstat(fullPath)
+		if lstatErr != nil {
+			return "", "", protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("stat untracked file %q", relPath), lstatErr)
+		}
+
+		var entryType string
+		var payload []byte
+		switch {
+		case info.Mode()&os.ModeSymlink != 0:
+			target, readlinkErr := os.Readlink(fullPath)
+			if readlinkErr != nil {
+				return "", "", protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("read untracked symlink %q", relPath), readlinkErr)
+			}
+			entryType = "symlink"
+			payload = []byte(target)
+		case info.IsDir():
+			entryType = "dir"
+		default:
+			content, readErr := os.ReadFile(fullPath)
+			if readErr != nil {
+				return "", "", protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("read untracked file %q", relPath), readErr)
+			}
+			entryType = "file"
+			payload = content
+		}
+
+		writeChunk([]byte(entryType))
+		writeChunk([]byte(relPath))
+		writeChunk(payload)
+	}
+
+	sum := sumHash.Sum(nil)
+	anchor = fmt.Sprintf("%s+patch:%s", headSHA, hex.EncodeToString(sum)[:16])
+	return anchor, headSHA, nil
+}
+
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
+	out, err := runGitBytes(ctx, dir, args...)
+	return string(out), err
+}
+
+func runGitBytes(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	// Prevent git from prompting interactively on stdin.
@@ -935,9 +1028,9 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 			msg = strings.TrimSpace(stdout.String())
 		}
 		if msg != "" {
-			return stdout.String(), fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, msg)
+			return stdout.Bytes(), fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, msg)
 		}
-		return stdout.String(), fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+		return stdout.Bytes(), fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
 	}
-	return stdout.String(), nil
+	return stdout.Bytes(), nil
 }

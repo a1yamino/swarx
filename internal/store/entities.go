@@ -172,11 +172,11 @@ func (s *Store) CreateTask(ctx context.Context, task protocol.Task) (protocol.Ta
 INSERT INTO tasks(
 	id, workspace_id, title, goal, conventions_json, allowed_profiles_json,
 	lead_agent, lead_profile, lead_approval_mode, allow_lead_merge,
-	status, active_worktree_mode, rework_limit, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	status, active_worktree_mode, rework_limit, lead_wait_seq, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			task.ID, task.WorkspaceID, task.Title, task.Goal, convJSON, allowJSON,
 			task.LeadAgent, task.LeadProfile, string(task.LeadApprovalMode), boolToInt(task.AllowLeadMerge),
-			string(task.Status), string(task.ActiveWorktreeMode), task.ReworkLimit,
+			string(task.Status), string(task.ActiveWorktreeMode), task.ReworkLimit, task.LeadWaitSeq,
 			formatTime(task.CreatedAt), formatTime(task.UpdatedAt),
 		)
 		return err
@@ -191,7 +191,7 @@ func (s *Store) GetTask(ctx context.Context, id string) (protocol.Task, error) {
 	row := s.db.QueryRowContext(ctx, `
 SELECT id, workspace_id, title, goal, conventions_json, allowed_profiles_json,
        lead_agent, lead_profile, lead_approval_mode, allow_lead_merge,
-       status, active_worktree_mode, rework_limit, created_at, updated_at
+       status, active_worktree_mode, rework_limit, lead_wait_seq, created_at, updated_at
 FROM tasks WHERE id = ?`, id)
 	task, err := scanTask(row)
 	if err != nil {
@@ -214,7 +214,7 @@ func (s *Store) ListTasks(ctx context.Context, filter TaskFilter) ([]protocol.Ta
 
 	q := `SELECT id, workspace_id, title, goal, conventions_json, allowed_profiles_json,
 	             lead_agent, lead_profile, lead_approval_mode, allow_lead_merge,
-	             status, active_worktree_mode, rework_limit, created_at, updated_at
+	             status, active_worktree_mode, rework_limit, lead_wait_seq, created_at, updated_at
 	      FROM tasks`
 	if len(conds) > 0 {
 		q += " WHERE " + strings.Join(conds, " AND ")
@@ -274,6 +274,14 @@ func (s *Store) UpdateTaskAllowedProfiles(ctx context.Context, taskID string, pr
 		return err
 	}
 	return s.execTaskUpdate(ctx, taskID, "UPDATE tasks SET allowed_profiles_json = ?, updated_at = ? WHERE id = ?", raw, formatTime(time.Now().UTC()), taskID)
+}
+
+// UpdateTaskLeadWaitSeq monotonically advances lead_wait_seq for a task.
+func (s *Store) UpdateTaskLeadWaitSeq(ctx context.Context, taskID string, seq int64) error {
+	if seq < 0 {
+		return nil
+	}
+	return s.execTaskUpdate(ctx, taskID, "UPDATE tasks SET lead_wait_seq = MAX(lead_wait_seq, ?) WHERE id = ?", seq, taskID)
 }
 
 // UpdateTaskOnReuse updates an existing placeholder task in-place while
@@ -362,7 +370,7 @@ func scanTask(sc scanner) (protocol.Task, error) {
 	if err := sc.Scan(
 		&t.ID, &t.WorkspaceID, &t.Title, &t.Goal, &convRaw, &allowRaw,
 		&t.LeadAgent, &t.LeadProfile, &modeRaw, &allowMerge,
-		&statusRaw, &wtRaw, &t.ReworkLimit, &createdRaw, &updatedRaw,
+		&statusRaw, &wtRaw, &t.ReworkLimit, &t.LeadWaitSeq, &createdRaw, &updatedRaw,
 	); err != nil {
 		return protocol.Task{}, err
 	}
@@ -418,11 +426,11 @@ func (s *Store) CreateWorker(ctx context.Context, w protocol.Worker) (protocol.W
 		_, err := conn.ExecContext(ctx, `
 INSERT INTO workers(
 	id, task_id, name, role, profile_id, driver, foreground_model, native_session_id,
-	worktree_path, branch_name, base_sha, head_sha,
+	worktree_path, branch_name, base_sha, head_sha, verified_sha, assigned_verifier,
 	status, rework_count, last_error, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			w.ID, w.TaskID, w.Name, string(w.Role), w.ProfileID, w.Driver, w.ForegroundModel, w.NativeSessionID,
-			w.WorktreePath, w.BranchName, w.BaseSHA, w.HeadSHA,
+			w.WorktreePath, w.BranchName, w.BaseSHA, w.HeadSHA, w.VerifiedSHA, w.AssignedVerifier,
 			string(w.Status), w.ReworkCount, w.LastError, formatTime(w.UpdatedAt),
 		)
 		if isSQLiteConstraint(err) && strings.Contains(strings.ToLower(err.Error()), "unique") {
@@ -439,7 +447,7 @@ INSERT INTO workers(
 func (s *Store) GetWorker(ctx context.Context, id string) (protocol.Worker, error) {
 	row := s.db.QueryRowContext(ctx, `
 SELECT id, task_id, name, role, profile_id, driver, foreground_model, native_session_id,
-       worktree_path, branch_name, base_sha, head_sha,
+       worktree_path, branch_name, base_sha, head_sha, verified_sha, assigned_verifier,
        status, rework_count, last_error, updated_at
 FROM workers WHERE id = ?`, id)
 	w, err := scanWorker(row)
@@ -452,7 +460,7 @@ FROM workers WHERE id = ?`, id)
 func (s *Store) GetWorkerByName(ctx context.Context, taskID, name string) (protocol.Worker, error) {
 	row := s.db.QueryRowContext(ctx, `
 SELECT id, task_id, name, role, profile_id, driver, foreground_model, native_session_id,
-       worktree_path, branch_name, base_sha, head_sha,
+       worktree_path, branch_name, base_sha, head_sha, verified_sha, assigned_verifier,
        status, rework_count, last_error, updated_at
 FROM workers WHERE task_id = ? AND name = ?`, taskID, name)
 	w, err := scanWorker(row)
@@ -465,7 +473,7 @@ FROM workers WHERE task_id = ? AND name = ?`, taskID, name)
 func (s *Store) ListWorkers(ctx context.Context, taskID string) ([]protocol.Worker, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT id, task_id, name, role, profile_id, driver, foreground_model, native_session_id,
-       worktree_path, branch_name, base_sha, head_sha,
+       worktree_path, branch_name, base_sha, head_sha, verified_sha, assigned_verifier,
        status, rework_count, last_error, updated_at
 FROM workers WHERE task_id = ? ORDER BY name ASC`, taskID)
 	if err != nil {
@@ -496,11 +504,11 @@ func (s *Store) UpdateWorker(ctx context.Context, w protocol.Worker) (protocol.W
 		res, err := conn.ExecContext(ctx, `
 UPDATE workers
 SET role = ?, profile_id = ?, driver = ?, foreground_model = ?, native_session_id = ?,
-    worktree_path = ?, branch_name = ?, base_sha = ?, head_sha = ?,
+    worktree_path = ?, branch_name = ?, base_sha = ?, head_sha = ?, verified_sha = ?, assigned_verifier = ?,
     status = ?, rework_count = ?, last_error = ?, updated_at = ?
 WHERE id = ?`,
 			string(w.Role), w.ProfileID, w.Driver, w.ForegroundModel, w.NativeSessionID,
-			w.WorktreePath, w.BranchName, w.BaseSHA, w.HeadSHA,
+			w.WorktreePath, w.BranchName, w.BaseSHA, w.HeadSHA, w.VerifiedSHA, w.AssignedVerifier,
 			string(w.Status), w.ReworkCount, w.LastError, formatTime(w.UpdatedAt),
 			w.ID,
 		)
@@ -570,6 +578,24 @@ func (s *Store) UpdateWorkerGitState(ctx context.Context, workerID, worktreePath
 	})
 }
 
+// UpdateWorkerVerifiedSHA records or clears the last verified commit SHA for workerID.
+func (s *Store) UpdateWorkerVerifiedSHA(ctx context.Context, workerID, sha string) error {
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx,
+			"UPDATE workers SET verified_sha = ?, updated_at = ? WHERE id = ?",
+			strings.TrimSpace(sha), formatTime(time.Now().UTC()), workerID,
+		)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return protocol.Errorf(protocol.ErrNotFound, "worker %q not found", workerID)
+		}
+		return nil
+	})
+}
+
 // IncrementWorkerRework atomically increments rework_count and returns the new value.
 func (s *Store) IncrementWorkerRework(ctx context.Context, workerID string) (int, error) {
 	var count int
@@ -590,12 +616,30 @@ func (s *Store) IncrementWorkerRework(ctx context.Context, workerID string) (int
 	return count, err
 }
 
+// ResetWorkerRework resets rework_count to 0 after a successful verification pass.
+func (s *Store) ResetWorkerRework(ctx context.Context, workerID string) error {
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx,
+			"UPDATE workers SET rework_count = 0, updated_at = ? WHERE id = ?",
+			formatTime(time.Now().UTC()), workerID,
+		)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return protocol.Errorf(protocol.ErrNotFound, "worker %q not found", workerID)
+		}
+		return nil
+	})
+}
+
 func scanWorker(sc scanner) (protocol.Worker, error) {
 	var w protocol.Worker
 	var roleRaw, statusRaw, updatedRaw string
 	if err := sc.Scan(
 		&w.ID, &w.TaskID, &w.Name, &roleRaw, &w.ProfileID, &w.Driver, &w.ForegroundModel, &w.NativeSessionID,
-		&w.WorktreePath, &w.BranchName, &w.BaseSHA, &w.HeadSHA,
+		&w.WorktreePath, &w.BranchName, &w.BaseSHA, &w.HeadSHA, &w.VerifiedSHA, &w.AssignedVerifier,
 		&statusRaw, &w.ReworkCount, &w.LastError, &updatedRaw,
 	); err != nil {
 		return protocol.Worker{}, err

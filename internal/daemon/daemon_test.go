@@ -1029,3 +1029,305 @@ func TestDaemonRenameTaskAndRecentActivities(t *testing.T) {
 		t.Fatalf("expected persisted renamed title in snapshot, got %+v (%v)", snap, err)
 	}
 }
+
+func TestDaemonRestartRecoveryPersistsMergePauseVerifiedSHAAndWaitCursor(t *testing.T) {
+	ctx := context.Background()
+	dir := testSocketDir(t)
+	sockPath := filepath.Join(dir, "restart.sock")
+	repoDir := filepath.Join(dir, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	initGitRepo(t, repoDir)
+
+	lookPath := fakeLookPath(map[string]string{
+		"agy":       "/opt/homebrew/bin/agy",
+		"codex":     "/opt/homebrew/bin/codex",
+		"codex-acp": "/opt/homebrew/bin/codex-acp",
+	})
+
+	startServer := func(rt swarm.Runtime) (*Server, *client.Client) {
+		srv, err := NewServer(Config{
+			SocketPath:      sockPath,
+			StateDir:        dir,
+			ConfigDir:       filepath.Join(dir, "cfg"),
+			HomeDir:         filepath.Join(dir, "home"),
+			Runtime:         rt,
+			SSEKeepalive:    200 * time.Millisecond,
+			MonitorInterval: -1,
+			LookPath:        lookPath,
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		if err := srv.Start(ctx); err != nil {
+			t.Fatalf("srv.Start: %v", err)
+		}
+		cli := client.New(client.Options{
+			SocketPath:       sockPath,
+			DisableAutoStart: true,
+		})
+		return srv, cli
+	}
+
+	// 1) First daemon instance: create task, verify branch, pause in waiting_merge, consume an earlier board event.
+	srv1, cli1 := startServer(noopRuntime{})
+	taskResp, err := cli1.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath:  repoDir,
+		Title:          "Daemon restart recovery",
+		Goal:           "Recover waiting_merge, verified_sha, and wait cursor across daemon restarts",
+		LeadAgent:      protocol.AgentAntigravity,
+		AllowLeadMerge: false,
+		WorktreeMode:   protocol.WorktreeOn,
+	})
+	if err != nil {
+		_ = cli1.Close()
+		_ = srv1.Shutdown(ctx)
+		t.Fatalf("CreateTask: %v", err)
+	}
+	taskID := taskResp.Task.ID
+
+	fixer, err := cli1.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+		Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "edit file", Worktree: protocol.WorktreeOn,
+	})
+	if err != nil {
+		_ = cli1.Close()
+		_ = srv1.Shutdown(ctx)
+		t.Fatalf("SpawnWorker fixer: %v", err)
+	}
+	verifier, err := cli1.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+		Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "verify file", Worktree: protocol.WorktreeOff,
+	})
+	if err != nil {
+		_ = cli1.Close()
+		_ = srv1.Shutdown(ctx)
+		t.Fatalf("SpawnWorker verifier: %v", err)
+	}
+
+	// Post and consume one worker->@lead message before restart.
+	if _, err := cli1.PostMessage(ctx, taskID, protocol.PostMessageRequest{
+		AuthorID: fixer.Worker.Name, Kind: protocol.PostProgress, Body: "early note @lead",
+	}); err != nil {
+		_ = cli1.Close()
+		_ = srv1.Shutdown(ctx)
+		t.Fatalf("PostMessage early: %v", err)
+	}
+	wEarly, err := cli1.Wait(ctx, taskID, protocol.WaitRequest{SinceSeq: 0, TimeoutSeconds: 2})
+	if err != nil || wEarly.Event.Type != protocol.EventBoardMessage {
+		_ = cli1.Close()
+		_ = srv1.Shutdown(ctx)
+		t.Fatalf("expected early EventBoardMessage, got %+v (%v)", wEarly, err)
+	}
+
+	// Commit change in isolated worktree and pass verification -> pauses in waiting_merge (unauthorized).
+	if err := os.WriteFile(filepath.Join(fixer.Worker.WorktreePath, "recovered.txt"), []byte("ok\n"), 0o644); err != nil {
+		_ = cli1.Close()
+		_ = srv1.Shutdown(ctx)
+		t.Fatalf("write recovered.txt: %v", err)
+	}
+	sub, err := cli1.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{
+		WorkerID: fixer.Worker.ID, Summary: "added recovered.txt",
+	})
+	if err != nil || sub.RefSHA == "" {
+		_ = cli1.Close()
+		_ = srv1.Shutdown(ctx)
+		t.Fatalf("SubmitVerify: %+v (%v)", sub, err)
+	}
+	rep, err := cli1.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
+		VerifierID: verifier.Worker.ID, TargetID: fixer.Worker.ID, RefSHA: sub.RefSHA,
+		Result: protocol.VerifyPass, Summary: "verified ok",
+	})
+	if err != nil || rep.TaskStatus != protocol.TaskWaitingMerge {
+		_ = cli1.Close()
+		_ = srv1.Shutdown(ctx)
+		t.Fatalf("ReportVerify: %+v (%v)", rep, err)
+	}
+
+	// Cleanly shut down first daemon.
+	_ = cli1.Close()
+	if err := srv1.Shutdown(ctx); err != nil {
+		t.Fatalf("srv1.Shutdown: %v", err)
+	}
+
+	// 2) Second daemon instance on the SAME StateDir / SQLite DB.
+	revived := make(chan string, 4)
+	rt2 := &callbackRuntime{
+		onOpen: func(cfg swarm.SessionConfig) swarm.WorkerSession {
+			return &callbackSession{
+				id: nonEmptyStr(cfg.ResumeSessionID, "re-"+cfg.WorkerName),
+				onPrompt: func(text string) {
+					revived <- cfg.WorkerName + ":" + text
+				},
+			}
+		},
+	}
+	srv2, cli2 := startServer(rt2)
+	defer func() {
+		_ = cli2.Close()
+		_ = srv2.Shutdown(ctx)
+	}()
+
+	// Inbox still shows waiting_merge, and Wait(0) surfaces EventMergeConflict (NOT the already-consumed early board_message!).
+	inbox, err := cli2.Inbox(ctx, taskID, protocol.MemberLead)
+	if err != nil || len(inbox.WaitingMerge) != 1 || inbox.WaitingMerge[0].Reason != "unauthorized" {
+		t.Fatalf("expected persisted waiting_merge after daemon restart, got %+v (%v)", inbox.WaitingMerge, err)
+	}
+	wAfter, err := cli2.Wait(ctx, taskID, protocol.WaitRequest{SinceSeq: 0, TimeoutSeconds: 2})
+	if err != nil || wAfter.Event.Type != protocol.EventMergeConflict || wAfter.Event.Merge == nil || wAfter.Event.Merge.Reason != "unauthorized" {
+		t.Fatalf("expected EventMergeConflict(unauthorized) on Wait(0) after restart, got %+v (%v)", wAfter, err)
+	}
+	// Calling Wait(0) a second time does not replay the same EventMergeConflict.
+	wSecond, err := cli2.Wait(ctx, taskID, protocol.WaitRequest{SinceSeq: 0, TimeoutSeconds: 1})
+	if err != nil || wSecond.Event.Type != protocol.EventHeartbeat {
+		t.Fatalf("expected heartbeat on second Wait(0) after restart, got %+v (%v)", wSecond, err)
+	}
+
+	// Mentioning stopped @fixer revives it over HTTP PostMessage!
+	if _, err := cli2.PostMessage(ctx, taskID, protocol.PostMessageRequest{
+		AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Body: "@fixer confirm post-restart",
+	}); err != nil {
+		t.Fatalf("PostMessage @fixer: %v", err)
+	}
+	select {
+	case msg := <-revived:
+		if !strings.HasPrefix(msg, "fixer:") || !strings.Contains(msg, "confirm post-restart") {
+			t.Fatalf("unexpected revived worker prompt: %q", msg)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("stopped fixer did not revive after daemon restart when @mentioned")
+	}
+
+	// User authorizes and merges using the persisted verified_sha without needing re-verification!
+	allowTrue := true
+	merged, err := cli2.Merge(ctx, taskID, protocol.MergeRequest{
+		WorkerID:      fixer.Worker.ID,
+		Actor:         protocol.MemberUser,
+		AllowLeadFlag: &allowTrue,
+	})
+	if err != nil || !merged.Merged {
+		t.Fatalf("expected post-restart merge to succeed, got %+v (%v)", merged, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(repoDir, "recovered.txt")); err != nil || strings.TrimSpace(string(data)) != "ok" {
+		t.Fatalf("expected recovered.txt merged into main repo, got %q (%v)", string(data), err)
+	}
+}
+
+type callbackRuntime struct {
+	onOpen func(cfg swarm.SessionConfig) swarm.WorkerSession
+}
+
+func (r *callbackRuntime) OpenSession(_ context.Context, cfg swarm.SessionConfig) (swarm.WorkerSession, error) {
+	return r.onOpen(cfg), nil
+}
+
+type callbackSession struct {
+	id       string
+	onPrompt func(text string)
+}
+
+func (s *callbackSession) NativeSessionID() string { return s.id }
+func (s *callbackSession) DriverName() string      { return "agy" }
+func (s *callbackSession) Prompt(_ context.Context, text string) (swarm.TurnResult, error) {
+	if s.onPrompt != nil {
+		s.onPrompt(text)
+	}
+	return swarm.TurnResult{StopReason: "end_turn"}, nil
+}
+func (s *callbackSession) Cancel(context.Context) error { return nil }
+func (s *callbackSession) Close() error                 { return nil }
+
+func nonEmptyStr(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
+}
+
+func TestDaemonSharedWorkspaceSubmitAndVerifyDetectsTamper(t *testing.T) {
+	ctx := context.Background()
+	_, cli, repoDir := startTestDaemon(t, nil)
+	initGitRepo(t, repoDir)
+
+	taskResp, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: repoDir,
+		Title:         "Shared workspace anchor",
+		Goal:          "Verify shared workspace detects post-submit tampering",
+		LeadAgent:     protocol.AgentAntigravity,
+		WorktreeMode:  protocol.WorktreeOff,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	taskID := taskResp.Task.ID
+
+	fixer, err := cli.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+		Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "edit README", Worktree: protocol.WorktreeOff,
+	})
+	if err != nil {
+		t.Fatalf("SpawnWorker fixer: %v", err)
+	}
+	verifier, err := cli.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+		Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "verify README", Worktree: protocol.WorktreeOff,
+	})
+	if err != nil {
+		t.Fatalf("SpawnWorker verifier: %v", err)
+	}
+
+	// Modify a tracked file in shared workspace and submit for verification.
+	readmePath := filepath.Join(repoDir, "README.md")
+	if err := os.WriteFile(readmePath, []byte("# demo\nv1\n"), 0o644); err != nil {
+		t.Fatalf("write README v1: %v", err)
+	}
+	sub1, err := cli.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{
+		WorkerID: fixer.Worker.ID, Summary: "updated README v1",
+	})
+	if err != nil {
+		t.Fatalf("SubmitVerify 1: %v", err)
+	}
+	if !strings.Contains(sub1.RefSHA, "+patch:") {
+		t.Fatalf("expected dirty shared workspace anchor '<HEAD>+patch:<hash>', got %q", sub1.RefSHA)
+	}
+
+	// Tampering with tracked file after SubmitVerify must fail ReportVerify with ErrSHADrift.
+	if err := os.WriteFile(readmePath, []byte("# demo\nv2-tampered\n"), 0o644); err != nil {
+		t.Fatalf("write README v2: %v", err)
+	}
+	if _, err := cli.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
+		VerifierID: verifier.Worker.ID, TargetID: fixer.Worker.ID, RefSHA: sub1.RefSHA,
+		Result: protocol.VerifyPass, Summary: "should reject tracked tamper",
+	}); !protocol.IsCode(err, protocol.ErrSHADrift) {
+		t.Fatalf("expected ErrSHADrift after tracked file tamper, got %v", err)
+	}
+
+	// Re-submit anchored to current state, then tamper via new untracked file -> ErrSHADrift.
+	sub2, err := cli.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{
+		WorkerID: fixer.Worker.ID, Summary: "re-submit v2",
+	})
+	if err != nil || sub2.RefSHA == sub1.RefSHA {
+		t.Fatalf("SubmitVerify 2 expected updated anchor: sub2=%+v err=%v", sub2, err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "extra_untracked.txt"), []byte("sneaky\n"), 0o644); err != nil {
+		t.Fatalf("write extra_untracked.txt: %v", err)
+	}
+	if _, err := cli.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
+		VerifierID: verifier.Worker.ID, TargetID: fixer.Worker.ID, RefSHA: sub2.RefSHA,
+		Result: protocol.VerifyPass, Summary: "should reject untracked tamper",
+	}); !protocol.IsCode(err, protocol.ErrSHADrift) {
+		t.Fatalf("expected ErrSHADrift after untracked file tamper, got %v", err)
+	}
+
+	// Re-submit anchored with the untracked file and verify untampered -> passes!
+	sub3, err := cli.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{
+		WorkerID: fixer.Worker.ID, Summary: "submit v3 with extra file",
+	})
+	if err != nil {
+		t.Fatalf("SubmitVerify 3: %v", err)
+	}
+	rep, err := cli.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
+		VerifierID: verifier.Worker.ID, TargetID: fixer.Worker.ID, RefSHA: sub3.RefSHA,
+		Result: protocol.VerifyPass, Summary: "untampered shared workspace passes",
+	})
+	if err != nil || rep.Post.Kind != protocol.PostVerifyPass {
+		t.Fatalf("expected untampered ReportVerify pass, got %+v (%v)", rep, err)
+	}
+}

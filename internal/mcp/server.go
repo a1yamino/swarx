@@ -35,6 +35,7 @@ func (m Mode) Valid() bool {
 type Backend interface {
 	ListProfiles(ctx context.Context, req protocol.ListProfilesRequest) (*protocol.ListProfilesResponse, error)
 	CreateTask(ctx context.Context, req protocol.CreateTaskRequest) (*protocol.CreateTaskResponse, error)
+	GetTask(ctx context.Context, taskID string) (*protocol.TaskSnapshot, error)
 	SpawnWorker(ctx context.Context, taskID string, req protocol.SpawnWorkerRequest) (*protocol.SpawnWorkerResponse, error)
 	Wait(ctx context.Context, taskID string, req protocol.WaitRequest) (*protocol.WaitResponse, error)
 	Inbox(ctx context.Context, taskID, memberID string) (*protocol.InboxResponse, error)
@@ -43,6 +44,8 @@ type Backend interface {
 	ApprovePermission(ctx context.Context, taskID, permID string, req protocol.ApprovePermissionRequest) (*protocol.ApprovePermissionResponse, error)
 	SetApprovalMode(ctx context.Context, taskID string, req protocol.SetApprovalModeRequest) (*protocol.SetApprovalModeResponse, error)
 	Merge(ctx context.Context, taskID string, req protocol.MergeRequest) (*protocol.MergeResponse, error)
+	StopWorker(ctx context.Context, taskID, workerID string, req protocol.StopWorkerRequest) (*protocol.WorkerActionResponse, error)
+	RetryWorker(ctx context.Context, taskID, workerID string, req protocol.RetryWorkerRequest) (*protocol.WorkerActionResponse, error)
 	SwitchProfile(ctx context.Context, taskID, workerID string, req protocol.SwitchProfileRequest) (*protocol.WorkerActionResponse, error)
 	CompleteTask(ctx context.Context, taskID string, req protocol.CompleteTaskRequest) (*protocol.Task, error)
 

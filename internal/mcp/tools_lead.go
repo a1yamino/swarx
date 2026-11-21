@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/protocol"
 )
 
@@ -59,18 +60,37 @@ func (s *Server) registerLeadTools() {
 			"foreground_model": strProp("For synthesized self, pass the model ID from the active foreground turn. Read it locally in the foreground shell with swarx current-model --lead-agent codex (or agy)."),
 			"brief":            strProp("Assignment brief stating ownership, boundaries, and acceptance criteria."),
 			"worktree":         enumProp("Override worktree mode for this worker.", "auto", "on", "off"),
+			"verifier":         strProp("Optional paired verifier worker name for verification routing."),
 		}, []string{"task_id", "name", "role", "profile_id", "brief"}),
 	}, s.handleSwarmSpawn)
 
 	s.registerTool(Tool{
 		Name:        "swarm_wait",
-		Description: "Block until the next actionable swarm event (permission_requested, clarification_requested, rework_escalated, merge_conflict, ready_for_lead) or timeout heartbeat.",
+		Description: "Block until the next actionable swarm event (permission_requested, clarification_requested, rework_escalated, merge_conflict, ready_for_lead, board_message, monitor_ping) or timeout heartbeat. When since_seq is omitted, the server deduplicates by the lead cursor and does not replay already-processed events.",
 		InputSchema: objectSchema(map[string]any{
 			"task_id":         strProp("Task ID."),
-			"since_seq":       intProp("Only return events after this board sequence number."),
+			"since_seq":       intProp("Only return events after this board sequence number (omit to let the server resume from the lead cursor without replaying processed events)."),
 			"timeout_seconds": intProp("Maximum seconds to wait before returning a heartbeat event."),
 		}, []string{"task_id"}),
 	}, s.handleSwarmWait)
+
+	s.registerTool(Tool{
+		Name:        "swarm_status",
+		Description: "Fetch the current task snapshot (task metadata, workers, and pending permissions).",
+		InputSchema: objectSchema(map[string]any{
+			"task_id": strProp("Task ID."),
+		}, []string{"task_id"}),
+	}, s.handleSwarmStatus)
+
+	s.registerTool(Tool{
+		Name:        "swarm_board",
+		Description: "Read append-only message board posts for a task without advancing the lead's read cursor.",
+		InputSchema: objectSchema(map[string]any{
+			"task_id":   strProp("Task ID."),
+			"since_seq": intProp("Only return posts after this board sequence number."),
+			"limit":     intProp("Maximum number of posts to return."),
+		}, []string{"task_id"}),
+	}, s.handleSwarmBoard)
 
 	s.registerTool(Tool{
 		Name:        "swarm_inbox",
@@ -137,6 +157,26 @@ func (s *Server) registerLeadTools() {
 			"cleanup_after": boolProp("Clean up temporary worktree and branch after confirmed merge."),
 		}, []string{"task_id"}),
 	}, s.handleSwarmMerge)
+
+	s.registerTool(Tool{
+		Name:        "swarm_stop",
+		Description: "Stop a running or waiting worker.",
+		InputSchema: objectSchema(map[string]any{
+			"task_id":   strProp("Task ID."),
+			"worker_id": strProp("Target worker ID or name."),
+			"reason":    strProp("Optional reason for stopping the worker."),
+		}, []string{"task_id", "worker_id"}),
+	}, s.handleSwarmStop)
+
+	s.registerTool(Tool{
+		Name:        "swarm_retry",
+		Description: "Retry a failed, stopped, or quota-exhausted worker.",
+		InputSchema: objectSchema(map[string]any{
+			"task_id":   strProp("Task ID."),
+			"worker_id": strProp("Target worker ID or name."),
+			"prompt":    strProp("Optional follow-up prompt when retrying the worker."),
+		}, []string{"task_id", "worker_id"}),
+	}, s.handleSwarmRetry)
 
 	s.registerTool(Tool{
 		Name:        "swarm_switch_profile",
@@ -217,6 +257,7 @@ func (s *Server) handleSwarmSpawn(ctx context.Context, raw json.RawMessage) (any
 		ForegroundModel string                `json:"foreground_model"`
 		Brief           string                `json:"brief"`
 		Worktree        protocol.WorktreeMode `json:"worktree"`
+		Verifier        string                `json:"verifier"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
@@ -250,6 +291,7 @@ func (s *Server) handleSwarmSpawn(ctx context.Context, raw json.RawMessage) (any
 		ForegroundModel: strings.TrimSpace(args.ForegroundModel),
 		Brief:           args.Brief,
 		Worktree:        args.Worktree,
+		Verifier:        strings.TrimSpace(args.Verifier),
 	})
 }
 
@@ -269,6 +311,39 @@ func (s *Server) handleSwarmWait(ctx context.Context, raw json.RawMessage) (any,
 	return s.backend.Wait(ctx, args.TaskID, protocol.WaitRequest{
 		SinceSeq:       args.SinceSeq,
 		TimeoutSeconds: args.TimeoutSeconds,
+	})
+}
+
+func (s *Server) handleSwarmStatus(ctx context.Context, raw json.RawMessage) (any, error) {
+	var args struct {
+		TaskID string `json:"task_id"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	args.TaskID = resolveMCPTaskID(args.TaskID)
+	if args.TaskID == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
+	}
+	return s.backend.GetTask(ctx, args.TaskID)
+}
+
+func (s *Server) handleSwarmBoard(ctx context.Context, raw json.RawMessage) (any, error) {
+	var args struct {
+		TaskID   string `json:"task_id"`
+		SinceSeq int64  `json:"since_seq"`
+		Limit    int    `json:"limit"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	args.TaskID = resolveMCPTaskID(args.TaskID)
+	if args.TaskID == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
+	}
+	return s.backend.ListBoard(ctx, args.TaskID, client.ListBoardOptions{
+		SinceSeq: args.SinceSeq,
+		Limit:    args.Limit,
 	})
 }
 
@@ -426,6 +501,48 @@ func (s *Server) handleSwarmMerge(ctx context.Context, raw json.RawMessage) (any
 		ExpectedSHA:  args.ExpectedSHA,
 		Actor:        protocol.MemberLead,
 		CleanupAfter: args.CleanupAfter,
+	})
+}
+
+func (s *Server) handleSwarmStop(ctx context.Context, raw json.RawMessage) (any, error) {
+	var args struct {
+		TaskID   string `json:"task_id"`
+		WorkerID string `json:"worker_id"`
+		Reason   string `json:"reason"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	args.TaskID = resolveMCPTaskID(args.TaskID)
+	if args.TaskID == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
+	}
+	if strings.TrimSpace(args.WorkerID) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "worker_id is required")
+	}
+	return s.backend.StopWorker(ctx, args.TaskID, args.WorkerID, protocol.StopWorkerRequest{
+		Reason: args.Reason,
+	})
+}
+
+func (s *Server) handleSwarmRetry(ctx context.Context, raw json.RawMessage) (any, error) {
+	var args struct {
+		TaskID   string `json:"task_id"`
+		WorkerID string `json:"worker_id"`
+		Prompt   string `json:"prompt"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	args.TaskID = resolveMCPTaskID(args.TaskID)
+	if args.TaskID == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
+	}
+	if strings.TrimSpace(args.WorkerID) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "worker_id is required")
+	}
+	return s.backend.RetryWorker(ctx, args.TaskID, args.WorkerID, protocol.RetryWorkerRequest{
+		Prompt: args.Prompt,
 	})
 }
 

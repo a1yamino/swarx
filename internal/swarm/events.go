@@ -188,6 +188,24 @@ func (b *EventBus) PublishWaitEvent(ev protocol.WaitEvent) protocol.WaitEvent {
 	return ev
 }
 
+// SetMinSeq advances the per-task wait queue's lastSeq floor without emitting
+// an event (used during daemon restart rehydration so newly published events
+// strictly exceed persisted lead_wait_seq).
+func (b *EventBus) SetMinSeq(taskID string, minSeq int64) {
+	if taskID == "" || minSeq <= 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	q := b.ensureWaitQueueLocked(taskID)
+	if minSeq > q.lastSeq {
+		q.lastSeq = minSeq
+	}
+}
+
 // Wait blocks until an actionable WaitEvent with Seq > sinceSeq exists for
 // taskID, timeout expires (returning EventHeartbeat), ctx is cancelled, or the
 // bus is closed.

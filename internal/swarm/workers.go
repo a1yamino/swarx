@@ -131,14 +131,25 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 		initialStatus = protocol.WorkerStarting
 	}
 
+	assignedVerifier := strings.TrimPrefix(strings.TrimSpace(req.Verifier), "@")
+	if assignedVerifier != "" {
+		for _, w := range existingWorkers {
+			if w.ID == assignedVerifier {
+				assignedVerifier = w.Name
+				break
+			}
+		}
+	}
+
 	worker, err := c.store.CreateWorker(ctx, protocol.Worker{
-		TaskID:          taskID,
-		Name:            name,
-		Role:            role,
-		ProfileID:       prof.ID,
-		Driver:          prof.Agent,
-		ForegroundModel: foregroundModel,
-		Status:          initialStatus,
+		TaskID:           taskID,
+		Name:             name,
+		Role:             role,
+		ProfileID:        prof.ID,
+		Driver:           prof.Agent,
+		ForegroundModel:  foregroundModel,
+		AssignedVerifier: assignedVerifier,
+		Status:           initialStatus,
 	})
 	if err != nil {
 		return protocol.SpawnWorkerResponse{}, err
@@ -444,27 +455,67 @@ func (c *Coordinator) SubmitVerify(ctx context.Context, taskID string, req proto
 	if err := c.store.UpdateWorkerGitState(ctx, worker.ID, handle.Path, branchName, baseSHA, refSHA); err != nil {
 		return protocol.SubmitVerifyResponse{}, err
 	}
+	if err := c.store.UpdateWorkerVerifiedSHA(ctx, worker.ID, ""); err != nil {
+		return protocol.SubmitVerifyResponse{}, err
+	}
 	worker.BranchName = branchName
 	worker.BaseSHA = baseSHA
 	worker.HeadSHA = refSHA
+	worker.VerifiedSHA = ""
 
-	// Clear any prior waiting_merge entry since worker pushed a new commit anchor.
+	// Clear any prior waiting_merge entry and verified SHA since worker pushed a new commit anchor.
 	c.mu.Lock()
 	if m := c.waitingMerges[taskID]; m != nil {
 		delete(m, worker.ID)
 	}
+	delete(c.verifiedSHAs, worker.ID)
 	c.mu.Unlock()
+	_ = c.store.DeleteWaitingMerge(ctx, taskID, worker.ID)
 
-	// Determine target verifier recipients (normalizing worker IDs -> names).
-	recipients := c.canonicalizeRecipients(ctx, taskID, mergeRecipients(req.Verifiers, nil))
+	// Determine target verifier recipients (normalizing worker IDs -> names and expanding role groups).
+	recipients := c.canonicalizeRecipients(ctx, taskID, worker.Name, mergeRecipients(req.Verifiers, nil))
 	hasVerifier := len(recipients) > 0
 	if !hasVerifier {
 		workers, _ := c.store.ListWorkers(ctx, taskID)
+		var activeVerifiers []protocol.Worker
+		var nonVerifiers []protocol.Worker
 		for _, w := range workers {
-			if w.ID != worker.ID && w.Role == protocol.RoleVerifier && w.Status != protocol.WorkerStopped {
-				recipients = append(recipients, w.Name)
-				hasVerifier = true
+			if w.Role == protocol.RoleVerifier {
+				if w.ID != worker.ID && workerStatusRoutable(w.Status) {
+					activeVerifiers = append(activeVerifiers, w)
+				}
+			} else {
+				nonVerifiers = append(nonVerifiers, w)
 			}
+		}
+
+		// 1) Prefer worker's assigned_verifier if present and not stopped.
+		if assigned := strings.TrimPrefix(strings.TrimSpace(worker.AssignedVerifier), "@"); assigned != "" {
+			for _, v := range activeVerifiers {
+				if v.Name == assigned || v.ID == assigned {
+					recipients = []string{v.Name}
+					hasVerifier = true
+					break
+				}
+			}
+		}
+		// 2) Single active verifier -> route directly to it.
+		if !hasVerifier && len(activeVerifiers) == 1 {
+			recipients = []string{activeVerifiers[0].Name}
+			hasVerifier = true
+		}
+		// 3) Multiple active verifiers -> deterministically pick 1 by worker index in non-verifiers.
+		if !hasVerifier && len(activeVerifiers) > 1 {
+			idx := 0
+			for i, nw := range nonVerifiers {
+				if nw.ID == worker.ID {
+					idx = i
+					break
+				}
+			}
+			chosen := activeVerifiers[idx%len(activeVerifiers)]
+			recipients = []string{chosen.Name}
+			hasVerifier = true
 		}
 	}
 	if len(recipients) == 0 {
@@ -561,6 +612,9 @@ func (c *Coordinator) ReportVerify(ctx context.Context, taskID string, req proto
 			if vw.ID == target.ID {
 				return protocol.ReportVerifyResponse{}, protocol.Errorf(protocol.ErrForbidden, "worker %q cannot verify its own changes", target.Name)
 			}
+			if vw.Role != protocol.RoleVerifier {
+				return protocol.ReportVerifyResponse{}, protocol.Errorf(protocol.ErrForbidden, "worker %q (role %q) is not authorized to report verification; verifier role required", vw.Name, vw.Role)
+			}
 			verifierAuthor = vw.Name
 		} else if verifierAuthor == target.ID || verifierAuthor == target.Name {
 			return protocol.ReportVerifyResponse{}, protocol.Errorf(protocol.ErrForbidden, "worker %q cannot verify its own changes", target.Name)
@@ -577,7 +631,7 @@ func (c *Coordinator) ReportVerify(ctx context.Context, taskID string, req proto
 	if target.HeadSHA != "" && refSHA != "" && target.HeadSHA != refSHA {
 		return protocol.ReportVerifyResponse{}, protocol.Errorf(protocol.ErrSHADrift, "verification ref_sha %q does not match worker %q head_sha %q", refSHA, target.Name, target.HeadSHA)
 	}
-	if refSHA != "" && target.BranchName != "" {
+	if refSHA != "" {
 		handle := worktreeHandleFromWorker(target, ws.RootPath)
 		if err := c.worktree.VerifyAnchor(ctx, ws.RootPath, handle, refSHA); err != nil {
 			return protocol.ReportVerifyResponse{}, err
@@ -692,7 +746,25 @@ func (c *Coordinator) ReportVerify(ctx context.Context, taskID string, req proto
 		}, nil
 	}
 
-	// VerifyPass: record pass post + verified SHA anchor.
+	// VerifyPass: reset consecutive rework count, persist verified SHA, and record pass post.
+	if err := c.store.ResetWorkerRework(ctx, target.ID); err != nil {
+		return protocol.ReportVerifyResponse{}, err
+	}
+	if err := c.store.UpdateWorkerVerifiedSHA(ctx, target.ID, refSHA); err != nil {
+		return protocol.ReportVerifyResponse{}, err
+	}
+	if updatedTarget, gerr := c.store.GetWorker(ctx, target.ID); gerr == nil {
+		target = updatedTarget
+		c.events.PublishStream(protocol.StreamWorkerUpdated, taskID, updatedTarget)
+	} else {
+		target.ReworkCount = 0
+		target.VerifiedSHA = refSHA
+	}
+
+	c.mu.Lock()
+	c.verifiedSHAs[target.ID] = refSHA
+	c.mu.Unlock()
+
 	passPost, err := c.store.AppendBoardPost(ctx, protocol.BoardPost{
 		TaskID:     taskID,
 		AuthorID:   verifierAuthor,
@@ -710,10 +782,6 @@ func (c *Coordinator) ReportVerify(ctx context.Context, taskID string, req proto
 		return protocol.ReportVerifyResponse{}, err
 	}
 	c.events.PublishStream(protocol.StreamBoardPosted, taskID, passPost)
-
-	c.mu.Lock()
-	c.verifiedSHAs[target.ID] = refSHA
-	c.mu.Unlock()
 
 	if target.BranchName != "" {
 		// Isolated worktree branch: attempt authorized lead merge (which safely
@@ -1201,7 +1269,15 @@ func (r *workerRunner) handleTurnError(err error) {
 
 // wakeAddressedWorkers wakes any worker in taskID that has unprocessed posts
 // addressed to it (or @all), preventing duplicate wakeups via member_cursors.
+// Workers without a live runner are revived asynchronously when appropriate:
+// stopped/quota_exhausted only on direct @name mentions (not @all), and
+// idle/running on any addressed post (waiting_clarification resumes only via
+// ReplyClarification once all pending clarifications are answered).
 func (c *Coordinator) wakeAddressedWorkers(ctx context.Context, taskID string, post protocol.BoardPost) {
+	task, err := c.store.GetTask(ctx, taskID)
+	if err != nil || task.Status.Terminal() {
+		return
+	}
 	workers, err := c.store.ListWorkers(ctx, taskID)
 	if err != nil {
 		return
@@ -1210,7 +1286,7 @@ func (c *Coordinator) wakeAddressedWorkers(ctx context.Context, taskID string, p
 		if w.Name == post.AuthorID || w.ID == post.AuthorID {
 			continue
 		}
-		if w.Status == protocol.WorkerStopped || w.Status == protocol.WorkerFailed || w.Status == protocol.WorkerQuotaExhausted {
+		if w.Status == protocol.WorkerFailed {
 			continue
 		}
 		unprocessed, err := c.store.ListUnprocessedAddressedPosts(ctx, taskID, w.Name)
@@ -1222,8 +1298,72 @@ func (c *Coordinator) wakeAddressedWorkers(ctx context.Context, taskID string, p
 		c.mu.Unlock()
 		if ok && runner != nil {
 			runner.wake()
+			continue
+		}
+		switch w.Status {
+		case protocol.WorkerStopped, protocol.WorkerQuotaExhausted:
+			if hasDirectRecipient(post.Recipients, w.Name) {
+				c.reviveWorkerAsync(taskID, w.ID, "mentioned_on_board")
+			}
+		case protocol.WorkerIdle, protocol.WorkerRunning:
+			c.reviveWorkerAsync(taskID, w.ID, "addressed_on_board")
 		}
 	}
+}
+
+func (c *Coordinator) reviveWorkerAsync(taskID, workerID, reason string) {
+	if c.runtime == nil || taskID == "" || workerID == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.closed || c.reviving[workerID] || c.runners[workerID] != nil {
+		c.mu.Unlock()
+		return
+	}
+	c.reviving[workerID] = true
+	c.wg.Add(1)
+	c.mu.Unlock()
+
+	go func() {
+		defer c.wg.Done()
+		defer func() {
+			c.mu.Lock()
+			delete(c.reviving, workerID)
+			c.mu.Unlock()
+		}()
+		rctx, cancel := context.WithTimeout(c.baseCtx, 30*time.Second)
+		defer cancel()
+		_ = c.reviveWorker(rctx, taskID, workerID, reason)
+	}()
+}
+
+func (c *Coordinator) reviveWorker(ctx context.Context, taskID, workerID, reason string) error {
+	task, err := c.store.GetTask(ctx, taskID)
+	if err != nil || task.Status.Terminal() {
+		return err
+	}
+	ws, err := c.store.GetWorkspace(ctx, task.WorkspaceID)
+	if err != nil {
+		return err
+	}
+	worker, err := c.resolveTargetWorker(ctx, taskID, workerID, "")
+	if err != nil {
+		return err
+	}
+	opts, err := c.resolveProfileOptions(ctx, ws.RootPath, taskID, task.LeadAgent, task.AllowedProfiles)
+	if err != nil {
+		return err
+	}
+	resolved, err := profile.Resolve(opts)
+	if err != nil {
+		return err
+	}
+	prof, err := resolved.Get(worker.ProfileID)
+	if err != nil {
+		return err
+	}
+	_, err = c.resumeOrSwitchWorker(ctx, task, ws, worker, prof, "", nonEmpty(reason, "revive"))
+	return err
 }
 
 // --- Prompt & Context Handoff Builders ---

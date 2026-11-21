@@ -133,6 +133,28 @@ CREATE INDEX IF NOT EXISTS idx_pty_sessions_workspace_status
 		name:    "worker_foreground_model",
 		sql:     `ALTER TABLE workers ADD COLUMN foreground_model TEXT NOT NULL DEFAULT '';`,
 	},
+	{
+		version: 3,
+		name:    "swarm_recovery_state",
+		sql: `
+ALTER TABLE tasks ADD COLUMN lead_wait_seq INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE workers ADD COLUMN verified_sha TEXT NOT NULL DEFAULT '';
+ALTER TABLE workers ADD COLUMN assigned_verifier TEXT NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS waiting_merges (
+	task_id         TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	worker_id       TEXT NOT NULL REFERENCES workers(id) ON DELETE CASCADE,
+	worker_name     TEXT NOT NULL,
+	branch_name     TEXT NOT NULL,
+	base_sha        TEXT NOT NULL DEFAULT '',
+	head_sha        TEXT NOT NULL DEFAULT '',
+	reason          TEXT NOT NULL,
+	conflicted_json TEXT NOT NULL DEFAULT '[]',
+	message         TEXT NOT NULL DEFAULT '',
+	updated_at      TEXT NOT NULL,
+	PRIMARY KEY(task_id, worker_id)
+);
+`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

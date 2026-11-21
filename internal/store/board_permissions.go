@@ -470,3 +470,82 @@ func scanPermissionRequest(sc scanner) (protocol.PermissionRequest, error) {
 	}
 	return r, nil
 }
+
+// --- Waiting Merges (durable merge pause state) ---
+
+// UpsertWaitingMerge persists or updates a merge pause record for (taskID, workerID).
+func (s *Store) UpsertWaitingMerge(ctx context.Context, taskID string, info protocol.MergeConflictInfo) error {
+	if strings.TrimSpace(taskID) == "" || strings.TrimSpace(info.WorkerID) == "" {
+		return protocol.NewError(protocol.ErrInvalidArgument, "waiting_merge requires task_id and worker_id")
+	}
+	conflictedJSON, err := marshalStringSlice(info.ConflictedFiles)
+	if err != nil {
+		return err
+	}
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, `
+INSERT INTO waiting_merges(
+	task_id, worker_id, worker_name, branch_name, base_sha, head_sha,
+	reason, conflicted_json, message, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(task_id, worker_id) DO UPDATE SET
+	worker_name = excluded.worker_name,
+	branch_name = excluded.branch_name,
+	base_sha = excluded.base_sha,
+	head_sha = excluded.head_sha,
+	reason = excluded.reason,
+	conflicted_json = excluded.conflicted_json,
+	message = excluded.message,
+	updated_at = excluded.updated_at`,
+			taskID, info.WorkerID, info.WorkerName, info.BranchName, info.BaseSHA, info.HeadSHA,
+			info.Reason, conflictedJSON, info.Message, formatTime(time.Now().UTC()),
+		)
+		return err
+	})
+}
+
+// DeleteWaitingMerge removes the merge pause record for a single worker in a task.
+func (s *Store) DeleteWaitingMerge(ctx context.Context, taskID, workerID string) error {
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, "DELETE FROM waiting_merges WHERE task_id = ? AND worker_id = ?", taskID, workerID)
+		return err
+	})
+}
+
+// DeleteTaskWaitingMerges removes all merge pause records for a task.
+func (s *Store) DeleteTaskWaitingMerges(ctx context.Context, taskID string) error {
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, "DELETE FROM waiting_merges WHERE task_id = ?", taskID)
+		return err
+	})
+}
+
+// ListWaitingMerges returns all persisted merge pause records for taskID.
+func (s *Store) ListWaitingMerges(ctx context.Context, taskID string) ([]protocol.MergeConflictInfo, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT worker_id, worker_name, branch_name, base_sha, head_sha, reason, conflicted_json, message
+FROM waiting_merges
+WHERE task_id = ?
+ORDER BY updated_at ASC, worker_id ASC`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []protocol.MergeConflictInfo
+	for rows.Next() {
+		var info protocol.MergeConflictInfo
+		var conflictedRaw string
+		if err := rows.Scan(
+			&info.WorkerID, &info.WorkerName, &info.BranchName, &info.BaseSHA, &info.HeadSHA,
+			&info.Reason, &conflictedRaw, &info.Message,
+		); err != nil {
+			return nil, err
+		}
+		if info.ConflictedFiles, err = unmarshalStringSlice(conflictedRaw); err != nil {
+			return nil, err
+		}
+		out = append(out, info)
+	}
+	return out, rows.Err()
+}

@@ -35,14 +35,19 @@ type Coordinator struct {
 	events     *EventBus
 	waitWindow time.Duration
 
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+
 	mu               sync.Mutex
 	closed           bool
 	runners          map[string]*workerRunner                         // workerID -> active runner
+	reviving         map[string]bool                                  // workerID -> async revival in progress
 	workerTokens     map[string]string                                // workerID -> bearer secret
 	pendingPerms     map[string]chan protocol.PermissionRequest       // permID -> blocked worker chan
 	waitingMerges    map[string]map[string]protocol.MergeConflictInfo // taskID -> workerID -> conflict
 	verifiedSHAs     map[string]string                                // workerID -> last verify_pass SHA
 	taskActivityAt   map[string]time.Time                             // taskID -> last activity timestamp
+	monitorPinged    map[string]bool                                  // taskID -> ping already emitted in current idle window
 	activityMu       sync.RWMutex
 	recentActivities map[string][]protocol.WorkerActivityEvent // taskID -> bounded recent activity buffer
 	monitorStop      chan struct{}
@@ -68,22 +73,30 @@ func New(cfg Config) (*Coordinator, error) {
 	}
 	cfg.MonitorInterval = monitorInterval
 
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+
 	c := &Coordinator{
-		cfg:            cfg,
-		store:          cfg.Store,
-		runtime:        cfg.Runtime,
-		worktree:       wt,
-		events:         NewEventBus(),
-		waitWindow:     waitTimeout,
-		runners:        make(map[string]*workerRunner),
-		workerTokens:   make(map[string]string),
-		pendingPerms:   make(map[string]chan protocol.PermissionRequest),
+		cfg:              cfg,
+		store:            cfg.Store,
+		runtime:          cfg.Runtime,
+		worktree:         wt,
+		events:           NewEventBus(),
+		waitWindow:       waitTimeout,
+		baseCtx:          baseCtx,
+		baseCancel:       baseCancel,
+		runners:          make(map[string]*workerRunner),
+		reviving:         make(map[string]bool),
+		workerTokens:     make(map[string]string),
+		pendingPerms:     make(map[string]chan protocol.PermissionRequest),
 		waitingMerges:    make(map[string]map[string]protocol.MergeConflictInfo),
 		verifiedSHAs:     make(map[string]string),
 		taskActivityAt:   make(map[string]time.Time),
+		monitorPinged:    make(map[string]bool),
 		recentActivities: make(map[string][]protocol.WorkerActivityEvent),
 		monitorStop:      make(chan struct{}),
 	}
+
+	c.rehydrate(context.Background())
 
 	if cfg.MonitorInterval > 0 {
 		poll := cfg.MonitorPollInterval
@@ -119,6 +132,7 @@ func (c *Coordinator) Close() error {
 	}
 	c.closed = true
 	close(c.monitorStop)
+	c.baseCancel()
 
 	runners := make([]*workerRunner, 0, len(c.runners))
 	for _, r := range c.runners {
@@ -133,6 +147,287 @@ func (c *Coordinator) Close() error {
 	c.events.Close()
 	c.wg.Wait()
 	return nil
+}
+
+// rehydrate restores in-memory state from SQLite on daemon startup, normalizes
+// orphaned worker statuses to stopped so they can be revived on demand, and
+// replays unconsumed actionable WaitEvents.
+func (c *Coordinator) rehydrate(ctx context.Context) {
+	tasks, err := c.store.ListTasks(ctx, store.TaskFilter{})
+	if err != nil {
+		return
+	}
+
+	for _, task := range tasks {
+		if task.Status.Terminal() {
+			continue
+		}
+
+		// 1) Restore persisted waiting_merges into memory.
+		merges, err := c.store.ListWaitingMerges(ctx, task.ID)
+		waitingMergeWorkers := make(map[string]bool)
+		if err == nil && len(merges) > 0 {
+			m := make(map[string]protocol.MergeConflictInfo, len(merges))
+			for _, info := range merges {
+				m[info.WorkerID] = info
+				waitingMergeWorkers[info.WorkerID] = true
+			}
+			c.mu.Lock()
+			c.waitingMerges[task.ID] = m
+			c.mu.Unlock()
+		}
+
+		// 2) Restore verified SHAs and normalize non-durable worker states.
+		workers, _ := c.store.ListWorkers(ctx, task.ID)
+		workersByID := make(map[string]protocol.Worker, len(workers))
+		workersByName := make(map[string]protocol.Worker, len(workers))
+		hasVerifier := false
+		for _, w := range workers {
+			workersByID[w.ID] = w
+			workersByName[w.Name] = w
+			if w.Role == protocol.RoleVerifier {
+				hasVerifier = true
+			}
+			if strings.TrimSpace(w.VerifiedSHA) != "" {
+				c.mu.Lock()
+				c.verifiedSHAs[w.ID] = strings.TrimSpace(w.VerifiedSHA)
+				c.mu.Unlock()
+			}
+			switch w.Status {
+			case protocol.WorkerIdle:
+				_ = c.store.UpdateWorkerStatus(ctx, w.ID, protocol.WorkerStopped, "")
+			case protocol.WorkerStarting, protocol.WorkerRunning, protocol.WorkerWaitingPermission:
+				_ = c.store.UpdateWorkerStatus(ctx, w.ID, protocol.WorkerStopped, "daemon restarted")
+			case protocol.WorkerWaitingClarification:
+				// Preserve waiting_clarification; ReplyClarification will revive on demand.
+			}
+		}
+
+		// 3) Replay unconsumed actionable board posts with seq > task.LeadWaitSeq.
+		pendingClars, _ := c.listPendingClarifications(ctx, task.ID)
+		pendingClarSeqs := make(map[int64]bool, len(pendingClars))
+		for _, pc := range pendingClars {
+			pendingClarSeqs[pc.Seq] = true
+		}
+
+		leadCursor, _ := c.store.GetMemberCursor(ctx, task.ID, protocol.MemberLead)
+		latestBoardSeq, _ := c.store.LatestBoardSeq(ctx, task.ID)
+		replaySinceSeq := max(task.LeadWaitSeq, leadCursor.LastProcessedSeq)
+		var maxReplayedSeq int64
+
+		posts, _ := c.store.ListBoardPosts(ctx, task.ID, replaySinceSeq, 0)
+		for _, p := range posts {
+			postCopy := p
+			var ev *protocol.WaitEvent
+
+			switch p.Kind {
+			case protocol.PostClarification:
+				if !pendingClarSeqs[p.Seq] {
+					continue
+				}
+				workerID := metaString(p.Metadata, "worker_id")
+				workerName := nonEmpty(metaString(p.Metadata, "worker_name"), p.AuthorID)
+				if workerID == "" {
+					if w, ok := workersByName[workerName]; ok {
+						workerID = w.ID
+					}
+				}
+				ev = &protocol.WaitEvent{
+					Type:       protocol.EventClarificationRequested,
+					TaskID:     task.ID,
+					Seq:        p.Seq,
+					Timestamp:  p.CreatedAt,
+					Summary:    fmt.Sprintf("worker %s asked @lead: %s", workerName, truncateOneLine(p.Body, 100)),
+					WorkerID:   workerID,
+					WorkerName: workerName,
+					Post:       &postCopy,
+				}
+
+			case protocol.PostEscalation:
+				targetID := metaString(p.Metadata, "target_worker_id")
+				targetName := metaString(p.Metadata, "target_worker_name")
+				if targetID == "" && targetName != "" {
+					if w, ok := workersByName[targetName]; ok {
+						targetID = w.ID
+					}
+				}
+				reworkCount := metaInt(p.Metadata, "rework_count")
+				reworkLimit := metaInt(p.Metadata, "rework_limit")
+				if reworkLimit <= 0 {
+					reworkLimit = task.ReworkLimit
+				}
+				ev = &protocol.WaitEvent{
+					Type:       protocol.EventReworkEscalated,
+					TaskID:     task.ID,
+					Seq:        p.Seq,
+					Timestamp:  p.CreatedAt,
+					Summary:    fmt.Sprintf("worker %s hit rework limit (%d/%d); escalated to lead", nonEmpty(targetName, "worker"), reworkCount, reworkLimit),
+					WorkerID:   targetID,
+					WorkerName: targetName,
+					Post:       &postCopy,
+					Rework: &protocol.ReworkEscalationInfo{
+						WorkerID:       targetID,
+						WorkerName:     targetName,
+						ReworkCount:    reworkCount,
+						ReworkLimit:    reworkLimit,
+						LastRefSHA:     p.RefSHA,
+						LastFailure:    p.Body,
+						VerifierName:   p.AuthorID,
+						EscalationPost: p.Seq,
+					},
+				}
+
+			case protocol.PostMonitorPing:
+				if !hasDirectRecipient(p.Recipients, protocol.MemberLead) {
+					continue
+				}
+				ev = &protocol.WaitEvent{
+					Type:      protocol.EventMonitorPing,
+					TaskID:    task.ID,
+					Seq:       p.Seq,
+					Timestamp: p.CreatedAt,
+					Summary:   p.Body,
+					Post:      &postCopy,
+				}
+
+			case protocol.PostProgress, protocol.PostReply, protocol.PostBrief:
+				if p.AuthorID == protocol.MemberLead || p.AuthorID == protocol.MemberUser {
+					continue
+				}
+				if !hasDirectRecipient(p.Recipients, protocol.MemberLead) {
+					continue
+				}
+				workerID := ""
+				if w, ok := workersByName[p.AuthorID]; ok {
+					workerID = w.ID
+				}
+				ev = &protocol.WaitEvent{
+					Type:       protocol.EventBoardMessage,
+					TaskID:     task.ID,
+					Seq:        p.Seq,
+					Timestamp:  p.CreatedAt,
+					Summary:    fmt.Sprintf("%s -> @lead: %s", p.AuthorID, truncateOneLine(p.Body, 120)),
+					WorkerID:   workerID,
+					WorkerName: p.AuthorID,
+					Post:       &postCopy,
+				}
+
+			case protocol.PostVerifyPass:
+				targetID := metaString(p.Metadata, "target_worker_id")
+				targetName := metaString(p.Metadata, "target_worker_name")
+				branchName := metaString(p.Metadata, "branch_name")
+				if targetID == "" && targetName != "" {
+					if w, ok := workersByName[targetName]; ok {
+						targetID = w.ID
+					}
+				}
+				if branchName != "" && waitingMergeWorkers[targetID] {
+					continue
+				}
+				ev = &protocol.WaitEvent{
+					Type:       protocol.EventReadyForLead,
+					TaskID:     task.ID,
+					Seq:        p.Seq,
+					Timestamp:  p.CreatedAt,
+					Summary:    fmt.Sprintf("verification passed for %s (%s); ready for lead final review", nonEmpty(targetName, "worker"), nonEmpty(p.RefSHA, "shared workspace")),
+					WorkerID:   targetID,
+					WorkerName: targetName,
+					Post:       &postCopy,
+					Ready: &protocol.ReadyForLeadInfo{
+						WorkerID:   targetID,
+						WorkerName: targetName,
+						BranchName: branchName,
+						HeadSHA:    p.RefSHA,
+						Merged:     true,
+						Summary:    p.Body,
+					},
+				}
+
+			case protocol.PostSubmitVerify:
+				if hasVerifier || !hasDirectRecipient(p.Recipients, protocol.MemberLead) {
+					continue
+				}
+				authorID := metaString(p.Metadata, "author_worker_id")
+				authorName := nonEmpty(metaString(p.Metadata, "author_worker_name"), p.AuthorID)
+				branchName := metaString(p.Metadata, "branch_name")
+				if authorID == "" {
+					if w, ok := workersByName[authorName]; ok {
+						authorID = w.ID
+					}
+				}
+				ev = &protocol.WaitEvent{
+					Type:       protocol.EventReadyForLead,
+					TaskID:     task.ID,
+					Seq:        p.Seq,
+					Timestamp:  p.CreatedAt,
+					Summary:    fmt.Sprintf("worker %s submitted changes (no dedicated verifier); ready for lead review", authorName),
+					WorkerID:   authorID,
+					WorkerName: authorName,
+					Post:       &postCopy,
+					Ready: &protocol.ReadyForLeadInfo{
+						WorkerID:   authorID,
+						WorkerName: authorName,
+						BranchName: branchName,
+						HeadSHA:    p.RefSHA,
+						Merged:     branchName == "",
+						Summary:    p.Body,
+						Changed:    metaStringSlice(p.Metadata, "changed_files"),
+					},
+				}
+			}
+
+			if ev != nil {
+				published := c.events.PublishWaitEvent(*ev)
+				if published.Seq > maxReplayedSeq {
+					maxReplayedSeq = published.Seq
+				}
+			}
+		}
+
+		// 4) Re-surface durable unresolved blockers (pending permissions and waiting merges)
+		// even if the lead saw them before restart, using a seq strictly greater than
+		// max(latestBoardSeq, lead_wait_seq, leadCursor.LastProcessedSeq, maxReplayedSeq).
+		seqFloor := max(latestBoardSeq, max(task.LeadWaitSeq, max(leadCursor.LastProcessedSeq, maxReplayedSeq)))
+		nextSeq := seqFloor + 1
+
+		pendingPerms, _ := c.store.ListPermissionRequests(ctx, task.ID, protocol.DecisionPending)
+		for _, perm := range pendingPerms {
+			permCopy := perm
+			workerName := perm.WorkerID
+			if w, ok := workersByID[perm.WorkerID]; ok {
+				workerName = w.Name
+			}
+			published := c.events.PublishWaitEvent(protocol.WaitEvent{
+				Type:       protocol.EventPermissionRequested,
+				TaskID:     task.ID,
+				Seq:        nextSeq,
+				Timestamp:  perm.CreatedAt,
+				Summary:    fmt.Sprintf("worker %s requested permission for %s (%s)", workerName, perm.ToolName, perm.CommandOrPath),
+				WorkerID:   perm.WorkerID,
+				WorkerName: workerName,
+				Permission: &permCopy,
+			})
+			nextSeq = published.Seq + 1
+		}
+
+		for _, wm := range merges {
+			wmCopy := wm
+			published := c.events.PublishWaitEvent(protocol.WaitEvent{
+				Type:       protocol.EventMergeConflict,
+				TaskID:     task.ID,
+				Seq:        nextSeq,
+				Timestamp:  time.Now().UTC(),
+				Summary:    fmt.Sprintf("merge paused (%s) for worker %s branch %s", wm.Reason, wm.WorkerName, wm.BranchName),
+				WorkerID:   wm.WorkerID,
+				WorkerName: wm.WorkerName,
+				Merge:      &wmCopy,
+			})
+			nextSeq = published.Seq + 1
+		}
+
+		// Ensure newly published events after restart strictly exceed persisted cursors.
+		c.events.SetMinSeq(task.ID, max(task.LeadWaitSeq, leadCursor.LastProcessedSeq))
+	}
 }
 
 // --- Workspaces ---
@@ -661,7 +956,7 @@ func (c *Coordinator) PostMessage(ctx context.Context, taskID string, req protoc
 	if kind == "" {
 		kind = protocol.PostProgress
 	}
-	recipients := c.canonicalizeRecipients(ctx, taskID, mergeRecipients(req.Recipients, extractMentions(req.Body)))
+	recipients := c.canonicalizeRecipients(ctx, taskID, author, mergeRecipients(req.Recipients, extractMentions(req.Body)))
 
 	post, err := c.store.AppendBoardPost(ctx, protocol.BoardPost{
 		TaskID:     taskID,
@@ -679,6 +974,25 @@ func (c *Coordinator) PostMessage(ctx context.Context, taskID string, req protoc
 	c.touchTaskActivity(taskID)
 	c.events.PublishStream(protocol.StreamBoardPosted, taskID, post)
 	c.wakeAddressedWorkers(ctx, taskID, post)
+
+	if author != protocol.MemberLead && author != protocol.MemberUser &&
+		(kind == protocol.PostProgress || kind == protocol.PostReply || kind == protocol.PostBrief) &&
+		hasDirectRecipient(post.Recipients, protocol.MemberLead) {
+		workerID := ""
+		if w, werr := c.store.GetWorkerByName(ctx, taskID, post.AuthorID); werr == nil {
+			workerID = w.ID
+		}
+		c.publishWaitEvent(ctx, protocol.WaitEvent{
+			Type:       protocol.EventBoardMessage,
+			TaskID:     taskID,
+			Seq:        post.Seq,
+			Timestamp:  post.CreatedAt,
+			Summary:    fmt.Sprintf("%s -> @lead: %s", post.AuthorID, truncateOneLine(post.Body, 120)),
+			WorkerID:   workerID,
+			WorkerName: post.AuthorID,
+			Post:       &post,
+		})
+	}
 
 	return protocol.PostMessageResponse{Post: post}, nil
 }
@@ -766,16 +1080,30 @@ func (c *Coordinator) AckCursor(ctx context.Context, taskID string, req protocol
 	return cur, err
 }
 
-// Wait blocks until the first actionable WaitEvent with Seq > sinceSeq arrives
-// for taskID, or returns EventHeartbeat after timeout.
+// Wait blocks until the first actionable WaitEvent with Seq > effectiveSince arrives
+// for taskID, or returns EventHeartbeat after timeout. When sinceSeq <= 0, the
+// persisted server-side lead_wait_seq cursor is used so repeated Wait(0) calls
+// never re-deliver already consumed events without touching member_cursors.last_read_seq.
 func (c *Coordinator) Wait(ctx context.Context, taskID string, sinceSeq int64, timeout time.Duration) (protocol.WaitEvent, error) {
-	if _, err := c.store.GetTask(ctx, taskID); err != nil {
+	task, err := c.store.GetTask(ctx, taskID)
+	if err != nil {
 		return protocol.WaitEvent{}, err
 	}
 	if timeout <= 0 {
 		timeout = c.waitWindow
 	}
-	return c.events.Wait(ctx, taskID, sinceSeq, timeout)
+	effectiveSince := sinceSeq
+	if effectiveSince <= 0 {
+		effectiveSince = task.LeadWaitSeq
+		if leadCursor, cerr := c.store.GetMemberCursor(ctx, taskID, protocol.MemberLead); cerr == nil && leadCursor.LastProcessedSeq > effectiveSince {
+			effectiveSince = leadCursor.LastProcessedSeq
+		}
+	}
+	ev, err := c.events.Wait(ctx, taskID, effectiveSince, timeout)
+	if err == nil && ev.Type.NeedsLead() && ev.Seq > 0 {
+		_ = c.store.UpdateTaskLeadWaitSeq(context.Background(), taskID, ev.Seq)
+	}
+	return ev, err
 }
 
 // --- Merge & Diff ---
@@ -823,14 +1151,39 @@ func (c *Coordinator) MergeWorker(ctx context.Context, taskID string, req protoc
 	}
 
 	handle := worktreeHandleFromWorker(worker, ws.RootPath)
-	expectedSHA := strings.TrimSpace(req.ExpectedSHA)
-	if expectedSHA == "" {
+	verifiedSHA := strings.TrimSpace(worker.VerifiedSHA)
+	if verifiedSHA == "" {
 		c.mu.Lock()
-		expectedSHA = c.verifiedSHAs[worker.ID]
+		verifiedSHA = strings.TrimSpace(c.verifiedSHAs[worker.ID])
 		c.mu.Unlock()
 	}
-	if expectedSHA == "" {
-		expectedSHA = worker.HeadSHA
+
+	hasVerifier := false
+	if workers, lerr := c.store.ListWorkers(ctx, taskID); lerr == nil {
+		for _, w := range workers {
+			if w.Role == protocol.RoleVerifier {
+				hasVerifier = true
+				break
+			}
+		}
+	}
+
+	expectedSHA := strings.TrimSpace(req.ExpectedSHA)
+	if !handle.Shared && hasVerifier && actor != protocol.MemberUser {
+		if verifiedSHA == "" {
+			return protocol.MergeResponse{}, protocol.Errorf(protocol.ErrConflict, "worker %q changes have not passed independent verification", worker.Name)
+		}
+		if expectedSHA != "" && expectedSHA != verifiedSHA {
+			return protocol.MergeResponse{}, protocol.Errorf(protocol.ErrSHADrift, "expected_sha %q does not match verified SHA %q", expectedSHA, verifiedSHA)
+		}
+		expectedSHA = verifiedSHA
+	} else {
+		if expectedSHA == "" {
+			expectedSHA = verifiedSHA
+		}
+		if expectedSHA == "" {
+			expectedSHA = worker.HeadSHA
+		}
 	}
 
 	// Verify SHA anchor before attempting merge.
@@ -907,7 +1260,18 @@ func (c *Coordinator) MergeWorker(ctx context.Context, taskID string, req protoc
 		delete(m, worker.ID)
 	}
 	c.mu.Unlock()
+	_ = c.store.DeleteWaitingMerge(ctx, taskID, worker.ID)
 	c.maybeRestoreTaskActive(ctx, taskID)
+
+	msg := strings.TrimSpace(res.Message)
+	if !handle.Shared && !hasVerifier && verifiedSHA == "" {
+		const note = "(merged without independent verifier)"
+		if msg == "" {
+			msg = note
+		} else if !strings.Contains(msg, note) {
+			msg += " " + note
+		}
+	}
 
 	updatedTask, _ := c.store.GetTask(ctx, taskID)
 	c.publishWaitEvent(ctx, protocol.WaitEvent{
@@ -923,7 +1287,7 @@ func (c *Coordinator) MergeWorker(ctx context.Context, taskID string, req protoc
 			BranchName: worker.BranchName,
 			HeadSHA:    res.MergedSHA,
 			Merged:     true,
-			Summary:    res.Message,
+			Summary:    msg,
 		},
 	})
 
@@ -932,7 +1296,7 @@ func (c *Coordinator) MergeWorker(ctx context.Context, taskID string, req protoc
 		TaskStatus: updatedTask.Status,
 		BranchName: worker.BranchName,
 		MergedSHA:  res.MergedSHA,
-		Message:    res.Message,
+		Message:    msg,
 	}, nil
 }
 
@@ -1003,6 +1367,7 @@ func (c *Coordinator) recordMergePause(ctx context.Context, taskID string, worke
 	c.waitingMerges[taskID][worker.ID] = *conflict
 	c.mu.Unlock()
 
+	_ = c.store.UpsertWaitingMerge(ctx, taskID, *conflict)
 	_ = c.setTaskStatus(ctx, taskID, protocol.TaskWaitingMerge)
 	c.publishWaitEvent(ctx, protocol.WaitEvent{
 		Type:       protocol.EventMergeConflict,
@@ -1044,6 +1409,10 @@ func (c *Coordinator) checkIdleTasks() {
 
 	for _, task := range tasks {
 		c.mu.Lock()
+		if c.monitorPinged[task.ID] {
+			c.mu.Unlock()
+			continue
+		}
 		lastAct, tracked := c.taskActivityAt[task.ID]
 		if !tracked {
 			lastAct = task.UpdatedAt
@@ -1073,8 +1442,35 @@ func (c *Coordinator) checkIdleTasks() {
 			continue
 		}
 
-		// Task is still active, has workers, all workers are silent past MonitorInterval!
-		c.touchTaskActivity(task.ID)
+		// Task is still active, has workers, all workers are silent past MonitorInterval.
+		// Deduplicate per idle window (do NOT call touchTaskActivity here).
+		c.mu.Lock()
+		if c.monitorPinged[task.ID] {
+			c.mu.Unlock()
+			continue
+		}
+		c.monitorPinged[task.ID] = true
+		c.mu.Unlock()
+
+		posts, _ := c.store.ListBoardPosts(ctx, task.ID, 0, 0)
+		if verifierName, subPost, ok := findUnverifiedSubmitTarget(posts, workers); ok {
+			body := fmt.Sprintf("Task %q has an unverified submission #%d from %s (%s) while members have been silent for %s. @%s please review and report verification.",
+				task.Title, subPost.Seq, subPost.AuthorID, nonEmpty(subPost.RefSHA, "workspace"), c.cfg.MonitorInterval.Round(time.Millisecond), verifierName)
+			post, err := c.store.AppendBoardPost(ctx, protocol.BoardPost{
+				TaskID:     task.ID,
+				AuthorID:   protocol.MemberMonitor,
+				Kind:       protocol.PostMonitorPing,
+				Recipients: []string{verifierName},
+				RefSHA:     subPost.RefSHA,
+				Body:       body,
+			})
+			if err == nil {
+				c.events.PublishStream(protocol.StreamBoardPosted, task.ID, post)
+				c.wakeAddressedWorkers(ctx, task.ID, post)
+			}
+			continue
+		}
+
 		body := fmt.Sprintf("Task %q is active but all members have been silent for %s (%s). Review board/inbox to proceed or complete.",
 			task.Title, c.cfg.MonitorInterval.Round(time.Millisecond), strings.Join(summaryParts, ", "))
 		post, err := c.store.AppendBoardPost(ctx, protocol.BoardPost{
@@ -1086,6 +1482,14 @@ func (c *Coordinator) checkIdleTasks() {
 		})
 		if err == nil {
 			c.events.PublishStream(protocol.StreamBoardPosted, task.ID, post)
+			c.publishWaitEvent(ctx, protocol.WaitEvent{
+				Type:      protocol.EventMonitorPing,
+				TaskID:    task.ID,
+				Seq:       post.Seq,
+				Timestamp: post.CreatedAt,
+				Summary:   post.Body,
+				Post:      &post,
+			})
 		}
 	}
 }
@@ -1095,14 +1499,17 @@ func (c *Coordinator) checkIdleTasks() {
 func (c *Coordinator) touchTaskActivity(taskID string) {
 	c.mu.Lock()
 	c.taskActivityAt[taskID] = time.Now().UTC()
+	delete(c.monitorPinged, taskID)
 	c.mu.Unlock()
 }
 
 func (c *Coordinator) clearTaskTracking(taskID string) {
 	c.mu.Lock()
 	delete(c.taskActivityAt, taskID)
+	delete(c.monitorPinged, taskID)
 	delete(c.waitingMerges, taskID)
 	c.mu.Unlock()
+	_ = c.store.DeleteTaskWaitingMerges(context.Background(), taskID)
 }
 
 func (c *Coordinator) setTaskStatus(ctx context.Context, taskID string, status protocol.TaskStatus) error {
@@ -1170,21 +1577,214 @@ func (c *Coordinator) publishWaitEvent(ctx context.Context, ev protocol.WaitEven
 	return c.events.PublishWaitEvent(ev)
 }
 
-func (c *Coordinator) canonicalizeRecipients(ctx context.Context, taskID string, recipients []string) []string {
+func (c *Coordinator) canonicalizeRecipients(ctx context.Context, taskID, author string, recipients []string) []string {
 	if len(recipients) == 0 {
 		return nil
 	}
+	workers, _ := c.store.ListWorkers(ctx, taskID)
+	byID := make(map[string]protocol.Worker, len(workers))
+	byName := make(map[string]protocol.Worker, len(workers))
+	for _, w := range workers {
+		byID[w.ID] = w
+		byName[w.Name] = w
+	}
+
 	seen := make(map[string]bool, len(recipients))
 	out := make([]string, 0, len(recipients))
+	add := func(name string) {
+		if name == "" || seen[name] {
+			return
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+
 	for _, r := range recipients {
-		canon := c.canonicalMemberID(ctx, taskID, r)
-		if canon == "" || seen[canon] {
+		trimmed := strings.TrimPrefix(strings.TrimSpace(r), "@")
+		if trimmed == "" {
 			continue
 		}
-		seen[canon] = true
-		out = append(out, canon)
+		if w, ok := byID[trimmed]; ok {
+			add(w.Name)
+			continue
+		}
+		if _, ok := byName[trimmed]; ok {
+			add(trimmed)
+			continue
+		}
+		var groupRole protocol.WorkerRole
+		switch strings.ToLower(trimmed) {
+		case "verifiers":
+			groupRole = protocol.RoleVerifier
+		case "fixers":
+			groupRole = protocol.RoleFixer
+		case "generals":
+			groupRole = protocol.RoleGeneral
+		}
+		if groupRole != "" {
+			for _, w := range workers {
+				if w.Role == groupRole && workerStatusRoutable(w.Status) && w.Name != author && w.ID != author {
+					add(w.Name)
+				}
+			}
+			continue
+		}
+		add(trimmed)
 	}
 	return out
+}
+
+func workerStatusRoutable(status protocol.WorkerStatus) bool {
+	return status != protocol.WorkerStopped &&
+		status != protocol.WorkerFailed &&
+		status != protocol.WorkerQuotaExhausted
+}
+
+func hasDirectRecipient(recipients []string, name string) bool {
+	target := strings.TrimPrefix(strings.TrimSpace(name), "@")
+	if target == "" {
+		return false
+	}
+	for _, r := range recipients {
+		if strings.TrimPrefix(strings.TrimSpace(r), "@") == target {
+			return true
+		}
+	}
+	return false
+}
+
+func findUnverifiedSubmitTarget(posts []protocol.BoardPost, workers []protocol.Worker) (string, protocol.BoardPost, bool) {
+	workersByName := make(map[string]protocol.Worker, len(workers))
+	workersByID := make(map[string]protocol.Worker, len(workers))
+	for _, w := range workers {
+		workersByName[w.Name] = w
+		workersByID[w.ID] = w
+	}
+
+	latestSubmit := make(map[string]protocol.BoardPost)
+	var authorOrder []string
+	for _, p := range posts {
+		if p.Kind != protocol.PostSubmitVerify {
+			continue
+		}
+		authorKey := nonEmpty(metaString(p.Metadata, "author_worker_name"), p.AuthorID)
+		if _, exists := latestSubmit[authorKey]; !exists {
+			authorOrder = append(authorOrder, authorKey)
+		}
+		latestSubmit[authorKey] = p
+	}
+	if len(latestSubmit) == 0 {
+		return "", protocol.BoardPost{}, false
+	}
+
+	for _, authorKey := range authorOrder {
+		sub := latestSubmit[authorKey]
+		subWorkerID := metaString(sub.Metadata, "author_worker_id")
+		if subWorkerID == "" {
+			if w, ok := workersByName[authorKey]; ok {
+				subWorkerID = w.ID
+			}
+		}
+
+		verified := false
+		for _, p := range posts {
+			if p.Seq <= sub.Seq {
+				continue
+			}
+			if p.Kind != protocol.PostVerifyPass && p.Kind != protocol.PostVerifyFail {
+				continue
+			}
+			targetName := metaString(p.Metadata, "target_worker_name")
+			targetID := metaString(p.Metadata, "target_worker_id")
+			sameWorker := (targetName != "" && targetName == authorKey) ||
+				(targetID != "" && subWorkerID != "" && targetID == subWorkerID) ||
+				(targetName == "" && targetID == "" && hasDirectRecipient(p.Recipients, authorKey))
+			if !sameWorker {
+				continue
+			}
+			if sub.RefSHA != "" && p.RefSHA != "" && p.RefSHA != sub.RefSHA {
+				continue
+			}
+			verified = true
+			break
+		}
+		if verified {
+			continue
+		}
+
+		for _, recip := range sub.Recipients {
+			canon := strings.TrimPrefix(strings.TrimSpace(recip), "@")
+			w, ok := workersByName[canon]
+			if !ok {
+				w, ok = workersByID[canon]
+			}
+			if ok && w.Role == protocol.RoleVerifier && (w.Status == protocol.WorkerIdle || w.Status == protocol.WorkerStopped) {
+				alreadyPinged := false
+				for _, p := range posts {
+					if p.Seq <= sub.Seq || p.Kind != protocol.PostMonitorPing {
+						continue
+					}
+					if !hasDirectRecipient(p.Recipients, w.Name) {
+						continue
+					}
+					if sub.RefSHA != "" && p.RefSHA != "" && p.RefSHA != sub.RefSHA {
+						continue
+					}
+					alreadyPinged = true
+					break
+				}
+				if alreadyPinged {
+					continue
+				}
+				return w.Name, sub, true
+			}
+		}
+	}
+	return "", protocol.BoardPost{}, false
+}
+
+func metaString(meta map[string]any, key string) string {
+	if len(meta) == 0 {
+		return ""
+	}
+	v, _ := meta[key].(string)
+	return strings.TrimSpace(v)
+}
+
+func metaInt(meta map[string]any, key string) int {
+	if len(meta) == 0 {
+		return 0
+	}
+	switch v := meta[key].(type) {
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case float64:
+		return int(v)
+	default:
+		return 0
+	}
+}
+
+func metaStringSlice(meta map[string]any, key string) []string {
+	if len(meta) == 0 {
+		return nil
+	}
+	switch raw := meta[key].(type) {
+	case []string:
+		return raw
+	case []any:
+		out := make([]string, 0, len(raw))
+		for _, item := range raw {
+			if s, ok := item.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
 }
 
 func (c *Coordinator) canonicalMemberID(ctx context.Context, taskID, memberID string) string {

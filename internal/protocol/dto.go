@@ -161,6 +161,7 @@ type SpawnWorkerRequest struct {
 	Brief           string       `json:"brief"`
 	Worktree        WorktreeMode `json:"worktree,omitempty"`
 	ForegroundModel string       `json:"foreground_model,omitempty"` // synthesized self only
+	Verifier        string       `json:"verifier,omitempty"`
 }
 
 // SpawnWorkerResponse returns the spawned worker and its initial brief post.

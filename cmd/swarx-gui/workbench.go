@@ -748,6 +748,8 @@ func (w *Workbench) notifyWaitEvent(we protocol.WaitEvent) {
 		w.sendNotification("merge:"+we.TaskID, "Swarx 合并暂停", we.WorkerName, we.Summary)
 	case protocol.EventReadyForLead:
 		w.sendNotification("ready:"+we.TaskID, "Swarx 验证通过待终审", we.WorkerName, we.Summary)
+	case protocol.EventMonitorPing:
+		w.sendNotification("monitor:"+we.TaskID, "Swarx 任务静默提醒", protocol.MemberMonitor, we.Summary)
 	}
 }
 

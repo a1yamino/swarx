@@ -224,6 +224,7 @@ func TestHandshakeAndModeToolLists(t *testing.T) {
 
 	wantLead := []string{
 		"swarm_approve",
+		"swarm_board",
 		"swarm_complete",
 		"swarm_create_task",
 		"swarm_inbox",
@@ -231,10 +232,16 @@ func TestHandshakeAndModeToolLists(t *testing.T) {
 		"swarm_merge",
 		"swarm_post",
 		"swarm_reply",
+		"swarm_retry",
 		"swarm_set_approval_mode",
 		"swarm_spawn",
+		"swarm_status",
+		"swarm_stop",
 		"swarm_switch_profile",
 		"swarm_wait",
+	}
+	if len(listRes.Tools) != 16 {
+		t.Fatalf("expected 16 lead tools, got %d", len(listRes.Tools))
 	}
 	var gotLead []string
 	for _, tool := range listRes.Tools {
@@ -277,7 +284,7 @@ func TestHandshakeAndModeToolLists(t *testing.T) {
 	}
 }
 
-func TestLeadModeAllTwelveTools(t *testing.T) {
+func TestLeadModeAllSixteenTools(t *testing.T) {
 	md, cli := startMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == protocol.PathHealth:
@@ -288,12 +295,19 @@ func TestLeadModeAllTwelveTools(t *testing.T) {
 			})
 		case r.Method == http.MethodPost && r.URL.Path == protocol.PathTasks:
 			writeJSON(w, http.StatusCreated, protocol.CreateTaskResponse{Task: protocol.Task{ID: "t-1", Title: "Fix CSV"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-1":
+			writeJSON(w, http.StatusOK, protocol.TaskSnapshot{
+				Task:           protocol.Task{ID: "t-1", Title: "Fix CSV", Status: protocol.TaskActive},
+				LatestBoardSeq: 5,
+			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/workers":
 			writeJSON(w, http.StatusCreated, protocol.SpawnWorkerResponse{Worker: protocol.Worker{ID: "w-1", Name: "fixer"}})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/wait":
 			writeJSON(w, http.StatusOK, protocol.WaitResponse{Event: protocol.WaitEvent{Type: protocol.EventReadyForLead, TaskID: "t-1"}})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-1/inbox":
 			writeJSON(w, http.StatusOK, protocol.InboxResponse{TaskID: "t-1", MemberID: "lead"})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-1/board":
+			writeJSON(w, http.StatusOK, protocol.ListBoardResponse{TaskID: "t-1", LatestSeq: 5})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/board":
 			writeJSON(w, http.StatusCreated, protocol.PostMessageResponse{Post: protocol.BoardPost{Seq: 2, Body: "go"}})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/reply":
@@ -308,6 +322,10 @@ func TestLeadModeAllTwelveTools(t *testing.T) {
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/merge":
 			writeJSON(w, http.StatusOK, protocol.MergeResponse{Merged: true, MergedSHA: "deadbeef"})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/workers/w-1/stop":
+			writeJSON(w, http.StatusOK, protocol.WorkerActionResponse{Worker: protocol.Worker{ID: "w-1", Status: protocol.WorkerStopped}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/workers/w-1/retry":
+			writeJSON(w, http.StatusOK, protocol.WorkerActionResponse{Worker: protocol.Worker{ID: "w-1", Status: protocol.WorkerRunning}, Resumed: true})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/workers/w-1/switch-profile":
 			writeJSON(w, http.StatusOK, protocol.WorkerActionResponse{Worker: protocol.Worker{ID: "w-1", ProfileID: "codex"}, Resumed: true})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/complete":
@@ -360,8 +378,8 @@ func TestLeadModeAllTwelveTools(t *testing.T) {
 	}
 
 	// 3. swarm_spawn
-	call(3, "swarm_spawn", map[string]any{"task_id": "t-1", "name": "fixer", "role": "fixer", "profile_id": "self", "brief": "fix bug", "worktree": "on", "foreground_model": "foreground-choice"})
-	if last := md.last(); last.Path != "/v1/tasks/t-1/workers" || last.Body["profile_id"] != "self" || last.Body["foreground_model"] != "foreground-choice" {
+	call(3, "swarm_spawn", map[string]any{"task_id": "t-1", "name": "fixer", "role": "fixer", "profile_id": "self", "brief": "fix bug", "worktree": "on", "foreground_model": "foreground-choice", "verifier": "verifier-1"})
+	if last := md.last(); last.Path != "/v1/tasks/t-1/workers" || last.Body["profile_id"] != "self" || last.Body["foreground_model"] != "foreground-choice" || last.Body["verifier"] != "verifier-1" {
 		t.Fatalf("swarm_spawn request mismatch: %+v", last)
 	}
 
@@ -418,6 +436,60 @@ func TestLeadModeAllTwelveTools(t *testing.T) {
 	if last := md.last(); last.Path != "/v1/tasks/t-1/complete" || last.Body["summary"] != "all tests pass" {
 		t.Fatalf("swarm_complete mismatch: %+v", last)
 	}
+
+	// 13. swarm_status
+	call(13, "swarm_status", map[string]any{"task_id": "t-1"})
+	if last := md.last(); last.Method != http.MethodGet || last.Path != "/v1/tasks/t-1" {
+		t.Fatalf("swarm_status mismatch: %+v", last)
+	}
+
+	// 14. swarm_board (must NOT pass member_id so lead cursor is not advanced)
+	call(14, "swarm_board", map[string]any{"task_id": "t-1", "since_seq": 2, "limit": 10})
+	if last := md.last(); last.Method != http.MethodGet || last.Path != "/v1/tasks/t-1/board" ||
+		!strings.Contains(last.Query, "since_seq=2") || !strings.Contains(last.Query, "limit=10") ||
+		strings.Contains(last.Query, "member_id") {
+		t.Fatalf("swarm_board mismatch: %+v", last)
+	}
+
+	// 15. swarm_stop
+	call(15, "swarm_stop", map[string]any{"task_id": "t-1", "worker_id": "w-1", "reason": "paused"})
+	if last := md.last(); last.Path != "/v1/tasks/t-1/workers/w-1/stop" || last.Body["reason"] != "paused" {
+		t.Fatalf("swarm_stop mismatch: %+v", last)
+	}
+
+	// 16. swarm_retry
+	call(16, "swarm_retry", map[string]any{"task_id": "t-1", "worker_id": "w-1", "prompt": "continue"})
+	if last := md.last(); last.Path != "/v1/tasks/t-1/workers/w-1/retry" || last.Body["prompt"] != "continue" {
+		t.Fatalf("swarm_retry mismatch: %+v", last)
+	}
+
+	// Argument validation checks for new tools (must reject without hitting daemon).
+	beforeInvalid := md.count()
+	for idx, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{name: "swarm_status", args: map[string]any{}},
+		{name: "swarm_board", args: map[string]any{}},
+		{name: "swarm_stop", args: map[string]any{"worker_id": "w-1"}},
+		{name: "swarm_stop", args: map[string]any{"task_id": "t-1"}},
+		{name: "swarm_retry", args: map[string]any{"worker_id": "w-1"}},
+		{name: "swarm_retry", args: map[string]any{"task_id": "t-1"}},
+	} {
+		h.send(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1000 + idx,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": tc.name, "arguments": tc.args},
+		})
+		res := decodeToolResult(t, h.recv())
+		if !res.IsError {
+			t.Fatalf("expected error for %s(%+v), got success", tc.name, tc.args)
+		}
+	}
+	if md.count() != beforeInvalid {
+		t.Fatalf("invalid tool calls should not hit daemon: got %d requests, want %d", md.count(), beforeInvalid)
+	}
 }
 
 func TestWorkerModeAllFiveToolsAndPrivilegeIsolation(t *testing.T) {
@@ -472,12 +544,16 @@ func TestWorkerModeAllFiveToolsAndPrivilegeIsolation(t *testing.T) {
 		"swarm_create_task",
 		"swarm_spawn",
 		"swarm_wait",
+		"swarm_status",
+		"swarm_board",
 		"swarm_inbox",
 		"swarm_post",
 		"swarm_reply",
 		"swarm_approve",
 		"swarm_set_approval_mode",
 		"swarm_merge",
+		"swarm_stop",
+		"swarm_retry",
 		"swarm_switch_profile",
 		"swarm_complete",
 		"swarm_arbitrary_future_tool",

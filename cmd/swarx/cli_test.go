@@ -317,7 +317,11 @@ func TestProfilesAndTaskSubcommandsJSONAndHuman(t *testing.T) {
 	runJSON("--json", "create", "--title", "Fix CSV", "--goal", "Fix export", "--lead-agent", "codex", "--approval-mode", "lead_delegated", "--allow-lead-merge")
 	runJSON("--json", "create-task", "--title", "Fix CSV", "--goal", "Fix export", "--lead-agent", "codex")
 
-	runJSON("--json", "spawn", "--task", "t-1", "--name", "fixer", "--role", "fixer", "--profile", "self", "--brief", "fix exporter.go")
+	runJSON("--json", "spawn", "--task", "t-1", "--name", "fixer", "--role", "fixer", "--profile", "self", "--verifier", "verifier-1", "--brief", "fix exporter.go")
+	_, _, _, spawnBody := md.last()
+	if spawnBody["verifier"] != "verifier-1" {
+		t.Fatalf("expected --verifier verifier-1 in spawn request, got %+v", spawnBody)
+	}
 	runJSON("--json", "wait", "--task", "t-1", "--since-seq", "1", "--timeout", "5")
 	runJSON("--json", "inbox", "--task", "t-1")
 	runJSON("--json", "post", "--task", "t-1", "--to", "fixer", "--body", "check empty rows")
@@ -713,5 +717,86 @@ func TestResolveGUILaunchCommand(t *testing.T) {
 	)
 	if err == nil {
 		t.Fatal("expected error when neither bundle nor swarx-gui exists")
+	}
+}
+
+func TestStopAndRetryCLI(t *testing.T) {
+	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/workers/w-1/stop":
+			writeJSONResp(w, http.StatusOK, protocol.WorkerActionResponse{
+				Worker: protocol.Worker{ID: "w-1", Name: "alice", Status: protocol.WorkerStopped},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/workers/w-1/retry":
+			writeJSONResp(w, http.StatusOK, protocol.WorkerActionResponse{
+				Worker:  protocol.Worker{ID: "w-1", Name: "alice", Status: protocol.WorkerRunning},
+				Resumed: true,
+			})
+		default:
+			writeJSONResp(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, r.URL.Path)})
+		}
+	})
+
+	// 1. Missing required flags validation (must fail with ErrInvalidArgument and 0 HTTP calls).
+	for _, args := range [][]string{
+		{"--json", "stop", "--worker", "w-1"},
+		{"--json", "stop", "--task", "t-1"},
+		{"--json", "retry", "--worker", "w-1"},
+		{"--json", "retry", "--task", "t-1"},
+	} {
+		app, stdout, _ := newTestApp(md.sock, nil)
+		if code := app.Run(context.Background(), args); code != 1 {
+			t.Fatalf("expected exit 1 for %v, got %d", args, code)
+		}
+		env := decodeCLIEnvelope(t, stdout.Bytes())
+		if env.OK || env.Error == nil || env.Error.Code != protocol.ErrInvalidArgument {
+			t.Fatalf("expected ErrInvalidArgument for %v, got %+v", args, env)
+		}
+	}
+
+	// 2. swarx --json stop
+	app, stdout, stderr := newTestApp(md.sock, nil)
+	if code := app.Run(context.Background(), []string{"--json", "stop", "--task", "t-1", "--worker", "w-1", "--reason", "stuck"}); code != 0 {
+		t.Fatalf("stop --json failed: code=%d stderr=%s", code, stderr.String())
+	}
+	env := decodeCLIEnvelope(t, stdout.Bytes())
+	if !env.OK {
+		t.Fatalf("stop --json envelope not OK: %+v", env)
+	}
+	method, path, _, body := md.last()
+	if method != http.MethodPost || path != "/v1/tasks/t-1/workers/w-1/stop" || body["reason"] != "stuck" {
+		t.Fatalf("unexpected stop request: method=%s path=%s body=%+v", method, path, body)
+	}
+
+	// 3. swarx stop (human text)
+	app, stdout, stderr = newTestApp(md.sock, nil)
+	if code := app.Run(context.Background(), []string{"stop", "--task", "t-1", "--worker", "w-1"}); code != 0 {
+		t.Fatalf("stop text failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Stopped worker w-1 (status=stopped)") {
+		t.Fatalf("unexpected stop text output: %q", stdout.String())
+	}
+
+	// 4. swarx --json retry
+	app, stdout, stderr = newTestApp(md.sock, nil)
+	if code := app.Run(context.Background(), []string{"--json", "retry", "--task", "t-1", "--worker", "w-1", "--prompt", "continue"}); code != 0 {
+		t.Fatalf("retry --json failed: code=%d stderr=%s", code, stderr.String())
+	}
+	env = decodeCLIEnvelope(t, stdout.Bytes())
+	if !env.OK {
+		t.Fatalf("retry --json envelope not OK: %+v", env)
+	}
+	method, path, _, body = md.last()
+	if method != http.MethodPost || path != "/v1/tasks/t-1/workers/w-1/retry" || body["prompt"] != "continue" {
+		t.Fatalf("unexpected retry request: method=%s path=%s body=%+v", method, path, body)
+	}
+
+	// 5. swarx retry (human text)
+	app, stdout, stderr = newTestApp(md.sock, nil)
+	if code := app.Run(context.Background(), []string{"retry", "--task", "t-1", "--worker", "w-1"}); code != 0 {
+		t.Fatalf("retry text failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Retried worker w-1 (resumed=true, status=running)") {
+		t.Fatalf("unexpected retry text output: %q", stdout.String())
 	}
 }

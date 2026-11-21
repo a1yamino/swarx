@@ -27,28 +27,31 @@ type Task struct {
 	Status             TaskStatus   `json:"status"`
 	ActiveWorktreeMode WorktreeMode `json:"active_worktree_mode"`
 	ReworkLimit        int          `json:"rework_limit"`
+	LeadWaitSeq        int64        `json:"lead_wait_seq,omitempty"`
 	CreatedAt          time.Time    `json:"created_at"`
 	UpdatedAt          time.Time    `json:"updated_at"`
 }
 
 // Worker represents a background member spawned for a task.
 type Worker struct {
-	ID              string       `json:"id"`
-	TaskID          string       `json:"task_id"`
-	Name            string       `json:"name"`
-	Role            WorkerRole   `json:"role"`
-	ProfileID       string       `json:"profile_id"`
-	Driver          string       `json:"driver"`
-	ForegroundModel string       `json:"foreground_model,omitempty"` // model requested for this worker's synthesized self profile
-	NativeSessionID string       `json:"native_session_id,omitempty"`
-	WorktreePath    string       `json:"worktree_path,omitempty"`
-	BranchName      string       `json:"branch_name,omitempty"`
-	BaseSHA         string       `json:"base_sha,omitempty"`
-	HeadSHA         string       `json:"head_sha,omitempty"`
-	Status          WorkerStatus `json:"status"`
-	ReworkCount     int          `json:"rework_count"`
-	LastError       string       `json:"last_error,omitempty"`
-	UpdatedAt       time.Time    `json:"updated_at"`
+	ID               string       `json:"id"`
+	TaskID           string       `json:"task_id"`
+	Name             string       `json:"name"`
+	Role             WorkerRole   `json:"role"`
+	ProfileID        string       `json:"profile_id"`
+	Driver           string       `json:"driver"`
+	ForegroundModel  string       `json:"foreground_model,omitempty"` // model requested for this worker's synthesized self profile
+	NativeSessionID  string       `json:"native_session_id,omitempty"`
+	WorktreePath     string       `json:"worktree_path,omitempty"`
+	BranchName       string       `json:"branch_name,omitempty"`
+	BaseSHA          string       `json:"base_sha,omitempty"`
+	HeadSHA          string       `json:"head_sha,omitempty"`
+	VerifiedSHA      string       `json:"verified_sha,omitempty"`
+	AssignedVerifier string       `json:"assigned_verifier,omitempty"`
+	Status           WorkerStatus `json:"status"`
+	ReworkCount      int          `json:"rework_count"`
+	LastError        string       `json:"last_error,omitempty"`
+	UpdatedAt        time.Time    `json:"updated_at"`
 }
 
 // BoardPost is an immutable entry in a task's append-only message board.

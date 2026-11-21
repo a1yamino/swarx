@@ -221,6 +221,8 @@ const (
 	EventReworkEscalated        WaitEventType = "rework_escalated"
 	EventMergeConflict          WaitEventType = "merge_conflict"
 	EventReadyForLead           WaitEventType = "ready_for_lead"
+	EventMonitorPing            WaitEventType = "monitor_ping"
+	EventBoardMessage           WaitEventType = "board_message"
 	EventHeartbeat              WaitEventType = "heartbeat"
 )
 
@@ -231,6 +233,8 @@ var WaitEventTypes = []WaitEventType{
 	EventReworkEscalated,
 	EventMergeConflict,
 	EventReadyForLead,
+	EventMonitorPing,
+	EventBoardMessage,
 	EventHeartbeat,
 }
 

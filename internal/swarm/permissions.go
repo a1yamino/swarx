@@ -249,9 +249,14 @@ func (c *Coordinator) ApprovePermission(
 	}
 
 	c.touchTaskActivity(taskID)
-	c.deliverPermissionResolution(resolved)
+	delivered := c.deliverPermissionResolution(resolved)
 	c.events.PublishStream(protocol.StreamPermissionUpdated, taskID, resolved)
 	c.maybeRestoreTaskActive(ctx, taskID)
+	if !delivered && resolved.Decision == protocol.DecisionAllow {
+		if w, werr := c.store.GetWorker(ctx, resolved.WorkerID); werr == nil && w.Status == protocol.WorkerStopped {
+			c.reviveWorkerAsync(taskID, w.ID, "permission_approved")
+		}
+	}
 
 	return protocol.ApprovePermissionResponse{Permission: resolved}, nil
 }
@@ -301,8 +306,13 @@ func (c *Coordinator) SetApprovalMode(
 				return protocol.SetApprovalModeResponse{}, rerr
 			}
 			autoResolved = append(autoResolved, resolved)
-			c.deliverPermissionResolution(resolved)
+			delivered := c.deliverPermissionResolution(resolved)
 			c.events.PublishStream(protocol.StreamPermissionUpdated, taskID, resolved)
+			if !delivered && resolved.Decision == protocol.DecisionAllow {
+				if w, werr := c.store.GetWorker(ctx, resolved.WorkerID); werr == nil && w.Status == protocol.WorkerStopped {
+					c.reviveWorkerAsync(taskID, w.ID, "permission_approved")
+				}
+			}
 		}
 		c.maybeRestoreTaskActive(ctx, taskID)
 	}
@@ -320,7 +330,7 @@ func (c *Coordinator) SetApprovalMode(
 	}, nil
 }
 
-func (c *Coordinator) deliverPermissionResolution(resolved protocol.PermissionRequest) {
+func (c *Coordinator) deliverPermissionResolution(resolved protocol.PermissionRequest) bool {
 	c.mu.Lock()
 	ch, ok := c.pendingPerms[resolved.ID]
 	c.mu.Unlock()
@@ -329,7 +339,9 @@ func (c *Coordinator) deliverPermissionResolution(resolved protocol.PermissionRe
 		case ch <- resolved:
 		default:
 		}
+		return true
 	}
+	return false
 }
 
 func (c *Coordinator) policyForRepo(repoRoot string) (*policy.Engine, error) {

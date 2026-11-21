@@ -2,8 +2,10 @@ package worktree
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -558,5 +560,231 @@ func TestMergeWithEmptyExpectedSHAStillChecksDirtyWorkerWorktree(t *testing.T) {
 	mainContent, _ := os.ReadFile(filepath.Join(repoDir, "exporter.go"))
 	if string(mainContent) != "package csvexport\n// v1\n" {
 		t.Fatalf("main repo changed unexpectedly: %q", string(mainContent))
+	}
+}
+
+func assertSHADrift(t *testing.T, err error, expectedAnchor string) {
+	t.Helper()
+	if !protocol.IsCode(err, protocol.ErrSHADrift) {
+		t.Fatalf("expected ErrSHADrift, got %v", err)
+	}
+	var pe *protocol.Error
+	if !errors.As(err, &pe) || pe.Details == nil {
+		t.Fatalf("expected structured protocol.Error with details, got %T: %v", err, err)
+	}
+	if gotExpected, _ := pe.Details["expected_sha"].(string); gotExpected != expectedAnchor {
+		t.Fatalf("expected_sha detail = %q, want %q", gotExpected, expectedAnchor)
+	}
+	if gotActual, _ := pe.Details["actual_sha"].(string); gotActual == "" || gotActual == expectedAnchor {
+		t.Fatalf("actual_sha detail = %q, want non-empty value distinct from %q", gotActual, expectedAnchor)
+	}
+}
+
+func TestSharedWorkspaceAnchorAndDriftDetection(t *testing.T) {
+	ctx := context.Background()
+	repoDir, mgr := initTempRepo(t)
+
+	h, err := mgr.Prepare(ctx, PrepareOptions{
+		TaskID:                "task-shared-anchor",
+		WorkerID:              "w-1",
+		WorkerName:            "fixer",
+		Mode:                  protocol.WorktreeAuto,
+		ExistingActiveWriters: 0,
+	})
+	if err != nil {
+		t.Fatalf("Prepare shared: %v", err)
+	}
+	if !h.Shared {
+		t.Fatal("expected shared workspace handle")
+	}
+
+	// 1. Clean shared workspace returns plain HEAD SHA.
+	cleanAnchor, err := mgr.CommitAnchor(ctx, h, "")
+	if err != nil {
+		t.Fatalf("CommitAnchor clean: %v", err)
+	}
+	if cleanAnchor.Committed || cleanAnchor.HasChanges {
+		t.Fatalf("expected uncommitted clean anchor, got %+v", cleanAnchor)
+	}
+	if cleanAnchor.HeadSHA != h.BaseSHA {
+		t.Fatalf("clean anchor HeadSHA = %q, want plain HEAD %q", cleanAnchor.HeadSHA, h.BaseSHA)
+	}
+	if err := mgr.VerifyAnchor(ctx, h, cleanAnchor.HeadSHA); err != nil {
+		t.Fatalf("VerifyAnchor clean failed: %v", err)
+	}
+
+	// 2. Uncommitted tracked edit produces <HEAD>+patch:<16hex> and passes VerifyAnchor while unchanged.
+	if err := os.WriteFile(filepath.Join(repoDir, "exporter.go"), []byte("package csvexport\n// v2\n"), 0o644); err != nil {
+		t.Fatalf("write tracked edit: %v", err)
+	}
+	dirtyAnchor, err := mgr.CommitAnchor(ctx, h, "")
+	if err != nil {
+		t.Fatalf("CommitAnchor dirty: %v", err)
+	}
+	if dirtyAnchor.Committed || !dirtyAnchor.HasChanges {
+		t.Fatalf("expected HasChanges=true Committed=false, got %+v", dirtyAnchor)
+	}
+	patchPattern := regexp.MustCompile("^" + regexp.QuoteMeta(h.BaseSHA) + `\+patch:[0-9a-f]{16}$`)
+	if !patchPattern.MatchString(dirtyAnchor.HeadSHA) {
+		t.Fatalf("dirty anchor HeadSHA = %q, want <HEAD>+patch:<16hex>", dirtyAnchor.HeadSHA)
+	}
+	if err := mgr.VerifyAnchor(ctx, h, dirtyAnchor.HeadSHA); err != nil {
+		t.Fatalf("VerifyAnchor failed on unchanged dirty workspace: %v", err)
+	}
+
+	// 3. Modifying tracked file after anchor must return ErrSHADrift.
+	if err := os.WriteFile(filepath.Join(repoDir, "exporter.go"), []byte("package csvexport\n// v3 sneaky\n"), 0o644); err != nil {
+		t.Fatalf("modify tracked file post-anchor: %v", err)
+	}
+	assertSHADrift(t, mgr.VerifyAnchor(ctx, h, dirtyAnchor.HeadSHA), dirtyAnchor.HeadSHA)
+
+	// Re-anchor and verify passes.
+	reanchored, err := mgr.CommitAnchor(ctx, h, "")
+	if err != nil {
+		t.Fatalf("re-anchor after tracked edit: %v", err)
+	}
+	if err := mgr.VerifyAnchor(ctx, h, reanchored.HeadSHA); err != nil {
+		t.Fatalf("VerifyAnchor after re-anchor failed: %v", err)
+	}
+
+	// 4. Adding an untracked file (with spaces in filename) must return ErrSHADrift.
+	untrackedPath := filepath.Join(repoDir, "extra notes.txt")
+	if err := os.WriteFile(untrackedPath, []byte("draft 1\n"), 0o644); err != nil {
+		t.Fatalf("write untracked file: %v", err)
+	}
+	assertSHADrift(t, mgr.VerifyAnchor(ctx, h, reanchored.HeadSHA), reanchored.HeadSHA)
+
+	withUntracked, err := mgr.CommitAnchor(ctx, h, "")
+	if err != nil {
+		t.Fatalf("CommitAnchor with untracked file: %v", err)
+	}
+	if err := mgr.VerifyAnchor(ctx, h, withUntracked.HeadSHA); err != nil {
+		t.Fatalf("VerifyAnchor with untracked file failed: %v", err)
+	}
+
+	// 5. Modifying the untracked file must return ErrSHADrift.
+	if err := os.WriteFile(untrackedPath, []byte("draft 2\n"), 0o644); err != nil {
+		t.Fatalf("modify untracked file: %v", err)
+	}
+	assertSHADrift(t, mgr.VerifyAnchor(ctx, h, withUntracked.HeadSHA), withUntracked.HeadSHA)
+
+	withModifiedUntracked, err := mgr.CommitAnchor(ctx, h, "")
+	if err != nil {
+		t.Fatalf("CommitAnchor after modifying untracked file: %v", err)
+	}
+	if err := mgr.VerifyAnchor(ctx, h, withModifiedUntracked.HeadSHA); err != nil {
+		t.Fatalf("VerifyAnchor after re-anchoring untracked file failed: %v", err)
+	}
+
+	// 6. Adding an untracked symlink (dangling target) must return ErrSHADrift and re-anchor cleanly.
+	symlinkPath := filepath.Join(repoDir, "dangling-link")
+	if err := os.Symlink("missing-target-1", symlinkPath); err != nil {
+		t.Fatalf("create dangling symlink: %v", err)
+	}
+	assertSHADrift(t, mgr.VerifyAnchor(ctx, h, withModifiedUntracked.HeadSHA), withModifiedUntracked.HeadSHA)
+
+	withSymlink, err := mgr.CommitAnchor(ctx, h, "")
+	if err != nil {
+		t.Fatalf("CommitAnchor with dangling symlink: %v", err)
+	}
+	if !patchPattern.MatchString(withSymlink.HeadSHA) {
+		t.Fatalf("symlink anchor HeadSHA = %q, want <HEAD>+patch:<16hex>", withSymlink.HeadSHA)
+	}
+	if err := mgr.VerifyAnchor(ctx, h, withSymlink.HeadSHA); err != nil {
+		t.Fatalf("VerifyAnchor with dangling symlink failed: %v", err)
+	}
+
+	// Changing symlink target must return ErrSHADrift.
+	if err := os.Remove(symlinkPath); err != nil {
+		t.Fatalf("remove symlink: %v", err)
+	}
+	if err := os.Symlink("missing-target-2", symlinkPath); err != nil {
+		t.Fatalf("recreate symlink with new target: %v", err)
+	}
+	assertSHADrift(t, mgr.VerifyAnchor(ctx, h, withSymlink.HeadSHA), withSymlink.HeadSHA)
+
+	// 7. Advancing HEAD after a clean anchor must also return ErrSHADrift.
+	if _, err := runGit(ctx, repoDir, "add", "-A"); err != nil {
+		t.Fatalf("git add: %v", err)
+	}
+	if _, err := runGit(ctx, repoDir, "-c", "user.name=Test", "-c", "user.email=test@local", "commit", "-m", "advance head"); err != nil {
+		t.Fatalf("git commit: %v", err)
+	}
+	assertSHADrift(t, mgr.VerifyAnchor(ctx, h, cleanAnchor.HeadSHA), cleanAnchor.HeadSHA)
+}
+
+func TestSharedWorkspaceAnchorHashCollisionResistance(t *testing.T) {
+	ctx := context.Background()
+	repoDir, mgr := initTempRepo(t)
+
+	h, err := mgr.Prepare(ctx, PrepareOptions{
+		TaskID:                "task-collision",
+		WorkerID:              "w-1",
+		WorkerName:            "fixer",
+		Mode:                  protocol.WorktreeAuto,
+		ExistingActiveWriters: 0,
+	})
+	if err != nil {
+		t.Fatalf("Prepare shared: %v", err)
+	}
+
+	// Regression 1: replacing an untracked regular file `foo` ("bar") with a
+	// symlink `foo -> "bar"` must not collide and must trigger ErrSHADrift.
+	fooPath := filepath.Join(repoDir, "foo")
+	if err := os.WriteFile(fooPath, []byte("bar"), 0o644); err != nil {
+		t.Fatalf("write foo file: %v", err)
+	}
+	fileAnchor, err := mgr.CommitAnchor(ctx, h, "")
+	if err != nil {
+		t.Fatalf("CommitAnchor foo file: %v", err)
+	}
+	if err := os.Remove(fooPath); err != nil {
+		t.Fatalf("remove foo file: %v", err)
+	}
+	if err := os.Symlink("bar", fooPath); err != nil {
+		t.Fatalf("create foo symlink: %v", err)
+	}
+	assertSHADrift(t, mgr.VerifyAnchor(ctx, h, fileAnchor.HeadSHA), fileAnchor.HeadSHA)
+
+	symlinkAnchor, err := mgr.CommitAnchor(ctx, h, "")
+	if err != nil {
+		t.Fatalf("CommitAnchor foo symlink: %v", err)
+	}
+	if symlinkAnchor.HeadSHA == fileAnchor.HeadSHA {
+		t.Fatalf("file and symlink produced identical anchor %q", symlinkAnchor.HeadSHA)
+	}
+	if err := os.Remove(fooPath); err != nil {
+		t.Fatalf("remove foo symlink: %v", err)
+	}
+
+	// Regression 2: cross-file boundary collision (`a`="foo" + `b`="bar" vs
+	// single file `a`="foob\x00bar") must produce distinct anchors and trigger ErrSHADrift.
+	aPath := filepath.Join(repoDir, "a")
+	bPath := filepath.Join(repoDir, "b")
+	if err := os.WriteFile(aPath, []byte("foo"), 0o644); err != nil {
+		t.Fatalf("write a: %v", err)
+	}
+	if err := os.WriteFile(bPath, []byte("bar"), 0o644); err != nil {
+		t.Fatalf("write b: %v", err)
+	}
+	twoFileAnchor, err := mgr.CommitAnchor(ctx, h, "")
+	if err != nil {
+		t.Fatalf("CommitAnchor two files: %v", err)
+	}
+
+	if err := os.Remove(bPath); err != nil {
+		t.Fatalf("remove b: %v", err)
+	}
+	if err := os.WriteFile(aPath, []byte("foob\x00bar"), 0o644); err != nil {
+		t.Fatalf("rewrite a with boundary payload: %v", err)
+	}
+	assertSHADrift(t, mgr.VerifyAnchor(ctx, h, twoFileAnchor.HeadSHA), twoFileAnchor.HeadSHA)
+
+	oneFileAnchor, err := mgr.CommitAnchor(ctx, h, "")
+	if err != nil {
+		t.Fatalf("CommitAnchor one file: %v", err)
+	}
+	if oneFileAnchor.HeadSHA == twoFileAnchor.HeadSHA {
+		t.Fatalf("cross-file boundary collision produced identical anchor %q", oneFileAnchor.HeadSHA)
 	}
 }

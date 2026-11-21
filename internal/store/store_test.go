@@ -45,11 +45,11 @@ func TestOpenWALForeignKeysAndIdempotentMigrations(t *testing.T) {
 		t.Fatalf("expected foreign_keys=ON, got enabled=%v err=%v", fk, err)
 	}
 	v, err := s.SchemaVersion(ctx)
-	if err != nil || v != 2 {
-		t.Fatalf("expected schema version 2, got v=%d err=%v", v, err)
+	if err != nil || v != 3 {
+		t.Fatalf("expected schema version 3, got v=%d err=%v", v, err)
 	}
 
-	// Verify all 7 required tables exist.
+	// Verify all 8 required tables exist.
 	requiredTables := []string{
 		"workspaces",
 		"tasks",
@@ -58,6 +58,7 @@ func TestOpenWALForeignKeysAndIdempotentMigrations(t *testing.T) {
 		"member_cursors",
 		"permission_requests",
 		"pty_sessions",
+		"waiting_merges",
 	}
 	for _, tbl := range requiredTables {
 		var name string
@@ -84,8 +85,8 @@ func TestOpenWALForeignKeysAndIdempotentMigrations(t *testing.T) {
 		t.Fatalf("re-open: %v", err)
 	}
 	defer s2.Close()
-	if v2, err := s2.SchemaVersion(ctx); err != nil || v2 != 2 {
-		t.Fatalf("expected schema version 2 on reopen, got %d (%v)", v2, err)
+	if v2, err := s2.SchemaVersion(ctx); err != nil || v2 != 3 {
+		t.Fatalf("expected schema version 3 on reopen, got %d (%v)", v2, err)
 	}
 }
 
@@ -118,8 +119,153 @@ VALUES ('worker-1', 'task-1', 'Existing worker', 'general', 'self', 'codex', 'se
 	}
 	defer s.Close()
 	worker, err := s.GetWorker(ctx, "worker-1")
-	if err != nil || worker.NativeSessionID != "session-1" || worker.ForegroundModel != "" {
-		t.Fatalf("expected legacy worker to keep its session with no model override, got %+v (%v)", worker, err)
+	if err != nil || worker.NativeSessionID != "session-1" || worker.ForegroundModel != "" || worker.VerifiedSHA != "" || worker.AssignedVerifier != "" {
+		t.Fatalf("expected legacy worker to keep its session with default recovery columns, got %+v (%v)", worker, err)
+	}
+	task, err := s.GetTask(ctx, "task-1")
+	if err != nil || task.LeadWaitSeq != 0 {
+		t.Fatalf("expected legacy task to migrate with lead_wait_seq=0, got %+v (%v)", task, err)
+	}
+	if v, err := s.SchemaVersion(ctx); err != nil || v != 3 {
+		t.Fatalf("expected legacy DB upgraded to schema version 3, got %d (%v)", v, err)
+	}
+}
+
+func TestMigrationV3RecoveryStateAndWaitingMergesCRUD(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	ws, err := s.EnsureWorkspace(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("EnsureWorkspace: %v", err)
+	}
+	task, err := s.CreateTask(ctx, protocol.Task{
+		WorkspaceID: ws.ID,
+		Title:       "Recovery state test",
+		Goal:        "Verify v3 columns and waiting_merges",
+		LeadAgent:   protocol.AgentAntigravity,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	// UpdateTaskLeadWaitSeq must be strictly monotonic.
+	if err := s.UpdateTaskLeadWaitSeq(ctx, task.ID, 5); err != nil {
+		t.Fatalf("UpdateTaskLeadWaitSeq(5): %v", err)
+	}
+	if err := s.UpdateTaskLeadWaitSeq(ctx, task.ID, 3); err != nil {
+		t.Fatalf("UpdateTaskLeadWaitSeq(3): %v", err)
+	}
+	gotTask, err := s.GetTask(ctx, task.ID)
+	if err != nil || gotTask.LeadWaitSeq != 5 {
+		t.Fatalf("expected lead_wait_seq=5 (monotonic), got %+v (%v)", gotTask, err)
+	}
+	if err := s.UpdateTaskLeadWaitSeq(ctx, task.ID, 9); err != nil {
+		t.Fatalf("UpdateTaskLeadWaitSeq(9): %v", err)
+	}
+	gotTask, err = s.GetTask(ctx, task.ID)
+	if err != nil || gotTask.LeadWaitSeq != 9 {
+		t.Fatalf("expected lead_wait_seq=9, got %+v (%v)", gotTask, err)
+	}
+
+	w1, err := s.CreateWorker(ctx, protocol.Worker{
+		TaskID:           task.ID,
+		Name:             "fixer-1",
+		Role:             protocol.RoleFixer,
+		ProfileID:        "self",
+		Driver:           protocol.AgentAntigravity,
+		AssignedVerifier: "verifier-1",
+		Status:           protocol.WorkerIdle,
+	})
+	if err != nil {
+		t.Fatalf("CreateWorker w1: %v", err)
+	}
+	w2, err := s.CreateWorker(ctx, protocol.Worker{
+		TaskID:    task.ID,
+		Name:      "fixer-2",
+		Role:      protocol.RoleFixer,
+		ProfileID: "self",
+		Driver:    protocol.AgentAntigravity,
+		Status:    protocol.WorkerIdle,
+	})
+	if err != nil {
+		t.Fatalf("CreateWorker w2: %v", err)
+	}
+
+	if err := s.UpdateWorkerVerifiedSHA(ctx, w1.ID, "abc123def"); err != nil {
+		t.Fatalf("UpdateWorkerVerifiedSHA: %v", err)
+	}
+	if _, err := s.IncrementWorkerRework(ctx, w1.ID); err != nil {
+		t.Fatalf("IncrementWorkerRework 1: %v", err)
+	}
+	if _, err := s.IncrementWorkerRework(ctx, w1.ID); err != nil {
+		t.Fatalf("IncrementWorkerRework 2: %v", err)
+	}
+	if err := s.ResetWorkerRework(ctx, w1.ID); err != nil {
+		t.Fatalf("ResetWorkerRework: %v", err)
+	}
+	gotW1, err := s.GetWorker(ctx, w1.ID)
+	if err != nil || gotW1.VerifiedSHA != "abc123def" || gotW1.AssignedVerifier != "verifier-1" || gotW1.ReworkCount != 0 {
+		t.Fatalf("unexpected worker after v3 updates: %+v (%v)", gotW1, err)
+	}
+
+	// Waiting merges CRUD: upsert insert + upsert update + delete single + delete task.
+	if err := s.UpsertWaitingMerge(ctx, task.ID, protocol.MergeConflictInfo{
+		WorkerID:        w1.ID,
+		WorkerName:      w1.Name,
+		BranchName:      "swarm/t/fixer-1",
+		BaseSHA:         "base1",
+		HeadSHA:         "head1",
+		Reason:          "unauthorized",
+		ConflictedFiles: nil,
+		Message:         "need user auth",
+	}); err != nil {
+		t.Fatalf("UpsertWaitingMerge w1: %v", err)
+	}
+	if err := s.UpsertWaitingMerge(ctx, task.ID, protocol.MergeConflictInfo{
+		WorkerID:        w1.ID,
+		WorkerName:      w1.Name,
+		BranchName:      "swarm/t/fixer-1",
+		BaseSHA:         "base1",
+		HeadSHA:         "head1",
+		Reason:          "merge_conflict",
+		ConflictedFiles: []string{"a.go", "b.go"},
+		Message:         "conflict on a.go and b.go",
+	}); err != nil {
+		t.Fatalf("UpsertWaitingMerge w1 update: %v", err)
+	}
+	if err := s.UpsertWaitingMerge(ctx, task.ID, protocol.MergeConflictInfo{
+		WorkerID:   w2.ID,
+		WorkerName: w2.Name,
+		BranchName: "swarm/t/fixer-2",
+		Reason:     "dirty_worktree",
+		Message:    "dirty main tree",
+	}); err != nil {
+		t.Fatalf("UpsertWaitingMerge w2: %v", err)
+	}
+
+	list, err := s.ListWaitingMerges(ctx, task.ID)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("expected 2 waiting_merges, got %+v (%v)", list, err)
+	}
+	if list[0].WorkerID != w1.ID || list[0].Reason != "merge_conflict" || len(list[0].ConflictedFiles) != 2 {
+		t.Fatalf("expected updated w1 merge conflict, got %+v", list[0])
+	}
+
+	if err := s.DeleteWaitingMerge(ctx, task.ID, w1.ID); err != nil {
+		t.Fatalf("DeleteWaitingMerge: %v", err)
+	}
+	list, err = s.ListWaitingMerges(ctx, task.ID)
+	if err != nil || len(list) != 1 || list[0].WorkerID != w2.ID {
+		t.Fatalf("expected only w2 remaining after DeleteWaitingMerge, got %+v (%v)", list, err)
+	}
+
+	if err := s.DeleteTaskWaitingMerges(ctx, task.ID); err != nil {
+		t.Fatalf("DeleteTaskWaitingMerges: %v", err)
+	}
+	list, err = s.ListWaitingMerges(ctx, task.ID)
+	if err != nil || len(list) != 0 {
+		t.Fatalf("expected 0 waiting_merges after DeleteTaskWaitingMerges, got %+v (%v)", list, err)
 	}
 }
 

@@ -16,8 +16,15 @@
 
 前台 CLI 连接本地 Swarx socket 时也要遵守宿主的沙箱权限。若出现连接权限错误，按宿主的正常授权流程处理。
 
+## 查看与运维控制
+
+- 查看任务快照与成员状态用 `swarm_status`（CLI 对应 `status`）；只读消息板用 `swarm_board`（CLI 对应 `board`），不会推进前台阅读游标。
+- 停止异常或不再需要的成员用 `swarm_stop`（CLI 对应 `stop`）；对失败、已停止或配额恢复后的成员续跑用 `swarm_retry`（CLI 对应 `retry`）。
+
 ## 等待事件
 
+- `board_message`：收到直接发给 `@lead` 的消息板新帖，核对发件人、内容和关联 SHA，按需回复、调度成员或直接采纳结果。
+- `monitor_ping`：来自 `@monitor` 的静默提醒，通常提示全队长时间无进展或某成员可能卡住；先用 `swarm_status` 和 `swarm_board` 检查现场，再决定催办、`swarm_stop`、`swarm_retry` 或切换预设。
 - `clarification_requested`：依据已有约定用 `swarm_reply` 回复；需要用户取舍时再询问。
 - `rework_escalated` 或 `merge_conflict`：查看消息板、失败记录和 diff，保留送验版本，向用户说明需要决定的事项。
 - `heartbeat`：检查成员状态、收件箱和消息板。配额耗尽或驱动出错时，可按预设的已授权 fallback，或经用户同意，用 `swarm_switch_profile` 续跑。

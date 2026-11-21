@@ -119,7 +119,7 @@ func TestEnumsValidationAndHelpers(t *testing.T) {
 	if EventHeartbeat.NeedsLead() {
 		t.Fatal("heartbeat must not require lead action")
 	}
-	if !EventPermissionRequested.NeedsLead() || !EventMergeConflict.NeedsLead() || !EventReadyForLead.NeedsLead() {
+	if !EventPermissionRequested.NeedsLead() || !EventMergeConflict.NeedsLead() || !EventReadyForLead.NeedsLead() || !EventMonitorPing.NeedsLead() || !EventBoardMessage.NeedsLead() {
 		t.Fatal("actionable WaitEventTypes must report NeedsLead=true")
 	}
 
@@ -161,6 +161,7 @@ func TestEntitiesAndWaitEventJSONRoundTrip(t *testing.T) {
 		Status:             TaskActive,
 		ActiveWorktreeMode: WorktreeAuto,
 		ReworkLimit:        DefaultReworkLimit,
+		LeadWaitSeq:        5,
 		CreatedAt:          now,
 		UpdatedAt:          now,
 	}
@@ -184,25 +185,27 @@ func TestEntitiesAndWaitEventJSONRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(b, &decodedTask); err != nil {
 		t.Fatalf("unmarshal task: %v", err)
 	}
-	if decodedTask.LeadApprovalMode != ApprovalLeadDelegated || !decodedTask.AllowLeadMerge || decodedTask.ReworkLimit != 3 {
+	if decodedTask.LeadApprovalMode != ApprovalLeadDelegated || !decodedTask.AllowLeadMerge || decodedTask.ReworkLimit != 3 || decodedTask.LeadWaitSeq != 5 {
 		t.Fatalf("task round-trip mismatch: %+v", decodedTask)
 	}
 
 	worker := Worker{
-		ID:              "w-1",
-		TaskID:          task.ID,
-		Name:            "fixer-1",
-		Role:            RoleFixer,
-		ProfileID:       "self",
-		Driver:          AgentAntigravity,
-		NativeSessionID: "sess-abc",
-		WorktreePath:    "/tmp/wt/fixer-1",
-		BranchName:      "swarm/task-1/fixer-1",
-		BaseSHA:         "1111111111111111111111111111111111111111",
-		HeadSHA:         "2222222222222222222222222222222222222222",
-		Status:          WorkerRunning,
-		ReworkCount:     1,
-		UpdatedAt:       now,
+		ID:               "w-1",
+		TaskID:           task.ID,
+		Name:             "fixer-1",
+		Role:             RoleFixer,
+		ProfileID:        "self",
+		Driver:           AgentAntigravity,
+		NativeSessionID:  "sess-abc",
+		WorktreePath:     "/tmp/wt/fixer-1",
+		BranchName:       "swarm/task-1/fixer-1",
+		BaseSHA:          "1111111111111111111111111111111111111111",
+		HeadSHA:          "2222222222222222222222222222222222222222",
+		VerifiedSHA:      "2222222222222222222222222222222222222222",
+		AssignedVerifier: "verifier-1",
+		Status:           WorkerRunning,
+		ReworkCount:      1,
+		UpdatedAt:        now,
 	}
 	wb, err := json.Marshal(worker)
 	if err != nil {
@@ -212,7 +215,7 @@ func TestEntitiesAndWaitEventJSONRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(wb, &wMap); err != nil {
 		t.Fatalf("unmarshal worker map: %v", err)
 	}
-	for _, field := range []string{"branch_name", "base_sha", "head_sha"} {
+	for _, field := range []string{"branch_name", "base_sha", "head_sha", "verified_sha", "assigned_verifier"} {
 		if wMap[field] == "" || wMap[field] == nil {
 			t.Fatalf("expected worker JSON field %q to be populated", field)
 		}
