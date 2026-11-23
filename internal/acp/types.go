@@ -24,8 +24,7 @@ import (
 type DriverKind string
 
 const (
-	DriverKindACP    DriverKind = "acp"
-	DriverKindNonACP DriverKind = "non_acp"
+	DriverKindACP DriverKind = "acp"
 )
 
 // Driver opens worker sessions for a specific agent runtime.
@@ -189,7 +188,6 @@ const (
 	EventToolCallUpdate EventType = "tool_call_update"
 	EventConfigUpdate   EventType = "config_update"
 	EventModeUpdate     EventType = "mode_update"
-	EventUsageUpdate    EventType = "usage_update"
 	EventWarning        EventType = "warning"
 )
 

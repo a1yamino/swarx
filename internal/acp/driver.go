@@ -696,13 +696,6 @@ func (b *clientBridge) SessionUpdate(_ context.Context, params sdk.SessionNotifi
 			Timestamp: now,
 			ModeID:    string(u.CurrentModeUpdate.CurrentModeId),
 		})
-
-	case u.UsageUpdate != nil:
-		s.emit(Event{
-			Type:      EventUsageUpdate,
-			SessionID: sid,
-			Timestamp: now,
-		})
 	}
 	return nil
 }

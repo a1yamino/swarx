@@ -806,30 +806,6 @@ func TestQuotaExhaustedAndErrorClassification(t *testing.T) {
 	}
 }
 
-// stubNonACPDriver verifies the Driver extension point supports non-ACP adapters.
-type stubNonACPDriver struct{}
-
-func (stubNonACPDriver) Name() string         { return "acpx" }
-func (stubNonACPDriver) Aliases() []string    { return []string{"non-acp-stub"} }
-func (stubNonACPDriver) Kind() acp.DriverKind { return acp.DriverKindNonACP }
-func (stubNonACPDriver) Open(context.Context, acp.SessionSpec) (acp.Session, error) {
-	return nil, protocol.NewError(protocol.ErrDriverUnavailable, "stub")
-}
-
-func TestNonACPDriverExtensionPoint(t *testing.T) {
-	reg := acp.NewDefaultRegistry()
-	if err := reg.Register(stubNonACPDriver{}); err != nil {
-		t.Fatalf("Register non-ACP driver: %v", err)
-	}
-	d, err := reg.Resolve("non-acp-stub")
-	if err != nil {
-		t.Fatalf("Resolve non-ACP driver: %v", err)
-	}
-	if d.Kind() != acp.DriverKindNonACP || d.Name() != "acpx" {
-		t.Fatalf("unexpected non-ACP driver metadata: kind=%q name=%q", d.Kind(), d.Name())
-	}
-}
-
 func TestPromptConcurrentStreamingCancellationRaceFree(t *testing.T) {
 	cwd := t.TempDir()
 	started := make(chan struct{})
