@@ -605,6 +605,8 @@ ANTIGRAVITY_LS_ADDRESS=... ANTIGRAVITY_CSRF_TOKEN=... ANTIGRAVITY_SIDECAR_WEB_PO
 
 ## 15. 与 Swarx（本仓库）的设计对照
 
+有关消息交接、验收约束和待补能力，见 [Swarx 与 Antigravity Swarm 的协作机制对比](swarm-comparison.md)。
+
 | 维度 | Antigravity native swarm | Swarx |
 |---|---|---|
 | 成员单位 | 独立会话（`brain/<conv>`），共用一块磁盘消息板 | 任务 + 驱动进程（ACP），有 daemon/任务/分支概念 |
