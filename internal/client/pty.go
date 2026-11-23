@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strconv"
 	"sync"
 	"time"
@@ -230,4 +231,26 @@ func (p *PTYConn) Close() error {
 		p.closeErr = p.conn.Close()
 	})
 	return p.closeErr
+}
+
+// SyncPTYTheme pushes a theme payload to a daemon-hosted PTY session.
+// Nil or typed-nil payloads are treated as a no-op, and ErrNotFound is ignored
+// so callers can sync best-effort across transient session lifecycles.
+func (c *Client) SyncPTYTheme(ctx context.Context, sessionID string, payload any) error {
+	if payload == nil {
+		return nil
+	}
+	if v := reflect.ValueOf(payload); v.Kind() == reflect.Pointer && v.IsNil() {
+		return nil
+	}
+	if err := requireID("session_id", sessionID); err != nil {
+		return err
+	}
+	if err := c.doJSON(ctx, http.MethodPost, ptyPath(sessionID, "theme"), nil, payload, nil); err != nil {
+		if protocol.IsCode(err, protocol.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	return nil
 }

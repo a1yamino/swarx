@@ -141,6 +141,17 @@ func TestEnumsValidationAndHelpers(t *testing.T) {
 	if !VerifyPass.Valid() || !VerifyFail.Valid() || VerifyResult("skip").Valid() {
 		t.Fatal("unexpected VerifyResult.Valid()")
 	}
+
+	for _, reserved := range []string{"lead", "LEAD", " all ", "user", "Monitor", "verifiers", "VERIFIERS", "fixers", "generals"} {
+		if !IsReservedMemberName(reserved) {
+			t.Fatalf("expected %q to be reserved member name", reserved)
+		}
+	}
+	for _, allowed := range []string{"fixer", "verifier", "general", "fixer-1", "verifier-2", ""} {
+		if IsReservedMemberName(allowed) {
+			t.Fatalf("expected %q NOT to be reserved member name", allowed)
+		}
+	}
 }
 
 func TestEntitiesAndWaitEventJSONRoundTrip(t *testing.T) {
@@ -255,6 +266,75 @@ func TestEntitiesAndWaitEventJSONRoundTrip(t *testing.T) {
 	}
 	if decodedEv.Type != EventPermissionRequested || decodedEv.Permission == nil || decodedEv.Permission.DecidedBy != DecidedByAlwaysAllow {
 		t.Fatalf("WaitEvent round-trip mismatch: %+v", decodedEv)
+	}
+
+	// Verify P0-1 & P0-2 DTO/type extensions round-trip cleanly.
+	lastActAt := now.Add(5 * time.Second)
+	worker.LastActivityAt = &lastActAt
+	snap := TaskSnapshot{
+		Task:      task,
+		Workspace: Workspace{ID: "ws-1", RootPath: "/tmp/repo", CreatedAt: now},
+		Workers:   []Worker{worker},
+		MemberCursors: []MemberCursor{
+			{TaskID: task.ID, MemberID: worker.Name, LastReadSeq: 4, LastProcessedSeq: 3, UpdatedAt: lastActAt},
+		},
+		WorkerStates: []WorkerRuntimeState{
+			{
+				WorkerID:       worker.ID,
+				WorkerName:     worker.Name,
+				LastActivityAt: &lastActAt,
+				LastActivity: &WorkerActivityEvent{
+					TaskID: task.ID, WorkerID: worker.ID, WorkerName: worker.Name,
+					Kind: "tool_call", ToolName: "edit_file", Timestamp: lastActAt,
+				},
+				Cursor:               MemberCursor{TaskID: task.ID, MemberID: worker.Name, LastReadSeq: 4, LastProcessedSeq: 3, UpdatedAt: lastActAt},
+				WaitingOn:            "verifier-1",
+				UnverifiedSubmitSeq:  4,
+				UnverifiedSubmitSHA:  "2222222222222222222222222222222222222222",
+				AssignedVerifierName: "verifier-1",
+			},
+		},
+		LatestBoardSeq: 4,
+	}
+	sb, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("marshal TaskSnapshot: %v", err)
+	}
+	var decodedSnap TaskSnapshot
+	if err := json.Unmarshal(sb, &decodedSnap); err != nil {
+		t.Fatalf("unmarshal TaskSnapshot: %v", err)
+	}
+	if len(decodedSnap.Workers) != 1 || decodedSnap.Workers[0].LastActivityAt == nil || !decodedSnap.Workers[0].LastActivityAt.Equal(lastActAt) {
+		t.Fatalf("expected Worker.LastActivityAt round-trip, got %+v", decodedSnap.Workers)
+	}
+	if len(decodedSnap.MemberCursors) != 1 || len(decodedSnap.WorkerStates) != 1 ||
+		decodedSnap.WorkerStates[0].UnverifiedSubmitSeq != 4 || decodedSnap.WorkerStates[0].WaitingOn != "verifier-1" {
+		t.Fatalf("unexpected TaskSnapshot round-trip: %+v", decodedSnap)
+	}
+
+	subReq := SubmitVerifyRequest{
+		WorkerID:       worker.ID,
+		Summary:        "done",
+		SamplePaths:    []string{"testdata/empty.csv"},
+		VerifyCommands: []string{"go test ./..."},
+	}
+	repReq := ReportVerifyRequest{
+		VerifierID:    "v-1",
+		TargetID:      worker.ID,
+		RefSHA:        "2222",
+		Result:        VerifyPass,
+		Summary:       "ok",
+		SubmitPostSeq: 4,
+	}
+	subB, _ := json.Marshal(subReq)
+	repB, _ := json.Marshal(repReq)
+	var decSub SubmitVerifyRequest
+	var decRep ReportVerifyRequest
+	if err := json.Unmarshal(subB, &decSub); err != nil || len(decSub.SamplePaths) != 1 || len(decSub.VerifyCommands) != 1 {
+		t.Fatalf("SubmitVerifyRequest round-trip failed: %+v (%v)", decSub, err)
+	}
+	if err := json.Unmarshal(repB, &decRep); err != nil || decRep.SubmitPostSeq != 4 {
+		t.Fatalf("ReportVerifyRequest round-trip failed: %+v (%v)", decRep, err)
 	}
 }
 

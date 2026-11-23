@@ -93,7 +93,7 @@ func (c *Coordinator) EvaluateWorkerPermission(
 	}
 
 	ev := eng.EvaluateWithMode(policyReq, task.LeadApprovalMode)
-	c.touchTaskActivity(taskID)
+	c.touchWorkerActivity(taskID, workerID, time.Now().UTC(), true)
 
 	permRecord := protocol.PermissionRequest{
 		TaskID:        taskID,
@@ -166,7 +166,7 @@ func (c *Coordinator) EvaluateWorkerPermission(
 
 	select {
 	case resolved := <-waitCh:
-		c.touchTaskActivity(taskID)
+		c.touchWorkerActivity(taskID, workerID, time.Now().UTC(), true)
 		// Restore worker status to running if it wasn't stopped externally.
 		if w, werr := c.store.GetWorker(context.Background(), workerID); werr == nil && w.Status == protocol.WorkerWaitingPermission {
 			_ = c.setWorkerStatus(context.Background(), taskID, workerID, protocol.WorkerRunning, "")
@@ -273,6 +273,9 @@ func (c *Coordinator) SetApprovalMode(
 ) (protocol.SetApprovalModeResponse, error) {
 	if !req.Mode.Valid() {
 		return protocol.SetApprovalModeResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "invalid approval mode %q", req.Mode)
+	}
+	if strings.ToLower(strings.TrimSpace(req.UpdatedBy)) != protocol.MemberUser {
+		return protocol.SetApprovalModeResponse{}, protocol.NewError(protocol.ErrForbidden, "only the user may change approval mode")
 	}
 	if _, err := c.store.GetTask(ctx, taskID); err != nil {
 		return protocol.SetApprovalModeResponse{}, err

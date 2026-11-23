@@ -143,14 +143,6 @@ func TestClientRESTAllEndpointsAndAuthHeaders(t *testing.T) {
 				StartedAt:  now,
 				SocketPath: sock,
 			})
-		case r.Method == http.MethodGet && r.URL.Path == protocol.PathWorkspaces:
-			writeJSON(w, http.StatusOK, protocol.WorkspaceListResponse{
-				Workspaces: []protocol.Workspace{{ID: "ws-1", RootPath: "/repo", CreatedAt: now}},
-			})
-		case r.Method == http.MethodPost && r.URL.Path == protocol.PathWorkspaces:
-			var req protocol.EnsureWorkspaceRequest
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			writeJSON(w, http.StatusOK, protocol.Workspace{ID: "ws-1", RootPath: req.RootPath, CreatedAt: now})
 		case r.Method == http.MethodPost && r.URL.Path == protocol.PathProfiles:
 			var req protocol.ListProfilesRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
@@ -267,15 +259,6 @@ func TestClientRESTAllEndpointsAndAuthHeaders(t *testing.T) {
 			writeJSON(w, http.StatusOK, protocol.PostMessageResponse{
 				Post: protocol.BoardPost{ID: "p-6", Seq: 7, Kind: protocol.PostClarification, Body: req.Question},
 			})
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/cursor":
-			var req protocol.AckCursorRequest
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			writeJSON(w, http.StatusOK, protocol.MemberCursor{
-				TaskID:           "t-1",
-				MemberID:         req.MemberID,
-				LastReadSeq:      req.LastReadSeq,
-				LastProcessedSeq: req.LastProcessedSeq,
-			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/wait":
 			writeJSON(w, http.StatusOK, protocol.WaitResponse{
 				Event: protocol.WaitEvent{
@@ -306,6 +289,12 @@ func TestClientRESTAllEndpointsAndAuthHeaders(t *testing.T) {
 			writeJSON(w, http.StatusOK, protocol.SetApprovalModeResponse{
 				Task: protocol.Task{ID: "t-1", LeadApprovalMode: req.Mode},
 			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/merge-authorization":
+			var req struct {
+				AllowLeadMerge bool `json:"allow_lead_merge"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			writeJSON(w, http.StatusOK, protocol.Task{ID: "t-1", AllowLeadMerge: req.AllowLeadMerge})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/merge":
 			writeJSON(w, http.StatusOK, protocol.MergeResponse{
 				Merged:     true,
@@ -357,14 +346,6 @@ func TestClientRESTAllEndpointsAndAuthHeaders(t *testing.T) {
 	h, err := cli.Health(ctx)
 	if err != nil || h.PID != 4242 {
 		t.Fatalf("Health: %+v, err=%v", h, err)
-	}
-	ws, err := cli.EnsureWorkspace(ctx, protocol.EnsureWorkspaceRequest{RootPath: "/repo"})
-	if err != nil || ws.RootPath != "/repo" {
-		t.Fatalf("EnsureWorkspace: %+v, err=%v", ws, err)
-	}
-	wsList, err := cli.ListWorkspaces(ctx)
-	if err != nil || len(wsList.Workspaces) != 1 {
-		t.Fatalf("ListWorkspaces: %+v, err=%v", wsList, err)
 	}
 	profs, err := cli.ListProfiles(ctx, protocol.ListProfilesRequest{WorkspacePath: "/repo", IncludeDetect: true})
 	if err != nil || len(profs.Profiles) != 1 || len(profs.Candidates) != 1 {
@@ -441,10 +422,6 @@ func TestClientRESTAllEndpointsAndAuthHeaders(t *testing.T) {
 	if _, err := cli.AskLead(ctx, "t-1", protocol.AskLeadRequest{WorkerID: "w-1", Question: "quote all fields?"}); err != nil {
 		t.Fatalf("AskLead: %v", err)
 	}
-	cur, err := cli.AckCursor(ctx, "t-1", protocol.AckCursorRequest{MemberID: "w-1", LastReadSeq: 5, LastProcessedSeq: 5})
-	if err != nil || cur.LastProcessedSeq != 5 {
-		t.Fatalf("AckCursor: %+v, err=%v", cur, err)
-	}
 	waitResp, err := cli.Wait(ctx, "t-1", protocol.WaitRequest{SinceSeq: 1, TimeoutSeconds: 5})
 	if err != nil || waitResp.Event.Type != protocol.EventReadyForLead {
 		t.Fatalf("Wait: %+v, err=%v", waitResp, err)
@@ -457,9 +434,13 @@ func TestClientRESTAllEndpointsAndAuthHeaders(t *testing.T) {
 	if err != nil || appr.Permission.DecidedBy != protocol.DecidedByLeadDelegated {
 		t.Fatalf("ApprovePermission: %+v, err=%v", appr, err)
 	}
-	modeResp, err := cli.SetApprovalMode(ctx, "t-1", protocol.SetApprovalModeRequest{Mode: protocol.ApprovalAlwaysAllow, UpdatedBy: "lead"})
+	modeResp, err := cli.SetApprovalMode(ctx, "t-1", protocol.SetApprovalModeRequest{Mode: protocol.ApprovalAlwaysAllow, UpdatedBy: protocol.MemberUser})
 	if err != nil || modeResp.Task.LeadApprovalMode != protocol.ApprovalAlwaysAllow {
 		t.Fatalf("SetApprovalMode: %+v, err=%v", modeResp, err)
+	}
+	authTask, err := cli.SetLeadMergeAuthorization(ctx, "t-1", true)
+	if err != nil || !authTask.AllowLeadMerge {
+		t.Fatalf("SetLeadMergeAuthorization: %+v, err=%v", authTask, err)
 	}
 	mergeResp, err := cli.Merge(ctx, "t-1", protocol.MergeRequest{WorkerName: "fixer", Actor: "lead"})
 	if err != nil || !mergeResp.Merged || mergeResp.MergedSHA != "def456" {
@@ -539,8 +520,8 @@ func TestClientLazyStartAndSingleflight(t *testing.T) {
 					switch r.URL.Path {
 					case protocol.PathHealth:
 						writeJSON(w, http.StatusOK, protocol.HealthResponse{Status: "ok", PID: 99})
-					case protocol.PathWorkspaces:
-						writeJSON(w, http.StatusOK, protocol.WorkspaceListResponse{Workspaces: []protocol.Workspace{{ID: "ws-lazy"}}})
+					case protocol.PathTasks:
+						writeJSON(w, http.StatusOK, protocol.ListTasksResponse{Tasks: []protocol.Task{{ID: "t-lazy"}}})
 					default:
 						w.WriteHeader(http.StatusNotFound)
 					}
@@ -558,13 +539,13 @@ func TestClientLazyStartAndSingleflight(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			resp, err := cli.ListWorkspaces(context.Background())
+			resp, err := cli.ListTasks(context.Background(), ListTasksFilter{})
 			if err != nil {
 				errs <- err
 				return
 			}
-			if len(resp.Workspaces) != 1 || resp.Workspaces[0].ID != "ws-lazy" {
-				errs <- fmt.Errorf("unexpected workspaces: %+v", resp)
+			if len(resp.Tasks) != 1 || resp.Tasks[0].ID != "t-lazy" {
+				errs <- fmt.Errorf("unexpected tasks: %+v", resp)
 			}
 		}()
 	}
@@ -582,7 +563,7 @@ func TestClientLazyStartDisabledAndTimeout(t *testing.T) {
 	sock := shortSocketPath(t)
 	noAuto := New(Options{SocketPath: sock, DisableAutoStart: true})
 	defer noAuto.Close()
-	_, err := noAuto.ListWorkspaces(context.Background())
+	_, err := noAuto.ListTasks(context.Background(), ListTasksFilter{})
 	if !protocol.IsCode(err, protocol.ErrDaemonUnavailable) {
 		t.Fatalf("expected ErrDaemonUnavailable when auto-start disabled, got %v", err)
 	}
@@ -595,7 +576,7 @@ func TestClientLazyStartDisabledAndTimeout(t *testing.T) {
 		},
 	})
 	defer timeoutCli.Close()
-	_, err = timeoutCli.ListWorkspaces(context.Background())
+	_, err = timeoutCli.ListTasks(context.Background(), ListTasksFilter{})
 	if !protocol.IsCode(err, protocol.ErrDaemonUnavailable) {
 		t.Fatalf("expected ErrDaemonUnavailable on startup timeout, got %v", err)
 	}
@@ -769,5 +750,71 @@ func TestClientPTYFrameStream(t *testing.T) {
 	exited, err := ptyConn.ReadFrame()
 	if err != nil || exited.Type != protocol.PTYFrameExited || exited.ExitCode == nil || *exited.ExitCode != 0 {
 		t.Fatalf("unexpected exited frame: %+v err=%v", exited, err)
+	}
+}
+
+func TestClientListBoardSeqsAndSyncPTYTheme(t *testing.T) {
+	sock := shortSocketPath(t)
+	var gotSeqsQuery string
+	var gotThemeRequests atomic.Int32
+	var gotThemeBody map[string]any
+
+	startUnixServer(t, sock, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-1/board":
+			gotSeqsQuery = r.URL.Query().Get("seqs")
+			writeJSON(w, http.StatusOK, protocol.ListBoardResponse{
+				TaskID: "t-1",
+				Posts:  []protocol.BoardPost{{Seq: 1}, {Seq: 4}, {Seq: 7}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/pty/sessions/pty-1/theme":
+			gotThemeRequests.Add(1)
+			_ = json.NewDecoder(r.Body).Decode(&gotThemeBody)
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/pty/sessions/pty-missing/theme":
+			gotThemeRequests.Add(1)
+			writeJSON(w, http.StatusNotFound, protocol.ErrorEnvelope{
+				Error: protocol.NewError(protocol.ErrNotFound, "session not found"),
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+
+	cli := New(Options{SocketPath: sock, DisableAutoStart: true})
+	defer cli.Close()
+	ctx := context.Background()
+
+	resp, err := cli.ListBoard(ctx, "t-1", ListBoardOptions{Seqs: []int64{1, 4, 7}})
+	if err != nil || len(resp.Posts) != 3 {
+		t.Fatalf("ListBoard(Seqs): %+v, err=%v", resp, err)
+	}
+	if gotSeqsQuery != "1,4,7" {
+		t.Fatalf("expected seqs=1,4,7 query param, got %q", gotSeqsQuery)
+	}
+
+	type themePayload struct {
+		Name string `json:"name"`
+	}
+	var typedNil *themePayload
+	if err := cli.SyncPTYTheme(ctx, "pty-1", nil); err != nil {
+		t.Fatalf("SyncPTYTheme(nil) returned err: %v", err)
+	}
+	if err := cli.SyncPTYTheme(ctx, "pty-1", typedNil); err != nil {
+		t.Fatalf("SyncPTYTheme(typedNil) returned err: %v", err)
+	}
+	if gotThemeRequests.Load() != 0 {
+		t.Fatalf("expected nil/typed-nil SyncPTYTheme to skip HTTP request, got %d", gotThemeRequests.Load())
+	}
+
+	if err := cli.SyncPTYTheme(ctx, "pty-1", &themePayload{Name: "dark"}); err != nil {
+		t.Fatalf("SyncPTYTheme(valid) returned err: %v", err)
+	}
+	if gotThemeBody["name"] != "dark" {
+		t.Fatalf("unexpected theme payload sent: %+v", gotThemeBody)
+	}
+
+	if err := cli.SyncPTYTheme(ctx, "pty-missing", &themePayload{Name: "dark"}); err != nil {
+		t.Fatalf("expected SyncPTYTheme to ignore ErrNotFound, got %v", err)
 	}
 }

@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/a1yamino/swarx/internal/agysession"
 	"github.com/a1yamino/swarx/internal/client"
@@ -457,10 +459,31 @@ func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) int {
 			fmt.Fprintf(w, "  Status: %s | Approval: %s | AllowLeadMerge: %v | BoardSeq: %d\n",
 				snap.Task.Status, snap.Task.LeadApprovalMode, snap.Task.AllowLeadMerge, snap.LatestBoardSeq)
 			if len(snap.Workers) > 0 {
+				stateByWorker := make(map[string]protocol.WorkerRuntimeState, len(snap.WorkerStates))
+				for _, st := range snap.WorkerStates {
+					stateByWorker[st.WorkerID] = st
+				}
 				fmt.Fprintln(w, "  Workers:")
 				for _, wk := range snap.Workers {
 					fmt.Fprintf(w, "    %-14s id=%-10s role=%-8s profile=%-10s status=%-18s branch=%s sha=%s rework=%d\n",
 						wk.Name, wk.ID, wk.Role, wk.ProfileID, wk.Status, wk.BranchName, shortSHA(wk.HeadSHA), wk.ReworkCount)
+					if st, ok := stateByWorker[wk.ID]; ok {
+						lastAct := "-"
+						if st.LastActivityAt != nil && !st.LastActivityAt.IsZero() {
+							lastAct = st.LastActivityAt.UTC().Format(time.RFC3339)
+						}
+						extras := []string{
+							fmt.Sprintf("last_activity=%s", lastAct),
+							fmt.Sprintf("cursor=(%d/%d)", st.Cursor.LastReadSeq, st.Cursor.LastProcessedSeq),
+						}
+						if st.WaitingOn != "" {
+							extras = append(extras, fmt.Sprintf("waiting_on=%s", st.WaitingOn))
+						}
+						if st.UnverifiedSubmitSeq > 0 {
+							extras = append(extras, fmt.Sprintf("unverified_submit=#%d", st.UnverifiedSubmitSeq))
+						}
+						fmt.Fprintf(w, "      %s\n", strings.Join(extras, " "))
+					}
 				}
 			}
 			if len(snap.PendingPermissions) > 0 {
@@ -503,22 +526,52 @@ func (a *App) cmdBoard(ctx context.Context, g *globalOpts, args []string) int {
 		sinceSeq int64
 		limit    int
 		memberID string
+		seqsStr  string
 	)
 	fs := a.newFlagSet("board", g)
 	fs.StringVar(&taskID, "task", "", "Task ID (required)")
 	fs.Int64Var(&sinceSeq, "since-seq", 0, "Only list posts after this seq")
 	fs.IntVar(&limit, "limit", 0, "Maximum posts to return")
 	fs.StringVar(&memberID, "member", "", "Optional member filter")
+	fs.StringVar(&seqsStr, "seqs", "", "Comma-separated post seqs to fetch (e.g. 1,4)")
 
 	if code, ok := a.parseFlags(fs, args, g); !ok {
 		return code
 	}
+	explicit := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		explicit[f.Name] = true
+	})
 	if taskID == "" && fs.NArg() > 0 {
 		taskID = fs.Arg(0)
 	}
 	taskID = resolveTaskIDFlag(taskID)
 	if taskID == "" {
 		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
+	}
+
+	var seqs []int64
+	if explicit["seqs"] || strings.TrimSpace(seqsStr) != "" {
+		if explicit["since-seq"] || explicit["limit"] || sinceSeq != 0 || limit != 0 {
+			return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--seqs cannot be combined with --since-seq or --limit"))
+		}
+		rawSeqs := strings.TrimSpace(seqsStr)
+		if rawSeqs == "" {
+			return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--seqs must not be empty"))
+		}
+		parts := strings.Split(rawSeqs, ",")
+		seqs = make([]int64, 0, len(parts))
+		for _, part := range parts {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				return a.fail(*g, protocol.Errorf(protocol.ErrInvalidArgument, "invalid --seqs %q", seqsStr))
+			}
+			v, err := strconv.ParseInt(p, 10, 64)
+			if err != nil || v <= 0 {
+				return a.fail(*g, protocol.Errorf(protocol.ErrInvalidArgument, "invalid seq %q in --seqs", p))
+			}
+			seqs = append(seqs, v)
+		}
 	}
 
 	cli := a.newClient(*g)
@@ -528,6 +581,7 @@ func (a *App) cmdBoard(ctx context.Context, g *globalOpts, args []string) int {
 		SinceSeq: sinceSeq,
 		Limit:    limit,
 		MemberID: memberID,
+		Seqs:     seqs,
 	})
 	if err != nil {
 		return a.fail(*g, err)

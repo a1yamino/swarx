@@ -800,3 +800,89 @@ func TestStopAndRetryCLI(t *testing.T) {
 		t.Fatalf("unexpected retry text output: %q", stdout.String())
 	}
 }
+
+func TestCLIBoardSeqsAndStatusWorkerStates(t *testing.T) {
+	lastAct := time.Date(2026, 11, 23, 10, 15, 30, 0, time.UTC)
+	var gotSeqsQuery string
+
+	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-1/board":
+			gotSeqsQuery = r.URL.Query().Get("seqs")
+			writeJSONResp(w, http.StatusOK, protocol.ListBoardResponse{
+				TaskID:    "t-1",
+				LatestSeq: 4,
+				Posts: []protocol.BoardPost{
+					{Seq: 1, AuthorID: "lead", Kind: protocol.PostProgress, Body: "first"},
+					{Seq: 4, AuthorID: "w-1", Kind: protocol.PostSubmitVerify, Body: "ready"},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-1":
+			writeJSONResp(w, http.StatusOK, protocol.TaskSnapshot{
+				Task:           protocol.Task{ID: "t-1", Title: "Fix CSV", Status: protocol.TaskActive},
+				LatestBoardSeq: 7,
+				Workers: []protocol.Worker{
+					{ID: "w-1", Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Status: protocol.WorkerRunning, BranchName: "swarm/t-1/fixer", HeadSHA: "abcdef123456"},
+				},
+				WorkerStates: []protocol.WorkerRuntimeState{
+					{
+						WorkerID:            "w-1",
+						WorkerName:          "fixer",
+						LastActivityAt:      &lastAct,
+						Cursor:              protocol.MemberCursor{MemberID: "w-1", LastReadSeq: 6, LastProcessedSeq: 5},
+						WaitingOn:           "verifier-1",
+						UnverifiedSubmitSeq: 4,
+					},
+				},
+			})
+		default:
+			writeJSONResp(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, r.URL.Path)})
+		}
+	})
+
+	// 1. board --seqs 1,4
+	app, stdout, stderr := newTestApp(md.sock, nil)
+	if code := app.Run(context.Background(), []string{"board", "--task", "t-1", "--seqs", "1, 4"}); code != 0 {
+		t.Fatalf("board --seqs failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if gotSeqsQuery != "1,4" {
+		t.Fatalf("expected seqs=1,4 query param, got %q", gotSeqsQuery)
+	}
+	if !strings.Contains(stdout.String(), "#1 (progress)") || !strings.Contains(stdout.String(), "#4 (submit_verify)") {
+		t.Fatalf("unexpected board --seqs output: %q", stdout.String())
+	}
+
+	// 2. Invalid --seqs flags
+	for _, badArgs := range [][]string{
+		{"--json", "board", "--task", "t-1", "--seqs", ""},
+		{"--json", "board", "--task", "t-1", "--seqs", "0"},
+		{"--json", "board", "--task", "t-1", "--seqs", "1,abc"},
+		{"--json", "board", "--task", "t-1", "--seqs", "1", "--since-seq", "1"},
+		{"--json", "board", "--task", "t-1", "--seqs", "1", "--limit", "5"},
+	} {
+		appBad, outBad, _ := newTestApp(md.sock, nil)
+		if code := appBad.Run(context.Background(), badArgs); code != 1 {
+			t.Fatalf("expected error exit for %v, got %d", badArgs, code)
+		}
+		if env := decodeCLIEnvelope(t, outBad.Bytes()); env.OK || env.Error.Code != protocol.ErrInvalidArgument {
+			t.Fatalf("expected ErrInvalidArgument for %v, got %+v", badArgs, env)
+		}
+	}
+
+	// 3. status shows WorkerStates visibility fields
+	appSt, outSt, errSt := newTestApp(md.sock, nil)
+	if code := appSt.Run(context.Background(), []string{"status", "--task", "t-1"}); code != 0 {
+		t.Fatalf("status failed: code=%d stderr=%s", code, errSt.String())
+	}
+	stText := outSt.String()
+	for _, want := range []string{
+		"last_activity=2026-11-23T10:15:30Z",
+		"cursor=(6/5)",
+		"waiting_on=verifier-1",
+		"unverified_submit=#4",
+	} {
+		if !strings.Contains(stText, want) {
+			t.Fatalf("expected status output to contain %q, got:\n%s", want, stText)
+		}
+	}
+}

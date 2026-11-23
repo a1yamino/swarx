@@ -645,8 +645,21 @@ func TestPermissionBlockingConcurrentWorkersAndAlwaysAllowToggle(t *testing.T) {
 		t.Fatal("worker-blocked did not resume after approval")
 	}
 
+	// Non-user callers ("lead", "") cannot change approval mode!
+	for _, caller := range []string{"", protocol.MemberLead} {
+		if _, err := coord.SetApprovalMode(ctx, taskID, protocol.SetApprovalModeRequest{
+			Mode:      protocol.ApprovalAlwaysAllow,
+			UpdatedBy: caller,
+		}); !protocol.IsCode(err, protocol.ErrForbidden) {
+			t.Fatalf("expected ErrForbidden when UpdatedBy=%q calls SetApprovalMode, got %v", caller, err)
+		}
+	}
+
 	// Now test toggling always_allow releasing a pending request AND never bypassing hard deny!
-	if _, err := coord.SetApprovalMode(ctx, taskID, protocol.SetApprovalModeRequest{Mode: protocol.ApprovalManual}); err != nil {
+	if _, err := coord.SetApprovalMode(ctx, taskID, protocol.SetApprovalModeRequest{
+		Mode:      protocol.ApprovalManual,
+		UpdatedBy: protocol.MemberUser,
+	}); err != nil {
 		t.Fatalf("reset manual: %v", err)
 	}
 	pendingDone := make(chan protocol.PermissionRequest, 1)
@@ -665,7 +678,10 @@ func TestPermissionBlockingConcurrentWorkersAndAlwaysAllowToggle(t *testing.T) {
 	}
 
 	// Turn on always_allow -> immediately resolves pending ask with decided_by=always_allow!
-	toggleResp, err := coord.SetApprovalMode(ctx, taskID, protocol.SetApprovalModeRequest{Mode: protocol.ApprovalAlwaysAllow})
+	toggleResp, err := coord.SetApprovalMode(ctx, taskID, protocol.SetApprovalModeRequest{
+		Mode:      protocol.ApprovalAlwaysAllow,
+		UpdatedBy: protocol.MemberUser,
+	})
 	if err != nil || len(toggleResp.AutoResolved) != 1 || toggleResp.AutoResolved[0].DecidedBy != protocol.DecidedByAlwaysAllow {
 		t.Fatalf("expected 1 auto-resolved request on always_allow toggle, got %+v (%v)", toggleResp, err)
 	}
@@ -753,8 +769,8 @@ func TestClarificationFlowAskLeadAndReply(t *testing.T) {
 
 	select {
 	case msg := <-replyReceived:
-		if !strings.Contains(msg, "Use LF only") {
-			t.Fatalf("expected worker to receive lead answer, got %q", msg)
+		if !strings.Contains(msg, "Use LF only") || !strings.Contains(msg, fmt.Sprintf("reply_to_seq: #%d", askResp.Post.Seq)) {
+			t.Fatalf("expected worker to receive lead answer with reply_to_seq, got %q", msg)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("worker was not woken after ReplyClarification")
@@ -1084,7 +1100,7 @@ func TestVerifierWorktreeAutoAndSecurityInvariants(t *testing.T) {
 	}
 }
 
-func TestFirstTurnPreservesPriorAllAndResumeDeliversUnprocessedVerifyFail(t *testing.T) {
+func TestFirstTurnStartsAtBoardHeadAndResumeDeliversUnprocessedVerifyFail(t *testing.T) {
 	ctx := context.Background()
 	var quotaOnce atomic.Bool
 	promptsCh := make(chan string, 8)
@@ -1112,11 +1128,12 @@ func TestFirstTurnPreservesPriorAllAndResumeDeliversUnprocessedVerifyFail(t *tes
 	_, _ = coord.SetProfile(ctx, protocol.SetProfileRequest{ID: "agy-alt", Agent: "agy", Model: "alt"})
 
 	taskResp, _ := coord.CreateTask(ctx, protocol.CreateTaskRequest{
-		WorkspacePath: repoDir, Title: "Resume delivery", Goal: "Never drop unprocessed posts", LeadAgent: protocol.AgentAntigravity,
+		WorkspacePath: repoDir, Title: "Resume delivery", Goal: "Start new workers at board head and never drop unprocessed posts", LeadAgent: protocol.AgentAntigravity,
 	})
 	taskID := taskResp.Task.ID
 
 	// Part A: Post an @all broadcast (#1) BEFORE spawning fixer (whose brief is #2).
+	// New workers start their cursor at preBriefSeq (#1) and must NOT pull prior @all broadcasts.
 	if _, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
 		AuthorID:   protocol.MemberLead,
 		Kind:       protocol.PostProgress,
@@ -1133,13 +1150,35 @@ func TestFirstTurnPreservesPriorAllAndResumeDeliversUnprocessedVerifyFail(t *tes
 		t.Fatalf("SpawnWorker fixer: %v", err)
 	}
 	firstPrompt := <-promptsCh
-	if !strings.Contains(firstPrompt, "GLOBAL_RULE_NO_BLANK_LINES") {
-		t.Fatalf("expected prior @all post #1 delivered on first turn, got:\n%s", firstPrompt)
+	if strings.Contains(firstPrompt, "GLOBAL_RULE_NO_BLANK_LINES") {
+		t.Fatalf("expected pre-spawn @all post #1 NOT delivered on first turn, got:\n%s", firstPrompt)
 	}
 	if strings.Count(firstPrompt, "FIXER_BRIEF_UNIQUE") != 1 {
 		t.Fatalf("expected brief #2 included exactly once, got:\n%s", firstPrompt)
 	}
 	waitUntil(t, 2*time.Second, "fixer idle after first turn", func() bool {
+		gw, _ := coord.Store().GetWorker(ctx, fixer.Worker.ID)
+		return gw.Status == protocol.WorkerIdle
+	})
+
+	// Post-@all AFTER spawn IS delivered normally.
+	if _, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
+		AuthorID:   protocol.MemberLead,
+		Kind:       protocol.PostProgress,
+		Recipients: []string{protocol.MemberAll},
+		Body:       "POST_SPAWN_BROADCAST_RULE",
+	}); err != nil {
+		t.Fatalf("PostMessage post-spawn @all: %v", err)
+	}
+	select {
+	case secondPrompt := <-promptsCh:
+		if !strings.Contains(secondPrompt, "POST_SPAWN_BROADCAST_RULE") {
+			t.Fatalf("expected post-spawn @all delivered, got:\n%s", secondPrompt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("fixer did not receive post-spawn @all broadcast")
+	}
+	waitUntil(t, 2*time.Second, "fixer idle after post-spawn @all", func() bool {
 		gw, _ := coord.Store().GetWorker(ctx, fixer.Worker.ID)
 		return gw.Status == protocol.WorkerIdle
 	})
@@ -1334,7 +1373,7 @@ func TestCoordinatorRenameAndRecentActivitiesCap(t *testing.T) {
 		t.Fatalf("RenameTask = %+v, %v", renamed, err)
 	}
 
-	// Record 120 events and confirm snapshot preserves only the newest 100 in chronological order.
+	// Record 120 events and confirm snapshot preserves only the newest per-worker cap in chronological order.
 	base := time.Now().UTC()
 	for i := 0; i < 120; i++ {
 		coord.recordWorkerActivity(taskID, protocol.WorkerActivityEvent{
@@ -1351,10 +1390,10 @@ func TestCoordinatorRenameAndRecentActivitiesCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetTaskSnapshot: %v", err)
 	}
-	if len(snap.RecentActivities) != maxTaskRecentActivities {
-		t.Fatalf("expected %d recent activities, got %d", maxTaskRecentActivities, len(snap.RecentActivities))
+	if len(snap.RecentActivities) != maxWorkerRecentActivities {
+		t.Fatalf("expected %d recent activities, got %d", maxWorkerRecentActivities, len(snap.RecentActivities))
 	}
-	if snap.RecentActivities[0].Text != "act-020" || snap.RecentActivities[len(snap.RecentActivities)-1].Text != "act-119" {
+	if snap.RecentActivities[0].Text != "act-090" || snap.RecentActivities[len(snap.RecentActivities)-1].Text != "act-119" {
 		t.Fatalf("unexpected activity window: first=%q last=%q", snap.RecentActivities[0].Text, snap.RecentActivities[len(snap.RecentActivities)-1].Text)
 	}
 }
@@ -2318,21 +2357,28 @@ func TestRoleGroupExcludesFailedAndQuotaAndRespectsLiteralMemberName(t *testing.
 		t.Fatalf("expected SubmitVerify routed only to v-good (excluding failed/quota verifiers), got %+v (%v)", sub.Post.Recipients, err)
 	}
 
-	// 3) Literal worker named "verifiers" takes precedence over role-group alias expansion!
-	_, err = coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
-		Name: "verifiers", Role: protocol.RoleGeneral, ProfileID: "self", Brief: "literal name",
-	})
-	if err != nil {
-		t.Fatalf("SpawnWorker literal verifiers: %v", err)
+	// 3) Reserved plural role-group aliases ("verifiers", "fixers", "generals") are rejected,
+	// while singular "verifier" remains allowed and does not shadow @verifiers.
+	for _, reserved := range []string{"verifiers", "fixers", "generals", "lead", "all", "user", "monitor"} {
+		if _, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+			Name: reserved, Role: protocol.RoleGeneral, ProfileID: "self", Brief: "reserved",
+		}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
+			t.Fatalf("expected ErrInvalidArgument for reserved name %q, got %v", reserved, err)
+		}
+	}
+	if _, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+		Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "singular name allowed",
+	}); err != nil {
+		t.Fatalf("expected singular 'verifier' to be allowed, got %v", err)
 	}
 	literalPost, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
-		AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Body: "hello @verifiers",
+		AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Body: "hello @verifier",
 	})
 	if err != nil {
-		t.Fatalf("PostMessage literal @verifiers: %v", err)
+		t.Fatalf("PostMessage @verifier: %v", err)
 	}
-	if len(literalPost.Post.Recipients) != 1 || literalPost.Post.Recipients[0] != "verifiers" {
-		t.Fatalf("expected literal member named 'verifiers' to take precedence over role expansion, got %+v", literalPost.Post.Recipients)
+	if len(literalPost.Post.Recipients) != 1 || literalPost.Post.Recipients[0] != "verifier" {
+		t.Fatalf("expected @verifier routed strictly to singular 'verifier', got %+v", literalPost.Post.Recipients)
 	}
 }
 
@@ -2367,12 +2413,9 @@ func TestRehydrateHonorsLeadAckCursorLastProcessedSeq(t *testing.T) {
 	pAcked, _ := coord1.PostMessage(ctx, taskID, protocol.PostMessageRequest{
 		AuthorID: w.Worker.Name, Kind: protocol.PostProgress, Body: "acked via cursor @lead",
 	})
-	// Lead acks via AckCursor(LastProcessedSeq) WITHOUT calling Wait(0), so task.LeadWaitSeq remains 0.
-	if _, err := coord1.AckCursor(ctx, taskID, protocol.AckCursorRequest{
-		MemberID:         protocol.MemberLead,
-		LastProcessedSeq: pAcked.Post.Seq,
-	}); err != nil {
-		t.Fatalf("AckCursor: %v", err)
+	// Lead acks via MarkProcessed(LastProcessedSeq) WITHOUT calling Wait(0), so task.LeadWaitSeq remains 0.
+	if _, err := st1.MarkProcessed(ctx, taskID, protocol.MemberLead, pAcked.Post.Seq); err != nil {
+		t.Fatalf("MarkProcessed: %v", err)
 	}
 	pUnacked, _ := coord1.PostMessage(ctx, taskID, protocol.PostMessageRequest{
 		AuthorID: w.Worker.Name, Kind: protocol.PostProgress, Body: "unacked after cursor @lead",

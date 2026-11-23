@@ -178,24 +178,6 @@ func (c *Client) Health(ctx context.Context) (*protocol.HealthResponse, error) {
 	return &resp, nil
 }
 
-// ListWorkspaces lists known workspaces registered with swarxd.
-func (c *Client) ListWorkspaces(ctx context.Context) (*protocol.WorkspaceListResponse, error) {
-	var resp protocol.WorkspaceListResponse
-	if err := c.doJSON(ctx, http.MethodGet, protocol.PathWorkspaces, nil, nil, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
-}
-
-// EnsureWorkspace registers or looks up a workspace by its root directory path.
-func (c *Client) EnsureWorkspace(ctx context.Context, req protocol.EnsureWorkspaceRequest) (*protocol.Workspace, error) {
-	var resp protocol.Workspace
-	if err := c.doJSON(ctx, http.MethodPost, protocol.PathWorkspaces, nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
-}
-
 // --- Profiles ---
 
 // ListProfiles returns authorized profiles (and optionally detected local CLI
@@ -400,13 +382,14 @@ func (c *Client) SwitchProfile(ctx context.Context, taskID, workerID string, req
 	return &resp, nil
 }
 
-// --- Board, Inbox, Verification, Clarifications, Cursors & Wait ---
+// --- Board, Inbox, Verification, Clarifications & Wait ---
 
 // ListBoardOptions filters board posts returned by ListBoard.
 type ListBoardOptions struct {
 	SinceSeq int64
 	Limit    int
 	MemberID string
+	Seqs     []int64
 }
 
 // ListBoard returns ordered append-only board posts for a task.
@@ -423,6 +406,13 @@ func (c *Client) ListBoard(ctx context.Context, taskID string, opts ListBoardOpt
 	}
 	if opts.MemberID != "" {
 		q.Set("member_id", opts.MemberID)
+	}
+	if len(opts.Seqs) > 0 {
+		parts := make([]string, len(opts.Seqs))
+		for i, seq := range opts.Seqs {
+			parts[i] = strconv.FormatInt(seq, 10)
+		}
+		q.Set("seqs", strings.Join(parts, ","))
 	}
 	var resp protocol.ListBoardResponse
 	if err := c.doJSON(ctx, http.MethodGet, taskPath(taskID, "board"), q, nil, &resp); err != nil {
@@ -509,18 +499,6 @@ func (c *Client) AskLead(ctx context.Context, taskID string, req protocol.AskLea
 	return &resp, nil
 }
 
-// AckCursor advances a member's read/processed sequence cursor.
-func (c *Client) AckCursor(ctx context.Context, taskID string, req protocol.AckCursorRequest) (*protocol.MemberCursor, error) {
-	if err := requireID("task_id", taskID); err != nil {
-		return nil, err
-	}
-	var resp protocol.MemberCursor
-	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "cursor"), nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
-}
-
 // Wait blocks until the next actionable WaitEvent or timeout heartbeat.
 func (c *Client) Wait(ctx context.Context, taskID string, req protocol.WaitRequest) (*protocol.WaitResponse, error) {
 	if err := requireID("task_id", taskID); err != nil {
@@ -585,6 +563,24 @@ func (c *Client) SetApprovalMode(ctx context.Context, taskID string, req protoco
 	}
 	var resp protocol.SetApprovalModeResponse
 	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "approval-mode"), nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// SetLeadMergeAuthorization updates whether the foreground lead is authorized
+// to merge verified worktree branches for a task.
+func (c *Client) SetLeadMergeAuthorization(ctx context.Context, taskID string, allow bool) (*protocol.Task, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	req := struct {
+		AllowLeadMerge bool `json:"allow_lead_merge"`
+	}{
+		AllowLeadMerge: allow,
+	}
+	var resp protocol.Task
+	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "merge-authorization"), nil, req, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil

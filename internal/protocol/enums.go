@@ -5,6 +5,8 @@
 // SQLite. Call Valid() on incoming values at API and config boundaries.
 package protocol
 
+import "strings"
+
 // TaskStatus represents the lifecycle state of a swarm task.
 type TaskStatus string
 
@@ -342,6 +344,19 @@ const (
 	MemberUser    = "user"
 	MemberAll     = "all"
 )
+
+// IsReservedMemberName reports whether name collides (case-insensitively) with
+// a built-in board participant or role-group mention alias. Singular role
+// names ("fixer", "verifier", "general") remain valid worker names.
+func IsReservedMemberName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case MemberLead, MemberAll, MemberUser, MemberMonitor,
+		"verifiers", "fixers", "generals":
+		return true
+	default:
+		return false
+	}
+}
 
 // DefaultReworkLimit is the default number of failed verification rounds before
 // rework escalates to the foreground lead.

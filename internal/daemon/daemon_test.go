@@ -219,7 +219,7 @@ func TestDaemonHTTPSSERoutesAndWorkerAuthIsolation(t *testing.T) {
 		t.Fatalf("Health: %+v (%v)", health, err)
 	}
 
-	// 2) Profiles: verify BOTH POST (internal/client) and GET (GUI client) work on /v1/profiles!
+	// 2) Profiles: verify POST /v1/profiles
 	if _, err := cli.SetProfile(ctx, protocol.SetProfileRequest{
 		Scope:   "global",
 		ID:      "codex",
@@ -233,16 +233,8 @@ func TestDaemonHTTPSSERoutesAndWorkerAuthIsolation(t *testing.T) {
 		LeadAgent:     "agy",
 		IncludeDetect: true,
 	})
-	if err != nil || len(postProfs.Profiles) != 2 {
+	if err != nil || len(postProfs.Profiles) != 2 || len(postProfs.Candidates) == 0 {
 		t.Fatalf("POST /v1/profiles: %+v (%v)", postProfs, err)
-	}
-
-	var getProfs protocol.ListProfilesResponse
-	if err := doRawUnixGET(ctx, srv.SocketPath(), "/v1/profiles?lead_agent=agy&include_detect=true", &getProfs); err != nil {
-		t.Fatalf("GET /v1/profiles: %v", err)
-	}
-	if len(getProfs.Profiles) != 2 || len(getProfs.Candidates) == 0 {
-		t.Fatalf("unexpected GET /v1/profiles response: %+v", getProfs)
 	}
 
 	// 3) Create two tasks + SSE subscription on task 1
@@ -1329,5 +1321,116 @@ func TestDaemonSharedWorkspaceSubmitAndVerifyDetectsTamper(t *testing.T) {
 	})
 	if err != nil || rep.Post.Kind != protocol.PostVerifyPass {
 		t.Fatalf("expected untampered ReportVerify pass, got %+v (%v)", rep, err)
+	}
+}
+
+func TestDaemonBoardSeqsApprovalModeAndRemovedRoutes(t *testing.T) {
+	ctx := context.Background()
+	srv, cli, repoDir := startTestDaemon(t, nil)
+
+	created, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: repoDir, Title: "Board Seqs & Routes", Goal: "Verify HTTP surface", LeadAgent: "agy",
+	})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	taskID := created.Task.ID
+
+	// 1. SetApprovalMode: only UpdatedBy == "user" is allowed.
+	for _, actor := range []string{"", protocol.MemberLead} {
+		if _, err := cli.SetApprovalMode(ctx, taskID, protocol.SetApprovalModeRequest{
+			Mode: protocol.ApprovalAlwaysAllow, UpdatedBy: actor,
+		}); !protocol.IsCode(err, protocol.ErrForbidden) {
+			t.Fatalf("expected ErrForbidden for UpdatedBy=%q, got %v", actor, err)
+		}
+	}
+	modeResp, err := cli.SetApprovalMode(ctx, taskID, protocol.SetApprovalModeRequest{
+		Mode: protocol.ApprovalLeadDelegated, UpdatedBy: protocol.MemberUser,
+	})
+	if err != nil || modeResp.Task.LeadApprovalMode != protocol.ApprovalLeadDelegated {
+		t.Fatalf("expected SetApprovalMode by user to succeed, got %+v (%v)", modeResp, err)
+	}
+
+	// 2. GET /board?seqs=... positive and negative cases.
+	for i := 1; i <= 3; i++ {
+		if _, err := cli.PostMessage(ctx, taskID, protocol.PostMessageRequest{
+			AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Body: string(rune('a' + i - 1)),
+		}); err != nil {
+			t.Fatalf("PostMessage %d: %v", i, err)
+		}
+	}
+	leadBefore, _ := srv.Coordinator().Store().GetMemberCursor(ctx, taskID, protocol.MemberLead)
+	seqsResp, err := cli.ListBoard(ctx, taskID, client.ListBoardOptions{
+		Seqs:     []int64{3, 1, 3},
+		MemberID: protocol.MemberLead,
+	})
+	if err != nil {
+		t.Fatalf("ListBoard(Seqs): %v", err)
+	}
+	if len(seqsResp.Posts) != 2 || seqsResp.Posts[0].Seq != 1 || seqsResp.Posts[1].Seq != 3 {
+		t.Fatalf("unexpected ListBoard(Seqs) posts: %+v", seqsResp.Posts)
+	}
+	leadAfter, _ := srv.Coordinator().Store().GetMemberCursor(ctx, taskID, protocol.MemberLead)
+	if leadAfter.LastReadSeq != leadBefore.LastReadSeq {
+		t.Fatalf("GET /board?seqs= must not advance cursor: before=%d after=%d", leadBefore.LastReadSeq, leadAfter.LastReadSeq)
+	}
+
+	unixHTTP := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(dctx, "unix", srv.SocketPath())
+			},
+		},
+	}
+	for _, badQuery := range []string{
+		"seqs=",
+		"seqs=0",
+		"seqs=-1",
+		"seqs=1,abc",
+		"seqs=1,,2",
+		"seqs=1&since_seq=0",
+		"seqs=1&limit=10",
+	} {
+		resp, err := unixHTTP.Get("http://swarxd/v1/tasks/" + taskID + "/board?" + badQuery)
+		if err != nil {
+			t.Fatalf("GET board?%s failed: %v", badQuery, err)
+		}
+		var env protocol.ErrorEnvelope
+		_ = json.NewDecoder(resp.Body).Decode(&env)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest || env.Error == nil || env.Error.Code != protocol.ErrInvalidArgument {
+			t.Fatalf("GET board?%s = status %d, err=%+v, want 400 ErrInvalidArgument", badQuery, resp.StatusCode, env.Error)
+		}
+	}
+
+	// 3. Removed routes return 404, and GET /v1/profiles returns 405 Method Not Allowed.
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/v1/tasks/" + taskID + "/cursor", `{"member_id":"lead","last_read_seq":1}`},
+	} {
+		req, err := http.NewRequestWithContext(ctx, tc.method, "http://swarxd"+tc.path, strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatalf("NewRequest %s %s: %v", tc.method, tc.path, err)
+		}
+		resp, err := unixHTTP.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s failed: %v", tc.method, tc.path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 for removed route %s %s, got %d", tc.method, tc.path, resp.StatusCode)
+		}
+	}
+
+	profResp, err := unixHTTP.Get("http://swarxd" + protocol.PathProfiles)
+	if err != nil {
+		t.Fatalf("GET %s failed: %v", protocol.PathProfiles, err)
+	}
+	_ = profResp.Body.Close()
+	if profResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for GET %s, got %d", protocol.PathProfiles, profResp.StatusCode)
 	}
 }

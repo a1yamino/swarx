@@ -17,6 +17,37 @@ import (
 // AppendBoardPost atomically assigns the next monotonic per-task seq and
 // inserts the post inside an IMMEDIATE write transaction.
 func (s *Store) AppendBoardPost(ctx context.Context, post protocol.BoardPost) (protocol.BoardPost, error) {
+	return s.appendBoardPost(ctx, post, nil)
+}
+
+// AppendVerificationReport writes the verdict and its effects on merge eligibility together.
+func (s *Store) AppendVerificationReport(ctx context.Context, workerID string, post protocol.BoardPost) (protocol.BoardPost, int, error) {
+	var reworkCount int
+	report, err := s.appendBoardPost(ctx, post, func(conn *sql.Conn, post *protocol.BoardPost) error {
+		switch post.Kind {
+		case protocol.PostVerifyPass:
+			_, err := conn.ExecContext(ctx, "UPDATE workers SET verified_sha = ?, rework_count = 0, updated_at = ? WHERE id = ?",
+				post.RefSHA, formatTime(post.CreatedAt), workerID)
+			return err
+		case protocol.PostVerifyFail:
+			if err := conn.QueryRowContext(ctx, `
+UPDATE workers SET verified_sha = '', rework_count = rework_count + 1, updated_at = ?
+WHERE id = ? RETURNING rework_count`, formatTime(post.CreatedAt), workerID).Scan(&reworkCount); err != nil {
+				return err
+			}
+			if post.Metadata == nil {
+				post.Metadata = make(map[string]any)
+			}
+			post.Metadata["rework_count"] = reworkCount
+			return deleteWaitingMerge(ctx, conn, post.TaskID, workerID)
+		default:
+			return protocol.Errorf(protocol.ErrInvalidArgument, "invalid verification report kind %q", post.Kind)
+		}
+	})
+	return report, reworkCount, err
+}
+
+func (s *Store) appendBoardPost(ctx context.Context, post protocol.BoardPost, beforeInsert func(*sql.Conn, *protocol.BoardPost) error) (protocol.BoardPost, error) {
 	if strings.TrimSpace(post.TaskID) == "" {
 		return protocol.BoardPost{}, protocol.NewError(protocol.ErrInvalidArgument, "board post task_id is required")
 	}
@@ -37,16 +68,20 @@ func (s *Store) AppendBoardPost(ctx context.Context, post protocol.BoardPost) (p
 	if err != nil {
 		return protocol.BoardPost{}, err
 	}
-	metaJSON := "{}"
-	if len(post.Metadata) > 0 {
-		b, err := json.Marshal(post.Metadata)
-		if err != nil {
-			return protocol.BoardPost{}, err
-		}
-		metaJSON = string(b)
-	}
-
 	err = s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		if beforeInsert != nil {
+			if err := beforeInsert(conn, &post); err != nil {
+				return err
+			}
+		}
+		metaJSON := "{}"
+		if len(post.Metadata) > 0 {
+			data, err := json.Marshal(post.Metadata)
+			if err != nil {
+				return err
+			}
+			metaJSON = string(data)
+		}
 		var nextSeq int64
 		if err := conn.QueryRowContext(ctx,
 			"SELECT COALESCE(MAX(seq), 0) + 1 FROM board_posts WHERE task_id = ?",
@@ -68,6 +103,32 @@ INSERT INTO board_posts(
 		return protocol.BoardPost{}, err
 	}
 	return post, nil
+}
+
+// A new submission of the same SHA supersedes its previous verdict.
+func (s *Store) LatestVerificationKind(ctx context.Context, taskID, workerID, refSHA string) (protocol.PostKind, error) {
+	var kind protocol.PostKind
+	err := s.db.QueryRowContext(ctx, `
+SELECT kind FROM board_posts
+WHERE task_id = ? AND ref_sha = ? AND (
+	(kind = 'submit_verify' AND json_extract(metadata_json, '$.author_worker_id') = ?)
+	OR (kind IN ('verify_pass', 'verify_fail') AND json_extract(metadata_json, '$.target_worker_id') = ?)
+)
+ORDER BY seq DESC LIMIT 1`, taskID, refSHA, workerID, workerID).Scan(&kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return kind, err
+}
+
+// RevokeWorkerVerification removes a legacy approval that a newer board entry invalidated.
+func (s *Store) RevokeWorkerVerification(ctx context.Context, taskID, workerID string) error {
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		if _, err := conn.ExecContext(ctx, "UPDATE workers SET verified_sha = '' WHERE id = ?", workerID); err != nil {
+			return err
+		}
+		return deleteWaitingMerge(ctx, conn, taskID, workerID)
+	})
 }
 
 func (s *Store) GetBoardPost(ctx context.Context, taskID string, seq int64) (protocol.BoardPost, error) {
@@ -93,6 +154,43 @@ ORDER BY seq ASC`
 		q += fmt.Sprintf(" LIMIT %d", limit)
 	}
 	return s.queryBoardPosts(ctx, q, taskID, sinceSeq)
+}
+
+// ListBoardPostsBySeqs returns board posts matching the deduplicated, strictly
+// positive sequence numbers in ascending seq order.
+func (s *Store) ListBoardPostsBySeqs(ctx context.Context, taskID string, seqs []int64) ([]protocol.BoardPost, error) {
+	if strings.TrimSpace(taskID) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
+	}
+	if len(seqs) == 0 {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "seqs must not be empty")
+	}
+	seen := make(map[int64]bool, len(seqs))
+	unique := make([]int64, 0, len(seqs))
+	for _, seq := range seqs {
+		if seq <= 0 {
+			return nil, protocol.Errorf(protocol.ErrInvalidArgument, "board post seq must be positive, got %d", seq)
+		}
+		if seen[seq] {
+			continue
+		}
+		seen[seq] = true
+		unique = append(unique, seq)
+	}
+
+	placeholders := make([]string, len(unique))
+	args := make([]any, 0, 1+len(unique))
+	args = append(args, taskID)
+	for i, seq := range unique {
+		placeholders[i] = "?"
+		args = append(args, seq)
+	}
+	q := fmt.Sprintf(`
+SELECT id, task_id, seq, author_id, kind, recipients_json, ref_sha, body, metadata_json, created_at
+FROM board_posts
+WHERE task_id = ? AND seq IN (%s)
+ORDER BY seq ASC`, strings.Join(placeholders, ", "))
+	return s.queryBoardPosts(ctx, q, args...)
 }
 
 // ListClarificationHistory returns the questions and replies needed to derive
@@ -175,6 +273,33 @@ FROM member_cursors WHERE task_id = ? AND member_id = ?`, taskID, memberID).
 	}
 	c.UpdatedAt, err = parseTime(updatedRaw)
 	return c, err
+}
+
+// ListMemberCursors returns all persisted board cursors for taskID ordered by member_id.
+func (s *Store) ListMemberCursors(ctx context.Context, taskID string) ([]protocol.MemberCursor, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT task_id, member_id, last_read_seq, last_processed_seq, updated_at
+FROM member_cursors
+WHERE task_id = ?
+ORDER BY member_id ASC`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []protocol.MemberCursor
+	for rows.Next() {
+		var c protocol.MemberCursor
+		var updatedRaw string
+		if err := rows.Scan(&c.TaskID, &c.MemberID, &c.LastReadSeq, &c.LastProcessedSeq, &updatedRaw); err != nil {
+			return nil, err
+		}
+		if c.UpdatedAt, err = parseTime(updatedRaw); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
 }
 
 // MarkRead monotonically advances last_read_seq for (taskID, memberID).
@@ -507,9 +632,13 @@ ON CONFLICT(task_id, worker_id) DO UPDATE SET
 // DeleteWaitingMerge removes the merge pause record for a single worker in a task.
 func (s *Store) DeleteWaitingMerge(ctx context.Context, taskID, workerID string) error {
 	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		_, err := conn.ExecContext(ctx, "DELETE FROM waiting_merges WHERE task_id = ? AND worker_id = ?", taskID, workerID)
-		return err
+		return deleteWaitingMerge(ctx, conn, taskID, workerID)
 	})
+}
+
+func deleteWaitingMerge(ctx context.Context, conn *sql.Conn, taskID, workerID string) error {
+	_, err := conn.ExecContext(ctx, "DELETE FROM waiting_merges WHERE task_id = ? AND worker_id = ?", taskID, workerID)
+	return err
 }
 
 // DeleteTaskWaitingMerges removes all merge pause records for a task.

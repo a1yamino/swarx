@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/a1yamino/swarx/internal/protocol"
 )
@@ -45,8 +46,8 @@ func TestOpenWALForeignKeysAndIdempotentMigrations(t *testing.T) {
 		t.Fatalf("expected foreign_keys=ON, got enabled=%v err=%v", fk, err)
 	}
 	v, err := s.SchemaVersion(ctx)
-	if err != nil || v != 3 {
-		t.Fatalf("expected schema version 3, got v=%d err=%v", v, err)
+	if err != nil || v != 4 {
+		t.Fatalf("expected schema version 4, got v=%d err=%v", v, err)
 	}
 
 	// Verify all 8 required tables exist.
@@ -85,8 +86,8 @@ func TestOpenWALForeignKeysAndIdempotentMigrations(t *testing.T) {
 		t.Fatalf("re-open: %v", err)
 	}
 	defer s2.Close()
-	if v2, err := s2.SchemaVersion(ctx); err != nil || v2 != 3 {
-		t.Fatalf("expected schema version 3 on reopen, got %d (%v)", v2, err)
+	if v2, err := s2.SchemaVersion(ctx); err != nil || v2 != 4 {
+		t.Fatalf("expected schema version 4 on reopen, got %d (%v)", v2, err)
 	}
 }
 
@@ -119,15 +120,15 @@ VALUES ('worker-1', 'task-1', 'Existing worker', 'general', 'self', 'codex', 'se
 	}
 	defer s.Close()
 	worker, err := s.GetWorker(ctx, "worker-1")
-	if err != nil || worker.NativeSessionID != "session-1" || worker.ForegroundModel != "" || worker.VerifiedSHA != "" || worker.AssignedVerifier != "" {
+	if err != nil || worker.NativeSessionID != "session-1" || worker.ForegroundModel != "" || worker.VerifiedSHA != "" || worker.AssignedVerifier != "" || worker.LastActivityAt != nil {
 		t.Fatalf("expected legacy worker to keep its session with default recovery columns, got %+v (%v)", worker, err)
 	}
 	task, err := s.GetTask(ctx, "task-1")
 	if err != nil || task.LeadWaitSeq != 0 {
 		t.Fatalf("expected legacy task to migrate with lead_wait_seq=0, got %+v (%v)", task, err)
 	}
-	if v, err := s.SchemaVersion(ctx); err != nil || v != 3 {
-		t.Fatalf("expected legacy DB upgraded to schema version 3, got %d (%v)", v, err)
+	if v, err := s.SchemaVersion(ctx); err != nil || v != 4 {
+		t.Fatalf("expected legacy DB upgraded to schema version 4, got %d (%v)", v, err)
 	}
 }
 
@@ -195,14 +196,20 @@ func TestMigrationV3RecoveryStateAndWaitingMergesCRUD(t *testing.T) {
 	if err := s.UpdateWorkerVerifiedSHA(ctx, w1.ID, "abc123def"); err != nil {
 		t.Fatalf("UpdateWorkerVerifiedSHA: %v", err)
 	}
-	if _, err := s.IncrementWorkerRework(ctx, w1.ID); err != nil {
-		t.Fatalf("IncrementWorkerRework 1: %v", err)
+	if _, c, err := s.AppendVerificationReport(ctx, w1.ID, protocol.BoardPost{
+		TaskID: task.ID, AuthorID: "verifier-1", Kind: protocol.PostVerifyFail, Body: "fail 1", RefSHA: "sha1",
+	}); err != nil || c != 1 {
+		t.Fatalf("AppendVerificationReport fail 1: count=%d err=%v", c, err)
 	}
-	if _, err := s.IncrementWorkerRework(ctx, w1.ID); err != nil {
-		t.Fatalf("IncrementWorkerRework 2: %v", err)
+	if _, c, err := s.AppendVerificationReport(ctx, w1.ID, protocol.BoardPost{
+		TaskID: task.ID, AuthorID: "verifier-1", Kind: protocol.PostVerifyFail, Body: "fail 2", RefSHA: "sha2",
+	}); err != nil || c != 2 {
+		t.Fatalf("AppendVerificationReport fail 2: count=%d err=%v", c, err)
 	}
-	if err := s.ResetWorkerRework(ctx, w1.ID); err != nil {
-		t.Fatalf("ResetWorkerRework: %v", err)
+	if _, _, err := s.AppendVerificationReport(ctx, w1.ID, protocol.BoardPost{
+		TaskID: task.ID, AuthorID: "verifier-1", Kind: protocol.PostVerifyPass, Body: "pass", RefSHA: "abc123def",
+	}); err != nil {
+		t.Fatalf("AppendVerificationReport pass: %v", err)
 	}
 	gotW1, err := s.GetWorker(ctx, w1.ID)
 	if err != nil || gotW1.VerifiedSHA != "abc123def" || gotW1.AssignedVerifier != "verifier-1" || gotW1.ReworkCount != 0 {
@@ -248,8 +255,15 @@ func TestMigrationV3RecoveryStateAndWaitingMergesCRUD(t *testing.T) {
 	if err != nil || len(list) != 2 {
 		t.Fatalf("expected 2 waiting_merges, got %+v (%v)", list, err)
 	}
-	if list[0].WorkerID != w1.ID || list[0].Reason != "merge_conflict" || len(list[0].ConflictedFiles) != 2 {
-		t.Fatalf("expected updated w1 merge conflict, got %+v", list[0])
+	byWorker := make(map[string]protocol.MergeConflictInfo, len(list))
+	for _, item := range list {
+		byWorker[item.WorkerID] = item
+	}
+	if got := byWorker[w1.ID]; got.Reason != "merge_conflict" || len(got.ConflictedFiles) != 2 {
+		t.Fatalf("expected updated w1 merge conflict, got %+v", got)
+	}
+	if got := byWorker[w2.ID]; got.Reason != "dirty_worktree" {
+		t.Fatalf("expected w2 dirty_worktree merge pause, got %+v", got)
 	}
 
 	if err := s.DeleteWaitingMerge(ctx, task.ID, w1.ID); err != nil {
@@ -357,12 +371,14 @@ func TestWorkspacesTasksWorkersAndPTYCRUD(t *testing.T) {
 	if err := s.UpdateWorkerSession(ctx, w.ID, "sess-123", "codex", protocol.AgentCodex, ""); err != nil {
 		t.Fatalf("UpdateWorkerSession: %v", err)
 	}
-	c1, err := s.IncrementWorkerRework(ctx, w.ID)
-	if err != nil || c1 != 1 {
+	if _, c1, err := s.AppendVerificationReport(ctx, w.ID, protocol.BoardPost{
+		TaskID: task.ID, AuthorID: "verifier", Kind: protocol.PostVerifyFail, Body: "fail 1", RefSHA: "bbbb",
+	}); err != nil || c1 != 1 {
 		t.Fatalf("expected rework_count=1, got %d (%v)", c1, err)
 	}
-	c2, err := s.IncrementWorkerRework(ctx, w.ID)
-	if err != nil || c2 != 2 {
+	if _, c2, err := s.AppendVerificationReport(ctx, w.ID, protocol.BoardPost{
+		TaskID: task.ID, AuthorID: "verifier", Kind: protocol.PostVerifyFail, Body: "fail 2", RefSHA: "bbbb",
+	}); err != nil || c2 != 2 {
 		t.Fatalf("expected rework_count=2, got %d (%v)", c2, err)
 	}
 
@@ -390,14 +406,6 @@ func TestWorkspacesTasksWorkersAndPTYCRUD(t *testing.T) {
 	}
 	if err := s.UpdatePTYSessionStatus(ctx, ptySess.ID, protocol.PTYExited); err != nil {
 		t.Fatalf("UpdatePTYSessionStatus: %v", err)
-	}
-	runningPTYs, err := s.ListPTYSessions(ctx, ws1.ID, true)
-	if err != nil || len(runningPTYs) != 0 {
-		t.Fatalf("expected 0 running PTY sessions, got %d (%v)", len(runningPTYs), err)
-	}
-	allPTYs, err := s.ListPTYSessions(ctx, ws1.ID, false)
-	if err != nil || len(allPTYs) != 1 || allPTYs[0].Cols != 140 || allPTYs[0].Status != protocol.PTYExited {
-		t.Fatalf("unexpected PTY sessions list: %+v (%v)", allPTYs, err)
 	}
 }
 
@@ -730,5 +738,100 @@ func TestConcurrentBoardAppendsAndPermissionResolutions(t *testing.T) {
 	rwg.Wait()
 	if winners != 1 || conflicts != racers-1 {
 		t.Fatalf("expected 1 winner and %d conflicts, got winners=%d conflicts=%d", racers-1, winners, conflicts)
+	}
+}
+
+func TestStoreV4LastActivityMemberCursorsBySeqsAndReservedNames(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	ws, err := s.EnsureWorkspace(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("EnsureWorkspace: %v", err)
+	}
+	task, err := s.CreateTask(ctx, protocol.Task{
+		WorkspaceID: ws.ID,
+		Title:       "Store v4 features",
+		Goal:        "Test last_activity_at, ListMemberCursors, ListBoardPostsBySeqs, reserved names",
+		LeadAgent:   protocol.AgentAntigravity,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	// Reserved names must be rejected at store boundary while singular role names succeed.
+	for _, reserved := range []string{"lead", "LEAD", "all", "user", "monitor", "verifiers", "fixers", "generals"} {
+		if _, err := s.CreateWorker(ctx, protocol.Worker{
+			TaskID: task.ID, Name: reserved, Role: protocol.RoleGeneral, ProfileID: "self", Driver: protocol.AgentAntigravity,
+		}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
+			t.Fatalf("expected ErrInvalidArgument for reserved name %q, got %v", reserved, err)
+		}
+	}
+	wFixer, err := s.CreateWorker(ctx, protocol.Worker{
+		TaskID: task.ID, Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Driver: protocol.AgentAntigravity,
+	})
+	if err != nil {
+		t.Fatalf("CreateWorker singular fixer: %v", err)
+	}
+	wVerifier, err := s.CreateWorker(ctx, protocol.Worker{
+		TaskID: task.ID, Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Driver: protocol.AgentAntigravity,
+	})
+	if err != nil {
+		t.Fatalf("CreateWorker singular verifier: %v", err)
+	}
+	if wFixer.LastActivityAt != nil || wVerifier.LastActivityAt != nil {
+		t.Fatalf("expected nil initial LastActivityAt, got %+v / %+v", wFixer.LastActivityAt, wVerifier.LastActivityAt)
+	}
+
+	// UpdateWorkerLastActivity persists timestamp without clobbering status/updated_at.
+	actAt := time.Date(2026, 11, 23, 12, 30, 0, 123456000, time.UTC)
+	if err := s.UpdateWorkerLastActivity(ctx, wFixer.ID, actAt); err != nil {
+		t.Fatalf("UpdateWorkerLastActivity: %v", err)
+	}
+	if err := s.UpdateWorkerLastActivity(ctx, "wrk_missing", actAt); !protocol.IsCode(err, protocol.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing worker, got %v", err)
+	}
+	if err := s.UpdateWorkerLastActivity(ctx, "", actAt); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for empty worker_id, got %v", err)
+	}
+	gotFixer, err := s.GetWorkerByName(ctx, task.ID, "fixer")
+	if err != nil || gotFixer.LastActivityAt == nil || !gotFixer.LastActivityAt.Equal(actAt) {
+		t.Fatalf("expected LastActivityAt=%v, got %+v (%v)", actAt, gotFixer, err)
+	}
+
+	// ListMemberCursors returns all cursors ordered by member_id ASC.
+	if _, err := s.MarkRead(ctx, task.ID, "verifier", 2); err != nil {
+		t.Fatalf("MarkRead verifier: %v", err)
+	}
+	if _, err := s.MarkProcessed(ctx, task.ID, "fixer", 3); err != nil {
+		t.Fatalf("MarkProcessed fixer: %v", err)
+	}
+	cursors, err := s.ListMemberCursors(ctx, task.ID)
+	if err != nil || len(cursors) != 2 || cursors[0].MemberID != "fixer" || cursors[1].MemberID != "verifier" {
+		t.Fatalf("unexpected ListMemberCursors: %+v (%v)", cursors, err)
+	}
+	if cursors[0].LastProcessedSeq != 3 || cursors[1].LastReadSeq != 2 || cursors[1].LastProcessedSeq != 0 {
+		t.Fatalf("unexpected cursor values: %+v", cursors)
+	}
+
+	// ListBoardPostsBySeqs validates inputs, deduplicates, and returns posts sorted by seq ASC.
+	for i := 1; i <= 4; i++ {
+		if _, err := s.AppendBoardPost(ctx, protocol.BoardPost{
+			TaskID: task.ID, AuthorID: "fixer", Kind: protocol.PostProgress, Body: fmt.Sprintf("post-%d", i),
+		}); err != nil {
+			t.Fatalf("AppendBoardPost %d: %v", i, err)
+		}
+	}
+	for _, invalid := range [][]int64{nil, {}, {1, 0}, {-3}} {
+		if _, err := s.ListBoardPostsBySeqs(ctx, task.ID, invalid); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
+			t.Fatalf("expected ErrInvalidArgument for seqs=%v, got %v", invalid, err)
+		}
+	}
+	bySeqs, err := s.ListBoardPostsBySeqs(ctx, task.ID, []int64{4, 1, 4, 99, 2})
+	if err != nil {
+		t.Fatalf("ListBoardPostsBySeqs: %v", err)
+	}
+	if len(bySeqs) != 3 || bySeqs[0].Seq != 1 || bySeqs[1].Seq != 2 || bySeqs[2].Seq != 4 {
+		t.Fatalf("expected seqs [1, 2, 4] in ASC order, got %+v", bySeqs)
 	}
 }

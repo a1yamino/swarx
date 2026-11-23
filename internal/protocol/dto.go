@@ -7,7 +7,6 @@ const (
 	APIPrefix = "/v1"
 
 	PathHealth           = "/v1/health"
-	PathWorkspaces       = "/v1/workspaces"
 	PathProfiles         = "/v1/profiles"
 	PathProfilesSet      = "/v1/profiles/set"
 	PathProfilesAllow    = "/v1/profiles/allow"
@@ -35,16 +34,6 @@ type HealthResponse struct {
 	ForegroundModelSupported     bool      `json:"foreground_model_supported,omitempty"`
 	ForegroundModelForAllDrivers bool      `json:"foreground_model_for_all_drivers,omitempty"`
 	WorkerMCPOverridesGlobal     bool      `json:"worker_mcp_overrides_global,omitempty"`
-}
-
-// EnsureWorkspaceRequest registers or looks up a workspace by root_path.
-type EnsureWorkspaceRequest struct {
-	RootPath string `json:"root_path"`
-}
-
-// WorkspaceListResponse lists known workspaces.
-type WorkspaceListResponse struct {
-	Workspaces []Workspace `json:"workspaces"`
 }
 
 // ListProfilesRequest filters authorized profiles for a repo/task context.
@@ -123,12 +112,28 @@ type UpdateTaskRequest struct {
 	Title string `json:"title"`
 }
 
+// WorkerRuntimeState captures per-worker live activity, board cursor, and
+// coordination wait/submission state inside TaskSnapshot.
+type WorkerRuntimeState struct {
+	WorkerID             string               `json:"worker_id"`
+	WorkerName           string               `json:"worker_name"`
+	LastActivityAt       *time.Time           `json:"last_activity_at,omitempty"`
+	LastActivity         *WorkerActivityEvent `json:"last_activity,omitempty"`
+	Cursor               MemberCursor         `json:"cursor"`
+	WaitingOn            string               `json:"waiting_on,omitempty"`
+	UnverifiedSubmitSeq  int64                `json:"unverified_submit_seq,omitempty"`
+	UnverifiedSubmitSHA  string               `json:"unverified_submit_sha,omitempty"`
+	AssignedVerifierName string               `json:"assigned_verifier_name,omitempty"`
+}
+
 // TaskSnapshot aggregates a task with its workers, pending permissions, and
 // board metadata for status/dashboard views.
 type TaskSnapshot struct {
 	Task               Task                  `json:"task"`
 	Workspace          Workspace             `json:"workspace"`
 	Workers            []Worker              `json:"workers"`
+	MemberCursors      []MemberCursor        `json:"member_cursors,omitempty"`
+	WorkerStates       []WorkerRuntimeState  `json:"worker_states,omitempty"`
 	PendingPermissions []PermissionRequest   `json:"pending_permissions,omitempty"`
 	RecentActivities   []WorkerActivityEvent `json:"recent_activities,omitempty"`
 	LatestBoardSeq     int64                 `json:"latest_board_seq"`
@@ -242,12 +247,14 @@ type ReplyRequest struct {
 // SubmitVerifyRequest is used by a worker (worker_submit_verify) to commit its
 // worktree branch, anchor HEAD SHA, and notify verifier(s).
 type SubmitVerifyRequest struct {
-	WorkerID      string   `json:"worker_id"`
-	Summary       string   `json:"summary"`
-	CommitMessage string   `json:"commit_message,omitempty"`
-	Verifiers     []string `json:"verifiers,omitempty"`
-	RefSHA        string   `json:"ref_sha,omitempty"`
-	PatchSummary  string   `json:"patch_summary,omitempty"`
+	WorkerID       string   `json:"worker_id"`
+	Summary        string   `json:"summary"`
+	CommitMessage  string   `json:"commit_message,omitempty"`
+	Verifiers      []string `json:"verifiers,omitempty"`
+	RefSHA         string   `json:"ref_sha,omitempty"`
+	PatchSummary   string   `json:"patch_summary,omitempty"`
+	SamplePaths    []string `json:"sample_paths,omitempty"`
+	VerifyCommands []string `json:"verify_commands,omitempty"`
 }
 
 // SubmitVerifyResponse returns the anchored commit SHA and verification post.
@@ -260,13 +267,14 @@ type SubmitVerifyResponse struct {
 // ReportVerifyRequest is used by a verifier (worker_report_verify) to report
 // pass or fail against a specific immutable commit SHA.
 type ReportVerifyRequest struct {
-	VerifierID  string       `json:"verifier_id"`
-	TargetID    string       `json:"target_id"`
-	RefSHA      string       `json:"ref_sha"`
-	Result      VerifyResult `json:"result"`
-	Summary     string       `json:"summary"`
-	FailedTests []string     `json:"failed_tests,omitempty"`
-	ReproSteps  string       `json:"repro_steps,omitempty"`
+	VerifierID    string       `json:"verifier_id"`
+	TargetID      string       `json:"target_id"`
+	RefSHA        string       `json:"ref_sha"`
+	Result        VerifyResult `json:"result"`
+	Summary       string       `json:"summary"`
+	FailedTests   []string     `json:"failed_tests,omitempty"`
+	ReproSteps    string       `json:"repro_steps,omitempty"`
+	SubmitPostSeq int64        `json:"submit_post_seq,omitempty"`
 }
 
 // ReportVerifyResponse reports the post and whether escalation or merge was
@@ -285,13 +293,6 @@ type AskLeadRequest struct {
 	Question string   `json:"question"`
 	Options  []string `json:"options,omitempty"`
 	Context  string   `json:"context,omitempty"`
-}
-
-// AckCursorRequest advances a member's read/processed cursor.
-type AckCursorRequest struct {
-	MemberID         string `json:"member_id"`
-	LastReadSeq      int64  `json:"last_read_seq,omitempty"`
-	LastProcessedSeq int64  `json:"last_processed_seq,omitempty"`
 }
 
 // WaitRequest blocks until the next actionable WaitEvent or timeout heartbeat.

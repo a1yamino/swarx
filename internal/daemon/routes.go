@@ -25,7 +25,6 @@ func (s *Server) buildHandler() http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc(protocol.PathHealth, s.handleHealth)
-	mux.HandleFunc(protocol.PathWorkspaces, s.handleWorkspaces)
 	mux.HandleFunc(protocol.PathProfiles, s.handleProfiles)
 	mux.HandleFunc(protocol.PathProfilesSet, s.handleProfilesSet)
 	mux.HandleFunc(protocol.PathProfilesAllow, s.handleProfilesAllow)
@@ -39,7 +38,7 @@ func (s *Server) buildHandler() http.Handler {
 	return mux
 }
 
-// --- Health & Workspaces ---
+// --- Health ---
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -59,64 +58,20 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleWorkspaces(w http.ResponseWriter, r *http.Request) {
-	if err := s.rejectIfWorkerRequest(r); err != nil {
-		writeError(w, err)
-		return
-	}
-	switch r.Method {
-	case http.MethodGet:
-		list, err := s.coord.ListWorkspaces(r.Context())
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		if list == nil {
-			list = []protocol.Workspace{}
-		}
-		writeJSON(w, http.StatusOK, protocol.WorkspaceListResponse{Workspaces: list})
-	case http.MethodPost:
-		var req protocol.EnsureWorkspaceRequest
-		if err := decodeJSONBody(r, &req, false); err != nil {
-			writeError(w, err)
-			return
-		}
-		ws, err := s.coord.EnsureWorkspace(r.Context(), req.RootPath)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, ws)
-	default:
-		writeMethodNotAllowed(w, http.MethodGet, http.MethodPost)
-	}
-}
-
-// --- Profiles (supports both GET query params for GUI and POST JSON for client) ---
+// --- Profiles ---
 
 func (s *Server) handleProfiles(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w, http.MethodPost)
+		return
+	}
 	if err := s.rejectIfWorkerRequest(r); err != nil {
 		writeError(w, err)
 		return
 	}
 	var req protocol.ListProfilesRequest
-	switch r.Method {
-	case http.MethodGet:
-		q := r.URL.Query()
-		req.WorkspacePath = strings.TrimSpace(q.Get("workspace_path"))
-		req.TaskID = strings.TrimSpace(q.Get("task_id"))
-		req.LeadAgent = strings.TrimSpace(q.Get("lead_agent"))
-		req.IncludeDetect = parseBoolQuery(q.Get("include_detect"))
-		if rawAllow := strings.TrimSpace(q.Get("task_allowlist")); rawAllow != "" {
-			req.TaskAllowlist = strings.Split(rawAllow, ",")
-		}
-	case http.MethodPost:
-		if err := decodeJSONBody(r, &req, true); err != nil {
-			writeError(w, err)
-			return
-		}
-	default:
-		writeMethodNotAllowed(w, http.MethodGet, http.MethodPost)
+	if err := decodeJSONBody(r, &req, true); err != nil {
+		writeError(w, err)
 		return
 	}
 
@@ -483,33 +438,6 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, resp)
 
-	case "cursor":
-		if len(segs) != 2 {
-			http.NotFound(w, r)
-			return
-		}
-		if r.Method != http.MethodPost {
-			writeMethodNotAllowed(w, http.MethodPost)
-			return
-		}
-		var req protocol.AckCursorRequest
-		if err := decodeJSONBody(r, &req, false); err != nil {
-			writeError(w, err)
-			return
-		}
-		if workerID, isWorker, err := s.authenticateWorkerRequest(r, taskID); err != nil {
-			writeError(w, err)
-			return
-		} else if isWorker {
-			req.MemberID = workerID
-		}
-		cur, err := s.coord.AckCursor(r.Context(), taskID, req)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, cur)
-
 	case "wait":
 		if len(segs) != 2 {
 			http.NotFound(w, r)
@@ -741,6 +669,38 @@ func (s *Server) handleTaskBoard(w http.ResponseWriter, r *http.Request, taskID 
 			return
 		}
 		q := r.URL.Query()
+		hasSeqs := q.Has("seqs")
+		hasSinceSeq := strings.TrimSpace(q.Get("since_seq")) != ""
+		hasLimit := strings.TrimSpace(q.Get("limit")) != ""
+
+		var seqs []int64
+		if hasSeqs {
+			if hasSinceSeq || hasLimit {
+				writeError(w, protocol.NewError(protocol.ErrInvalidArgument, "seqs cannot be combined with since_seq or limit"))
+				return
+			}
+			rawSeqs := strings.TrimSpace(q.Get("seqs"))
+			if rawSeqs == "" {
+				writeError(w, protocol.NewError(protocol.ErrInvalidArgument, "seqs must not be empty"))
+				return
+			}
+			parts := strings.Split(rawSeqs, ",")
+			seqs = make([]int64, 0, len(parts))
+			for _, part := range parts {
+				p := strings.TrimSpace(part)
+				if p == "" {
+					writeError(w, protocol.Errorf(protocol.ErrInvalidArgument, "invalid seqs %q", rawSeqs))
+					return
+				}
+				v, err := strconv.ParseInt(p, 10, 64)
+				if err != nil || v <= 0 {
+					writeError(w, protocol.Errorf(protocol.ErrInvalidArgument, "invalid seq %q in seqs", p))
+					return
+				}
+				seqs = append(seqs, v)
+			}
+		}
+
 		var sinceSeq int64
 		if raw := strings.TrimSpace(q.Get("since_seq")); raw != "" {
 			v, err := strconv.ParseInt(raw, 10, 64)
@@ -763,7 +723,12 @@ func (s *Server) handleTaskBoard(w http.ResponseWriter, r *http.Request, taskID 
 		if isWorker {
 			memberID = workerID
 		}
-		resp, err := s.coord.ListBoard(r.Context(), taskID, sinceSeq, limit, memberID)
+		var resp protocol.ListBoardResponse
+		if hasSeqs {
+			resp, err = s.coord.ListBoardBySeqs(r.Context(), taskID, seqs, memberID)
+		} else {
+			resp, err = s.coord.ListBoard(r.Context(), taskID, sinceSeq, limit, memberID)
+		}
 		if err != nil {
 			writeError(w, err)
 			return

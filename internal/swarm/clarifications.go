@@ -2,6 +2,7 @@ package swarm
 
 import (
 	"context"
+	"slices"
 
 	"github.com/a1yamino/swarx/internal/protocol"
 )
@@ -19,6 +20,16 @@ func (c *Coordinator) listPendingClarifications(ctx context.Context, taskID stri
 		}
 	}
 	return questions, nil
+}
+
+func (c *Coordinator) workerHasPendingClarifications(ctx context.Context, taskID, workerID, name string) (bool, error) {
+	pending, err := c.listPendingClarifications(ctx, taskID)
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(pending, func(p protocol.BoardPost) bool {
+		return clarificationMatchesWorker(p, workerID, name)
+	}), nil
 }
 
 // pendingClarifications folds the ordered board history. Existing replies that

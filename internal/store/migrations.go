@@ -155,6 +155,11 @@ CREATE TABLE IF NOT EXISTS waiting_merges (
 );
 `,
 	},
+	{
+		version: 4,
+		name:    "worker_last_activity",
+		sql:     `ALTER TABLE workers ADD COLUMN last_activity_at TEXT NOT NULL DEFAULT '';`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

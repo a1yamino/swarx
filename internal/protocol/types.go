@@ -51,6 +51,7 @@ type Worker struct {
 	Status           WorkerStatus `json:"status"`
 	ReworkCount      int          `json:"rework_count"`
 	LastError        string       `json:"last_error,omitempty"`
+	LastActivityAt   *time.Time   `json:"last_activity_at,omitempty"`
 	UpdatedAt        time.Time    `json:"updated_at"`
 }
 
