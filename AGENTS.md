@@ -2,11 +2,13 @@
 
 Swarx uses Go for its local multi-agent runtime and native desktop workbench. See the [design](DESIGN.md), [implementation plan](docs/implementation-plan.md), and [guide to how Swarm works](docs/google-swarm.md) for the architecture and implementation baseline.
 
-## Pitfalls
+## Agent lint
 
-- Before each authorized commit, read the [pitfall log](docs/pitfalls.md). Review the staged changes for the same mistaken assumptions, including in other features. For each relevant entry, identify a case where the change could look correct while the user gets the wrong result. Check the evidence that distinguishes those outcomes.
-- For each default introduced or changed, check what happens when the caller omits the value. The choice must follow from the product contract, user configuration, or the current context. If a required choice cannot be determined, report the missing input before acting. Leave optional choices unset when appropriate.
-- When a user or reviewer identifies an error, the responsible agent must append an entry. Explain the mistaken decision, why the available checks let it pass, and how a future reviewer can catch the same mistake in a different change. Anchor the lesson in the observed case, give a counterexample and a reproducible check, and distinguish verified fixes from open work. Mark unknown causes explicitly.
+Every task ends with a lint pass. The checklist is [AGENT-LINT.md](AGENT-LINT.md): each entry states the mistaken judgment behind a class of failures, plus a counterexample that would expose it.
+
+- Before reporting a task as done, and again before each authorized commit, walk the checklist against the change. For every relevant entry, name the observable evidence that distinguishes a correct result from a plausible-looking wrong one. Entries that do not apply must be marked as not applicable with a reason; "looks right" is not a result. Report the outcome in one or two lines naming the entries that applied and their evidence, not a restatement of the checklist.
+- For each default introduced or changed, check what happens when the caller omits the value. The choice must follow from the product contract, user configuration, or the current context. If a required choice cannot be determined, report the missing input before acting. Leave optional choices unset when appropriate. (L1)
+- When a user or reviewer identifies an error, or you hit a pitfall yourself, add it to the lint document before finishing: abstract the mistaken judgment to the class it belongs to, add the counterexample and the check that distinguishes the outcomes, and append the concrete case with links. Extend an existing entry rather than filing another case note when the lesson matches. Mark unknown causes explicitly and separate verified fixes from open work.
 
 ## Linear Git history
 
