@@ -3,12 +3,12 @@ package main
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"slices"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
 
+	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/protocol"
 )
 
@@ -48,16 +48,6 @@ func (e *profileEditor) validationRequest() protocol.ValidateProfilesRequest {
 	return req
 }
 
-func (c *DaemonClient) inspectProfileDefinitions(ctx context.Context, req protocol.ValidateProfilesRequest) (protocol.ValidateProfilesResponse, error) {
-	var resp protocol.ValidateProfilesResponse
-	err := c.doJSON(ctx, http.MethodPost, protocol.PathProfilesValidate, req, &resp)
-	return resp, err
-}
-
-func (c *DaemonClient) saveProfileDefinition(ctx context.Context, req protocol.SetProfileRequest) error {
-	return c.doJSON(ctx, http.MethodPost, protocol.PathProfilesSet, req, nil)
-}
-
 func supportedMemberAgent(agent string) bool {
 	return agent == protocol.AgentAntigravity || agent == protocol.AgentCodex
 }
@@ -68,11 +58,12 @@ func profileEditorCanAuthorize(checked protocol.ValidateProfilesResponse, p prot
 	})
 }
 
-func (c *DaemonClient) authorizeProjectProfile(ctx context.Context, validation protocol.ValidateProfilesRequest, id string) (protocol.ValidateProfilesResponse, error) {
-	checked, err := c.inspectProfileDefinitions(ctx, validation)
+func authorizeProjectProfile(ctx context.Context, cli *client.Client, validation protocol.ValidateProfilesRequest, id string) (protocol.ValidateProfilesResponse, error) {
+	checkedPtr, err := cli.ValidateProfiles(ctx, validation)
 	if err != nil {
-		return checked, err
+		return protocol.ValidateProfilesResponse{}, err
 	}
+	checked := *checkedPtr
 	if checked.RepoAllowlist == nil {
 		return checked, fmt.Errorf("守护进程未返回项目白名单")
 	}
@@ -85,10 +76,10 @@ func (c *DaemonClient) authorizeProjectProfile(ctx context.Context, validation p
 		return checked, fmt.Errorf("该项目预设当前不可用或校验未通过")
 	}
 	allowlist = append(slices.Clone(allowlist), id)
-	err = c.doJSON(ctx, http.MethodPost, protocol.PathProfilesAllow, protocol.AllowProfilesRequest{
+	_, err = cli.AllowProfiles(ctx, protocol.AllowProfilesRequest{
 		WorkspacePath: validation.WorkspacePath,
 		AllowProfiles: allowlist,
-	}, nil)
+	})
 	if err == nil {
 		checked.RepoAllowlist = &allowlist
 	}
@@ -122,12 +113,12 @@ func (w *Workbench) loadProfileEditor() {
 	request := e.request
 	e.busy = true
 	w.runAction(func(ctx context.Context) {
-		checked, err := w.client.inspectProfileDefinitions(ctx, req)
+		checked, err := w.client.ValidateProfiles(ctx, req)
 		if profResp, pErr := w.client.ListProfiles(ctx, protocol.ListProfilesRequest{
 			WorkspacePath: req.WorkspacePath,
 			LeadAgent:     req.LeadAgent,
 			IncludeDetect: true,
-		}); pErr == nil && len(profResp.Candidates) > 0 {
+		}); pErr == nil && profResp != nil && len(profResp.Candidates) > 0 {
 			w.mu.Lock()
 			w.store.candidates = profResp.Candidates
 			w.store.bump()
@@ -139,11 +130,11 @@ func (w *Workbench) loadProfileEditor() {
 				return
 			}
 			e.busy = false
-			if err != nil {
+			if err != nil || checked == nil {
 				e.problem = fmt.Sprintf("读取成员预设失败：%v", err)
 				return
 			}
-			e.checked = checked
+			e.checked = *checked
 			e.loaded = true
 		})
 	})
@@ -175,11 +166,11 @@ func (w *Workbench) saveProfileEditor() {
 	request := e.request
 	e.busy = true
 	w.runAction(func(ctx context.Context) {
-		saveErr := w.client.saveProfileDefinition(ctx, req)
-		var checked protocol.ValidateProfilesResponse
+		_, saveErr := w.client.SetProfile(ctx, req)
+		var checked *protocol.ValidateProfilesResponse
 		var checkErr error
 		if saveErr == nil {
-			checked, checkErr = w.client.inspectProfileDefinitions(ctx, validation)
+			checked, checkErr = w.client.ValidateProfiles(ctx, validation)
 		}
 		w.postUI(func() {
 			e := &w.profileEditor
@@ -194,12 +185,12 @@ func (w *Workbench) saveProfileEditor() {
 			e.editing = req.ID
 			e.draft = req
 			e.notice = fmt.Sprintf("已保存预设 %s", req.ID)
-			if checkErr != nil {
+			if checkErr != nil || checked == nil {
 				e.loaded = false
 				e.problem = fmt.Sprintf("保存后的校验未完成：%v", checkErr)
 				return
 			}
-			e.checked = checked
+			e.checked = *checked
 		})
 		if saveErr != nil {
 			return
@@ -226,7 +217,7 @@ func (w *Workbench) allowSelectedProjectProfile() {
 	request := e.request
 	e.busy = true
 	w.runAction(func(ctx context.Context) {
-		checked, err := w.client.authorizeProjectProfile(ctx, validation, id)
+		checked, err := authorizeProjectProfile(ctx, w.client, validation, id)
 		w.postUI(func() {
 			e := &w.profileEditor
 			if e.request != request {
@@ -324,12 +315,13 @@ func (w *Workbench) quickAuthorizeDriverPreset(rec recommendedDriverPreset) {
 		Agent:         rec.Agent,
 		BestFor:       rec.BestFor,
 	}
+	isProject := e.scope == profileScopeProject
 	e.problem, e.notice = "", ""
 	e.request++
 	request := e.request
 	e.busy = true
 	w.runAction(func(ctx context.Context) {
-		if err := w.client.saveProfileDefinition(ctx, req); err != nil {
+		if _, err := w.client.SetProfile(ctx, req); err != nil {
 			w.postUI(func() {
 				if e := &w.profileEditor; e.request == request {
 					e.busy = false
@@ -338,10 +330,14 @@ func (w *Workbench) quickAuthorizeDriverPreset(rec recommendedDriverPreset) {
 			})
 			return
 		}
-		checked, checkErr := w.client.inspectProfileDefinitions(ctx, validation)
-		if checkErr == nil && e.scope == profileScopeProject && checked.RepoAllowlist != nil && len(*checked.RepoAllowlist) > 0 {
-			if authChecked, authErr := w.client.authorizeProjectProfile(ctx, validation, rec.ID); authErr == nil {
-				checked = authChecked
+		checkedPtr, checkErr := w.client.ValidateProfiles(ctx, validation)
+		var checked protocol.ValidateProfilesResponse
+		if checkErr == nil && checkedPtr != nil {
+			checked = *checkedPtr
+			if isProject && checked.RepoAllowlist != nil && len(*checked.RepoAllowlist) > 0 {
+				if authChecked, authErr := authorizeProjectProfile(ctx, w.client, validation, rec.ID); authErr == nil {
+					checked = authChecked
+				}
 			}
 		}
 		w.postUI(func() {

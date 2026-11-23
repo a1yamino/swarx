@@ -123,7 +123,9 @@ func (w *Workbench) stopWorkerAction(taskID string, wk protocol.Worker) {
 	}
 	w.review.workerOpsPending[wk.ID] = true
 	w.runAction(func(ctx context.Context) {
-		_, err := w.client.StopWorker(ctx, taskID, wk.ID, "stopped from workbench")
+		_, err := w.client.StopWorker(ctx, taskID, wk.ID, protocol.StopWorkerRequest{
+			Reason: "stopped from workbench",
+		})
 		w.postUI(func() {
 			delete(w.review.workerOpsPending, wk.ID)
 		})
@@ -172,7 +174,7 @@ func (w *Workbench) submitRenameDialog() {
 			return
 		}
 		w.mu.Lock()
-		w.store.rememberTask(updated)
+		w.store.rememberTask(*updated)
 		if snap, ok := w.store.snapshots[taskID]; ok {
 			snap.Task.Title = updated.Title
 			snap.Task.UpdatedAt = updated.UpdatedAt

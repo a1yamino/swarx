@@ -48,7 +48,7 @@ func TestPermissionFullCommandAndRawParamsCollapsible(t *testing.T) {
 	daemon.snapshots["task_csv"] = snap
 	daemon.mu.Unlock()
 
-	client := NewDaemonClient(daemon.sockPath)
+	client := newDaemonClient(daemon.sockPath)
 	wb := NewWorkbench(client, "", "")
 	defer wb.DetachPTY()
 
@@ -80,7 +80,7 @@ func TestPermissionFullCommandAndRawParamsCollapsible(t *testing.T) {
 
 func TestDestructiveConfirmationDialogsCancelAndConfirm(t *testing.T) {
 	daemon := startTestDaemonServer(t)
-	client := NewDaemonClient(daemon.sockPath)
+	client := newDaemonClient(daemon.sockPath)
 	wb := NewWorkbench(client, "", "")
 	defer wb.DetachPTY()
 
@@ -213,7 +213,7 @@ func TestDestructiveConfirmationDialogsCancelAndConfirm(t *testing.T) {
 
 func TestKeyboardShortcutsCommandPaletteAndPrefsPersistence(t *testing.T) {
 	daemon := startTestDaemonServer(t)
-	client := NewDaemonClient(daemon.sockPath)
+	client := newDaemonClient(daemon.sockPath)
 	prefsPath := filepath.Join(t.TempDir(), "gui-prefs.json")
 
 	wb := NewWorkbench(client, "", "")
@@ -320,7 +320,7 @@ func TestKeyboardShortcutsCommandPaletteAndPrefsPersistence(t *testing.T) {
 
 func TestTaskRenameAndContextMenu(t *testing.T) {
 	daemon := startTestDaemonServer(t)
-	client := NewDaemonClient(daemon.sockPath)
+	client := newDaemonClient(daemon.sockPath)
 	var copied []string
 
 	wb := NewWorkbench(client, "", "")
@@ -401,7 +401,7 @@ func TestNotificationClickRoutingAndRailCacheAndTerminalPool(t *testing.T) {
 		t.Fatalf("start pty_bench: %v", err)
 	}
 
-	client := NewDaemonClient(daemon.sockPath)
+	client := newDaemonClient(daemon.sockPath)
 	wb := NewWorkbench(client, "", "")
 	defer wb.DetachPTY()
 
@@ -489,7 +489,7 @@ func TestPerFileDiffCollapsibleAndStickyHeader(t *testing.T) {
 	}
 	daemon.mu.Unlock()
 
-	client := NewDaemonClient(daemon.sockPath)
+	client := newDaemonClient(daemon.sockPath)
 	wb := NewWorkbench(client, "", "")
 	defer wb.DetachPTY()
 

@@ -277,7 +277,7 @@ func (w *Workbench) renderDiffTab(c *ui.Context) {
 			isSingleScope := selectedBranch || len(diffs) == 1
 			if isSingleScope {
 				d := diffs[0]
-				renderBranchVerification(c, d, w.uiBoard)
+				w.renderBranchVerification(c, d, w.uiBoard)
 
 				var matchedMerge *protocol.MergeConflictInfo
 				for i := range w.uiInbox.WaitingMerge {

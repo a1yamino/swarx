@@ -10,6 +10,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/daemon"
 	"github.com/a1yamino/swarx/internal/profile"
 	"github.com/a1yamino/swarx/internal/protocol"
@@ -69,8 +70,8 @@ func TestWorkbenchConversationAndDispatchForms(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	client := NewDaemonClient(sock)
-	wb := NewWorkbench(client, "", "")
+	cli := newDaemonClient(sock)
+	wb := NewWorkbench(cli, "", "")
 	defer wb.DetachPTY()
 	if err := wb.RefreshAll(ctx); err != nil {
 		t.Fatal(err)
@@ -89,7 +90,7 @@ func TestWorkbenchConversationAndDispatchForms(t *testing.T) {
 	}
 	click("项目目录路径")
 	tester.Type(project)
-	if tasks, err := client.ListTasks(ctx); err != nil || len(tasks) != 0 {
+	if tasks, err := cli.ListTasks(ctx, client.ListTasksFilter{}); err != nil || len(tasks.Tasks) != 0 {
 		t.Fatalf("editing draft created tasks: %+v (%v)", tasks, err)
 	}
 	click("开始对话")
@@ -99,7 +100,7 @@ func TestWorkbenchConversationAndDispatchForms(t *testing.T) {
 	if !tester.HasText("对话已创建，终端未能打开") {
 		t.Fatalf("missing foreground failure feedback: %q", tester.Texts())
 	}
-	snap, err := client.GetTaskSnapshot(ctx, wb.uiSnap.Task.ID)
+	snap, err := cli.GetTask(ctx, wb.uiSnap.Task.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +138,7 @@ func TestWorkbenchConversationAndDispatchForms(t *testing.T) {
 	if wb.page != pageMember || !tester.HasText("独立检查 CSV 转义") {
 		t.Fatalf("draft was not restored after profile settings: %q", tester.Texts())
 	}
-	if before, err := client.GetTaskSnapshot(ctx, snap.Task.ID); err != nil || len(before.Workers) != 0 {
+	if before, err := cli.GetTask(ctx, snap.Task.ID); err != nil || len(before.Workers) != 0 {
 		t.Fatalf("editing dispatch draft spawned workers: %+v (%v)", before.Workers, err)
 	}
 	click("确认派出")
@@ -148,7 +149,7 @@ func TestWorkbenchConversationAndDispatchForms(t *testing.T) {
 	if worker.TaskID != snap.Task.ID || worker.Name != "导出验证" || worker.Role != protocol.RoleVerifier || worker.ProfileID != "verify" {
 		t.Fatalf("unexpected worker: %+v", worker)
 	}
-	board, err := client.ListBoard(ctx, snap.Task.ID, 0)
+	board, err := cli.ListBoard(ctx, snap.Task.ID, client.ListBoardOptions{})
 	if err != nil || len(board.Posts) != 1 || board.Posts[0].Kind != protocol.PostBrief || board.Posts[0].Body != brief {
 		t.Fatalf("expected the assignment on the task board, got %+v (%v)", board.Posts, err)
 	}
@@ -178,7 +179,7 @@ func TestWorkbenchConversationAndDispatchForms(t *testing.T) {
 	if !tester.HasText("请选择当前项目可用的 Agent") {
 		t.Fatalf("old project preset did not prompt for a new selection: %q", tester.Texts())
 	}
-	if tasks, err := client.ListTasks(ctx); err != nil || len(tasks) != 2 {
+	if tasks, err := cli.ListTasks(ctx, client.ListTasksFilter{}); err != nil || len(tasks.Tasks) != 2 {
 		t.Fatalf("expired preset started a conversation: %+v (%v)", tasks, err)
 	}
 }

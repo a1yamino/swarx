@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/protocol"
 	"github.com/a1yamino/swarx/internal/ptyhost"
 )
@@ -27,7 +28,7 @@ type streamChunk struct {
 	data   []byte
 }
 
-// remotePTYConn adapts a daemon ptyhost.FrameConn (Mirror mode) to mygo's
+// remotePTYConn adapts a daemon client.PTYConn (Mirror mode) to mygo's
 // terminal.Options.Conn interface with ResizeByConn: true.
 //
 // In-band PTYFrameResize events are applied strictly inside Read() immediately
@@ -35,7 +36,7 @@ type streamChunk struct {
 // Ghostty emulator lays out every byte at the exact server dimensions.
 type remotePTYConn struct {
 	sessionID string
-	fc        *ptyhost.FrameConn
+	fc        *client.PTYConn
 	onTheme   func(*terminal.Theme) error
 	onExit    func(code int)
 
@@ -49,7 +50,7 @@ type remotePTYConn struct {
 	done      chan struct{}
 }
 
-func newRemotePTYConn(sessionID string, fc *ptyhost.FrameConn, onTheme func(*terminal.Theme) error, onExit func(int)) *remotePTYConn {
+func newRemotePTYConn(sessionID string, fc *client.PTYConn, onTheme func(*terminal.Theme) error, onExit func(int)) *remotePTYConn {
 	c := &remotePTYConn{
 		sessionID: sessionID,
 		fc:        fc,
@@ -160,7 +161,7 @@ func (c *remotePTYConn) Write(p []byte) (int, error) {
 	}
 	cp := make([]byte, len(p))
 	copy(cp, p)
-	if err := c.fc.WriteFrame(protocol.PTYFrame{
+	if err := c.fc.SendFrame(protocol.PTYFrame{
 		Type:      protocol.PTYFrameInput,
 		SessionID: c.sessionID,
 		Data:      cp,
@@ -176,7 +177,7 @@ func (c *remotePTYConn) ResizePixels(cols, rows, cellWidth, cellHeight int) erro
 	if cols <= 0 || rows <= 0 {
 		return nil
 	}
-	return c.fc.WriteFrame(protocol.PTYFrame{
+	return c.fc.SendFrame(protocol.PTYFrame{
 		Type:      protocol.PTYFrameResize,
 		SessionID: c.sessionID,
 		Cols:      cols,
@@ -204,7 +205,7 @@ func (c *remotePTYConn) UseTheme(theme *terminal.Theme) error {
 // ClearScreen forwards user Cmd+K / context-menu Clear to the daemon's
 // headless server terminal so client and server scrollback never diverge.
 func (c *remotePTYConn) ClearScreen() error {
-	return c.fc.WriteFrame(protocol.PTYFrame{
+	return c.fc.SendFrame(protocol.PTYFrame{
 		Type:      protocol.PTYFrameClear,
 		SessionID: c.sessionID,
 		Timestamp: time.Now().UTC(),
@@ -226,14 +227,14 @@ func (c *remotePTYConn) Close() error {
 
 func attachRemoteTerminal(
 	ctx context.Context,
-	client *DaemonClient,
+	cli *client.Client,
 	sessionID string,
 	hooks terminalAttachHooks,
 ) (*terminal.Terminal, *remotePTYConn, error) {
 	if err := terminal.Load(); err != nil {
 		return nil, nil, err
 	}
-	fc, err := client.AttachPTY(ctx, sessionID)
+	fc, err := cli.AttachPTY(ctx, sessionID, client.PTYAttachOptions{Mode: client.PTYAttachMirror})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -241,9 +242,13 @@ func attachRemoteTerminal(
 		sessionID,
 		fc,
 		func(theme *terminal.Theme) error {
+			payload := ptyhost.ThemePayloadFrom(theme)
+			if payload == nil {
+				return nil
+			}
 			tctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			return client.SyncPTYTheme(tctx, sessionID, theme)
+			return cli.SyncPTYTheme(tctx, sessionID, payload)
 		},
 		hooks.OnExit,
 	)

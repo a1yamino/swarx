@@ -56,7 +56,7 @@ func TestProfileEditorScopeThroughDaemon(t *testing.T) {
 	if err := srv.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	cli := NewDaemonClient(srv.SocketPath())
+	cli := newDaemonClient(srv.SocketPath())
 
 	wb := NewWorkbench(cli, repo, "/bin/sh")
 	tt := ui.NewTester(wb.View, 1100, 840)
@@ -163,7 +163,7 @@ func TestProfileEditorQuickAuthorizeDetectedDrivers(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cli := NewDaemonClient(srv.SocketPath())
+	cli := newDaemonClient(srv.SocketPath())
 	wb := NewWorkbench(cli, "", "")
 	if err := wb.RefreshAll(ctx); err != nil {
 		t.Fatal(err)

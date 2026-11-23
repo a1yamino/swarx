@@ -208,7 +208,7 @@ func EvaluateWorkerAttention(
 				Badge:       "等待权限",
 				Summary:     fmt.Sprintf("%s: %s", p.ToolName, truncateRunes(p.CommandOrPath, 32)),
 				ActionLabel: "去审批",
-				TargetTab:   sideTabPermissions,
+				TargetTab:   sideTabBoard,
 				Priority:    1,
 			}
 		}
@@ -224,7 +224,7 @@ func EvaluateWorkerAttention(
 			Badge:       "等待权限",
 			Summary:     "权限确认挂起中",
 			ActionLabel: "去审批",
-			TargetTab:   sideTabPermissions,
+			TargetTab:   sideTabBoard,
 			Priority:    1,
 		}
 	}
@@ -245,7 +245,7 @@ func EvaluateWorkerAttention(
 			Badge:       "返工熔断",
 			Summary:     fmt.Sprintf("返工已达 %d/%d 轮上限", worker.ReworkCount, limit),
 			ActionLabel: "处理熔断",
-			TargetTab:   sideTabActivity,
+			TargetTab:   sideTabBoard,
 			Priority:    2,
 		}
 	}
@@ -266,7 +266,7 @@ func EvaluateWorkerAttention(
 			Badge:       "配额耗尽",
 			Summary:     summary,
 			ActionLabel: "换预设续跑",
-			TargetTab:   sideTabActivity,
+			TargetTab:   sideTabBoard,
 			Priority:    3,
 		}
 	}
@@ -284,7 +284,7 @@ func EvaluateWorkerAttention(
 				Badge:       "待答复",
 				Summary:     truncateRunes(post.Body, 32),
 				ActionLabel: "答复澄清",
-				TargetTab:   sideTabInbox,
+				TargetTab:   sideTabBoard,
 				Priority:    4,
 			}
 		}
@@ -300,7 +300,7 @@ func EvaluateWorkerAttention(
 			Badge:       "待答复",
 			Summary:     "等待负责人或用户澄清",
 			ActionLabel: "答复澄清",
-			TargetTab:   sideTabInbox,
+			TargetTab:   sideTabBoard,
 			Priority:    4,
 		}
 	}
@@ -324,7 +324,7 @@ func EvaluateWorkerAttention(
 				Badge:       "等待合入",
 				Summary:     fmt.Sprintf("%s · %s", wm.BranchName, mergeReasonLabel(wm.Reason)),
 				ActionLabel: "处理合入",
-				TargetTab:   sideTabInbox,
+				TargetTab:   sideTabBoard,
 				Priority:    5,
 			}
 		}
@@ -408,7 +408,7 @@ func EvaluateTaskAttention(
 			Badge:       fmt.Sprintf("等待权限(%d)", len(pendingPerms)),
 			Summary:     fmt.Sprintf("%s: %s", p.ToolName, truncateRunes(p.CommandOrPath, 30)),
 			ActionLabel: "去审批",
-			TargetTab:   sideTabPermissions,
+			TargetTab:   sideTabBoard,
 			Priority:    1,
 		})
 	}
@@ -439,7 +439,7 @@ func EvaluateTaskAttention(
 			Badge:       "返工熔断",
 			Summary:     summary,
 			ActionLabel: "处理熔断",
-			TargetTab:   sideTabActivity,
+			TargetTab:   sideTabBoard,
 			Priority:    2,
 		})
 	}
@@ -456,7 +456,7 @@ func EvaluateTaskAttention(
 			Badge:       "待答复",
 			Summary:     fmt.Sprintf("@%s: %s", post.AuthorID, truncateRunes(post.Body, 26)),
 			ActionLabel: "答复澄清",
-			TargetTab:   sideTabInbox,
+			TargetTab:   sideTabBoard,
 			Priority:    4,
 		})
 	}
@@ -478,7 +478,7 @@ func EvaluateTaskAttention(
 			Badge:       "等待合入",
 			Summary:     fmt.Sprintf("%s · %s", wm.BranchName, mergeReasonLabel(wm.Reason)),
 			ActionLabel: "处理合入",
-			TargetTab:   sideTabInbox,
+			TargetTab:   sideTabBoard,
 			Priority:    5,
 		})
 	} else if task.Status == protocol.TaskWaitingMerge {
@@ -490,7 +490,7 @@ func EvaluateTaskAttention(
 			Badge:       "等待合入",
 			Summary:     "分支等待用户授权合入",
 			ActionLabel: "处理合入",
-			TargetTab:   sideTabInbox,
+			TargetTab:   sideTabBoard,
 			Priority:    5,
 		})
 	}
@@ -520,112 +520,6 @@ func collectPendingPerms(snap *protocol.TaskSnapshot, inbox protocol.InboxRespon
 	return out
 }
 
-// ActiveWorkerToolSummary returns a concise live tool action string for a
-// worker from SSE WorkerActivityEvent history or fallback snapshot state.
-func ActiveWorkerToolSummary(
-	worker protocol.Worker,
-	activities []protocol.WorkerActivityEvent,
-	pendingPerms []protocol.PermissionRequest,
-) string {
-	for i := len(activities) - 1; i >= 0; i-- {
-		act := activities[i]
-		if (act.WorkerID != "" && act.WorkerID == worker.ID) ||
-			(act.WorkerName != "" && act.WorkerName == worker.Name) {
-			return formatActivitySummary(act)
-		}
-	}
-	for _, p := range pendingPerms {
-		if p.Decision == protocol.DecisionPending && p.WorkerID == worker.ID {
-			return fmt.Sprintf("请求 %s: %s", p.ToolName, truncateRunes(p.CommandOrPath, 24))
-		}
-	}
-	switch worker.Status {
-	case protocol.WorkerWaitingPermission:
-		return "等待权限审批"
-	case protocol.WorkerWaitingClarification:
-		return "等待澄清答复"
-	case protocol.WorkerQuotaExhausted:
-		return "配额耗尽 · 需换预设"
-	case protocol.WorkerFailed:
-		if worker.LastError != "" {
-			return "失败: " + truncateRunes(worker.LastError, 24)
-		}
-		return "执行失败"
-	case protocol.WorkerRunning:
-		return "执行中"
-	case protocol.WorkerStarting:
-		return "启动中"
-	case protocol.WorkerStopped:
-		return "已停止"
-	default:
-		return "待命"
-	}
-}
-
-// ActiveTaskToolSummary returns the most relevant active tool action string
-// across all workers in a task for display on the task rail card.
-func ActiveTaskToolSummary(
-	snap *protocol.TaskSnapshot,
-	activities []protocol.WorkerActivityEvent,
-	pendingPerms []protocol.PermissionRequest,
-) string {
-	if len(activities) > 0 {
-		act := activities[len(activities)-1]
-		prefix := ""
-		if act.WorkerName != "" {
-			prefix = "@" + act.WorkerName + " "
-		}
-		return prefix + formatActivitySummary(act)
-	}
-	if len(pendingPerms) > 0 {
-		p := pendingPerms[0]
-		return fmt.Sprintf("权限: %s (%s)", p.ToolName, truncateRunes(p.CommandOrPath, 22))
-	}
-	if snap != nil {
-		for _, wk := range snap.Workers {
-			if wk.Status == protocol.WorkerRunning || wk.Status.Blocked() || wk.Status == protocol.WorkerQuotaExhausted {
-				return "@" + wk.Name + " " + ActiveWorkerToolSummary(wk, nil, pendingPerms)
-			}
-		}
-		if len(snap.Workers) > 0 {
-			return fmt.Sprintf("%d 名成员待命", len(snap.Workers))
-		}
-	}
-	return "前台待命"
-}
-
-func formatActivitySummary(act protocol.WorkerActivityEvent) string {
-	switch {
-	case act.ToolName != "" && act.Text != "":
-		return fmt.Sprintf("%s · %s", act.ToolName, truncateRunes(act.Text, 24))
-	case act.ToolName != "":
-		return "工具: " + act.ToolName
-	case act.Text != "":
-		return truncateRunes(act.Text, 30)
-	case act.Kind != "":
-		return act.Kind
-	default:
-		return "活动中"
-	}
-}
-
-// RecentWorkerActivities returns up to limit most recent activities (newest first)
-// belonging to worker.
-func RecentWorkerActivities(worker protocol.Worker, activities []protocol.WorkerActivityEvent, limit int) []protocol.WorkerActivityEvent {
-	if limit <= 0 || len(activities) == 0 {
-		return nil
-	}
-	var out []protocol.WorkerActivityEvent
-	for i := len(activities) - 1; i >= 0 && len(out) < limit; i-- {
-		act := activities[i]
-		if (act.WorkerID != "" && act.WorkerID == worker.ID) ||
-			(act.WorkerName != "" && act.WorkerName == worker.Name) {
-			out = append(out, act)
-		}
-	}
-	return out
-}
-
 // LatestWorkerFailureSummary extracts the most recent escalation or verification
 // failure summary relevant to worker from the board, falling back to LastError.
 func LatestWorkerFailureSummary(worker protocol.Worker, board []protocol.BoardPost) string {
@@ -652,38 +546,6 @@ func LatestWorkerFailureSummary(worker protocol.Worker, board []protocol.BoardPo
 	}
 	if strings.TrimSpace(worker.LastError) != "" {
 		return strings.TrimSpace(worker.LastError)
-	}
-	return ""
-}
-
-// LatestWorkerBoardSummary returns the most recent non-empty message body posted
-// by worker on the task board, formatted as a concise single-line preview.
-func LatestWorkerBoardSummary(worker protocol.Worker, board []protocol.BoardPost) string {
-	for i := len(board) - 1; i >= 0; i-- {
-		p := board[i]
-		if p.AuthorID == "" {
-			continue
-		}
-		if p.AuthorID == worker.Name || p.AuthorID == worker.ID ||
-			(worker.Name != "" && strings.EqualFold(p.AuthorID, worker.Name)) {
-			if body := truncateRunes(p.Body, 32); body != "" {
-				return "💬 " + body
-			}
-		}
-	}
-	return ""
-}
-
-// LatestTaskBoardSummary returns the most recent non-empty board post body as a
-// concise single-line preview.
-func LatestTaskBoardSummary(board []protocol.BoardPost) string {
-	for i := len(board) - 1; i >= 0; i-- {
-		if body := truncateRunes(board[i].Body, 32); body != "" {
-			if board[i].AuthorID != "" {
-				return fmt.Sprintf("💬 @%s: %s", board[i].AuthorID, body)
-			}
-			return "💬 " + body
-		}
 	}
 	return ""
 }

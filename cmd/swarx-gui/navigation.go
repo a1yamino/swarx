@@ -67,39 +67,24 @@ func (w *Workbench) closePage() {
 // originating task and target triage panel.
 func (w *Workbench) HandleNotificationClick(notificationID string) {
 	taskID := ""
-	targetTab := sideTabStream
+	targetTab := sideTabBoard
 
 	switch {
 	case strings.HasPrefix(notificationID, "perm:"):
 		taskID = strings.TrimPrefix(notificationID, "perm:")
-		targetTab = sideTabPermissions
+		targetTab = sideTabBoard
 	case strings.HasPrefix(notificationID, "clarify:"):
 		taskID = strings.TrimPrefix(notificationID, "clarify:")
-		targetTab = sideTabInbox
+		targetTab = sideTabBoard
 	case strings.HasPrefix(notificationID, "rework:"):
 		taskID = strings.TrimPrefix(notificationID, "rework:")
-		targetTab = sideTabActivity
+		targetTab = sideTabBoard
 	case strings.HasPrefix(notificationID, "merge:"):
 		taskID = strings.TrimPrefix(notificationID, "merge:")
-		targetTab = sideTabInbox
+		targetTab = sideTabBoard
 	case strings.HasPrefix(notificationID, "ready:"):
 		taskID = strings.TrimPrefix(notificationID, "ready:")
-		targetTab = sideTabStream
-	case strings.HasPrefix(notificationID, "wait-perm-"):
-		taskID = strings.TrimPrefix(notificationID, "wait-perm-")
-		targetTab = sideTabPermissions
-	case strings.HasPrefix(notificationID, "wait-clarify-"):
-		taskID = strings.TrimPrefix(notificationID, "wait-clarify-")
-		targetTab = sideTabInbox
-	case strings.HasPrefix(notificationID, "wait-rework-"):
-		taskID = strings.TrimPrefix(notificationID, "wait-rework-")
-		targetTab = sideTabActivity
-	case strings.HasPrefix(notificationID, "wait-merge-"):
-		taskID = strings.TrimPrefix(notificationID, "wait-merge-")
-		targetTab = sideTabInbox
-	case strings.HasPrefix(notificationID, "wait-ready-"):
-		taskID = strings.TrimPrefix(notificationID, "wait-ready-")
-		targetTab = sideTabStream
+		targetTab = sideTabBoard
 	}
 	if taskID == "" {
 		if len(w.uiAttentionQueue) > 0 {

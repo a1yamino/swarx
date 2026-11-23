@@ -18,7 +18,17 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
+
+	"github.com/a1yamino/swarx/internal/client"
 )
+
+func newDaemonClient(socketPath string) *client.Client {
+	return client.New(client.Options{
+		SocketPath:       socketPath,
+		DisableAutoStart: true,
+		RequestTimeout:   15 * time.Second,
+	})
+}
 
 type guiShell struct {
 	mu             sync.Mutex
@@ -47,7 +57,7 @@ func parseTaskFlagFromArgs(args []string) string {
 }
 
 func main() {
-	socketFlag := flag.String("socket", DefaultSocketPath(), "path to swarxd Unix socket (default: $SWARX_SOCKET or ~/.local/state/swarx/swarxd.sock)")
+	socketFlag := flag.String("socket", client.DefaultSocketPath(), "path to swarxd Unix socket (default: $SWARX_SOCKET or ~/.local/state/swarx/swarxd.sock)")
 	workspaceFlag := flag.String("workspace", "", "default workspace directory when starting a new foreground PTY session")
 	cmdFlag := flag.String("cmd", "", "override the foreground command (defaults to the selected task lead)")
 	taskFlag := flag.String("task", "", "focus the given task ID on startup")
@@ -108,8 +118,8 @@ func main() {
 			log.Fatal(err)
 		}
 	}
-	client := NewDaemonClient(*socketFlag)
-	wb := NewWorkbench(client, *workspaceFlag, *cmdFlag)
+	daemonCli := newDaemonClient(*socketFlag)
+	wb := NewWorkbench(daemonCli, *workspaceFlag, *cmdFlag)
 	wb.EnablePrefs("")
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -256,7 +266,7 @@ func main() {
 		}
 
 		go func() {
-			maybeLazyStartDaemon(ctx, client)
+			maybeLazyStartDaemon(ctx, daemonCli)
 			rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
 			_ = wb.RefreshAll(rctx)
 			rcancel()
@@ -375,7 +385,7 @@ func (s *guiShell) shutdown() {
 // maybeLazyStartDaemon makes a best-effort, non-fatal attempt to start
 // swarxd if the Unix socket is unreachable and a `swarx` binary is
 // available alongside the GUI executable or in PATH.
-func maybeLazyStartDaemon(ctx context.Context, c *DaemonClient) {
+func maybeLazyStartDaemon(ctx context.Context, c *client.Client) {
 	if c == nil || ctx.Err() != nil {
 		return
 	}

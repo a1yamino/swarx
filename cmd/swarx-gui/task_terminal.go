@@ -16,6 +16,7 @@ import (
 	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/protocol"
 )
 
@@ -72,9 +73,13 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 		return nil
 	}
 
-	sessions, err := w.client.ListPTYSessions(ctx)
+	sessionsResp, err := w.client.ListPTYSessions(ctx, client.ListPTYFilter{})
 	if err != nil {
 		return err
+	}
+	var sessions []protocol.PTYSession
+	if sessionsResp != nil {
+		sessions = sessionsResp.Sessions
 	}
 	target := ""
 	for _, session := range sessions {
@@ -125,11 +130,11 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 		if err != nil {
 			return err
 		}
-		session, err := w.client.CreatePTYSession(ctx, req)
+		created, err := w.client.CreatePTYSession(ctx, req)
 		if err != nil {
 			return err
 		}
-		target = session.ID
+		target = created.Session.ID
 	} else if action != reconnectTerminal && cachedEntry != nil && cachedEntry.sessionID == target {
 		// Fast 0ms LRU cache hit!
 		w.mu.Lock()

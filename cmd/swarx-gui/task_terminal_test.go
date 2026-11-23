@@ -24,7 +24,7 @@ func TestHostedLeadReceivesExistingTask(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	w := NewWorkbench(NewDaemonClient(d.sockPath), "", "")
+	w := NewWorkbench(newDaemonClient(d.sockPath), "", "")
 	defer w.DetachPTY()
 	for _, tc := range []struct{ taskID, agent string }{{"task_csv", protocol.AgentAntigravity}, {"task_bench", protocol.AgentCodex}} {
 		t.Run(tc.agent, func(t *testing.T) {
@@ -81,7 +81,7 @@ func TestQuickLaunchEmptyGoalStartsCleanInteractiveCLI(t *testing.T) {
 		}
 	}
 
-	w := NewWorkbench(NewDaemonClient(d.sockPath), "", "")
+	w := NewWorkbench(newDaemonClient(d.sockPath), "", "")
 	defer w.DetachPTY()
 
 	for _, tc := range []struct{ taskID, agent string }{{"task_csv", protocol.AgentAntigravity}, {"task_bench", protocol.AgentCodex}} {
@@ -133,7 +133,7 @@ func TestExtensibleLeadTerminalSupportsShellAndCustomCommands(t *testing.T) {
 	t.Setenv("SHELL", shellBin)
 
 	wsDir := t.TempDir()
-	w := NewWorkbench(NewDaemonClient("/tmp/unused.sock"), wsDir, "")
+	w := NewWorkbench(newDaemonClient("/tmp/unused.sock"), wsDir, "")
 
 	shellReq, err := w.leadTerminalRequest(protocol.TaskSnapshot{
 		Task:      protocol.Task{ID: "t_sh", LeadAgent: "shell"},
@@ -205,7 +205,7 @@ func TestResumeLeadTerminalMatchesCodexSessionAndAgyContinue(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	w := NewWorkbench(NewDaemonClient("/tmp/unused.sock"), wsDir, "")
+	w := NewWorkbench(newDaemonClient("/tmp/unused.sock"), wsDir, "")
 
 	codexReq, err := w.leadTerminalRequest(protocol.TaskSnapshot{
 		Task:      protocol.Task{ID: "task_resume_1", LeadAgent: protocol.AgentCodex, CreatedAt: now},

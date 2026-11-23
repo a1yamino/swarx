@@ -1,16 +1,9 @@
 package main
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/a1yamino/swarx/internal/protocol"
-)
-
-const (
-	railFilterActive  = 0 // 进行中
-	railFilterBlocked = 1 // 阻塞
-	railFilterAll     = 2 // 全部
 )
 
 func workerStatusLabel(s protocol.WorkerStatus) string {
@@ -111,79 +104,4 @@ func mergeReasonLabel(reason string) string {
 	default:
 		return reason
 	}
-}
-
-// taskStageProgress returns the active stage index (0..4), stage labels, and
-// a concise detail badge string for tasks that have background workers.
-func taskStageProgress(snap *protocol.TaskSnapshot, inbox protocol.InboxResponse, board []protocol.BoardPost) (step int, labels [5]string, detail string) {
-	labels = [5]string{"派工", "执行", "验证", "合入", "完工"}
-	if snap == nil {
-		return 0, labels, ""
-	}
-	task := snap.Task
-	if task.Status.Terminal() {
-		return 4, labels, taskStatusLabel(task.Status)
-	}
-
-	limit := task.ReworkLimit
-	if limit <= 0 {
-		limit = protocol.DefaultReworkLimit
-	}
-	maxRework := 0
-	runningCount := 0
-	verifierActive := false
-	for _, wk := range snap.Workers {
-		if wk.ReworkCount > maxRework {
-			maxRework = wk.ReworkCount
-		}
-		if wk.Status == protocol.WorkerRunning || wk.Status == protocol.WorkerStarting {
-			runningCount++
-			if wk.Role == protocol.RoleVerifier {
-				verifierActive = true
-			}
-		}
-	}
-
-	var latestSubmitSeq, latestPassSeq, latestFailSeq int64
-	for _, p := range board {
-		switch p.Kind {
-		case protocol.PostSubmitVerify:
-			if p.Seq > latestSubmitSeq {
-				latestSubmitSeq = p.Seq
-			}
-		case protocol.PostVerifyPass:
-			if p.Seq > latestPassSeq {
-				latestPassSeq = p.Seq
-			}
-		case protocol.PostVerifyFail:
-			if p.Seq > latestFailSeq {
-				latestFailSeq = p.Seq
-			}
-		}
-	}
-
-	switch {
-	case len(snap.Workers) == 0:
-		step = 0
-	case task.Status == protocol.TaskWaitingMerge || len(inbox.WaitingMerge) > 0:
-		step = 3
-	case latestPassSeq > 0 && latestPassSeq >= latestSubmitSeq && latestPassSeq >= latestFailSeq && runningCount == 0:
-		step = 3
-	case verifierActive || (latestSubmitSeq > 0 && latestSubmitSeq > latestPassSeq && latestSubmitSeq > latestFailSeq):
-		step = 2
-	default:
-		step = 1
-	}
-
-	switch {
-	case maxRework >= limit:
-		detail = fmt.Sprintf("熔断 %d/%d 轮", maxRework, limit)
-	case maxRework > 0:
-		detail = fmt.Sprintf("返工 %d/%d 轮", maxRework, limit)
-	case task.Status == protocol.TaskWaitingMerge || len(inbox.WaitingMerge) > 0:
-		detail = "待确认合入"
-	case runningCount > 0:
-		detail = fmt.Sprintf("%d 名成员执行中", runningCount)
-	}
-	return step, labels, detail
 }

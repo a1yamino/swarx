@@ -164,7 +164,7 @@ func (w *Workbench) toggleDiffTab() {
 	}
 	w.inspectorOverride[w.uiTaskID] = true
 	if w.sideTab == sideTabDiff {
-		w.sideTab = sideTabStream
+		w.sideTab = sideTabBoard
 	} else {
 		w.sideTab = sideTabDiff
 	}

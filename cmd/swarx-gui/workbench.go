@@ -15,6 +15,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
 
+	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/protocol"
 )
 
@@ -22,11 +23,6 @@ const (
 	sideTabBoard = iota
 	sideTabMembers
 	sideTabDiff
-
-	sideTabStream      = sideTabBoard
-	sideTabActivity    = sideTabBoard
-	sideTabPermissions = sideTabBoard
-	sideTabInbox       = sideTabBoard
 
 	defaultRailWidth  = 264
 	defaultSplitWidth = 520
@@ -88,7 +84,7 @@ func (s *workbenchStore) bump() {
 // native desktop workbench.
 type Workbench struct {
 	visibleDiffTask string
-	client          *DaemonClient
+	client          *client.Client
 	workspaceDir    string
 	defaultCmd      string
 
@@ -120,8 +116,10 @@ type Workbench struct {
 	alwaysAllow          bool
 	focusedWorkerID      string
 
-	boardScroll        ui.ScrollState
-	inspectorOverride  map[string]bool   // taskID -> explicit user show/hide override
+	boardScroll         ui.ScrollState
+	highlightedBoardSeq int64
+	jumpBoardSeq        int64
+	inspectorOverride   map[string]bool   // taskID -> explicit user show/hide override
 	workerConsoleDraft map[string]string // workerID -> direct console command draft
 	mdOpts             markdown.Options
 	boardMDOpts        markdown.Options
@@ -187,9 +185,9 @@ type Workbench struct {
 	uiPendingToasts    []ui.Toast
 }
 
-func NewWorkbench(client *DaemonClient, workspaceDir, defaultCmd string) *Workbench {
+func NewWorkbench(cli *client.Client, workspaceDir, defaultCmd string) *Workbench {
 	w := &Workbench{
-		client:             client,
+		client:             cli,
 		workspaceDir:       workspaceDir,
 		defaultCmd:         defaultCmd,
 		railW:              defaultRailWidth,
@@ -375,17 +373,27 @@ func (w *Workbench) RefreshAll(ctx context.Context) error {
 		return err
 	}
 
-	tasks, err := w.client.ListTasks(ctx)
+	tasksResp, err := w.client.ListTasks(ctx, client.ListTasksFilter{})
 	if err != nil {
 		w.setNotice(fmt.Sprintf("读取对话列表失败: %v", err))
 		return err
 	}
-	sessions, _ := w.client.ListPTYSessions(ctx)
+	var tasks []protocol.Task
+	if tasksResp != nil {
+		tasks = tasksResp.Tasks
+	}
+	sessionsResp, _ := w.client.ListPTYSessions(ctx, client.ListPTYFilter{})
+	var sessions []protocol.PTYSession
+	if sessionsResp != nil {
+		sessions = sessionsResp.Sessions
+	}
 
 	w.mu.Lock()
 	w.store.connected = true
 	w.store.connError = ""
-	w.store.daemonInfo = health
+	if health != nil {
+		w.store.daemonInfo = *health
+	}
 	w.store.tasks = tasks
 	w.store.ptySessions = sessions
 	activeID := w.store.activeTaskID
@@ -437,7 +445,7 @@ func (w *Workbench) RefreshAll(ctx context.Context) error {
 		if profResp, pErr := w.client.ListProfiles(ctx, protocol.ListProfilesRequest{
 			WorkspacePath: strings.TrimSpace(w.workspaceDir),
 			IncludeDetect: true,
-		}); pErr == nil {
+		}); pErr == nil && profResp != nil {
 			w.mu.Lock()
 			w.store.baseProfiles = profResp.Profiles
 			w.store.candidates = profResp.Candidates
@@ -459,26 +467,39 @@ func (w *Workbench) refreshTaskDetails(ctx context.Context, taskID string, loadP
 	if taskID == "" {
 		return nil
 	}
-	snap, err := w.client.GetTaskSnapshot(ctx, taskID)
-	if err != nil {
+	snapPtr, err := w.client.GetTask(ctx, taskID)
+	if err != nil || snapPtr == nil {
 		if loadProfiles {
+			errMsg := ""
+			if err != nil {
+				errMsg = err.Error()
+			}
 			w.mu.Lock()
-			w.store.profiles[taskID] = taskProfileList{err: err.Error()}
+			w.store.profiles[taskID] = taskProfileList{err: errMsg}
 			w.store.bump()
 			w.mu.Unlock()
 		}
 		w.setNotice(fmt.Sprintf("读取对话 %s 失败: %v", taskID, err))
 		return err
 	}
-	boardResp, _ := w.client.ListBoard(ctx, taskID, 0)
-	inboxResp, _ := w.client.GetInbox(ctx, taskID, protocol.MemberLead)
-	var diffResp protocol.DiffResponse
+	snap := *snapPtr
+	boardResp, _ := w.client.ListBoard(ctx, taskID, client.ListBoardOptions{})
+	var boardPosts []protocol.BoardPost
+	if boardResp != nil {
+		boardPosts = boardResp.Posts
+	}
+	inboxResp, _ := w.client.Inbox(ctx, taskID, protocol.MemberLead)
+	var inbox protocol.InboxResponse
+	if inboxResp != nil {
+		inbox = *inboxResp
+	}
+	var diffResp *protocol.DiffResponse
 	var diffErr error
 	if fetchDiff {
-		diffResp, diffErr = w.client.GetDiff(ctx, taskID)
+		diffResp, diffErr = w.client.Diff(ctx, taskID, client.DiffOptions{})
 	}
 
-	var profResp protocol.ListProfilesResponse
+	var profResp *protocol.ListProfilesResponse
 	var profErr error
 	if loadProfiles {
 		profResp, profErr = w.client.ListProfiles(ctx, protocol.ListProfilesRequest{
@@ -491,9 +512,9 @@ func (w *Workbench) refreshTaskDetails(ctx context.Context, taskID string, loadP
 
 	w.mu.Lock()
 	w.store.snapshots[taskID] = snap
-	w.store.boards[taskID] = boardResp.Posts
-	w.store.inboxes[taskID] = inboxResp
-	if fetchDiff && diffErr == nil {
+	w.store.boards[taskID] = boardPosts
+	w.store.inboxes[taskID] = inbox
+	if fetchDiff && diffErr == nil && diffResp != nil {
 		w.store.diffs[taskID] = visibleDiffs(diffResp.Diffs)
 	}
 	if len(snap.RecentActivities) > 0 {
@@ -506,7 +527,7 @@ func (w *Workbench) refreshTaskDetails(ctx context.Context, taskID string, loadP
 	if snap.Task.Status.Terminal() {
 		delete(w.store.escalations, taskID)
 	} else {
-		boardEsc, escSeq, _, boardResolved, resolvedSeq := boardEscalationState(boardResp.Posts)
+		boardEsc, escSeq, _, boardResolved, resolvedSeq := boardEscalationState(boardPosts)
 		if boardEsc {
 			if cur, ok := w.store.escalations[taskID]; !ok || escSeq > cur {
 				w.store.escalations[taskID] = escSeq
@@ -518,11 +539,14 @@ func (w *Workbench) refreshTaskDetails(ctx context.Context, taskID string, loadP
 		}
 	}
 	if loadProfiles {
-		list := taskProfileList{items: profResp.Profiles}
+		var list taskProfileList
 		if profErr != nil {
 			list.err = profErr.Error()
-		} else if len(profResp.Candidates) > 0 {
-			w.store.candidates = profResp.Candidates
+		} else if profResp != nil {
+			list.items = profResp.Profiles
+			if len(profResp.Candidates) > 0 {
+				w.store.candidates = profResp.Candidates
+			}
 		}
 		w.store.profiles[taskID] = list
 	}
@@ -572,13 +596,26 @@ func mergeWorkerActivities(existing, incoming []protocol.WorkerActivityEvent) []
 
 // RunEventLoop subscribes to daemon SSE events with automatic backoff reconnect.
 func (w *Workbench) RunEventLoop(ctx context.Context) {
+	var lastEventID string
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		err := w.client.SubscribeEvents(ctx, "", func(ev protocol.StreamEvent) {
-			w.HandleStreamEvent(ctx, ev)
+		stream, err := w.client.SubscribeEvents(ctx, client.SubscribeOptions{
+			LastEventID: lastEventID,
 		})
+		if err == nil {
+			for ev := range stream.Events() {
+				if ev.ID != "" {
+					lastEventID = ev.ID
+				}
+				w.HandleStreamEvent(ctx, ev)
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			err = stream.Err()
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -687,9 +724,9 @@ func (w *Workbench) HandleStreamEvent(ctx context.Context, ev protocol.StreamEve
 			rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
 			if targetTaskID != "" {
-				if tasks, err := w.client.ListTasks(rctx); err == nil {
+				if tasksResp, err := w.client.ListTasks(rctx, client.ListTasksFilter{}); err == nil && tasksResp != nil {
 					w.mu.Lock()
-					w.store.tasks = tasks
+					w.store.tasks = tasksResp.Tasks
 					w.store.bump()
 					w.mu.Unlock()
 				}
@@ -867,6 +904,8 @@ func (w *Workbench) syncUIState() {
 		if snap, ok := w.store.snapshots[w.uiTaskID]; ok {
 			snapCopy := snap
 			snapCopy.Workers = slices.Clone(snap.Workers)
+			snapCopy.MemberCursors = slices.Clone(snap.MemberCursors)
+			snapCopy.WorkerStates = slices.Clone(snap.WorkerStates)
 			snapCopy.PendingPermissions = slices.Clone(snap.PendingPermissions)
 			w.uiSnap = &snapCopy
 			w.alwaysAllow = snapCopy.Task.LeadApprovalMode == protocol.ApprovalAlwaysAllow
@@ -892,9 +931,12 @@ func (w *Workbench) refreshOpenDiff(taskID string) {
 		return
 	}
 	w.runAction(func(ctx context.Context) {
-		resp, err := w.client.GetDiff(ctx, taskID)
+		resp, err := w.client.Diff(ctx, taskID, client.DiffOptions{})
 		if err != nil {
 			w.setNotice(fmt.Sprintf("读取 Diff 失败：%v", err))
+			return
+		}
+		if resp == nil {
 			return
 		}
 		w.mu.Lock()
@@ -932,6 +974,8 @@ func (w *Workbench) selectTask(taskID string) {
 		w.focusedWorkerID = ""
 		w.boardRecipient = ""
 		w.boardScroll.Y = 0
+		w.highlightedBoardSeq = 0
+		w.jumpBoardSeq = 0
 		w.diffRejectDraft = ""
 		w.diffRawPatch = ""
 		w.termFindOpen = false
@@ -950,12 +994,30 @@ func (w *Workbench) jumpToAttention(item AttentionItem) {
 	w.page = pageWorkbench
 	w.sideTab = item.TargetTab
 	w.boardScroll.Y = 0
+	w.highlightedBoardSeq = 0
+	w.jumpBoardSeq = 0
 	w.selectTask(item.TaskID)
 	w.focusedWorkerID = ""
 	if item.TaskID != "" {
 		w.inspectorOverride[item.TaskID] = true
 	}
 	w.setNotice(fmt.Sprintf("已跳至阻塞项: %s · %s", item.TaskTitle, item.Badge))
+}
+
+// jumpToBoardPost switches the inspector to Board, highlights seq, and scrolls
+// that post into view on the next frame.
+func (w *Workbench) jumpToBoardPost(seq int64) {
+	if seq <= 0 {
+		return
+	}
+	w.page = pageWorkbench
+	w.sideTab = sideTabBoard
+	if w.uiTaskID != "" {
+		w.inspectorOverride[w.uiTaskID] = true
+	}
+	w.highlightedBoardSeq = seq
+	w.jumpBoardSeq = seq
+	w.requestRedraw()
 }
 
 func (w *Workbench) hasWorkspaceView() bool {
@@ -1452,7 +1514,27 @@ func (w *Workbench) renderWorkerConsolePane(c *ui.Context, wk protocol.Worker) {
 						if wk.HeadSHA != "" {
 							ui.Badge(c.Key("console-sha"), "SHA "+shortSHA(wk.HeadSHA))
 						}
+						if st := w.workerRuntimeState(wk); st != nil {
+							if st.WaitingOn != "" {
+								ui.Badge(c.Key("console-waiting"), "等待 @"+st.WaitingOn).Background(t.Warning).TextColor(t.Background)
+							}
+							ui.Badge(c.Key("console-cursor"), fmt.Sprintf("游标 %d/%d", st.Cursor.LastReadSeq, st.Cursor.LastProcessedSeq))
+							if st.AssignedVerifierName != "" {
+								ui.Badge(c.Key("console-verifier"), "验证: @"+st.AssignedVerifierName)
+							}
+						}
 					})
+					if st := w.workerRuntimeState(wk); st != nil {
+						if st.LastActivityAt != nil && !st.LastActivityAt.IsZero() {
+							ui.Text(c.Key("console-last-act"), "最近活动: "+st.LastActivityAt.Local().Format("15:04:05")).FontSize(11).TextColor(t.TextMuted)
+						}
+						if st.UnverifiedSubmitSeq > 0 {
+							if ui.Button(c.Key("console-unverified-submit"), fmt.Sprintf("待验收送验 #%d", st.UnverifiedSubmitSeq)).
+								Padding(1, 6).FontSize(11).Clicked() {
+								w.jumpToBoardPost(st.UnverifiedSubmitSeq)
+							}
+						}
+					}
 					if wk.WorktreePath != "" {
 						ui.Text(c.Key("console-wt"), "工作目录: "+wk.WorktreePath).FontSize(11).TextColor(t.TextMuted)
 					}
@@ -1674,6 +1756,8 @@ func (w *Workbench) renderSidePanel(c *ui.Context) {
 func (w *Workbench) openBoardTriage() {
 	w.sideTab = sideTabBoard
 	w.boardScroll.Y = 0
+	w.highlightedBoardSeq = 0
+	w.jumpBoardSeq = 0
 	w.requestRedraw()
 }
 
@@ -2038,7 +2122,7 @@ func (w *Workbench) triggerWorkerRetry(taskID string, wk protocol.Worker, prompt
 		defer w.postUI(func() {
 			delete(w.review.workerOpsPending, wk.ID)
 		})
-		if _, err := w.client.RetryWorker(ctx, taskID, wk.ID, prompt); err != nil {
+		if _, err := w.client.RetryWorker(ctx, taskID, wk.ID, protocol.RetryWorkerRequest{Prompt: prompt}); err != nil {
 			w.setNotice(fmt.Sprintf("重试 @%s 失败: %v", wk.Name, err))
 			return
 		}
@@ -2063,7 +2147,10 @@ func (w *Workbench) triggerSwitchProfile(taskID string, wk protocol.Worker, targ
 		defer w.postUI(func() {
 			delete(w.review.workerOpsPending, wk.ID)
 		})
-		resp, err := w.client.SwitchProfile(ctx, taskID, wk.ID, targetProfile, "switched from workbench")
+		resp, err := w.client.SwitchProfile(ctx, taskID, wk.ID, protocol.SwitchProfileRequest{
+			ProfileID: targetProfile,
+			Reason:    "switched from workbench",
+		})
 		if err != nil {
 			w.setNotice(fmt.Sprintf("切换 @%s 预设失败: %v", wk.Name, err))
 			return
@@ -2104,9 +2191,29 @@ func (w *Workbench) renderMembersTab(c *ui.Context) {
 	})
 }
 
+func (w *Workbench) workerRuntimeState(wk protocol.Worker) *protocol.WorkerRuntimeState {
+	if w.uiSnap == nil {
+		return nil
+	}
+	for i := range w.uiSnap.WorkerStates {
+		st := &w.uiSnap.WorkerStates[i]
+		if st.WorkerID != "" && wk.ID != "" {
+			if st.WorkerID == wk.ID {
+				return st
+			}
+			continue
+		}
+		if wk.Name != "" && st.WorkerName == wk.Name {
+			return st
+		}
+	}
+	return nil
+}
+
 func (w *Workbench) renderMemberRow(c *ui.Context, task protocol.Task, wk protocol.Worker) {
 	t := c.Theme()
 	selected := w.focusedWorkerID == wk.ID
+	rtState := w.workerRuntimeState(wk)
 	row := ui.ButtonBase(c).Label("成员 @"+wk.Name+" "+task.ID).
 		Padding(6, 8).Radius(6).FillWidth()
 	if selected {
@@ -2124,7 +2231,17 @@ func (w *Workbench) renderMemberRow(c *ui.Context, task protocol.Task, wk protoc
 				if wk.ProfileID != "" {
 					ui.Text(c, wk.ProfileID).FontSize(10).TextColor(t.TextMuted).SingleLine()
 				}
+				if rtState != nil {
+					parts := []string{fmt.Sprintf("游标 %d/%d", rtState.Cursor.LastReadSeq, rtState.Cursor.LastProcessedSeq)}
+					if rtState.LastActivityAt != nil && !rtState.LastActivityAt.IsZero() {
+						parts = append(parts, "活动 "+rtState.LastActivityAt.Local().Format("15:04:05"))
+					}
+					ui.Text(c.Key("runtime-meta"), strings.Join(parts, " · ")).FontSize(10).TextColor(t.TextMuted).SingleLine()
+				}
 			})
+			if rtState != nil && rtState.WaitingOn != "" {
+				ui.Badge(c.Key("waiting"), "等待 @"+rtState.WaitingOn).Background(t.Warning).TextColor(t.Background)
+			}
 			status := ui.Badge(c.Key("status"), workerStatusLabel(wk.Status))
 			switch wk.Status {
 			case protocol.WorkerWaitingPermission, protocol.WorkerWaitingClarification:
@@ -2228,8 +2345,21 @@ func (w *Workbench) renderBoardPosts(c *ui.Context, pending []protocol.BoardPost
 			continue
 		}
 		pc := c.Key(fmt.Sprintf("post-%d-%s", post.Seq, post.ID))
-		ui.Column(pc).Padding(8).Radius(6).Background(t.Surface).Border(1, t.Border).Gap(4).FillWidth().Children(func() {
-			ui.Row(pc).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+		card := ui.Column(pc).Padding(8).Radius(6).Background(t.Surface).Gap(4).FillWidth()
+		if post.Seq > 0 && post.Seq == w.highlightedBoardSeq {
+			card.Border(1.5, t.Accent)
+		} else {
+			card.Border(1, t.Border)
+		}
+		if post.Seq > 0 && post.Seq == w.jumpBoardSeq {
+			card.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollStart})
+			w.jumpBoardSeq = 0
+		}
+		card.Children(func() {
+			ui.Row(pc.Key("hdr")).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+				if post.Seq > 0 {
+					ui.Text(pc.Key("seq"), fmt.Sprintf("#%d", post.Seq)).Bold().FontSize(11)
+				}
 				ui.Text(pc, "@"+post.AuthorID).Bold().FontSize(12)
 				ui.Badge(pc, boardPostKindLabel(post.Kind))
 				if len(post.Recipients) > 0 {
@@ -2238,9 +2368,98 @@ func (w *Workbench) renderBoardPosts(c *ui.Context, pending []protocol.BoardPost
 				if post.RefSHA != "" {
 					ui.Badge(pc, "SHA "+shortSHA(post.RefSHA))
 				}
+				if post.Kind == protocol.PostVerifyPass || post.Kind == protocol.PostVerifyFail {
+					if submitSeq := boardMetaInt64(post.Metadata, "submit_post_seq"); submitSeq > 0 {
+						if ui.Button(pc.Key("jump-submit"), fmt.Sprintf("原送验 #%d", submitSeq)).
+							Padding(1, 6).FontSize(11).Clicked() {
+							w.jumpToBoardPost(submitSeq)
+						}
+					}
+				}
 			})
+			if post.Kind == protocol.PostSubmitVerify {
+				w.renderSubmitVerifyMeta(pc, post.Metadata)
+			}
 			markdown.View(pc.Key("md"), post.Body, &w.boardMDOpts)
 		})
+	}
+}
+
+func (w *Workbench) renderSubmitVerifyMeta(c *ui.Context, meta map[string]any) {
+	wtPath := boardMetaString(meta, "worktree_path")
+	samples := boardMetaStringSlice(meta, "sample_paths")
+	cmds := boardMetaStringSlice(meta, "verify_commands")
+	if wtPath == "" && len(samples) == 0 && len(cmds) == 0 {
+		return
+	}
+	t := c.Theme()
+	ui.Column(c.Key("submit-meta")).Padding(4, 6).Radius(4).Background(t.Background).Border(1, t.Border).Gap(2).FillWidth().Children(func() {
+		if wtPath != "" {
+			ui.Text(c.Key("wt"), "工作副本: "+wtPath).FontSize(11).TextColor(t.TextMuted).Wrap()
+		}
+		if len(samples) > 0 {
+			ui.Text(c.Key("samples"), "样本: "+strings.Join(samples, ", ")).FontSize(11).TextColor(t.TextMuted).Wrap()
+		}
+		if len(cmds) > 0 {
+			ui.Text(c.Key("cmds"), "复验命令: "+strings.Join(cmds, " ; ")).Font("monospace").FontSize(11).TextColor(t.TextMuted).Wrap()
+		}
+	})
+}
+
+func boardMetaInt64(meta map[string]any, key string) int64 {
+	if len(meta) == 0 {
+		return 0
+	}
+	switch v := meta[key].(type) {
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case float64:
+		return int64(v)
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return n
+		}
+		return 0
+	default:
+		return 0
+	}
+}
+
+func boardMetaString(meta map[string]any, key string) string {
+	if len(meta) == 0 {
+		return ""
+	}
+	v, _ := meta[key].(string)
+	return strings.TrimSpace(v)
+}
+
+func boardMetaStringSlice(meta map[string]any, key string) []string {
+	if len(meta) == 0 {
+		return nil
+	}
+	switch raw := meta[key].(type) {
+	case []string:
+		var out []string
+		for _, item := range raw {
+			if s := strings.TrimSpace(item); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(raw))
+		for _, item := range raw {
+			if s, ok := item.(string); ok {
+				if trimmed := strings.TrimSpace(s); trimmed != "" {
+					out = append(out, trimmed)
+				}
+			}
+		}
+		return out
+	default:
+		return nil
 	}
 }
 

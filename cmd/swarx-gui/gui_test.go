@@ -16,6 +16,7 @@ import (
 	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/protocol"
 	"github.com/a1yamino/swarx/internal/ptyhost"
 )
@@ -23,12 +24,12 @@ import (
 func TestDefaultSocketPathEnvOverride(t *testing.T) {
 	custom := "/tmp/custom-swarxd.sock"
 	t.Setenv("SWARX_SOCKET", custom)
-	if got := DefaultSocketPath(); got != custom {
-		t.Fatalf("DefaultSocketPath() = %q, want %q", got, custom)
+	if got := client.DefaultSocketPath(); got != custom {
+		t.Fatalf("client.DefaultSocketPath() = %q, want %q", got, custom)
 	}
 
 	t.Setenv("SWARX_SOCKET", "")
-	got := DefaultSocketPath()
+	got := client.DefaultSocketPath()
 	if !strings.HasSuffix(got, filepath.Join(".local", "state", "swarx", "swarxd.sock")) {
 		t.Fatalf("unexpected default socket path: %q", got)
 	}
@@ -114,9 +115,12 @@ type testDaemonServer struct {
 	boards     map[string][]protocol.BoardPost
 	inboxes    map[string]protocol.InboxResponse
 	diffs      map[string][]protocol.BranchDiff
-	profiles   []protocol.ProfileView
-	candidates []protocol.DetectedCLI
-	sseClients map[chan protocol.StreamEvent]struct{}
+	profiles        []protocol.ProfileView
+	candidates      []protocol.DetectedCLI
+	sseClients      map[chan protocol.StreamEvent]chan struct{}
+	sseHistory      []protocol.StreamEvent
+	sseLastEventIDs []string
+	healthCalls     int
 
 	stoppedWorkers  []string
 	retriedWorkers  []string
@@ -323,7 +327,7 @@ func startTestDaemonServer(t *testing.T) *testDaemonServer {
 			{Agent: protocol.AgentCodex, Binary: "codex", Installed: true},
 			{Agent: "claude", Binary: "claude", Installed: true},
 		},
-		sseClients:      make(map[chan protocol.StreamEvent]struct{}),
+		sseClients:      make(map[chan protocol.StreamEvent]chan struct{}),
 		retryPrompts:    make(map[string][]string),
 		switchedWorkers: make(map[string]string),
 		approvedPerms:   make(map[string]protocol.ApprovePermissionRequest),
@@ -342,6 +346,9 @@ func startTestDaemonServer(t *testing.T) *testDaemonServer {
 func (d *testDaemonServer) broadcastSSE(ev protocol.StreamEvent) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if ev.ID != "" {
+		d.sseHistory = append(d.sseHistory, ev)
+	}
 	for ch := range d.sseClients {
 		select {
 		case ch <- ev:
@@ -350,10 +357,30 @@ func (d *testDaemonServer) broadcastSSE(ev protocol.StreamEvent) {
 	}
 }
 
+func (d *testDaemonServer) appendSSEHistory(ev protocol.StreamEvent) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if ev.ID != "" {
+		d.sseHistory = append(d.sseHistory, ev)
+	}
+}
+
+func (d *testDaemonServer) dropSSEClients() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for ch, dropCh := range d.sseClients {
+		close(dropCh)
+		delete(d.sseClients, ch)
+	}
+}
+
 func (d *testDaemonServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	switch {
 	case path == protocol.PathHealth:
+		d.mu.Lock()
+		d.healthCalls++
+		d.mu.Unlock()
 		writeTestJSON(w, http.StatusOK, protocol.HealthResponse{
 			Status:     "ok",
 			PID:        os.Getpid(),
@@ -363,10 +390,20 @@ func (d *testDaemonServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case path == protocol.PathEvents:
 		d.serveSSE(w, r)
 	case path == protocol.PathProfiles:
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req protocol.ListProfilesRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		d.mu.Lock()
 		profs := append([]protocol.ProfileView(nil), d.profiles...)
 		var cands []protocol.DetectedCLI
-		if r.URL.Query().Get("include_detect") == "true" {
+		if req.IncludeDetect {
 			cands = append([]protocol.DetectedCLI(nil), d.candidates...)
 		}
 		d.mu.Unlock()
@@ -433,9 +470,25 @@ func (d *testDaemonServer) serveSSE(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
+	lastEventID := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	if lastEventID == "" {
+		lastEventID = strings.TrimSpace(r.URL.Query().Get("last_event_id"))
+	}
+
 	ch := make(chan protocol.StreamEvent, 32)
+	dropCh := make(chan struct{})
 	d.mu.Lock()
-	d.sseClients[ch] = struct{}{}
+	d.sseLastEventIDs = append(d.sseLastEventIDs, lastEventID)
+	d.sseClients[ch] = dropCh
+	var replay []protocol.StreamEvent
+	if lastEventID != "" {
+		for idx, item := range d.sseHistory {
+			if item.ID == lastEventID {
+				replay = append(replay, d.sseHistory[idx+1:]...)
+				break
+			}
+		}
+	}
 	d.mu.Unlock()
 	defer func() {
 		d.mu.Lock()
@@ -443,14 +496,36 @@ func (d *testDaemonServer) serveSSE(w http.ResponseWriter, r *http.Request) {
 		d.mu.Unlock()
 	}()
 
+	writeEvent := func(ev protocol.StreamEvent) bool {
+		b, _ := json.Marshal(ev)
+		if ev.ID != "" {
+			if _, err := fmt.Fprintf(w, "id: %s\n", ev.ID); err != nil {
+				return false
+			}
+		}
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
+
+	for _, ev := range replay {
+		if !writeEvent(ev) {
+			return
+		}
+	}
+
 	for {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-dropCh:
+			return
 		case ev := <-ch:
-			b, _ := json.Marshal(ev)
-			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
-			flusher.Flush()
+			if !writeEvent(ev) {
+				return
+			}
 		}
 	}
 }
@@ -748,7 +823,7 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 		t.Fatalf("start hosted PTY: %v", err)
 	}
 
-	client := NewDaemonClient(daemon.sockPath)
+	client := newDaemonClient(daemon.sockPath)
 	wb := NewWorkbench(client, t.TempDir(), "/bin/sh")
 
 	var (
@@ -1223,7 +1298,7 @@ func TestDiffLineStatsAndAttentionEvaluation(t *testing.T) {
 		t.Fatalf("expected nil attention for terminal completed task, got %+v", got)
 	}
 
-	// Permission blocking -> sideTabPermissions.
+	// Permission blocking -> sideTabBoard.
 	permAttn := EvaluateTaskAttention(baseTask, &protocol.TaskSnapshot{
 		Task:    baseTask,
 		Workers: []protocol.Worker{{ID: "w1", Name: "fixer", Status: protocol.WorkerWaitingPermission}},
@@ -1231,16 +1306,16 @@ func TestDiffLineStatsAndAttentionEvaluation(t *testing.T) {
 			ID: "p1", WorkerID: "w1", ToolName: "bash", CommandOrPath: "git push", Decision: protocol.DecisionPending, NonDelegable: true,
 		}},
 	}, protocol.InboxResponse{}, nil, false)
-	if permAttn == nil || permAttn.Kind != AttentionPermission || permAttn.TargetTab != sideTabPermissions || permAttn.Severity != SeverityDanger {
+	if permAttn == nil || permAttn.Kind != AttentionPermission || permAttn.TargetTab != sideTabBoard || permAttn.Severity != SeverityDanger {
 		t.Fatalf("unexpected permission attention: %+v", permAttn)
 	}
 
-	// Circuit breaker -> sideTabActivity; resolved by newer PostVerifyPass.
+	// Circuit breaker -> sideTabBoard; resolved by newer PostVerifyPass.
 	cbAttn := EvaluateTaskAttention(baseTask, &protocol.TaskSnapshot{
 		Task:    baseTask,
 		Workers: []protocol.Worker{{ID: "w1", Name: "fixer", Status: protocol.WorkerIdle, ReworkCount: 3}},
 	}, protocol.InboxResponse{}, nil, false)
-	if cbAttn == nil || cbAttn.Kind != AttentionCircuitBroken || cbAttn.TargetTab != sideTabActivity || cbAttn.Severity != SeverityDanger {
+	if cbAttn == nil || cbAttn.Kind != AttentionCircuitBroken || cbAttn.TargetTab != sideTabBoard || cbAttn.Severity != SeverityDanger {
 		t.Fatalf("unexpected circuit-breaker attention: %+v", cbAttn)
 	}
 	if resolved := EvaluateTaskAttention(baseTask, &protocol.TaskSnapshot{
@@ -1262,33 +1337,33 @@ func TestDiffLineStatsAndAttentionEvaluation(t *testing.T) {
 		t.Fatalf("expected newer SSE escalation seq=5 to override older resolved seq=2, got %+v", reEscalated)
 	}
 
-	// Quota exhausted -> sideTabActivity.
+	// Quota exhausted -> sideTabBoard.
 	qAttn := EvaluateTaskAttention(baseTask, &protocol.TaskSnapshot{
 		Task:    baseTask,
 		Workers: []protocol.Worker{{ID: "w1", Name: "fixer", Status: protocol.WorkerQuotaExhausted}},
 	}, protocol.InboxResponse{}, nil, false)
-	if qAttn == nil || qAttn.Kind != AttentionQuota || qAttn.TargetTab != sideTabActivity {
+	if qAttn == nil || qAttn.Kind != AttentionQuota || qAttn.TargetTab != sideTabBoard {
 		t.Fatalf("unexpected quota attention: %+v", qAttn)
 	}
 
-	// Clarification -> sideTabInbox.
+	// Clarification -> sideTabBoard.
 	clAttn := EvaluateTaskAttention(baseTask, &protocol.TaskSnapshot{
 		Task:    baseTask,
 		Workers: []protocol.Worker{{ID: "w1", Name: "fixer", Status: protocol.WorkerWaitingClarification}},
 	}, protocol.InboxResponse{
 		UnreadPosts: []protocol.BoardPost{{ID: "c1", AuthorID: "fixer", Kind: protocol.PostClarification, Body: "保留小数?"}},
 	}, nil, false)
-	if clAttn == nil || clAttn.Kind != AttentionClarification || clAttn.TargetTab != sideTabInbox {
+	if clAttn == nil || clAttn.Kind != AttentionClarification || clAttn.TargetTab != sideTabBoard {
 		t.Fatalf("unexpected clarification attention: %+v", clAttn)
 	}
 
-	// Waiting merge -> sideTabInbox.
+	// Waiting merge -> sideTabBoard.
 	wmTask := baseTask
 	wmTask.Status = protocol.TaskWaitingMerge
 	mAttn := EvaluateTaskAttention(wmTask, &protocol.TaskSnapshot{Task: wmTask}, protocol.InboxResponse{
 		WaitingMerge: []protocol.MergeConflictInfo{{WorkerID: "w1", BranchName: "swarm/t1/fixer", Reason: "merge_conflict"}},
 	}, nil, false)
-	if mAttn == nil || mAttn.Kind != AttentionWaitingMerge || mAttn.TargetTab != sideTabInbox || mAttn.Severity != SeverityDanger {
+	if mAttn == nil || mAttn.Kind != AttentionWaitingMerge || mAttn.TargetTab != sideTabBoard || mAttn.Severity != SeverityDanger {
 		t.Fatalf("unexpected merge attention: %+v", mAttn)
 	}
 }
@@ -1403,7 +1478,7 @@ func TestConversationRailBlockerNavigation(t *testing.T) {
 	}
 	daemon.mu.Unlock()
 
-	client := NewDaemonClient(daemon.sockPath)
+	client := newDaemonClient(daemon.sockPath)
 	wb := NewWorkbench(client, wsDir, "/bin/sh")
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1542,7 +1617,7 @@ func TestEscalationBlockerRecoveryOnNonTerminalTask(t *testing.T) {
 	daemon.diffs = map[string][]protocol.BranchDiff{}
 	daemon.mu.Unlock()
 
-	client := NewDaemonClient(daemon.sockPath)
+	client := newDaemonClient(daemon.sockPath)
 	wb := NewWorkbench(client, wsDir, "/bin/sh")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1706,7 +1781,7 @@ func TestSwarmBoardMemberDiffAndLifecycle(t *testing.T) {
 	)
 	daemon.mu.Unlock()
 
-	client := NewDaemonClient(daemon.sockPath)
+	client := newDaemonClient(daemon.sockPath)
 	wb := NewWorkbench(client, t.TempDir(), "/bin/sh")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1908,7 +1983,7 @@ func TestConversationLaunchProjectGroupingAndWorkerConsole(t *testing.T) {
 	daemon.diffs = make(map[string][]protocol.BranchDiff)
 	daemon.mu.Unlock()
 
-	client := NewDaemonClient(daemon.sockPath)
+	client := newDaemonClient(daemon.sockPath)
 	wb := NewWorkbench(client, wsDir, "/bin/sh")
 	defer wb.DetachPTY()
 
@@ -2153,5 +2228,338 @@ func TestConversationLaunchProjectGroupingAndWorkerConsole(t *testing.T) {
 	}
 	waitUI(t, tt, "center pane returned to foreground terminal", func() bool {
 		return wb.focusedWorkerID == "" && !tt.HasText("完整执行流与工具调用")
+	})
+}
+
+func TestSSEReconnectResumesWithLastEventID(t *testing.T) {
+	daemon := startTestDaemonServer(t)
+	cli := newDaemonClient(daemon.sockPath)
+	wb := NewWorkbench(cli, "", "")
+	defer wb.DetachPTY()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := wb.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll failed: %v", err)
+	}
+
+	sseDone := make(chan struct{})
+	go func() {
+		defer close(sseDone)
+		wb.RunEventLoop(ctx)
+	}()
+
+	tt := ui.NewTester(wb.View, 1380, 800)
+	waitUI(t, tt, "initial SSE subscription recorded", func() bool {
+		daemon.mu.Lock()
+		defer daemon.mu.Unlock()
+		return len(daemon.sseLastEventIDs) == 1 && len(daemon.sseClients) == 1
+	})
+	daemon.mu.Lock()
+	if got := daemon.sseLastEventIDs[0]; got != "" {
+		daemon.mu.Unlock()
+		t.Fatalf("expected empty initial Last-Event-ID, got %q", got)
+	}
+	healthBefore := daemon.healthCalls
+	daemon.mu.Unlock()
+
+	now := time.Now().UTC()
+	act1, _ := json.Marshal(protocol.WorkerActivityEvent{
+		TaskID:     "task_csv",
+		WorkerID:   "w_fixer",
+		WorkerName: "fixer",
+		Kind:       "tool_call",
+		ToolName:   "read_file",
+		Text:       "初始SSE事件1",
+		Timestamp:  now,
+	})
+	daemon.broadcastSSE(protocol.StreamEvent{
+		ID:        "1",
+		Type:      protocol.StreamWorkerActivity,
+		TaskID:    "task_csv",
+		Timestamp: now,
+		Payload:   act1,
+	})
+
+	waitUI(t, tt, "event 1 received before disconnect", func() bool {
+		wb.mu.Lock()
+		defer wb.mu.Unlock()
+		for _, a := range wb.store.activities["task_csv"] {
+			if a.Text == "初始SSE事件1" {
+				return true
+			}
+		}
+		return false
+	})
+
+	// Drop active SSE connections and queue a missed event + task update while disconnected.
+	daemon.dropSSEClients()
+	act2, _ := json.Marshal(protocol.WorkerActivityEvent{
+		TaskID:     "task_csv",
+		WorkerID:   "w_fixer",
+		WorkerName: "fixer",
+		Kind:       "tool_call",
+		ToolName:   "go_test",
+		Text:       "断线重连补发事件2",
+		Timestamp:  now.Add(time.Second),
+	})
+	daemon.appendSSEHistory(protocol.StreamEvent{
+		ID:        "2",
+		Type:      protocol.StreamWorkerActivity,
+		TaskID:    "task_csv",
+		Timestamp: now.Add(time.Second),
+		Payload:   act2,
+	})
+	daemon.mu.Lock()
+	snap := daemon.snapshots["task_csv"]
+	snap.Task.Title = "重连刷新后标题"
+	daemon.snapshots["task_csv"] = snap
+	daemon.tasks[0] = snap.Task
+	daemon.mu.Unlock()
+
+	waitUI(t, tt, "SSE reconnected with Last-Event-ID=1, refreshed state, and replayed event 2", func() bool {
+		daemon.mu.Lock()
+		nIDs := len(daemon.sseLastEventIDs)
+		var secondID string
+		if nIDs >= 2 {
+			secondID = daemon.sseLastEventIDs[1]
+		}
+		refreshed := daemon.healthCalls > healthBefore
+		daemon.mu.Unlock()
+
+		wb.mu.Lock()
+		var gotMissed bool
+		for _, a := range wb.store.activities["task_csv"] {
+			if a.Text == "断线重连补发事件2" {
+				gotMissed = true
+				break
+			}
+		}
+		wb.mu.Unlock()
+
+		return nIDs >= 2 && secondID == "1" && refreshed && gotMissed && tt.HasText("重连刷新后标题")
+	})
+
+	// Verify Last-Event-ID advances again to the latest replayed/received event ID ("2").
+	daemon.dropSSEClients()
+	waitUI(t, tt, "third SSE connection carried Last-Event-ID=2", func() bool {
+		daemon.mu.Lock()
+		defer daemon.mu.Unlock()
+		return len(daemon.sseLastEventIDs) >= 3 && daemon.sseLastEventIDs[2] == "2"
+	})
+
+	cancel()
+	<-sseDone
+}
+
+func TestBoardSeqRenderingAndDiffVerificationJump(t *testing.T) {
+	daemon := startTestDaemonServer(t)
+	now := time.Now().UTC()
+
+	daemon.mu.Lock()
+	snap := daemon.snapshots["task_csv"]
+	snap.PendingPermissions = nil
+	snap.Workers = append(snap.Workers, protocol.Worker{
+		ID: "w_other", TaskID: "task_csv", Name: "other", Role: protocol.RoleFixer,
+		ProfileID: "self", Driver: "agy", BranchName: "swarm/task_csv/other",
+		HeadSHA: "2222222bbbbbbb", Status: protocol.WorkerIdle, UpdatedAt: now,
+	})
+	daemon.snapshots["task_csv"] = snap
+
+	inbox := daemon.inboxes["task_csv"]
+	inbox.UnreadPosts = nil
+	inbox.PendingClarifications = make([]protocol.BoardPost, 0)
+	daemon.inboxes["task_csv"] = inbox
+
+	daemon.diffs["task_csv"] = append(daemon.diffs["task_csv"], protocol.BranchDiff{
+		WorkerID:     "w_other",
+		WorkerName:   "other",
+		BranchName:   "swarm/task_csv/other",
+		BaseSHA:      "1111111aaaaaaa",
+		HeadSHA:      "2222222bbbbbbb",
+		ChangedFiles: []string{"other.go"},
+		Patch:        "--- a/other.go\n+++ b/other.go\n@@ -1 +1 @@\n-old\n+new\n",
+	})
+
+	posts := []protocol.BoardPost{
+		{
+			ID: "p1", TaskID: "task_csv", Seq: 1, AuthorID: protocol.MemberLead,
+			Kind: protocol.PostBrief, Recipients: []string{"fixer"}, Body: "初始派工指令", CreatedAt: now,
+		},
+		{
+			ID: "p2", TaskID: "task_csv", Seq: 2, AuthorID: "fixer",
+			Kind: protocol.PostSubmitVerify, Recipients: []string{"verifier"}, RefSHA: "9f1c2ab0000001",
+			Body: "已完成修复并提交送验",
+			Metadata: map[string]any{
+				"author_worker_id":   "w_fixer",
+				"author_worker_name": "fixer",
+				"worktree_path":      "/tmp/wt/fixer-p01",
+				"sample_paths":       []any{"testdata/empty.csv", "testdata/quote.csv"},
+				"verify_commands":    []any{"CGO_ENABLED=0 go test ./..."},
+			},
+			CreatedAt: now,
+		},
+	}
+	// Add filler posts so #2 sits below the initial Board viewport fold.
+	for seq := int64(3); seq <= 12; seq++ {
+		posts = append(posts, protocol.BoardPost{
+			ID: fmt.Sprintf("p%d", seq), TaskID: "task_csv", Seq: seq,
+			AuthorID: protocol.MemberLead, Kind: protocol.PostProgress,
+			Body: fmt.Sprintf("进度同步记录 %d：多行说明以拉长消息板内容\n第二行状态详情 %d", seq, seq), CreatedAt: now,
+		})
+	}
+	posts = append(posts,
+		protocol.BoardPost{
+			ID: "p13", TaskID: "task_csv", Seq: 13, AuthorID: "verifier",
+			Kind: protocol.PostVerifyPass, Recipients: []string{protocol.MemberLead}, RefSHA: "9f1c2ab0000001",
+			Body: "全部 CSV 用例验证通过",
+			Metadata: map[string]any{
+				"target_worker_id":   "w_fixer",
+				"target_worker_name": "fixer",
+				"submit_post_seq":    float64(2),
+			},
+			CreatedAt: now,
+		},
+		protocol.BoardPost{
+			ID: "p14", TaskID: "task_csv", Seq: 14, AuthorID: "other",
+			Kind: protocol.PostSubmitVerify, Recipients: []string{"verifier"}, RefSHA: "2222222bbbbbbb",
+			Body: "other 分支送验", CreatedAt: now,
+		},
+		protocol.BoardPost{
+			ID: "p15", TaskID: "task_csv", Seq: 15, AuthorID: "verifier",
+			Kind: protocol.PostVerifyFail, Recipients: []string{"other"}, RefSHA: "2222222bbbbbbb",
+			Body: "other 分支边界测试失败",
+			Metadata: map[string]any{
+				"target_worker_id":   "w_other",
+				"target_worker_name": "other",
+				// Omit submit_post_seq intentionally to exercise worker_id + ref_sha fallback.
+			},
+			CreatedAt: now,
+		},
+	)
+	daemon.boards["task_csv"] = posts
+	daemon.mu.Unlock()
+
+	cli := newDaemonClient(daemon.sockPath)
+	wb := NewWorkbench(cli, "", "")
+	defer wb.DetachPTY()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := wb.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll failed: %v", err)
+	}
+
+	tt := ui.NewTester(wb.View, 1380, 680)
+	waitUI(t, tt, "board posts with #seq and submit metadata rendered", func() bool {
+		return tt.HasText("#15") && tt.HasText("#13") && tt.HasText("原送验 #2") &&
+			tt.HasText("工作副本: /tmp/wt/fixer-p01") &&
+			tt.HasText("样本: testdata/empty.csv, testdata/quote.csv") &&
+			tt.HasText("复验命令: CGO_ENABLED=0 go test ./...")
+	})
+
+	// Switch to Diff tab, select fixer branch, and jump to submit post #2.
+	if err := tt.Click("Diff"); err != nil {
+		t.Fatalf("open Diff tab: %v", err)
+	}
+	if err := tt.Click("切换分支 Diff swarm/task_csv/fixer"); err != nil {
+		t.Fatalf("select fixer branch pill: %v", err)
+	}
+	waitUI(t, tt, "diff verification jump buttons rendered for fixer", func() bool {
+		return tt.HasText("验证通过 · @verifier") && tt.HasText("查看验收 #13") && tt.HasText("查看送验 #2")
+	})
+	if err := tt.Click("查看送验 #2"); err != nil {
+		t.Fatalf("click 查看送验 #2: %v", err)
+	}
+	waitUI(t, tt, "jumped back to Board, highlighted #2, and scrolled it into view", func() bool {
+		return wb.sideTab == sideTabBoard && wb.highlightedBoardSeq == 2 && wb.jumpBoardSeq == 0 && wb.boardScroll.Y > 0
+	})
+
+	// Jump from Diff tab to verification pass post #13.
+	if err := tt.Click("Diff"); err != nil {
+		t.Fatalf("reopen Diff tab: %v", err)
+	}
+	if err := tt.Click("查看验收 #13"); err != nil {
+		t.Fatalf("click 查看验收 #13: %v", err)
+	}
+	waitUI(t, tt, "jumped back to Board and highlighted #13", func() bool {
+		return wb.sideTab == sideTabBoard && wb.highlightedBoardSeq == 13 && wb.jumpBoardSeq == 0
+	})
+
+	// Switch to other branch where submit_post_seq is omitted and verify fallback jump to #14.
+	if err := tt.Click("Diff"); err != nil {
+		t.Fatalf("reopen Diff tab for fallback branch: %v", err)
+	}
+	if err := tt.Click("切换分支 Diff swarm/task_csv/other"); err != nil {
+		t.Fatalf("select other branch pill: %v", err)
+	}
+	waitUI(t, tt, "fallback verification and submit jump buttons rendered for other", func() bool {
+		return tt.HasText("验证失败 · @verifier") && tt.HasText("查看验收 #15") && tt.HasText("查看送验 #14")
+	})
+	if err := tt.Click("查看送验 #14"); err != nil {
+		t.Fatalf("click fallback 查看送验 #14: %v", err)
+	}
+	waitUI(t, tt, "fallback jump switched to Board and highlighted #14", func() bool {
+		return wb.sideTab == sideTabBoard && wb.highlightedBoardSeq == 14 && wb.jumpBoardSeq == 0
+	})
+}
+
+func TestMemberRuntimeStateDisplay(t *testing.T) {
+	daemon := startTestDaemonServer(t)
+	actTime := time.Date(2026, 11, 23, 10, 15, 30, 0, time.UTC)
+
+	daemon.mu.Lock()
+	snap := daemon.snapshots["task_csv"]
+	snap.WorkerStates = []protocol.WorkerRuntimeState{
+		{
+			WorkerID:             "w_fixer",
+			WorkerName:           "fixer",
+			LastActivityAt:       &actTime,
+			Cursor:               protocol.MemberCursor{TaskID: "task_csv", MemberID: "fixer", LastReadSeq: 5, LastProcessedSeq: 4},
+			WaitingOn:            "verifier",
+			UnverifiedSubmitSeq:  2,
+			UnverifiedSubmitSHA:  "9f1c2ab0000001",
+			AssignedVerifierName: "verifier",
+		},
+	}
+	daemon.snapshots["task_csv"] = snap
+	daemon.mu.Unlock()
+
+	cli := newDaemonClient(daemon.sockPath)
+	wb := NewWorkbench(cli, "", "")
+	defer wb.DetachPTY()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := wb.RefreshAll(ctx); err != nil {
+		t.Fatalf("RefreshAll failed: %v", err)
+	}
+
+	tt := ui.NewTester(wb.View, 1380, 800)
+	if err := tt.Click("Members"); err != nil {
+		t.Fatalf("open Members tab: %v", err)
+	}
+	wantClock := actTime.Local().Format("15:04:05")
+	waitUI(t, tt, "member row shows WaitingOn, cursor, and LastActivityAt", func() bool {
+		return tt.HasText("等待 @verifier") &&
+			tt.HasText("游标 5/4 · 活动 "+wantClock)
+	})
+
+	if err := tt.Click("成员 @fixer task_csv"); err != nil {
+		t.Fatalf("open fixer worker console: %v", err)
+	}
+	waitUI(t, tt, "worker console shows runtime state details", func() bool {
+		return wb.focusedWorkerID == "w_fixer" &&
+			tt.HasText("游标 5/4") &&
+			tt.HasText("验证: @verifier") &&
+			tt.HasText("最近活动: "+wantClock) &&
+			tt.HasText("待验收送验 #2")
+	})
+
+	if err := tt.Click("待验收送验 #2"); err != nil {
+		t.Fatalf("click 待验收送验 #2: %v", err)
+	}
+	waitUI(t, tt, "console submit link jumps to #2 on Board", func() bool {
+		return wb.sideTab == sideTabBoard && wb.highlightedBoardSeq == 2
 	})
 }

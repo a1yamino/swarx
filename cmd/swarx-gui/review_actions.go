@@ -7,6 +7,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/protocol"
 )
 
@@ -51,7 +52,7 @@ func (w *Workbench) sendClarificationReply(taskID string, post protocol.BoardPos
 	}
 	w.review.repliesPending[post.ID] = true
 	w.runAction(func(ctx context.Context) {
-		_, err := w.client.ReplyClarification(ctx, taskID, protocol.ReplyRequest{
+		_, err := w.client.Reply(ctx, taskID, protocol.ReplyRequest{
 			AuthorID:   protocol.MemberUser,
 			ReplyToSeq: post.Seq,
 			Body:       strings.TrimSpace(body),
@@ -117,7 +118,10 @@ func (w *Workbench) showMergeDiff(taskID string, item protocol.MergeConflictInfo
 		w.inspectorOverride[taskID] = true
 	}
 	w.runAction(func(ctx context.Context) {
-		resp, err := w.client.GetWorkerDiff(ctx, taskID, item.WorkerID, item.WorkerName)
+		resp, err := w.client.Diff(ctx, taskID, client.DiffOptions{
+			WorkerID:   item.WorkerID,
+			WorkerName: item.WorkerName,
+		})
 		w.postUI(func() {
 			if w.review.branchDiff != preview {
 				return
@@ -166,7 +170,10 @@ func (w *Workbench) showWorkerDiff(taskID string, worker protocol.Worker) {
 		w.inspectorOverride[taskID] = true
 	}
 	w.runAction(func(ctx context.Context) {
-		resp, err := w.client.GetWorkerDiff(ctx, taskID, worker.ID, worker.Name)
+		resp, err := w.client.Diff(ctx, taskID, client.DiffOptions{
+			WorkerID:   worker.ID,
+			WorkerName: worker.Name,
+		})
 		w.postUI(func() {
 			if w.review.branchDiff != preview {
 				return
@@ -208,7 +215,7 @@ func (w *Workbench) mergeBranch(taskID string, item protocol.MergeConflictInfo, 
 		allowFlag = &v
 	}
 	w.runAction(func(ctx context.Context) {
-		resp, err := w.client.MergeWorker(ctx, taskID, protocol.MergeRequest{
+		resp, err := w.client.Merge(ctx, taskID, protocol.MergeRequest{
 			WorkerID:      item.WorkerID,
 			WorkerName:    item.WorkerName,
 			ExpectedSHA:   item.HeadSHA,
@@ -318,9 +325,9 @@ func (w *Workbench) completeTaskAction(taskID string) {
 			return
 		}
 		w.mu.Lock()
-		w.store.rememberTask(task)
+		w.store.rememberTask(*task)
 		if snap, ok := w.store.snapshots[taskID]; ok {
-			snap.Task = task
+			snap.Task = *task
 			w.store.snapshots[taskID] = snap
 		}
 		delete(w.store.escalations, taskID)
@@ -351,9 +358,9 @@ func (w *Workbench) cancelTaskAction(taskID string) {
 			return
 		}
 		w.mu.Lock()
-		w.store.rememberTask(task)
+		w.store.rememberTask(*task)
 		if snap, ok := w.store.snapshots[taskID]; ok {
-			snap.Task = task
+			snap.Task = *task
 			w.store.snapshots[taskID] = snap
 		}
 		delete(w.store.escalations, taskID)
@@ -364,16 +371,38 @@ func (w *Workbench) cancelTaskAction(taskID string) {
 	})
 }
 
+func verifyPostMatchesDiff(post protocol.BoardPost, diff protocol.BranchDiff) bool {
+	if post.Kind != protocol.PostVerifyPass && post.Kind != protocol.PostVerifyFail {
+		return false
+	}
+	targetID := boardMetaString(post.Metadata, "target_worker_id")
+	if diff.WorkerID != "" && targetID != "" {
+		if targetID != diff.WorkerID {
+			return false
+		}
+	} else {
+		targetName := boardMetaString(post.Metadata, "target_worker_name")
+		if diff.WorkerName == "" || targetName != diff.WorkerName {
+			return false
+		}
+	}
+	if diff.HeadSHA != "" {
+		return strings.TrimSpace(post.RefSHA) == diff.HeadSHA
+	}
+	return strings.TrimSpace(post.RefSHA) == ""
+}
+
 func latestBranchVerification(posts []protocol.BoardPost, diff protocol.BranchDiff) *protocol.BoardPost {
-	if diff.WorkerID == "" || diff.HeadSHA == "" {
+	if diff.WorkerID == "" && diff.WorkerName == "" {
+		return nil
+	}
+	if diff.HeadSHA == "" && diff.WorkerID == "" {
 		return nil
 	}
 	var latest *protocol.BoardPost
 	for i := range posts {
 		post := &posts[i]
-		workerID, _ := post.Metadata["target_worker_id"].(string)
-		if workerID != diff.WorkerID || post.RefSHA != diff.HeadSHA ||
-			(post.Kind != protocol.PostVerifyPass && post.Kind != protocol.PostVerifyFail) {
+		if !verifyPostMatchesDiff(*post, diff) {
 			continue
 		}
 		if latest == nil || post.Seq > latest.Seq {
@@ -383,18 +412,106 @@ func latestBranchVerification(posts []protocol.BoardPost, diff protocol.BranchDi
 	return latest
 }
 
-func renderBranchVerification(c *ui.Context, diff protocol.BranchDiff, board []protocol.BoardPost) {
-	ui.Text(c, "提交 SHA "+diff.HeadSHA).FontSize(12)
+func submitPostMatchesDiff(post protocol.BoardPost, diff protocol.BranchDiff) bool {
+	authorID := boardMetaString(post.Metadata, "author_worker_id")
+	if authorID == "" {
+		authorID = boardMetaString(post.Metadata, "worker_id")
+	}
+	if diff.WorkerID != "" && authorID != "" {
+		return authorID == diff.WorkerID
+	}
+	authorName := boardMetaString(post.Metadata, "author_worker_name")
+	if diff.WorkerName != "" && (post.AuthorID == diff.WorkerName || authorName == diff.WorkerName) {
+		return true
+	}
+	return diff.WorkerID != "" && post.AuthorID == diff.WorkerID
+}
+
+func findBranchSubmitPost(posts []protocol.BoardPost, diff protocol.BranchDiff, verifyPost *protocol.BoardPost) (*protocol.BoardPost, int64) {
+	if verifyPost != nil {
+		if submitSeq := boardMetaInt64(verifyPost.Metadata, "submit_post_seq"); submitSeq > 0 {
+			for i := range posts {
+				if posts[i].Seq == submitSeq && posts[i].Kind == protocol.PostSubmitVerify {
+					return &posts[i], submitSeq
+				}
+			}
+			for i := range posts {
+				if posts[i].Seq == submitSeq {
+					return &posts[i], submitSeq
+				}
+			}
+			return nil, submitSeq
+		}
+	}
+	if diff.WorkerID == "" && diff.WorkerName == "" {
+		return nil, 0
+	}
+	var fallback *protocol.BoardPost
+	for i := len(posts) - 1; i >= 0; i-- {
+		p := &posts[i]
+		if p.Kind != protocol.PostSubmitVerify || !submitPostMatchesDiff(*p, diff) {
+			continue
+		}
+		postSHA := strings.TrimSpace(p.RefSHA)
+		if diff.HeadSHA != "" {
+			if postSHA == diff.HeadSHA {
+				return p, p.Seq
+			}
+			if postSHA == "" && fallback == nil {
+				fallback = p
+			}
+			continue
+		}
+		if postSHA == "" {
+			return p, p.Seq
+		}
+		if fallback == nil {
+			fallback = p
+		}
+	}
+	if fallback != nil {
+		return fallback, fallback.Seq
+	}
+	return nil, 0
+}
+
+func (w *Workbench) renderBranchVerification(c *ui.Context, diff protocol.BranchDiff, board []protocol.BoardPost) {
+	if diff.HeadSHA != "" {
+		ui.Text(c, "提交 SHA "+diff.HeadSHA).FontSize(12)
+	}
 	post := latestBranchVerification(board, diff)
+	_, submitSeq := findBranchSubmitPost(board, diff, post)
 	if post == nil {
-		ui.Text(c, "未找到此提交的验证记录。").TextColor(c.Theme().TextMuted).FontSize(12)
+		ui.Row(c.Key("verify-none-row")).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "未找到此提交的验证记录。").TextColor(c.Theme().TextMuted).FontSize(12)
+			if submitSeq > 0 {
+				if ui.Button(c.Key("jump-submit"), fmt.Sprintf("查看送验 #%d", submitSeq)).
+					Padding(2, 8).FontSize(11).Clicked() {
+					w.jumpToBoardPost(submitSeq)
+				}
+			}
+		})
 		return
 	}
 	status := "验证通过"
 	if post.Kind == protocol.PostVerifyFail {
 		status = "验证失败"
 	}
-	ui.Text(c, status+" · @"+post.AuthorID).Bold().FontSize(12)
+	ui.Row(c.Key("verify-hdr")).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+		ui.Text(c, status+" · @"+post.AuthorID).Bold().FontSize(12)
+		if post.Seq > 0 {
+			if ui.Button(c.Key("jump-verify"), fmt.Sprintf("查看验收 #%d", post.Seq)).
+				Padding(2, 8).FontSize(11).Clicked() {
+				w.jumpToBoardPost(post.Seq)
+			}
+		}
+		if submitSeq > 0 {
+			if ui.Button(c.Key("jump-submit"), fmt.Sprintf("查看送验 #%d", submitSeq)).
+				Padding(2, 8).FontSize(11).Clicked() {
+				w.jumpToBoardPost(submitSeq)
+			}
+		}
+	})
 	if summary := strings.TrimSpace(post.Body); summary != "" {
 		ui.Text(c, summary).FontSize(12)
 	}

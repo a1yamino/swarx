@@ -71,7 +71,9 @@ func (w *Workbench) refreshConversationProfiles() {
 	w.runAction(func(ctx context.Context) {
 		profiles, err := w.client.ListProfiles(ctx, protocol.ListProfilesRequest{WorkspacePath: project})
 		w.postUI(func() {
-			loading.items = profiles.Profiles
+			if profiles != nil {
+				loading.items = profiles.Profiles
+			}
 			loading.loading = false
 			loading.err = err
 		})
