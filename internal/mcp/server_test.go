@@ -232,16 +232,13 @@ func TestHandshakeAndModeToolLists(t *testing.T) {
 		"swarm_merge",
 		"swarm_post",
 		"swarm_reply",
-		"swarm_retry",
-		"swarm_set_approval_mode",
 		"swarm_spawn",
 		"swarm_status",
-		"swarm_stop",
-		"swarm_switch_profile",
 		"swarm_wait",
+		"swarm_worker",
 	}
-	if len(listRes.Tools) != 16 {
-		t.Fatalf("expected 16 lead tools, got %d", len(listRes.Tools))
+	if len(listRes.Tools) != 13 {
+		t.Fatalf("expected 13 lead tools, got %d", len(listRes.Tools))
 	}
 	var gotLead []string
 	for _, tool := range listRes.Tools {
@@ -252,7 +249,7 @@ func TestHandshakeAndModeToolLists(t *testing.T) {
 		t.Fatalf("lead tools mismatch:\ngot:  %v\nwant: %v", gotLead, wantLead)
 	}
 
-	// Worker mode tools/list must expose ONLY the 5 worker_* tools.
+	// Worker mode tools/list must expose ONLY the 6 worker_* tools.
 	workerSrv, err := NewServer(cli, Config{Mode: ModeWorker, TaskID: "t-1", WorkerID: "w-1", WorkerToken: "tok"})
 	if err != nil {
 		t.Fatalf("NewServer worker: %v", err)
@@ -266,6 +263,7 @@ func TestHandshakeAndModeToolLists(t *testing.T) {
 
 	wantWorker := []string{
 		"worker_ask_lead",
+		"worker_diff",
 		"worker_post",
 		"worker_read_board",
 		"worker_report_verify",
@@ -284,7 +282,7 @@ func TestHandshakeAndModeToolLists(t *testing.T) {
 	}
 }
 
-func TestLeadModeAllSixteenTools(t *testing.T) {
+func TestLeadModeAllThirteenTools(t *testing.T) {
 	md, cli := startMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == protocol.PathHealth:
@@ -413,57 +411,74 @@ func TestLeadModeAllSixteenTools(t *testing.T) {
 		t.Fatalf("swarm_approve must enforce decided_by=lead_delegated: %+v", last)
 	}
 
-	// 9. swarm_set_approval_mode — MUST stamp updated_by=lead
-	call(9, "swarm_set_approval_mode", map[string]any{"task_id": "t-1", "mode": "always_allow"})
-	if last := md.last(); last.Path != "/v1/tasks/t-1/approval-mode" || last.Body["updated_by"] != "lead" {
-		t.Fatalf("swarm_set_approval_mode mismatch: %+v", last)
-	}
-
-	// 10. swarm_merge — MUST stamp actor=lead and never set allow_lead_merge override
+	// 9. swarm_merge — MUST stamp actor=lead and never set allow_lead_merge override
 	call(10, "swarm_merge", map[string]any{"task_id": "t-1", "worker_name": "fixer", "expected_sha": "abc123", "cleanup_after": true})
 	if last := md.last(); last.Path != "/v1/tasks/t-1/merge" || last.Body["actor"] != "lead" || last.Body["allow_lead_merge"] != nil {
 		t.Fatalf("swarm_merge mismatch: %+v", last)
 	}
 
-	// 11. swarm_switch_profile
-	call(11, "swarm_switch_profile", map[string]any{"task_id": "t-1", "worker_id": "w-1", "profile_id": "codex", "reason": "quota"})
+	// 10. swarm_worker (switch_profile)
+	call(11, "swarm_worker", map[string]any{"task_id": "t-1", "worker_id": "w-1", "action": "switch_profile", "profile_id": "codex", "reason": "quota"})
 	if last := md.last(); last.Path != "/v1/tasks/t-1/workers/w-1/switch-profile" || last.Body["profile_id"] != "codex" {
-		t.Fatalf("swarm_switch_profile mismatch: %+v", last)
+		t.Fatalf("swarm_worker switch_profile mismatch: %+v", last)
 	}
 
-	// 12. swarm_complete
+	// 11. swarm_complete
 	call(12, "swarm_complete", map[string]any{"task_id": "t-1", "summary": "all tests pass"})
 	if last := md.last(); last.Path != "/v1/tasks/t-1/complete" || last.Body["summary"] != "all tests pass" {
 		t.Fatalf("swarm_complete mismatch: %+v", last)
 	}
 
-	// 13. swarm_status
+	// 12. swarm_status
 	call(13, "swarm_status", map[string]any{"task_id": "t-1"})
 	if last := md.last(); last.Method != http.MethodGet || last.Path != "/v1/tasks/t-1" {
 		t.Fatalf("swarm_status mismatch: %+v", last)
 	}
 
-	// 14. swarm_board (must NOT pass member_id so lead cursor is not advanced)
+	// 13. swarm_board (must NOT pass member_id so lead cursor is not advanced)
 	call(14, "swarm_board", map[string]any{"task_id": "t-1", "since_seq": 2, "limit": 10})
 	if last := md.last(); last.Method != http.MethodGet || last.Path != "/v1/tasks/t-1/board" ||
 		!strings.Contains(last.Query, "since_seq=2") || !strings.Contains(last.Query, "limit=10") ||
 		strings.Contains(last.Query, "member_id") {
 		t.Fatalf("swarm_board mismatch: %+v", last)
 	}
+	call(15, "swarm_board", map[string]any{"task_id": "t-1", "seqs": []int64{1, 3}})
+	if last := md.last(); last.Method != http.MethodGet || last.Path != "/v1/tasks/t-1/board" ||
+		!strings.Contains(last.Query, "seqs=1%2C3") && !strings.Contains(last.Query, "seqs=1,3") {
+		t.Fatalf("swarm_board(seqs) mismatch: %+v", last)
+	}
 
-	// 15. swarm_stop
-	call(15, "swarm_stop", map[string]any{"task_id": "t-1", "worker_id": "w-1", "reason": "paused"})
+	// swarm_worker (stop)
+	call(16, "swarm_worker", map[string]any{"task_id": "t-1", "worker_id": "w-1", "action": "stop", "reason": "paused"})
 	if last := md.last(); last.Path != "/v1/tasks/t-1/workers/w-1/stop" || last.Body["reason"] != "paused" {
-		t.Fatalf("swarm_stop mismatch: %+v", last)
+		t.Fatalf("swarm_worker stop mismatch: %+v", last)
 	}
 
-	// 16. swarm_retry
-	call(16, "swarm_retry", map[string]any{"task_id": "t-1", "worker_id": "w-1", "prompt": "continue"})
+	// swarm_worker (retry)
+	call(17, "swarm_worker", map[string]any{"task_id": "t-1", "worker_id": "w-1", "action": "retry", "prompt": "continue"})
 	if last := md.last(); last.Path != "/v1/tasks/t-1/workers/w-1/retry" || last.Body["prompt"] != "continue" {
-		t.Fatalf("swarm_retry mismatch: %+v", last)
+		t.Fatalf("swarm_worker retry mismatch: %+v", last)
 	}
 
-	// Argument validation checks for new tools (must reject without hitting daemon).
+	// Removed lead tools must return CodeMethodNotFound without hitting daemon.
+	beforeRemoved := md.count()
+	for idx, removed := range []string{"swarm_set_approval_mode", "swarm_stop", "swarm_retry", "swarm_switch_profile"} {
+		h.send(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      900 + idx,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": removed, "arguments": map[string]any{"task_id": "t-1"}},
+		})
+		resp := h.recv()
+		if resp.Error == nil || resp.Error.Code != CodeMethodNotFound {
+			t.Fatalf("expected CodeMethodNotFound for removed tool %s, got %+v", removed, resp)
+		}
+	}
+	if md.count() != beforeRemoved {
+		t.Fatalf("removed tool calls should not hit daemon")
+	}
+
+	// Argument validation checks (must reject without hitting daemon).
 	beforeInvalid := md.count()
 	for idx, tc := range []struct {
 		name string
@@ -471,10 +486,12 @@ func TestLeadModeAllSixteenTools(t *testing.T) {
 	}{
 		{name: "swarm_status", args: map[string]any{}},
 		{name: "swarm_board", args: map[string]any{}},
-		{name: "swarm_stop", args: map[string]any{"worker_id": "w-1"}},
-		{name: "swarm_stop", args: map[string]any{"task_id": "t-1"}},
-		{name: "swarm_retry", args: map[string]any{"worker_id": "w-1"}},
-		{name: "swarm_retry", args: map[string]any{"task_id": "t-1"}},
+		{name: "swarm_board", args: map[string]any{"task_id": "t-1", "seqs": []int64{0}}},
+		{name: "swarm_board", args: map[string]any{"task_id": "t-1", "seqs": []int64{1}, "since_seq": 2}},
+		{name: "swarm_worker", args: map[string]any{"worker_id": "w-1", "action": "stop"}},
+		{name: "swarm_worker", args: map[string]any{"task_id": "t-1", "action": "stop"}},
+		{name: "swarm_worker", args: map[string]any{"task_id": "t-1", "worker_id": "w-1", "action": "invalid"}},
+		{name: "swarm_worker", args: map[string]any{"task_id": "t-1", "worker_id": "w-1", "action": "switch_profile"}},
 	} {
 		h.send(map[string]any{
 			"jsonrpc": "2.0",
@@ -492,7 +509,7 @@ func TestLeadModeAllSixteenTools(t *testing.T) {
 	}
 }
 
-func TestWorkerModeAllFiveToolsAndPrivilegeIsolation(t *testing.T) {
+func TestWorkerModeAllSixToolsAndPrivilegeIsolation(t *testing.T) {
 	md, _ := startMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-9/board":
@@ -505,6 +522,8 @@ func TestWorkerModeAllFiveToolsAndPrivilegeIsolation(t *testing.T) {
 			writeJSON(w, http.StatusOK, protocol.PostMessageResponse{Post: protocol.BoardPost{Seq: 4, Kind: protocol.PostClarification}})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-9/board":
 			writeJSON(w, http.StatusOK, protocol.ListBoardResponse{TaskID: "t-9", LatestSeq: 4})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-9/diff":
+			writeJSON(w, http.StatusOK, protocol.DiffResponse{TaskID: "t-9"})
 		default:
 			writeJSON(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, r.URL.Path)})
 		}
@@ -617,8 +636,14 @@ func TestWorkerModeAllFiveToolsAndPrivilegeIsolation(t *testing.T) {
 		t.Fatalf("worker_post mismatch: %+v", last)
 	}
 
-	callOK(302, "worker_submit_verify", map[string]any{"summary": "fixed escaping", "commit_message": "fix: csv"})
-	if last := md.last(); last.Path != "/v1/tasks/t-9/submit-verify" || last.Body["worker_id"] != "w-9" {
+	callOK(302, "worker_submit_verify", map[string]any{
+		"summary":         "fixed escaping",
+		"commit_message":  "fix: csv",
+		"sample_paths":    []string{"csv.go", "csv_test.go"},
+		"verify_commands": []string{"go test ./..."},
+	})
+	if last := md.last(); last.Path != "/v1/tasks/t-9/submit-verify" || last.Body["worker_id"] != "w-9" ||
+		len(last.Body["sample_paths"].([]any)) != 2 || len(last.Body["verify_commands"].([]any)) != 1 {
 		t.Fatalf("worker_submit_verify mismatch: %+v", last)
 	}
 
@@ -627,14 +652,58 @@ func TestWorkerModeAllFiveToolsAndPrivilegeIsolation(t *testing.T) {
 		t.Fatalf("worker_report_verify mismatch: %+v", last)
 	}
 
-	callOK(304, "worker_ask_lead", map[string]any{"question": "preserve CRLF?", "options": []string{"LF", "CRLF"}})
+	// Non-git shared workspace: allow empty ref_sha and pass submit_post_seq.
+	callOK(304, "worker_report_verify", map[string]any{"target_id": "w-1", "result": "fail", "summary": "test failed", "submit_post_seq": 12})
+	if last := md.last(); last.Path != "/v1/tasks/t-9/report-verify" || last.Body["submit_post_seq"] != float64(12) {
+		t.Fatalf("worker_report_verify (no ref_sha) mismatch: %+v", last)
+	}
+
+	callOK(305, "worker_ask_lead", map[string]any{"question": "preserve CRLF?", "options": []string{"LF", "CRLF"}})
 	if last := md.last(); last.Path != "/v1/tasks/t-9/ask-lead" || last.Body["worker_id"] != "w-9" {
 		t.Fatalf("worker_ask_lead mismatch: %+v", last)
 	}
 
-	callOK(305, "worker_read_board", map[string]any{"since_seq": 2, "limit": 10})
+	callOK(306, "worker_read_board", map[string]any{"since_seq": 2, "limit": 10})
 	if last := md.last(); last.Path != "/v1/tasks/t-9/board" || !strings.Contains(last.Query, "member_id=w-9") {
 		t.Fatalf("worker_read_board mismatch: %+v", last)
+	}
+
+	callOK(307, "worker_read_board", map[string]any{"seqs": []int64{2, 5}})
+	if last := md.last(); last.Path != "/v1/tasks/t-9/board" ||
+		(!strings.Contains(last.Query, "seqs=2%2C5") && !strings.Contains(last.Query, "seqs=2,5")) {
+		t.Fatalf("worker_read_board(seqs) mismatch: %+v", last)
+	}
+
+	// worker_diff: passing target_id of another worker (w-1 != w-9) MUST NOT trigger identity spoof guard.
+	callOK(308, "worker_diff", map[string]any{"target_id": "w-1", "target_name": "fixer"})
+	if last := md.last(); last.Path != "/v1/tasks/t-9/diff" ||
+		!strings.Contains(last.Query, "worker_id=w-1") || !strings.Contains(last.Query, "worker_name=fixer") {
+		t.Fatalf("worker_diff mismatch: %+v", last)
+	}
+
+	// Worker argument validation checks (must reject without hitting daemon).
+	beforeInvalid := md.count()
+	for idx, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{name: "worker_read_board", args: map[string]any{"seqs": []int64{0}}},
+		{name: "worker_read_board", args: map[string]any{"seqs": []int64{1}, "since_seq": 2}},
+		{name: "worker_report_verify", args: map[string]any{"target_id": "w-1", "result": "pass", "summary": "ok", "submit_post_seq": -1}},
+	} {
+		h.send(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      400 + idx,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": tc.name, "arguments": tc.args},
+		})
+		res := decodeToolResult(t, h.recv())
+		if !res.IsError {
+			t.Fatalf("expected validation error for %s(%+v), got success", tc.name, tc.args)
+		}
+	}
+	if md.count() != beforeInvalid {
+		t.Fatalf("invalid worker tool calls should not hit daemon: got %d requests, want %d", md.count(), beforeInvalid)
 	}
 }
 

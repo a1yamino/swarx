@@ -16,6 +16,6 @@ description: 在当前对话中按需使用 Swarx 派出后台成员、收回结
 
 ## 收回结果
 
-派工后继续推进自己负责的工作。需要等成员时，用 `swarm_wait` 或 `swarx --json wait`；`swarm_wait` 默认由服务端记住前台已处理进度，省略 `since_seq` 不会重放旧事件，直接发给 `@lead` 的消息与 `@monitor` 静默提醒也会唤醒等待。只读任务的结果可能已经发在收件箱或消息板；收到心跳时检查 `inbox` 或 `board`。核对成员返回的证据；代码改动需要独立送验时，让验证员检查实际送验版本。达成用户目标后，对已创建的任务调用 `swarm_complete` 或 `swarx --json complete`，向用户交付结果。
+派工后继续推进自己负责的工作。需要等成员时，用 `swarm_wait` 或 `swarx --json wait`；`swarm_wait` 默认由服务端记住前台已处理进度，省略 `since_seq` 不会重放旧事件，直接发给 `@lead` 的消息与 `@monitor` 静默提醒也会唤醒等待。只读任务的结果可能已经发在收件箱或消息板；收到心跳时检查 `inbox` 或 `board`（按需可用 `swarm_board(seqs=...)` 拉取指定序号消息）。核对成员返回的证据；代码改动需要独立送验时，让验证员检查实际送验版本。达成用户目标后，对已创建的任务调用 `swarm_complete` 或 `swarx --json complete`，向用户交付结果。
 
 遇到权限请求、需要合入分支、成员运行失败，或用户要调整预设时，见[协作操作](references/operations.md)。

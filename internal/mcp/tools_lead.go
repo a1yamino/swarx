@@ -88,6 +88,7 @@ func (s *Server) registerLeadTools() {
 		InputSchema: objectSchema(map[string]any{
 			"task_id":   strProp("Task ID."),
 			"since_seq": intProp("Only return posts after this board sequence number."),
+			"seqs":      intArrayProp("Optional list of specific board sequence numbers to fetch (cannot be combined with since_seq)."),
 			"limit":     intProp("Maximum number of posts to return."),
 		}, []string{"task_id"}),
 	}, s.handleSwarmBoard)
@@ -138,15 +139,6 @@ func (s *Server) registerLeadTools() {
 	}, s.handleSwarmApprove)
 
 	s.registerTool(Tool{
-		Name:        "swarm_set_approval_mode",
-		Description: "Toggle a task's lead_approval_mode between manual, lead_delegated, and always_allow.",
-		InputSchema: objectSchema(map[string]any{
-			"task_id": strProp("Task ID."),
-			"mode":    enumProp("Target approval mode.", "manual", "lead_delegated", "always_allow"),
-		}, []string{"task_id", "mode"}),
-	}, s.handleSwarmSetApprovalMode)
-
-	s.registerTool(Tool{
 		Name:        "swarm_merge",
 		Description: "Merge a verified worker worktree branch into the main branch/workspace (requires explicit user allow_lead_merge authorization).",
 		InputSchema: objectSchema(map[string]any{
@@ -159,35 +151,17 @@ func (s *Server) registerLeadTools() {
 	}, s.handleSwarmMerge)
 
 	s.registerTool(Tool{
-		Name:        "swarm_stop",
-		Description: "Stop a running or waiting worker.",
-		InputSchema: objectSchema(map[string]any{
-			"task_id":   strProp("Task ID."),
-			"worker_id": strProp("Target worker ID or name."),
-			"reason":    strProp("Optional reason for stopping the worker."),
-		}, []string{"task_id", "worker_id"}),
-	}, s.handleSwarmStop)
-
-	s.registerTool(Tool{
-		Name:        "swarm_retry",
-		Description: "Retry a failed, stopped, or quota-exhausted worker.",
-		InputSchema: objectSchema(map[string]any{
-			"task_id":   strProp("Task ID."),
-			"worker_id": strProp("Target worker ID or name."),
-			"prompt":    strProp("Optional follow-up prompt when retrying the worker."),
-		}, []string{"task_id", "worker_id"}),
-	}, s.handleSwarmRetry)
-
-	s.registerTool(Tool{
-		Name:        "swarm_switch_profile",
-		Description: "Switch a worker to another allowlisted profile while preserving task context (e.g. after quota exhaustion or driver failure).",
+		Name:        "swarm_worker",
+		Description: "Manage an existing worker: stop a running/waiting worker, retry a failed/stopped worker, or switch its profile.",
 		InputSchema: objectSchema(map[string]any{
 			"task_id":    strProp("Task ID."),
-			"worker_id":  strProp("Worker ID to switch."),
-			"profile_id": strProp("New allowlisted profile ID."),
-			"reason":     strProp("Reason for switching profile."),
-		}, []string{"task_id", "worker_id", "profile_id"}),
-	}, s.handleSwarmSwitchProfile)
+			"worker_id":  strProp("Target worker ID or name."),
+			"action":     enumProp("Worker management action.", "stop", "retry", "switch_profile"),
+			"profile_id": strProp("New allowlisted profile ID (required when action is 'switch_profile')."),
+			"reason":     strProp("Optional reason (for 'stop' or 'switch_profile')."),
+			"prompt":     strProp("Optional follow-up prompt (for 'retry')."),
+		}, []string{"task_id", "worker_id", "action"}),
+	}, s.handleSwarmWorker)
 
 	s.registerTool(Tool{
 		Name:        "swarm_complete",
@@ -330,9 +304,10 @@ func (s *Server) handleSwarmStatus(ctx context.Context, raw json.RawMessage) (an
 
 func (s *Server) handleSwarmBoard(ctx context.Context, raw json.RawMessage) (any, error) {
 	var args struct {
-		TaskID   string `json:"task_id"`
-		SinceSeq int64  `json:"since_seq"`
-		Limit    int    `json:"limit"`
+		TaskID   string  `json:"task_id"`
+		SinceSeq int64   `json:"since_seq"`
+		Seqs     []int64 `json:"seqs"`
+		Limit    int     `json:"limit"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
@@ -341,8 +316,12 @@ func (s *Server) handleSwarmBoard(ctx context.Context, raw json.RawMessage) (any
 	if args.TaskID == "" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
 	}
+	if err := validateBoardSeqs(args.Seqs, args.SinceSeq); err != nil {
+		return nil, err
+	}
 	return s.backend.ListBoard(ctx, args.TaskID, client.ListBoardOptions{
 		SinceSeq: args.SinceSeq,
+		Seqs:     args.Seqs,
 		Limit:    args.Limit,
 	})
 }
@@ -457,27 +436,6 @@ func (s *Server) handleSwarmApprove(ctx context.Context, raw json.RawMessage) (a
 	})
 }
 
-func (s *Server) handleSwarmSetApprovalMode(ctx context.Context, raw json.RawMessage) (any, error) {
-	var args struct {
-		TaskID string                `json:"task_id"`
-		Mode   protocol.ApprovalMode `json:"mode"`
-	}
-	if err := decodeArgs(raw, &args); err != nil {
-		return nil, err
-	}
-	args.TaskID = resolveMCPTaskID(args.TaskID)
-	if args.TaskID == "" {
-		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
-	}
-	if !args.Mode.Valid() {
-		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "invalid approval mode %q", args.Mode)
-	}
-	return s.backend.SetApprovalMode(ctx, args.TaskID, protocol.SetApprovalModeRequest{
-		Mode:      args.Mode,
-		UpdatedBy: protocol.MemberLead,
-	})
-}
-
 func (s *Server) handleSwarmMerge(ctx context.Context, raw json.RawMessage) (any, error) {
 	var args struct {
 		TaskID       string `json:"task_id"`
@@ -504,54 +462,14 @@ func (s *Server) handleSwarmMerge(ctx context.Context, raw json.RawMessage) (any
 	})
 }
 
-func (s *Server) handleSwarmStop(ctx context.Context, raw json.RawMessage) (any, error) {
-	var args struct {
-		TaskID   string `json:"task_id"`
-		WorkerID string `json:"worker_id"`
-		Reason   string `json:"reason"`
-	}
-	if err := decodeArgs(raw, &args); err != nil {
-		return nil, err
-	}
-	args.TaskID = resolveMCPTaskID(args.TaskID)
-	if args.TaskID == "" {
-		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
-	}
-	if strings.TrimSpace(args.WorkerID) == "" {
-		return nil, protocol.NewError(protocol.ErrInvalidArgument, "worker_id is required")
-	}
-	return s.backend.StopWorker(ctx, args.TaskID, args.WorkerID, protocol.StopWorkerRequest{
-		Reason: args.Reason,
-	})
-}
-
-func (s *Server) handleSwarmRetry(ctx context.Context, raw json.RawMessage) (any, error) {
-	var args struct {
-		TaskID   string `json:"task_id"`
-		WorkerID string `json:"worker_id"`
-		Prompt   string `json:"prompt"`
-	}
-	if err := decodeArgs(raw, &args); err != nil {
-		return nil, err
-	}
-	args.TaskID = resolveMCPTaskID(args.TaskID)
-	if args.TaskID == "" {
-		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
-	}
-	if strings.TrimSpace(args.WorkerID) == "" {
-		return nil, protocol.NewError(protocol.ErrInvalidArgument, "worker_id is required")
-	}
-	return s.backend.RetryWorker(ctx, args.TaskID, args.WorkerID, protocol.RetryWorkerRequest{
-		Prompt: args.Prompt,
-	})
-}
-
-func (s *Server) handleSwarmSwitchProfile(ctx context.Context, raw json.RawMessage) (any, error) {
+func (s *Server) handleSwarmWorker(ctx context.Context, raw json.RawMessage) (any, error) {
 	var args struct {
 		TaskID    string `json:"task_id"`
 		WorkerID  string `json:"worker_id"`
+		Action    string `json:"action"`
 		ProfileID string `json:"profile_id"`
 		Reason    string `json:"reason"`
+		Prompt    string `json:"prompt"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
@@ -563,13 +481,26 @@ func (s *Server) handleSwarmSwitchProfile(ctx context.Context, raw json.RawMessa
 	if strings.TrimSpace(args.WorkerID) == "" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "worker_id is required")
 	}
-	if strings.TrimSpace(args.ProfileID) == "" {
-		return nil, protocol.NewError(protocol.ErrInvalidArgument, "profile_id is required")
+	switch args.Action {
+	case "stop":
+		return s.backend.StopWorker(ctx, args.TaskID, args.WorkerID, protocol.StopWorkerRequest{
+			Reason: args.Reason,
+		})
+	case "retry":
+		return s.backend.RetryWorker(ctx, args.TaskID, args.WorkerID, protocol.RetryWorkerRequest{
+			Prompt: args.Prompt,
+		})
+	case "switch_profile":
+		if strings.TrimSpace(args.ProfileID) == "" {
+			return nil, protocol.NewError(protocol.ErrInvalidArgument, "profile_id is required for switch_profile")
+		}
+		return s.backend.SwitchProfile(ctx, args.TaskID, args.WorkerID, protocol.SwitchProfileRequest{
+			ProfileID: args.ProfileID,
+			Reason:    args.Reason,
+		})
+	default:
+		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "invalid action %q (want stop, retry, or switch_profile)", args.Action)
 	}
-	return s.backend.SwitchProfile(ctx, args.TaskID, args.WorkerID, protocol.SwitchProfileRequest{
-		ProfileID: args.ProfileID,
-		Reason:    args.Reason,
-	})
 }
 
 func (s *Server) handleSwarmComplete(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -622,6 +553,26 @@ func strArrayProp(desc string) map[string]any {
 		"description": desc,
 		"items":       map[string]any{"type": "string"},
 	}
+}
+
+func intArrayProp(desc string) map[string]any {
+	return map[string]any{
+		"type":        "array",
+		"description": desc,
+		"items":       map[string]any{"type": "integer"},
+	}
+}
+
+func validateBoardSeqs(seqs []int64, sinceSeq int64) error {
+	if len(seqs) > 0 && sinceSeq > 0 {
+		return protocol.NewError(protocol.ErrInvalidArgument, "seqs and since_seq cannot be used together")
+	}
+	for _, seq := range seqs {
+		if seq <= 0 {
+			return protocol.NewError(protocol.ErrInvalidArgument, "seqs must contain positive integers")
+		}
+	}
+	return nil
 }
 
 func enumProp(desc string, values ...string) map[string]any {

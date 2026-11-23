@@ -42,7 +42,6 @@ type Backend interface {
 	PostMessage(ctx context.Context, taskID string, req protocol.PostMessageRequest) (*protocol.PostMessageResponse, error)
 	Reply(ctx context.Context, taskID string, req protocol.ReplyRequest) (*protocol.PostMessageResponse, error)
 	ApprovePermission(ctx context.Context, taskID, permID string, req protocol.ApprovePermissionRequest) (*protocol.ApprovePermissionResponse, error)
-	SetApprovalMode(ctx context.Context, taskID string, req protocol.SetApprovalModeRequest) (*protocol.SetApprovalModeResponse, error)
 	Merge(ctx context.Context, taskID string, req protocol.MergeRequest) (*protocol.MergeResponse, error)
 	StopWorker(ctx context.Context, taskID, workerID string, req protocol.StopWorkerRequest) (*protocol.WorkerActionResponse, error)
 	RetryWorker(ctx context.Context, taskID, workerID string, req protocol.RetryWorkerRequest) (*protocol.WorkerActionResponse, error)
@@ -54,6 +53,7 @@ type Backend interface {
 	ReportVerify(ctx context.Context, taskID string, req protocol.ReportVerifyRequest) (*protocol.ReportVerifyResponse, error)
 	AskLead(ctx context.Context, taskID string, req protocol.AskLeadRequest) (*protocol.PostMessageResponse, error)
 	ListBoard(ctx context.Context, taskID string, opts client.ListBoardOptions) (*protocol.ListBoardResponse, error)
+	Diff(ctx context.Context, taskID string, opts client.DiffOptions) (*protocol.DiffResponse, error)
 }
 
 var _ Backend = (*client.Client)(nil)

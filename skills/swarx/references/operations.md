@@ -12,20 +12,20 @@
 
 - 普通派工使用 `manual` 审批，`allow_lead_merge` 默认为 `false`。收到 `permission_requested` 时核对 daemon 记录的命令、路径和规则。在 `manual` 模式下由用户审批；仅在用户授权 `lead_delegated` 后才可代为审批。`always_allow` 需要用户明确开启，硬性拒绝规则始终有效。
 - 多人改动有冲突风险时，可用 `worktree=auto` 或 `on`。独立 worktree 的改动送验时用成员分支的提交 SHA 标识版本，遵守项目的提交授权。合入前核对送验 SHA、验证结论和用户的合入授权。缺少授权、版本变化或发生冲突时，保留分支和现场供用户处理。
-- 用 `swarm_approve`、`swarm_set_approval_mode`、`swarm_merge` 处理相应操作，CLI 对应 `approve`、`approve-mode`、`merge`。使用消息板或 API 沟通，勿向 PTY 注入输入或抓取终端画面。
+- 用 `swarm_approve`、`swarm_merge` 处理审批与合入（CLI 对应 `approve`、`merge`）。审批模式只能由用户通过桌面端或 `swarx approve-mode` CLI 切换，前台 LLM 不得自行切换审批模式。使用消息板或 API 沟通，勿向 PTY 注入输入或抓取终端画面。
 
 前台 CLI 连接本地 Swarx socket 时也要遵守宿主的沙箱权限。若出现连接权限错误，按宿主的正常授权流程处理。
 
 ## 查看与运维控制
 
-- 查看任务快照与成员状态用 `swarm_status`（CLI 对应 `status`）；只读消息板用 `swarm_board`（CLI 对应 `board`），不会推进前台阅读游标。
-- 停止异常或不再需要的成员用 `swarm_stop`（CLI 对应 `stop`）；对失败、已停止或配额恢复后的成员续跑用 `swarm_retry`（CLI 对应 `retry`）。
+- 查看任务快照与成员状态用 `swarm_status`（CLI 对应 `status`）；只读消息板用 `swarm_board`（CLI 对应 `board`，支持传 `seqs` 拉取指定序号帖子），不会推进前台阅读游标。
+- 成员运维统一使用 `swarm_worker`（`action` 取 `stop`、`retry` 或 `switch_profile`）：停止异常或不再需要的成员传 `action="stop"`（CLI 对应 `stop`）；对失败、已停止或配额恢复后的成员续跑传 `action="retry"`（CLI 对应 `retry`）；切换成员预设传 `action="switch_profile"` 并附 `profile_id`（CLI 对应 `switch-profile`）。
 
 ## 等待事件
 
 - `board_message`：收到直接发给 `@lead` 的消息板新帖，核对发件人、内容和关联 SHA，按需回复、调度成员或直接采纳结果。
-- `monitor_ping`：来自 `@monitor` 的静默提醒，通常提示全队长时间无进展或某成员可能卡住；先用 `swarm_status` 和 `swarm_board` 检查现场，再决定催办、`swarm_stop`、`swarm_retry` 或切换预设。
+- `monitor_ping`：来自 `@monitor` 的静默提醒，通常提示全队长时间无进展或某成员可能卡住；先用 `swarm_status` 和 `swarm_board` 检查现场，再决定催办，或通过 `swarm_worker` 执行 `stop`、`retry` 或 `switch_profile`。
 - `clarification_requested`：依据已有约定用 `swarm_reply` 回复；需要用户取舍时再询问。
 - `rework_escalated` 或 `merge_conflict`：查看消息板、失败记录和 diff，保留送验版本，向用户说明需要决定的事项。
-- `heartbeat`：检查成员状态、收件箱和消息板。配额耗尽或驱动出错时，可按预设的已授权 fallback，或经用户同意，用 `swarm_switch_profile` 续跑。
+- `heartbeat`：检查成员状态、收件箱和消息板。配额耗尽或驱动出错时，可按预设的已授权 fallback，或经用户同意，用 `swarm_worker(action="switch_profile", ...)` 续跑。
 - `ready_for_lead`：核对任务目标、变更、验证结果和合入状态；仍有遗漏时通过 `swarm_post` 退回相应成员。只读任务可根据成员回帖直接验收。

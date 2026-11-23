@@ -10,12 +10,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	sdk "github.com/coder/acp-go-sdk"
 
@@ -64,6 +67,7 @@ type workerCreds struct {
 
 type e2eRigOptions struct {
 	CopyCSVFixture  bool
+	SkipGitInit     bool
 	MonitorInterval time.Duration
 	Handlers        map[string]e2eWorkerHandler // keyed by worker Name (or "*")
 }
@@ -97,7 +101,9 @@ func newE2ERig(t *testing.T, opts e2eRigOptions) *e2eRig {
 			t.Fatalf("write README: %v", err)
 		}
 	}
-	initGitRepo(t, repoDir)
+	if !opts.SkipGitInit {
+		initGitRepo(t, repoDir)
+	}
 
 	rig := &e2eRig{
 		t:            t,
@@ -483,8 +489,10 @@ func TestE2ECSVExportFullLifecycleAndSafeMerge(t *testing.T) {
 
 	var (
 		fixerNativeSIDs []string
-		fixerWorktree   string
+		fixerTurn2Text  string
 		submittedSHAs   []string
+		submittedSeqs   []int64
+		workerToolsSeen []string
 		mu              sync.Mutex
 	)
 
@@ -492,7 +500,6 @@ func TestE2ECSVExportFullLifecycleAndSafeMerge(t *testing.T) {
 		"fixer": func(ctx context.Context, tc *fakeacp.TurnContext, wmcp *mcpSession) (sdk.PromptResponse, error) {
 			mu.Lock()
 			fixerNativeSIDs = append(fixerNativeSIDs, string(tc.SessionID))
-			fixerWorktree = tc.Cwd
 			mu.Unlock()
 
 			// Verify worker MCP strictly rejects privileged swarm_* calls!
@@ -502,6 +509,11 @@ func TestE2ECSVExportFullLifecycleAndSafeMerge(t *testing.T) {
 			}
 
 			if tc.Turn == 1 {
+				wTools := wmcp.listTools()
+				mu.Lock()
+				workerToolsSeen = append([]string(nil), wTools...)
+				mu.Unlock()
+
 				// Partial fix: fixes empty-orders trailing blank line, but intentionally
 				// leaves comma/double-quote RFC 4180 escaping broken so verifier rejects!
 				partial := `package csvexport
@@ -553,18 +565,28 @@ func FormatAmount(cents int64) string {
 				}
 				var sub protocol.SubmitVerifyResponse
 				wmcp.callTool("worker_submit_verify", map[string]any{
-					"summary":        "Fixed empty orders trailing blank line; ready for verification in " + tc.Cwd,
-					"commit_message": "fix(csv): handle empty orders slice",
-					"verifiers":      []string{"verifier"},
+					"summary":         "Fixed empty orders trailing blank line; ready for verification",
+					"commit_message":  "fix(csv): handle empty orders slice",
+					"verifiers":       []string{"verifier"},
+					"sample_paths":    []string{"exporter_test.go"},
+					"verify_commands": []string{"go test ./..."},
 				}, &sub)
 				mu.Lock()
 				submittedSHAs = append(submittedSHAs, sub.RefSHA)
+				submittedSeqs = append(submittedSeqs, sub.Post.Seq)
 				mu.Unlock()
 				return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
 			}
 
 			// Turn 2 (woken by verify_fail in the ORIGINAL fixer session!):
-			// Complete RFC 4180 CSV fix using encoding/csv and run `go test ./...` inside worktree.
+			// Complete RFC 4180 CSV fix using encoding/csv and submit again.
+			mu.Lock()
+			fixerTurn2Text = tc.PromptText
+			mu.Unlock()
+			if !strings.Contains(tc.PromptText, "submit_post_seq: #") {
+				return sdk.PromptResponse{}, fmt.Errorf("expected verify_fail wakeup prompt to contain submit_post_seq: #, got:\n%s", tc.PromptText)
+			}
+
 			complete := `package csvexport
 
 import (
@@ -619,58 +641,129 @@ func FormatAmount(cents int64) string {
 			}
 			var sub protocol.SubmitVerifyResponse
 			wmcp.callTool("worker_submit_verify", map[string]any{
-				"summary":        "Use encoding/csv for full RFC 4180 escaping; verified locally in " + tc.Cwd,
-				"commit_message": "fix(csv): escape commas and double quotes per RFC 4180",
-				"verifiers":      []string{"verifier"},
+				"summary":         "Use encoding/csv for full RFC 4180 escaping; verified locally",
+				"commit_message":  "fix(csv): escape commas and double quotes per RFC 4180",
+				"verifiers":       []string{"verifier"},
+				"sample_paths":    []string{"exporter_test.go"},
+				"verify_commands": []string{"go test ./..."},
 			}, &sub)
 			mu.Lock()
 			submittedSHAs = append(submittedSHAs, sub.RefSHA)
+			submittedSeqs = append(submittedSeqs, sub.Post.Seq)
 			mu.Unlock()
 			return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
 		},
 		"verifier": func(ctx context.Context, tc *fakeacp.TurnContext, wmcp *mcpSession) (sdk.PromptResponse, error) {
-			var board protocol.ListBoardResponse
-			wmcp.callTool("worker_read_board", map[string]any{}, &board)
-
-			// Find the latest submit_verify post.
-			var latestSub *protocol.BoardPost
-			for i := range board.Posts {
-				if board.Posts[i].Kind == protocol.PostSubmitVerify {
-					latestSub = &board.Posts[i]
+			if !strings.Contains(tc.PromptText, "[submit_verify]") {
+				for _, want := range []string{"worker_diff", "worker_read_board", "submit_post_seq"} {
+					if !strings.Contains(tc.PromptText, want) {
+						return sdk.PromptResponse{}, fmt.Errorf("verifier initial prompt missing %q:\n%s", want, tc.PromptText)
+					}
 				}
-			}
-			if latestSub == nil {
-				// Still waiting on fixer's first submission.
 				return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
 			}
 
-			mu.Lock()
-			wtPath := fixerWorktree
-			mu.Unlock()
-			targetID, _ := latestSub.Metadata["author_worker_id"].(string)
+			// 1) Inspect structured metadata directly in verifier's wakeup tc.PromptText.
+			submitSeq, ok := extractPromptSubmitSeq(tc.PromptText)
+			if !ok || submitSeq <= 0 {
+				return sdk.PromptResponse{}, fmt.Errorf("verifier wakeup prompt missing #<seq> [submit_verify]:\n%s", tc.PromptText)
+			}
+			for _, want := range []string{
+				"author_worker_id: ",
+				"worktree_path: ",
+				"branch_name: ",
+				"sample_paths: exporter_test.go",
+				"verify_commands: go test ./...",
+				"ref_sha=",
+			} {
+				if !strings.Contains(tc.PromptText, want) {
+					return sdk.PromptResponse{}, fmt.Errorf("verifier wakeup prompt missing %q:\n%s", want, tc.PromptText)
+				}
+			}
+			promptAuthorID := extractPromptMetaField(tc.PromptText, "author_worker_id")
+			promptWT := extractPromptMetaField(tc.PromptText, "worktree_path")
+			promptBranch := extractPromptMetaField(tc.PromptText, "branch_name")
+			promptSamples := extractPromptMetaField(tc.PromptText, "sample_paths")
+			promptCmds := extractPromptMetaField(tc.PromptText, "verify_commands")
+			if promptAuthorID == "" || promptWT == "" || promptBranch == "" || promptSamples == "" || promptCmds == "" {
+				return sdk.PromptResponse{}, fmt.Errorf("verifier prompt metadata incomplete: author=%q wt=%q branch=%q samples=%q cmds=%q",
+					promptAuthorID, promptWT, promptBranch, promptSamples, promptCmds)
+			}
 
-			// Run REAL `go test ./...` in the fixer's isolated worktree at RefSHA!
-			testOut, passed := runGoTest(wtPath)
+			// 2) Fetch the exact submit_verify post via worker_read_board(seqs) and diff via worker_diff(target_id).
+			var board protocol.ListBoardResponse
+			wmcp.callTool("worker_read_board", map[string]any{
+				"seqs": []int64{submitSeq},
+			}, &board)
+			if len(board.Posts) != 1 || board.Posts[0].Seq != submitSeq || board.Posts[0].Kind != protocol.PostSubmitVerify {
+				return sdk.PromptResponse{}, fmt.Errorf("worker_read_board(seqs=[%d]) returned unexpected posts: %+v", submitSeq, board.Posts)
+			}
+			subPost := board.Posts[0]
+			targetID := metaString(subPost.Metadata, "author_worker_id")
+			wtPath := metaString(subPost.Metadata, "worktree_path")
+			branchName := metaString(subPost.Metadata, "branch_name")
+			samplePaths := metaStringSlice(subPost.Metadata, "sample_paths")
+			verifyCmds := metaStringSlice(subPost.Metadata, "verify_commands")
+			if targetID != promptAuthorID || wtPath != promptWT || branchName != promptBranch {
+				return sdk.PromptResponse{}, fmt.Errorf("prompt vs board metadata mismatch: prompt=(%s,%s,%s) board=(%s,%s,%s)",
+					promptAuthorID, promptWT, promptBranch, targetID, wtPath, branchName)
+			}
+			if len(samplePaths) == 0 || len(verifyCmds) == 0 || subPost.RefSHA == "" {
+				return sdk.PromptResponse{}, fmt.Errorf("submit_verify #%d missing sample_paths/verify_commands/ref_sha: %+v", submitSeq, subPost)
+			}
+
+			var diffResp protocol.DiffResponse
+			wmcp.callTool("worker_diff", map[string]any{
+				"target_id": targetID,
+			}, &diffResp)
+			if len(diffResp.Diffs) != 1 {
+				return sdk.PromptResponse{}, fmt.Errorf("worker_diff(target_id=%q) expected 1 diff, got %d", targetID, len(diffResp.Diffs))
+			}
+			diff := diffResp.Diffs[0]
+			if diff.WorkerID != targetID || diff.HeadSHA != subPost.RefSHA || len(diff.ChangedFiles) == 0 || strings.TrimSpace(diff.Patch) == "" {
+				return sdk.PromptResponse{}, fmt.Errorf("worker_diff returned incomplete diff: %+v", diff)
+			}
+			if !slices.Contains(diff.ChangedFiles, "exporter.go") {
+				return sdk.PromptResponse{}, fmt.Errorf("expected exporter.go in worker_diff changed_files, got %v", diff.ChangedFiles)
+			}
+
+			// 3) Inspect sample_paths and execute verify_commands in worktree_path from metadata (NO closure shared var).
+			for _, sp := range samplePaths {
+				if _, err := os.Stat(filepath.Join(wtPath, sp)); err != nil {
+					return sdk.PromptResponse{}, fmt.Errorf("sample_path %q missing in worktree %q: %w", sp, wtPath, err)
+				}
+			}
+			testOut, passed := runCommandInDir(wtPath, verifyCmds[0])
+
+			// 4) Call worker_report_verify with submit_post_seq and verify metadata retains submit_post_seq.
 			if !passed {
 				var rep protocol.ReportVerifyResponse
 				wmcp.callTool("worker_report_verify", map[string]any{
-					"target_id":    targetID,
-					"ref_sha":      latestSub.RefSHA,
-					"result":       "fail",
-					"summary":      "RFC 4180 escaping still failing in " + latestSub.RefSHA,
-					"failed_tests": []string{"TestExportEscapesSpecialCharacters"},
-					"repro_steps":  "cd " + wtPath + " && go test -v ./...\n" + testOut,
+					"target_id":       targetID,
+					"ref_sha":         subPost.RefSHA,
+					"submit_post_seq": submitSeq,
+					"result":          "fail",
+					"summary":         "RFC 4180 escaping still failing in " + subPost.RefSHA,
+					"failed_tests":    []string{"TestExportEscapesSpecialCharacters"},
+					"repro_steps":     "cd " + wtPath + " && " + verifyCmds[0] + "\n" + testOut,
 				}, &rep)
+				if gotSeq := metaInt64(rep.Post.Metadata, "submit_post_seq"); gotSeq != submitSeq {
+					return sdk.PromptResponse{}, fmt.Errorf("expected verify_fail metadata submit_post_seq=%d, got %d (%+v)", submitSeq, gotSeq, rep.Post.Metadata)
+				}
 				return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
 			}
 
 			var rep protocol.ReportVerifyResponse
 			wmcp.callTool("worker_report_verify", map[string]any{
-				"target_id": targetID,
-				"ref_sha":   latestSub.RefSHA,
-				"result":    "pass",
-				"summary":   "All csvexport unit & RFC 4180 round-trip tests passed at " + latestSub.RefSHA,
+				"target_id":       targetID,
+				"ref_sha":         subPost.RefSHA,
+				"submit_post_seq": submitSeq,
+				"result":          "pass",
+				"summary":         "All csvexport unit & RFC 4180 round-trip tests passed at " + subPost.RefSHA,
 			}, &rep)
+			if gotSeq := metaInt64(rep.Post.Metadata, "submit_post_seq"); gotSeq != submitSeq {
+				return sdk.PromptResponse{}, fmt.Errorf("expected verify_pass metadata submit_post_seq=%d, got %d (%+v)", submitSeq, gotSeq, rep.Post.Metadata)
+			}
 			return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
 		},
 	}
@@ -692,10 +785,24 @@ func FormatAmount(cents int64) string {
 	lead := rig.newLeadMCP()
 	defer lead.close()
 
-	// Verify Lead MCP tool list includes swarm_* and excludes worker_*.
+	// Verify Lead MCP tool list exposes exact 13 swarm_* tools (including swarm_worker)
+	// and excludes removed tools and worker_* tools.
 	leadTools := lead.listTools()
-	if !slices.Contains(leadTools, "swarm_list_profiles") || !slices.Contains(leadTools, "swarm_complete") {
+	if len(leadTools) != 13 {
+		t.Fatalf("expected 13 lead tools, got %d: %v", len(leadTools), leadTools)
+	}
+	if !slices.Contains(leadTools, "swarm_list_profiles") || !slices.Contains(leadTools, "swarm_complete") || !slices.Contains(leadTools, "swarm_worker") {
 		t.Fatalf("unexpected lead tool list: %v", leadTools)
+	}
+	for _, removed := range []string{"swarm_set_approval_mode", "swarm_stop", "swarm_retry", "swarm_switch_profile"} {
+		if slices.Contains(leadTools, removed) {
+			t.Fatalf("removed lead tool %q must not be exposed: %v", removed, leadTools)
+		}
+	}
+	for _, toolName := range leadTools {
+		if strings.HasPrefix(toolName, "worker_") {
+			t.Fatalf("lead MCP leaked worker tool %q: %v", toolName, leadTools)
+		}
 	}
 
 	// 1) Profiles & Safety: default `self` only; pi/claude appear ONLY as unauthorized candidates.
@@ -790,13 +897,42 @@ func FormatAmount(cents int64) string {
 			mergePauseEv = wresp.Event
 			break
 		}
+		if wresp.Event.Type == protocol.EventHeartbeat {
+			if snap, serr := rig.cli.GetTask(ctx, taskID); serr == nil {
+				for _, w := range snap.Workers {
+					if w.Status == protocol.WorkerFailed {
+						t.Fatalf("worker %s failed unexpectedly: %s", w.Name, w.LastError)
+					}
+				}
+			}
+		}
 	}
 	if mergePauseEv.Type != protocol.EventMergeConflict || mergePauseEv.Merge == nil || mergePauseEv.Merge.Reason != "unauthorized" {
+		if snap, serr := rig.cli.GetTask(ctx, taskID); serr == nil {
+			t.Fatalf("expected EventMergeConflict(unauthorized) after verify_pass, got %+v (workers=%+v)", mergePauseEv, snap.Workers)
+		}
 		t.Fatalf("expected EventMergeConflict(unauthorized) after verify_pass, got %+v", mergePauseEv)
 	}
+	waitUntilE2E(t, 5*time.Second, "fixer and verifier idle after merge pause", func() bool {
+		snap, serr := rig.cli.GetTask(ctx, taskID)
+		return serr == nil &&
+			workerStatusByID(snap.Workers, fixerSpawn.Worker.ID) == protocol.WorkerIdle &&
+			workerStatusByID(snap.Workers, verifierSpawn.Worker.ID) == protocol.WorkerIdle
+	})
 
-	// Assert rework loop happened in the SAME original fixer session and produced 2 distinct SHAs.
+	// Assert worker MCP tool list has exact 6 tools including worker_diff and excluding swarm_*.
 	mu.Lock()
+	if len(workerToolsSeen) != 6 || !slices.Contains(workerToolsSeen, "worker_diff") {
+		mu.Unlock()
+		t.Fatalf("expected 6 worker tools including worker_diff, got %v", workerToolsSeen)
+	}
+	for _, wt := range workerToolsSeen {
+		if strings.HasPrefix(wt, "swarm_") {
+			mu.Unlock()
+			t.Fatalf("worker MCP leaked lead tool %q: %v", wt, workerToolsSeen)
+		}
+	}
+	// Assert rework loop happened in the SAME original fixer session and produced 2 distinct SHAs.
 	if len(fixerNativeSIDs) != 2 || fixerNativeSIDs[0] == "" || fixerNativeSIDs[0] != fixerNativeSIDs[1] {
 		mu.Unlock()
 		t.Fatalf("expected original fixer session woken for rework (same session ID across 2 turns), got %v", fixerNativeSIDs)
@@ -805,10 +941,20 @@ func FormatAmount(cents int64) string {
 		mu.Unlock()
 		t.Fatalf("expected 2 distinct immutable commit SHAs across rework, got %v", submittedSHAs)
 	}
+	if len(submittedSeqs) != 2 || submittedSeqs[0] <= 0 || submittedSeqs[1] <= submittedSeqs[0] {
+		mu.Unlock()
+		t.Fatalf("expected 2 increasing submit_verify seqs, got %v", submittedSeqs)
+	}
+	if !strings.Contains(fixerTurn2Text, fmt.Sprintf("submit_post_seq: #%d", submittedSeqs[0])) {
+		mu.Unlock()
+		t.Fatalf("expected fixer turn 2 wakeup to cite submit_post_seq: #%d, got:\n%s", submittedSeqs[0], fixerTurn2Text)
+	}
+	firstSubmitSeq := submittedSeqs[0]
+	secondSubmitSeq := submittedSeqs[1]
 	finalSHA := submittedSHAs[1]
 	mu.Unlock()
 
-	// Verify board contains verify_fail followed by verify_pass anchored to finalSHA.
+	// Verify board contains verify_fail and verify_pass with submit_post_seq retained.
 	board, err := rig.cli.ListBoard(ctx, taskID, client.ListBoardOptions{})
 	if err != nil {
 		t.Fatalf("ListBoard: %v", err)
@@ -816,14 +962,28 @@ func FormatAmount(cents int64) string {
 	var sawFail, sawPass bool
 	for _, p := range board.Posts {
 		if p.Kind == protocol.PostVerifyFail {
+			if got := metaInt64(p.Metadata, "submit_post_seq"); got != firstSubmitSeq {
+				t.Fatalf("expected verify_fail metadata submit_post_seq=%d, got %d (%+v)", firstSubmitSeq, got, p.Metadata)
+			}
 			sawFail = true
 		}
 		if p.Kind == protocol.PostVerifyPass && p.RefSHA == finalSHA {
+			if got := metaInt64(p.Metadata, "submit_post_seq"); got != secondSubmitSeq {
+				t.Fatalf("expected verify_pass metadata submit_post_seq=%d, got %d (%+v)", secondSubmitSeq, got, p.Metadata)
+			}
 			sawPass = true
 		}
 	}
 	if !sawFail || !sawPass {
 		t.Fatalf("expected verify_fail and verify_pass(sha=%s) on board, sawFail=%v sawPass=%v", finalSHA, sawFail, sawPass)
+	}
+	var seqBoard protocol.ListBoardResponse
+	lead.callTool("swarm_board", map[string]any{
+		"task_id": taskID,
+		"seqs":    []int64{secondSubmitSeq, firstSubmitSeq, secondSubmitSeq},
+	}, &seqBoard)
+	if len(seqBoard.Posts) != 2 || seqBoard.Posts[0].Seq != firstSubmitSeq || seqBoard.Posts[1].Seq != secondSubmitSeq {
+		t.Fatalf("expected swarm_board(seqs) to return deduplicated ascending posts [%d,%d], got %+v", firstSubmitSeq, secondSubmitSeq, seqBoard.Posts)
 	}
 
 	// Main repo must STILL be untouched (failing initial fixture tests) before merge!
@@ -1131,11 +1291,31 @@ func TestE2ECircuitBreakerClarificationPermissionsSwitchMonitorAndPTY(t *testing
 			t.Fatalf("expected permission_requested #2, got %+v", req2.Event)
 		}
 
-		var modeResp protocol.SetApprovalModeResponse
-		lead.callTool("swarm_set_approval_mode", map[string]any{
+		// Lead MCP must no longer expose swarm_set_approval_mode; non-user SetApprovalMode must fail with ErrForbidden.
+		removedResp := lead.callRaw("swarm_set_approval_mode", map[string]any{
 			"task_id": taskID,
 			"mode":    "always_allow",
-		}, &modeResp)
+		})
+		if removedResp["error"] == nil {
+			t.Fatalf("expected RPC error calling removed swarm_set_approval_mode, got %+v", removedResp)
+		}
+		for _, badActor := range []string{protocol.MemberLead, ""} {
+			if _, err := rig.cli.SetApprovalMode(ctx, taskID, protocol.SetApprovalModeRequest{
+				Mode:      protocol.ApprovalAlwaysAllow,
+				UpdatedBy: badActor,
+			}); !protocol.IsCode(err, protocol.ErrForbidden) {
+				t.Fatalf("expected ErrForbidden for SetApprovalMode(UpdatedBy=%q), got %v", badActor, err)
+			}
+		}
+
+		// User toggles always_allow ON via client (UpdatedBy: user).
+		modeResp, err := rig.cli.SetApprovalMode(ctx, taskID, protocol.SetApprovalModeRequest{
+			Mode:      protocol.ApprovalAlwaysAllow,
+			UpdatedBy: protocol.MemberUser,
+		})
+		if err != nil {
+			t.Fatalf("user SetApprovalMode(always_allow): %v", err)
+		}
 		if len(modeResp.AutoResolved) != 1 || modeResp.AutoResolved[0].DecidedBy != protocol.DecidedByAlwaysAllow {
 			t.Fatalf("expected pending ask auto-resolved by always_allow, got %+v", modeResp.AutoResolved)
 		}
@@ -1159,11 +1339,14 @@ func TestE2ECircuitBreakerClarificationPermissionsSwitchMonitorAndPTY(t *testing
 			t.Fatalf("unexpected permission outcomes\n got: %v\nwant: %v", gotResults, wantResults)
 		}
 
-		// Toggle always_allow back off to manual cleanly.
-		lead.callTool("swarm_set_approval_mode", map[string]any{
-			"task_id": taskID,
-			"mode":    "manual",
-		}, &modeResp)
+		// User toggles always_allow back off to manual cleanly.
+		modeResp, err = rig.cli.SetApprovalMode(ctx, taskID, protocol.SetApprovalModeRequest{
+			Mode:      protocol.ApprovalManual,
+			UpdatedBy: protocol.MemberUser,
+		})
+		if err != nil {
+			t.Fatalf("user SetApprovalMode(manual): %v", err)
+		}
 		if modeResp.Task.LeadApprovalMode != protocol.ApprovalManual {
 			t.Fatalf("expected mode toggled back to manual, got %q", modeResp.Task.LeadApprovalMode)
 		}
@@ -1189,16 +1372,18 @@ func TestE2ECircuitBreakerClarificationPermissionsSwitchMonitorAndPTY(t *testing
 		}
 	})
 
-	t.Run("clarification flow, quota switch profile, @monitor stall wakeup, and PTY detach/reattach", func(t *testing.T) {
+	t.Run("clarification flow, swarm_worker stop/retry/switch_profile, @monitor stall wakeup, and PTY detach/reattach", func(t *testing.T) {
 		var (
-			clarifyTurn2Text atomic.Value
-			switchedPrompt   atomic.Value
+			clarifierTurns atomic.Int32
+			cmu            sync.Mutex
+			clarifyPrompts []string
+			switchedPrompt atomic.Value
 		)
 		rig := newE2ERig(t, e2eRigOptions{
 			MonitorInterval: 100 * time.Millisecond,
 			Handlers: map[string]e2eWorkerHandler{
 				"clarifier": func(ctx context.Context, tc *fakeacp.TurnContext, wmcp *mcpSession) (sdk.PromptResponse, error) {
-					if tc.Turn == 1 {
+					if clarifierTurns.Add(1) == 1 {
 						var postResp protocol.PostMessageResponse
 						wmcp.callTool("worker_ask_lead", map[string]any{
 							"question": "Should zero-order exports omit the trailing newline?",
@@ -1206,14 +1391,16 @@ func TestE2ECircuitBreakerClarificationPermissionsSwitchMonitorAndPTY(t *testing
 						}, &postResp)
 						return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
 					}
-					clarifyTurn2Text.Store(tc.PromptText)
+					cmu.Lock()
+					clarifyPrompts = append(clarifyPrompts, tc.PromptText)
+					cmu.Unlock()
 					return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
 				},
 				"quota-worker": func(ctx context.Context, tc *fakeacp.TurnContext, _ *mcpSession) (sdk.PromptResponse, error) {
 					if tc.Config["model"] == "gemini-pro" {
 						return sdk.PromptResponse{}, sdk.NewRequestError(429, "quota exceeded for agy", map[string]any{"code": "quota_exhausted"})
 					}
-					// Resumed on codex-backup after SwitchWorkerProfile!
+					// Resumed on codex-backup after swarm_worker(action="switch_profile")!
 					switchedPrompt.Store(tc.PromptText)
 					return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
 				},
@@ -1240,10 +1427,11 @@ func TestE2ECircuitBreakerClarificationPermissionsSwitchMonitorAndPTY(t *testing
 		}, &createResp)
 		taskID := createResp.Task.ID
 
-		// 1) Clarification flow
+		// 1) Clarification flow + swarm_worker stop/retry
+		var clarSpawn protocol.SpawnWorkerResponse
 		lead.callTool("swarm_spawn", map[string]any{
 			"task_id": taskID, "name": "clarifier", "role": "fixer", "profile_id": "self", "brief": "check spec",
-		}, nil)
+		}, &clarSpawn)
 		var clarEv protocol.WaitResponse
 		lead.callTool("swarm_wait", map[string]any{
 			"task_id": taskID, "since_seq": 0, "timeout_seconds": 5,
@@ -1257,14 +1445,73 @@ func TestE2ECircuitBreakerClarificationPermissionsSwitchMonitorAndPTY(t *testing
 			"body":        "Emit header-only with a single newline.",
 		}, nil)
 		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) && clarifyTurn2Text.Load() == nil {
+		for time.Now().Before(deadline) {
+			cmu.Lock()
+			n := len(clarifyPrompts)
+			cmu.Unlock()
+			if n >= 1 {
+				snap, serr := rig.cli.GetTask(ctx, taskID)
+				if serr == nil && workerStatusByID(snap.Workers, clarSpawn.Worker.ID) == protocol.WorkerIdle {
+					break
+				}
+			}
 			time.Sleep(20 * time.Millisecond)
 		}
-		if got, _ := clarifyTurn2Text.Load().(string); !strings.Contains(got, "Emit header-only with a single newline.") {
-			t.Fatalf("clarifier did not resume with lead reply, got %q", got)
+		cmu.Lock()
+		var clarTurn2 string
+		if len(clarifyPrompts) > 0 {
+			clarTurn2 = clarifyPrompts[0]
+		}
+		cmu.Unlock()
+		if !strings.Contains(clarTurn2, "Emit header-only with a single newline.") {
+			t.Fatalf("clarifier did not resume with lead reply, got %q", clarTurn2)
 		}
 
-		// 2) Quota exhaustion -> SwitchWorkerProfile cross-driver context handoff
+		// Verify swarm_worker(stop) & swarm_worker(retry).
+		var stopResp protocol.WorkerActionResponse
+		lead.callTool("swarm_worker", map[string]any{
+			"task_id":   taskID,
+			"worker_id": clarSpawn.Worker.ID,
+			"action":    "stop",
+			"reason":    "e2e stop check",
+		}, &stopResp)
+		if stopResp.Worker.Status != protocol.WorkerStopped {
+			t.Fatalf("expected stopped worker after swarm_worker(stop), got %+v", stopResp)
+		}
+		var retryResp protocol.WorkerActionResponse
+		lead.callTool("swarm_worker", map[string]any{
+			"task_id":   taskID,
+			"worker_id": clarSpawn.Worker.ID,
+			"action":    "retry",
+			"prompt":    "continue after retry",
+		}, &retryResp)
+		if !retryResp.Resumed {
+			t.Fatalf("expected resumed=true after swarm_worker(retry), got %+v", retryResp)
+		}
+		deadline = time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			cmu.Lock()
+			n := len(clarifyPrompts)
+			cmu.Unlock()
+			if n >= 2 {
+				snap, serr := rig.cli.GetTask(ctx, taskID)
+				if serr == nil && workerStatusByID(snap.Workers, clarSpawn.Worker.ID) == protocol.WorkerIdle {
+					break
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		cmu.Lock()
+		var clarTurn3 string
+		if len(clarifyPrompts) >= 2 {
+			clarTurn3 = clarifyPrompts[1]
+		}
+		cmu.Unlock()
+		if !strings.Contains(clarTurn3, "continue after retry") {
+			t.Fatalf("expected retry prompt on clarifier turn 3, got %q", clarTurn3)
+		}
+
+		// 2) Quota exhaustion -> swarm_worker(switch_profile) cross-driver context handoff
 		var qSpawn protocol.SpawnWorkerResponse
 		lead.callTool("swarm_spawn", map[string]any{
 			"task_id": taskID, "name": "quota-worker", "role": "general", "profile_id": "self", "brief": "continue work",
@@ -1290,14 +1537,15 @@ func TestE2ECircuitBreakerClarificationPermissionsSwitchMonitorAndPTY(t *testing
 		}
 
 		var swResp protocol.WorkerActionResponse
-		lead.callTool("swarm_switch_profile", map[string]any{
+		lead.callTool("swarm_worker", map[string]any{
 			"task_id":    taskID,
 			"worker_id":  qSpawn.Worker.ID,
+			"action":     "switch_profile",
 			"profile_id": "codex-backup",
 			"reason":     "quota exhausted on agy",
 		}, &swResp)
 		if !swResp.Resumed || swResp.Handoff != "context_injection" || swResp.Worker.Driver != "codex" {
-			t.Fatalf("unexpected switch_profile result: %+v", swResp)
+			t.Fatalf("unexpected swarm_worker(switch_profile) result: %+v", swResp)
 		}
 		deadline = time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) && switchedPrompt.Load() == nil {
@@ -1397,7 +1645,978 @@ func TestE2ECircuitBreakerClarificationPermissionsSwitchMonitorAndPTY(t *testing
 	})
 }
 
+func TestE2ENonGitSharedWorkspaceVerification(t *testing.T) {
+	ctx := context.Background()
+
+	var (
+		submitSeqRecorded atomic.Int64
+		verifyCalled      atomic.Bool
+	)
+
+	handlers := map[string]e2eWorkerHandler{
+		"fixer": func(ctx context.Context, tc *fakeacp.TurnContext, wmcp *mcpSession) (sdk.PromptResponse, error) {
+			fixed := `package nongit
+
+func Add(a, b int) int {
+	return a + b
+}
+`
+			if err := os.WriteFile(filepath.Join(tc.Cwd, "calc.go"), []byte(fixed), 0o644); err != nil {
+				return sdk.PromptResponse{}, err
+			}
+			var sub protocol.SubmitVerifyResponse
+			wmcp.callTool("worker_submit_verify", map[string]any{
+				"summary":         "Fixed Add in non-git shared workspace",
+				"verifiers":       []string{"verifier"},
+				"sample_paths":    []string{"calc.go", "calc_test.go"},
+				"verify_commands": []string{"go test ./..."},
+			}, &sub)
+			if sub.RefSHA != "" || sub.Worker.BranchName != "" {
+				return sdk.PromptResponse{}, fmt.Errorf("expected empty ref_sha and branch_name in non-git shared workspace, got sha=%q branch=%q", sub.RefSHA, sub.Worker.BranchName)
+			}
+			submitSeqRecorded.Store(sub.Post.Seq)
+			return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+		},
+		"verifier": func(ctx context.Context, tc *fakeacp.TurnContext, wmcp *mcpSession) (sdk.PromptResponse, error) {
+			if !strings.Contains(tc.PromptText, "[submit_verify]") {
+				return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+			}
+			submitSeq, ok := extractPromptSubmitSeq(tc.PromptText)
+			if !ok || submitSeq <= 0 {
+				return sdk.PromptResponse{}, fmt.Errorf("verifier wakeup missing #<seq> [submit_verify]:\n%s", tc.PromptText)
+			}
+			for _, want := range []string{
+				"author_worker_id: ",
+				"worktree_path: ",
+				"sample_paths: calc.go, calc_test.go",
+				"verify_commands: go test ./...",
+			} {
+				if !strings.Contains(tc.PromptText, want) {
+					return sdk.PromptResponse{}, fmt.Errorf("verifier wakeup missing %q:\n%s", want, tc.PromptText)
+				}
+			}
+
+			var board protocol.ListBoardResponse
+			wmcp.callTool("worker_read_board", map[string]any{
+				"seqs": []int64{submitSeq},
+			}, &board)
+			if len(board.Posts) != 1 || board.Posts[0].Seq != submitSeq || board.Posts[0].RefSHA != "" {
+				return sdk.PromptResponse{}, fmt.Errorf("unexpected submit_verify post for non-git workspace: %+v", board.Posts)
+			}
+			subPost := board.Posts[0]
+			targetID := metaString(subPost.Metadata, "author_worker_id")
+			wtPath := metaString(subPost.Metadata, "worktree_path")
+			samplePaths := metaStringSlice(subPost.Metadata, "sample_paths")
+			verifyCmds := metaStringSlice(subPost.Metadata, "verify_commands")
+			if targetID == "" || wtPath == "" || len(samplePaths) != 2 || len(verifyCmds) != 1 {
+				return sdk.PromptResponse{}, fmt.Errorf("incomplete non-git submit_verify metadata: %+v", subPost.Metadata)
+			}
+
+			// worker_diff must succeed cleanly in a non-git shared workspace.
+			var diffResp protocol.DiffResponse
+			wmcp.callTool("worker_diff", map[string]any{"target_id": targetID}, &diffResp)
+
+			for _, sp := range samplePaths {
+				if _, err := os.Stat(filepath.Join(wtPath, sp)); err != nil {
+					return sdk.PromptResponse{}, fmt.Errorf("missing sample_path %q in %q: %w", sp, wtPath, err)
+				}
+			}
+			out, passed := runCommandInDir(wtPath, verifyCmds[0])
+			if !passed {
+				return sdk.PromptResponse{}, fmt.Errorf("expected non-git go test ./... to pass, failed:\n%s", out)
+			}
+
+			// Report pass WITHOUT ref_sha in non-git shared directory!
+			verifyCalled.Store(true)
+			var rep protocol.ReportVerifyResponse
+			wmcp.callTool("worker_report_verify", map[string]any{
+				"target_id":       targetID,
+				"submit_post_seq": submitSeq,
+				"result":          "pass",
+				"summary":         "Non-git shared directory verification passed",
+			}, &rep)
+			if gotSeq := metaInt64(rep.Post.Metadata, "submit_post_seq"); gotSeq != submitSeq {
+				return sdk.PromptResponse{}, fmt.Errorf("expected verify_pass submit_post_seq=%d, got %d", submitSeq, gotSeq)
+			}
+			return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+		},
+	}
+
+	rig := newE2ERig(t, e2eRigOptions{
+		SkipGitInit: true,
+		Handlers:    handlers,
+	})
+
+	// Confirm the workspace has NO .git directory and fails tests initially.
+	if _, err := os.Stat(filepath.Join(rig.repoDir, ".git")); !os.IsNotExist(err) {
+		t.Fatalf("expected non-git temp dir without .git, stat err=%v", err)
+	}
+	if err := os.WriteFile(filepath.Join(rig.repoDir, "go.mod"), []byte("module example.com/nongit\n\ngo 1.22\n"), 0o644); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(rig.repoDir, "calc.go"), []byte("package nongit\n\nfunc Add(a, b int) int {\n\treturn a - b\n}\n"), 0o644); err != nil {
+		t.Fatalf("write buggy calc.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(rig.repoDir, "calc_test.go"), []byte("package nongit\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {\n\tif got := Add(2, 3); got != 5 {\n\t\tt.Fatalf(\"got %d, want 5\", got)\n\t}\n}\n"), 0o644); err != nil {
+		t.Fatalf("write calc_test.go: %v", err)
+	}
+	if out, ok := runGoTest(rig.repoDir); ok {
+		t.Fatalf("expected initial non-git test to fail, got pass:\n%s", out)
+	}
+
+	lead := rig.newLeadMCP()
+	defer lead.close()
+
+	var createResp protocol.CreateTaskResponse
+	lead.callTool("swarm_create_task", map[string]any{
+		"workspace_path": rig.repoDir,
+		"title":          "Non-Git Shared Verification",
+		"goal":           "Fix Add in non-git shared directory and verify without ref_sha",
+		"lead_agent":     "agy",
+		"worktree_mode":  "off",
+	}, &createResp)
+	taskID := createResp.Task.ID
+
+	var verSpawn protocol.SpawnWorkerResponse
+	lead.callTool("swarm_spawn", map[string]any{
+		"task_id": taskID, "name": "verifier", "role": "verifier", "profile_id": "self", "brief": "verify shared workspace", "worktree": "off",
+	}, &verSpawn)
+	var fixSpawn protocol.SpawnWorkerResponse
+	lead.callTool("swarm_spawn", map[string]any{
+		"task_id": taskID, "name": "fixer", "role": "fixer", "profile_id": "self", "brief": "fix calc.go", "worktree": "off",
+	}, &fixSpawn)
+
+	var readyEv protocol.WaitEvent
+	deadline := time.Now().Add(15 * time.Second)
+	var cursorSeq int64
+	for time.Now().Before(deadline) {
+		var wr protocol.WaitResponse
+		lead.callTool("swarm_wait", map[string]any{
+			"task_id": taskID, "since_seq": cursorSeq, "timeout_seconds": 5,
+		}, &wr)
+		cursorSeq = max(cursorSeq, wr.Event.Seq)
+		if wr.Event.Type == protocol.EventReadyForLead {
+			readyEv = wr.Event
+			break
+		}
+		if wr.Event.Type == protocol.EventHeartbeat {
+			if snap, serr := rig.cli.GetTask(ctx, taskID); serr == nil {
+				for _, w := range snap.Workers {
+					if w.Status == protocol.WorkerFailed {
+						t.Fatalf("worker %s failed: %s", w.Name, w.LastError)
+					}
+				}
+			}
+		}
+	}
+	if readyEv.Type != protocol.EventReadyForLead || readyEv.Ready == nil || !readyEv.Ready.Merged || readyEv.Ready.HeadSHA != "" {
+		t.Fatalf("expected EventReadyForLead(merged=true, head_sha='') for non-git shared flow, got %+v", readyEv)
+	}
+	if !verifyCalled.Load() {
+		t.Fatal("expected verifier to complete non-git report_verify")
+	}
+	waitUntilE2E(t, 5*time.Second, "non-git fixer and verifier idle", func() bool {
+		snap, serr := rig.cli.GetTask(ctx, taskID)
+		return serr == nil &&
+			workerStatusByID(snap.Workers, fixSpawn.Worker.ID) == protocol.WorkerIdle &&
+			workerStatusByID(snap.Workers, verSpawn.Worker.ID) == protocol.WorkerIdle
+	})
+
+	var completed protocol.Task
+	lead.callTool("swarm_complete", map[string]any{
+		"task_id": taskID,
+		"summary": "Non-git shared directory flow completed.",
+	}, &completed)
+	if completed.Status != protocol.TaskCompleted {
+		t.Fatalf("expected completed task, got %q", completed.Status)
+	}
+	if out, ok := runGoTest(rig.repoDir); !ok {
+		t.Fatalf("expected non-git workspace tests to pass after completion:\n%s", out)
+	}
+
+	board, err := rig.cli.ListBoard(ctx, taskID, client.ListBoardOptions{})
+	if err != nil {
+		t.Fatalf("ListBoard: %v", err)
+	}
+	subSeq := submitSeqRecorded.Load()
+	var sawSubmit, sawPass bool
+	for _, p := range board.Posts {
+		if p.Kind == protocol.PostSubmitVerify && p.Seq == subSeq && p.RefSHA == "" {
+			sawSubmit = true
+		}
+		if p.Kind == protocol.PostVerifyPass && p.RefSHA == "" && metaInt64(p.Metadata, "submit_post_seq") == subSeq {
+			sawPass = true
+		}
+	}
+	if !sawSubmit || !sawPass {
+		t.Fatalf("expected non-git submit_verify(#%d) and verify_pass(submit_post_seq=%d), posts=%+v", subSeq, subSeq, board.Posts)
+	}
+}
+
+func TestE2EMemberStallMonitorAndActivityIsolation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("busy peer worker does not mask monitor_ping for idle verifier", func(t *testing.T) {
+		var (
+			busyOnce          sync.Once
+			busyStarted       = make(chan struct{})
+			releaseBusyOnce   sync.Once
+			releaseBusy       = make(chan struct{})
+			closeReleaseBusy  = func() { releaseBusyOnce.Do(func() { close(releaseBusy) }) }
+			verifierInitOnce  sync.Once
+			verifierTurn1Done = make(chan struct{})
+			verifierVerified  atomic.Bool
+			submittedSeq      atomic.Int64
+			monitorPromptText atomic.Value
+		)
+		defer closeReleaseBusy()
+
+		rig := newE2ERig(t, e2eRigOptions{
+			MonitorInterval: 120 * time.Millisecond,
+			Handlers: map[string]e2eWorkerHandler{
+				"busy-worker": func(ctx context.Context, tc *fakeacp.TurnContext, _ *mcpSession) (sdk.PromptResponse, error) {
+					busyOnce.Do(func() { close(busyStarted) })
+					ticker := time.NewTicker(20 * time.Millisecond)
+					defer ticker.Stop()
+					for {
+						select {
+						case <-releaseBusy:
+							return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+						case <-ctx.Done():
+							return sdk.PromptResponse{StopReason: sdk.StopReasonCancelled}, nil
+						case <-ticker.C:
+							if tc.Conn != nil {
+								_ = tc.Conn.SessionUpdate(ctx, sdk.SessionNotification{
+									SessionId: tc.SessionID,
+									Update:    sdk.UpdateAgentMessageText("busy-working..."),
+								})
+							}
+						}
+					}
+				},
+				"fixer": func(ctx context.Context, tc *fakeacp.TurnContext, wmcp *mcpSession) (sdk.PromptResponse, error) {
+					if err := os.WriteFile(filepath.Join(tc.Cwd, "fix.txt"), []byte("ready\n"), 0o644); err != nil {
+						return sdk.PromptResponse{}, err
+					}
+					var sub protocol.SubmitVerifyResponse
+					wmcp.callTool("worker_submit_verify", map[string]any{
+						"summary":         "Submitted fix while busy-worker runs",
+						"verifiers":       []string{"verifier"},
+						"sample_paths":    []string{"fix.txt"},
+						"verify_commands": []string{"test -f fix.txt"},
+					}, &sub)
+					submittedSeq.Store(sub.Post.Seq)
+					return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+				},
+				"verifier": func(ctx context.Context, tc *fakeacp.TurnContext, wmcp *mcpSession) (sdk.PromptResponse, error) {
+					if !strings.Contains(tc.PromptText, "[submit_verify]") && !strings.Contains(tc.PromptText, "[monitor_ping]") {
+						verifierInitOnce.Do(func() { close(verifierTurn1Done) })
+						return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+					}
+					if strings.Contains(tc.PromptText, "[submit_verify]") && !strings.Contains(tc.PromptText, "[monitor_ping]") {
+						// Intentionally ignore direct submit_verify and go idle so @monitor must ping & wake verifier!
+						return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+					}
+
+					monitorPromptText.Store(tc.PromptText)
+					subSeq, ok := extractPromptSubmitPostSeqRef(tc.PromptText)
+					if !ok || subSeq <= 0 {
+						return sdk.PromptResponse{}, fmt.Errorf("monitor_ping wakeup missing submit_post_seq: #\n%s", tc.PromptText)
+					}
+					var board protocol.ListBoardResponse
+					wmcp.callTool("worker_read_board", map[string]any{"seqs": []int64{subSeq}}, &board)
+					if len(board.Posts) != 1 || board.Posts[0].Seq != subSeq {
+						return sdk.PromptResponse{}, fmt.Errorf("worker_read_board(seqs=[%d]) returned %+v", subSeq, board.Posts)
+					}
+					subPost := board.Posts[0]
+					targetID := metaString(subPost.Metadata, "author_worker_id")
+					wtPath := metaString(subPost.Metadata, "worktree_path")
+					if _, err := os.Stat(filepath.Join(wtPath, "fix.txt")); err != nil {
+						return sdk.PromptResponse{}, fmt.Errorf("expected fix.txt in %q: %w", wtPath, err)
+					}
+					var diffResp protocol.DiffResponse
+					wmcp.callTool("worker_diff", map[string]any{"target_id": targetID}, &diffResp)
+
+					verifierVerified.Store(true)
+					var rep protocol.ReportVerifyResponse
+					wmcp.callTool("worker_report_verify", map[string]any{
+						"target_id":       targetID,
+						"ref_sha":         subPost.RefSHA,
+						"submit_post_seq": subSeq,
+						"result":          "pass",
+						"summary":         "Verified after @monitor wakeup despite busy peer",
+					}, &rep)
+					return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+				},
+			},
+		})
+
+		lead := rig.newLeadMCP()
+		defer lead.close()
+
+		var createResp protocol.CreateTaskResponse
+		lead.callTool("swarm_create_task", map[string]any{
+			"workspace_path": rig.repoDir,
+			"title":          "Monitor Peer Busy Isolation",
+			"goal":           "Ensure busy-worker does not block @monitor ping to idle verifier",
+			"lead_agent":     "agy",
+			"worktree_mode":  "off",
+		}, &createResp)
+		taskID := createResp.Task.ID
+
+		var busySpawn protocol.SpawnWorkerResponse
+		lead.callTool("swarm_spawn", map[string]any{
+			"task_id": taskID, "name": "busy-worker", "role": "general", "profile_id": "self", "brief": "long running background job",
+		}, &busySpawn)
+		<-busyStarted
+
+		var verSpawn protocol.SpawnWorkerResponse
+		lead.callTool("swarm_spawn", map[string]any{
+			"task_id": taskID, "name": "verifier", "role": "verifier", "profile_id": "self", "brief": "verify submissions",
+		}, &verSpawn)
+		<-verifierTurn1Done
+		waitUntilE2E(t, 5*time.Second, "verifier idle after turn 1", func() bool {
+			snap, err := rig.cli.GetTask(ctx, taskID)
+			return err == nil && workerStatusByID(snap.Workers, verSpawn.Worker.ID) == protocol.WorkerIdle
+		})
+
+		var fixSpawn protocol.SpawnWorkerResponse
+		lead.callTool("swarm_spawn", map[string]any{
+			"task_id": taskID, "name": "fixer", "role": "fixer", "profile_id": "self", "brief": "write fix.txt and submit",
+		}, &fixSpawn)
+
+		// Wait for EventReadyForLead triggered by verifier AFTER @monitor wakes it up,
+		// while busy-worker is STILL running!
+		var readyEv protocol.WaitEvent
+		deadline := time.Now().Add(10 * time.Second)
+		var cursorSeq int64
+		for time.Now().Before(deadline) {
+			var wr protocol.WaitResponse
+			lead.callTool("swarm_wait", map[string]any{
+				"task_id": taskID, "since_seq": cursorSeq, "timeout_seconds": 3,
+			}, &wr)
+			cursorSeq = max(cursorSeq, wr.Event.Seq)
+			if wr.Event.Type == protocol.EventReadyForLead {
+				readyEv = wr.Event
+				break
+			}
+			if wr.Event.Type == protocol.EventHeartbeat {
+				if snap, serr := rig.cli.GetTask(ctx, taskID); serr == nil {
+					for _, w := range snap.Workers {
+						if w.Status == protocol.WorkerFailed {
+							t.Fatalf("worker %s failed: %s", w.Name, w.LastError)
+						}
+					}
+				}
+			}
+		}
+		if readyEv.Type != protocol.EventReadyForLead || !verifierVerified.Load() {
+			t.Fatalf("expected EventReadyForLead after @monitor woke verifier, got %+v (verified=%v)", readyEv, verifierVerified.Load())
+		}
+		waitUntilE2E(t, 5*time.Second, "fixer and verifier idle after monitor wakeup", func() bool {
+			snap, serr := rig.cli.GetTask(ctx, taskID)
+			return serr == nil &&
+				workerStatusByID(snap.Workers, fixSpawn.Worker.ID) == protocol.WorkerIdle &&
+				workerStatusByID(snap.Workers, verSpawn.Worker.ID) == protocol.WorkerIdle
+		})
+
+		// Confirm busy-worker remained Active (WorkerRunning) the entire time.
+		snapWhileBusy, err := rig.cli.GetTask(ctx, taskID)
+		if err != nil {
+			t.Fatalf("GetTask while busy: %v", err)
+		}
+		if gotStatus := workerStatusByID(snapWhileBusy.Workers, busySpawn.Worker.ID); gotStatus != protocol.WorkerRunning {
+			t.Fatalf("expected busy-worker to still be running when verifier completed, got %q", gotStatus)
+		}
+
+		// Verify board has PostMonitorPing targeting verifier (and NOT @lead while busy-worker was active).
+		board, err := rig.cli.ListBoard(ctx, taskID, client.ListBoardOptions{})
+		if err != nil {
+			t.Fatalf("ListBoard: %v", err)
+		}
+		subSeq := submittedSeq.Load()
+		var sawVerifierPing, sawPass bool
+		for _, p := range board.Posts {
+			if p.Kind == protocol.PostMonitorPing {
+				if slices.Contains(p.Recipients, protocol.MemberLead) {
+					t.Fatalf("unexpected @lead monitor_ping while busy-worker was running: %+v", p)
+				}
+				if slices.Contains(p.Recipients, "verifier") && metaInt64(p.Metadata, "submit_post_seq") == subSeq {
+					sawVerifierPing = true
+				}
+			}
+			if p.Kind == protocol.PostVerifyPass && metaInt64(p.Metadata, "submit_post_seq") == subSeq {
+				sawPass = true
+			}
+		}
+		if !sawVerifierPing || !sawPass {
+			t.Fatalf("expected monitor_ping(verifier, submit_post_seq=%d) and verify_pass, sawPing=%v sawPass=%v posts=%+v", subSeq, sawVerifierPing, sawPass, board.Posts)
+		}
+
+		closeReleaseBusy()
+		waitUntilE2E(t, 5*time.Second, "busy-worker idle after release", func() bool {
+			snap, err := rig.cli.GetTask(ctx, taskID)
+			return err == nil && workerStatusByID(snap.Workers, busySpawn.Worker.ID) == protocol.WorkerIdle
+		})
+	})
+
+	t.Run("chunk flood preserves peer tool_call and updates LastActivityAt and MemberCursors", func(t *testing.T) {
+		var (
+			floodOnce        sync.Once
+			floodSent        = make(chan struct{})
+			releaseFloodOnce sync.Once
+			releaseFlood     = make(chan struct{})
+			closeRelease     = func() { releaseFloodOnce.Do(func() { close(releaseFlood) }) }
+		)
+		defer closeRelease()
+
+		emitToolCall := func(ctx context.Context, tc *fakeacp.TurnContext, callID, name, title string) {
+			if tc.Conn == nil {
+				return
+			}
+			rawInput, _ := json.Marshal(map[string]any{"CommandLine": name, "Cwd": tc.Cwd})
+			_ = tc.Conn.SessionUpdate(ctx, sdk.SessionNotification{
+				SessionId: tc.SessionID,
+				Update: sdk.SessionUpdate{
+					ToolCall: &sdk.SessionUpdateToolCall{
+						ToolCallId: sdk.ToolCallId(callID),
+						Name:       sdk.Ptr(name),
+						Kind:       sdk.ToolKindExecute,
+						Title:      title,
+						Status:     sdk.ToolCallStatusCompleted,
+						RawInput:   rawInput,
+					},
+				},
+			})
+		}
+
+		rig := newE2ERig(t, e2eRigOptions{
+			MonitorInterval: -1,
+			Handlers: map[string]e2eWorkerHandler{
+				"tool-worker": func(ctx context.Context, tc *fakeacp.TurnContext, wmcp *mcpSession) (sdk.PromptResponse, error) {
+					if tc.Turn == 1 {
+						emitToolCall(ctx, tc, "tw-call-1", "run_command", "Initial tool check")
+						return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+					}
+					emitToolCall(ctx, tc, "tw-call-2", "go_test_second", "Follow-up tool check")
+					var postResp protocol.PostMessageResponse
+					wmcp.callTool("worker_post", map[string]any{"body": "tool-worker turn 2 finished"}, &postResp)
+					return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+				},
+				"chunk-flooder": func(ctx context.Context, tc *fakeacp.TurnContext, _ *mcpSession) (sdk.PromptResponse, error) {
+					emitToolCall(ctx, tc, "cf-call-1", "read_file", "Inspect file before flood")
+					if tc.Conn != nil {
+						for i := 0; i < 50; i++ {
+							_ = tc.Conn.SessionUpdate(ctx, sdk.SessionNotification{
+								SessionId: tc.SessionID,
+								Update:    sdk.UpdateAgentThoughtText(fmt.Sprintf("thought-%02d-", i)),
+							})
+						}
+						for i := 0; i < 100; i++ {
+							_ = tc.Conn.SessionUpdate(ctx, sdk.SessionNotification{
+								SessionId: tc.SessionID,
+								Update:    sdk.UpdateAgentMessageText(fmt.Sprintf("中文流式输出-%02d-甲乙丙丁|", i)),
+							})
+						}
+					}
+					floodOnce.Do(func() { close(floodSent) })
+					select {
+					case <-releaseFlood:
+						return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+					case <-ctx.Done():
+						return sdk.PromptResponse{StopReason: sdk.StopReasonCancelled}, nil
+					}
+				},
+			},
+		})
+
+		lead := rig.newLeadMCP()
+		defer lead.close()
+
+		var createResp protocol.CreateTaskResponse
+		lead.callTool("swarm_create_task", map[string]any{
+			"workspace_path": rig.repoDir,
+			"title":          "Activity Isolation & Cursor Persistence",
+			"goal":           "Ensure streaming chunks do not evict peer tool_calls and persist cursors/LastActivityAt",
+			"lead_agent":     "agy",
+			"worktree_mode":  "off",
+		}, &createResp)
+		taskID := createResp.Task.ID
+
+		// 1) tool-worker completes Turn 1 and Turn 2 (woken by @tool-worker post).
+		var twSpawn protocol.SpawnWorkerResponse
+		lead.callTool("swarm_spawn", map[string]any{
+			"task_id": taskID, "name": "tool-worker", "role": "fixer", "profile_id": "self", "brief": "run initial tool",
+		}, &twSpawn)
+		waitUntilE2E(t, 5*time.Second, "tool-worker idle after turn 1", func() bool {
+			snap, err := rig.cli.GetTask(ctx, taskID)
+			return err == nil && workerStatusByID(snap.Workers, twSpawn.Worker.ID) == protocol.WorkerIdle
+		})
+
+		var followPost protocol.PostMessageResponse
+		lead.callTool("swarm_post", map[string]any{
+			"task_id": taskID,
+			"body":    "@tool-worker run second tool check",
+		}, &followPost)
+		waitUntilE2E(t, 5*time.Second, "tool-worker processed follow-up post", func() bool {
+			snap, err := rig.cli.GetTask(ctx, taskID)
+			if err != nil || workerStatusByID(snap.Workers, twSpawn.Worker.ID) != protocol.WorkerIdle {
+				return false
+			}
+			for _, st := range snap.WorkerStates {
+				if st.WorkerID == twSpawn.Worker.ID && st.Cursor.LastProcessedSeq >= followPost.Post.Seq {
+					return true
+				}
+			}
+			return false
+		})
+
+		// 2) Spawn chunk-flooder and wait for its 150 streaming chunks to arrive while active.
+		var cfSpawn protocol.SpawnWorkerResponse
+		lead.callTool("swarm_spawn", map[string]any{
+			"task_id": taskID, "name": "chunk-flooder", "role": "general", "profile_id": "self", "brief": "emit chunk flood",
+		}, &cfSpawn)
+		<-floodSent
+
+		var liveSnap *protocol.TaskSnapshot
+		waitUntilE2E(t, 5*time.Second, "chunk-flooder message_chunk visible in TaskSnapshot", func() bool {
+			snap, err := rig.cli.GetTask(ctx, taskID)
+			if err != nil {
+				return false
+			}
+			for _, st := range snap.WorkerStates {
+				if st.WorkerID == cfSpawn.Worker.ID && st.LastActivity != nil && st.LastActivity.Kind == "message_chunk" {
+					liveSnap = snap
+					return true
+				}
+			}
+			return false
+		})
+
+		// Verify tool-worker's tool_call events survived the 150-chunk flood in RecentActivities and WorkerStates.
+		var twToolCallCount, cfToolCallCount, cfChunkCount int
+		var sawGoTestSecond bool
+		for _, ev := range liveSnap.RecentActivities {
+			if ev.WorkerID == twSpawn.Worker.ID && ev.Kind == "tool_call" {
+				twToolCallCount++
+				if ev.ToolName == "go_test_second" {
+					sawGoTestSecond = true
+				}
+			}
+			if ev.WorkerID == cfSpawn.Worker.ID {
+				switch ev.Kind {
+				case "tool_call":
+					cfToolCallCount++
+				case "message_chunk", "thought_chunk":
+					cfChunkCount++
+					if len(ev.Text) > 512 {
+						t.Fatalf("expected folded chunk <= 512 bytes, got %d", len(ev.Text))
+					}
+					if !utf8.ValidString(ev.Text) {
+						t.Fatalf("folded chunk truncated mid-UTF8 rune: %q", ev.Text)
+					}
+				}
+			}
+		}
+		if twToolCallCount < 2 || !sawGoTestSecond {
+			t.Fatalf("expected tool-worker tool_call events preserved across chunk flood, count=%d sawSecond=%v acts=%+v", twToolCallCount, sawGoTestSecond, liveSnap.RecentActivities)
+		}
+		if cfToolCallCount != 1 || cfChunkCount != 1 {
+			t.Fatalf("expected chunk-flooder to retain 1 tool_call and fold chunks to 1 slot, got tool=%d chunk=%d", cfToolCallCount, cfChunkCount)
+		}
+
+		// 3) Release chunk-flooder and confirm SQLite LastActivityAt and MemberCursors persistence!
+		closeRelease()
+		waitUntilE2E(t, 5*time.Second, "chunk-flooder idle", func() bool {
+			snap, err := rig.cli.GetTask(ctx, taskID)
+			return err == nil && workerStatusByID(snap.Workers, cfSpawn.Worker.ID) == protocol.WorkerIdle
+		})
+
+		finalSnap, err := rig.cli.GetTask(ctx, taskID)
+		if err != nil {
+			t.Fatalf("GetTask final: %v", err)
+		}
+		statesByID := make(map[string]protocol.WorkerRuntimeState, len(finalSnap.WorkerStates))
+		for _, st := range finalSnap.WorkerStates {
+			statesByID[st.WorkerID] = st
+		}
+		twState := statesByID[twSpawn.Worker.ID]
+		cfState := statesByID[cfSpawn.Worker.ID]
+		if twState.LastActivity == nil || twState.LastActivity.Kind != "tool_call" || twState.LastActivityAt == nil {
+			t.Fatalf("unexpected tool-worker WorkerRuntimeState: %+v", twState)
+		}
+		if cfState.LastActivity == nil || cfState.LastActivity.Kind != "message_chunk" || cfState.LastActivityAt == nil {
+			t.Fatalf("unexpected chunk-flooder WorkerRuntimeState: %+v", cfState)
+		}
+		if twState.Cursor.LastReadSeq < followPost.Post.Seq || twState.Cursor.LastProcessedSeq < followPost.Post.Seq {
+			t.Fatalf("expected tool-worker cursor >= %d, got %+v", followPost.Post.Seq, twState.Cursor)
+		}
+		if cfState.Cursor.LastReadSeq < cfSpawn.BriefPost.Seq || cfState.Cursor.LastProcessedSeq < cfSpawn.BriefPost.Seq {
+			t.Fatalf("expected chunk-flooder cursor >= %d, got %+v", cfSpawn.BriefPost.Seq, cfState.Cursor)
+		}
+
+		// Verify SQLite persistence directly for LastActivityAt and MemberCursors.
+		store := rig.srv.Coordinator().Store()
+		for _, wid := range []string{twSpawn.Worker.ID, cfSpawn.Worker.ID} {
+			dbWorker, werr := store.GetWorker(ctx, wid)
+			if werr != nil || dbWorker.LastActivityAt == nil || dbWorker.LastActivityAt.IsZero() {
+				t.Fatalf("expected persisted LastActivityAt for worker %s, got %+v (%v)", wid, dbWorker.LastActivityAt, werr)
+			}
+		}
+		dbCursors, err := store.ListMemberCursors(ctx, taskID)
+		if err != nil {
+			t.Fatalf("ListMemberCursors: %v", err)
+		}
+		cursorByMember := make(map[string]protocol.MemberCursor, len(dbCursors))
+		for _, c := range dbCursors {
+			cursorByMember[c.MemberID] = c
+		}
+		if c := cursorByMember["tool-worker"]; c.LastReadSeq < followPost.Post.Seq || c.LastProcessedSeq < followPost.Post.Seq {
+			t.Fatalf("expected persisted tool-worker cursor >= %d, got %+v", followPost.Post.Seq, c)
+		}
+		if c := cursorByMember["chunk-flooder"]; c.LastReadSeq < cfSpawn.BriefPost.Seq || c.LastProcessedSeq < cfSpawn.BriefPost.Seq {
+			t.Fatalf("expected persisted chunk-flooder cursor >= %d, got %+v", cfSpawn.BriefPost.Seq, c)
+		}
+	})
+}
+
+func TestE2EKernelSafetyAndRoutingBoundaries(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("reserved worker names rejected with ErrInvalidArgument", func(t *testing.T) {
+		rig := newE2ERig(t, e2eRigOptions{MonitorInterval: -1})
+		lead := rig.newLeadMCP()
+		defer lead.close()
+
+		var createResp protocol.CreateTaskResponse
+		lead.callTool("swarm_create_task", map[string]any{
+			"workspace_path": rig.repoDir,
+			"title":          "Reserved Names Guard",
+			"goal":           "Reject reserved member names",
+			"lead_agent":     "agy",
+		}, &createResp)
+		taskID := createResp.Task.ID
+
+		for _, reserved := range []string{"all", "lead", "verifiers", "USER", "monitor", "fixers", "generals"} {
+			if _, err := rig.cli.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+				Name:      reserved,
+				Role:      protocol.RoleFixer,
+				ProfileID: "self",
+				Brief:     "should fail",
+			}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
+				t.Fatalf("expected ErrInvalidArgument spawning reserved name %q, got %v", reserved, err)
+			}
+		}
+		for _, reserved := range []string{"all", "lead", "verifiers"} {
+			resp := lead.callRaw("swarm_spawn", map[string]any{
+				"task_id":    taskID,
+				"name":       reserved,
+				"role":       "fixer",
+				"profile_id": "self",
+				"brief":      "should fail",
+			})
+			res, ok := resp["result"].(map[string]any)
+			if !ok || res["isError"] != true {
+				t.Fatalf("expected MCP tool error for reserved name %q, got %+v", reserved, resp)
+			}
+		}
+		snap, err := rig.cli.GetTask(ctx, taskID)
+		if err != nil || len(snap.Workers) != 0 {
+			t.Fatalf("expected 0 spawned workers after reserved name rejections, got %d (%v)", len(snap.Workers), err)
+		}
+	})
+
+	t.Run("foo@all and user@example.com do not wake workers", func(t *testing.T) {
+		var aliceTurns, bobTurns atomic.Int32
+		rig := newE2ERig(t, e2eRigOptions{
+			MonitorInterval: -1,
+			Handlers: map[string]e2eWorkerHandler{
+				"alice": func(ctx context.Context, tc *fakeacp.TurnContext, _ *mcpSession) (sdk.PromptResponse, error) {
+					aliceTurns.Add(1)
+					return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+				},
+				"bob": func(ctx context.Context, tc *fakeacp.TurnContext, _ *mcpSession) (sdk.PromptResponse, error) {
+					bobTurns.Add(1)
+					return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+				},
+			},
+		})
+		lead := rig.newLeadMCP()
+		defer lead.close()
+
+		var createResp protocol.CreateTaskResponse
+		lead.callTool("swarm_create_task", map[string]any{
+			"workspace_path": rig.repoDir,
+			"title":          "Mention Boundary Guard",
+			"goal":           "Ignore non-boundary @ mentions such as emails",
+			"lead_agent":     "agy",
+			"worktree_mode":  "off",
+		}, &createResp)
+		taskID := createResp.Task.ID
+
+		var aliceSpawn, bobSpawn protocol.SpawnWorkerResponse
+		lead.callTool("swarm_spawn", map[string]any{
+			"task_id": taskID, "name": "alice", "role": "fixer", "profile_id": "self", "brief": "alice brief",
+		}, &aliceSpawn)
+		lead.callTool("swarm_spawn", map[string]any{
+			"task_id": taskID, "name": "bob", "role": "general", "profile_id": "self", "brief": "bob brief",
+		}, &bobSpawn)
+
+		waitUntilE2E(t, 5*time.Second, "alice and bob finish initial turns", func() bool {
+			snap, err := rig.cli.GetTask(ctx, taskID)
+			return err == nil &&
+				aliceTurns.Load() == 1 && bobTurns.Load() == 1 &&
+				workerStatusByID(snap.Workers, aliceSpawn.Worker.ID) == protocol.WorkerIdle &&
+				workerStatusByID(snap.Workers, bobSpawn.Worker.ID) == protocol.WorkerIdle
+		})
+
+		for _, msg := range []string{
+			"contact user@example.com or foo@all or pkg@bob without waking anyone",
+			"email a.b@alice and test@all should also stay silent",
+		} {
+			var postResp protocol.PostMessageResponse
+			lead.callTool("swarm_post", map[string]any{
+				"task_id": taskID,
+				"body":    msg,
+			}, &postResp)
+			if len(postResp.Post.Recipients) != 0 {
+				t.Fatalf("expected 0 recipients for %q, got %v", msg, postResp.Post.Recipients)
+			}
+		}
+
+		// Give coordinator plenty of time; neither worker should wake.
+		time.Sleep(150 * time.Millisecond)
+		if aliceTurns.Load() != 1 || bobTurns.Load() != 1 {
+			t.Fatalf("expected non-boundary @ mentions not to wake workers, got alice=%d bob=%d", aliceTurns.Load(), bobTurns.Load())
+		}
+
+		// Positive control: valid @bob mention wakes ONLY bob.
+		var wakeBob protocol.PostMessageResponse
+		lead.callTool("swarm_post", map[string]any{
+			"task_id": taskID,
+			"body":    "please check @bob now",
+		}, &wakeBob)
+		if !slices.Equal(wakeBob.Post.Recipients, []string{"bob"}) {
+			t.Fatalf("expected recipient [bob], got %v", wakeBob.Post.Recipients)
+		}
+		waitUntilE2E(t, 5*time.Second, "bob woken by valid @bob mention", func() bool {
+			return bobTurns.Load() == 2
+		})
+		if aliceTurns.Load() != 1 {
+			t.Fatalf("expected alice to stay at 1 turn when only @bob mentioned, got %d", aliceTurns.Load())
+		}
+	})
+
+	t.Run("pre-spawn @all broadcast is excluded from new worker cursor and first prompt", func(t *testing.T) {
+		var (
+			mu               sync.Mutex
+			latecomerPrompts []string
+		)
+		rig := newE2ERig(t, e2eRigOptions{
+			MonitorInterval: -1,
+			Handlers: map[string]e2eWorkerHandler{
+				"latecomer": func(ctx context.Context, tc *fakeacp.TurnContext, _ *mcpSession) (sdk.PromptResponse, error) {
+					mu.Lock()
+					latecomerPrompts = append(latecomerPrompts, tc.PromptText)
+					mu.Unlock()
+					return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
+				},
+			},
+		})
+		lead := rig.newLeadMCP()
+		defer lead.close()
+
+		var createResp protocol.CreateTaskResponse
+		lead.callTool("swarm_create_task", map[string]any{
+			"workspace_path": rig.repoDir,
+			"title":          "Board Head Cursor on Spawn",
+			"goal":           "Do not replay pre-spawn @all broadcasts into new worker initial prompt",
+			"lead_agent":     "agy",
+			"worktree_mode":  "off",
+		}, &createResp)
+		taskID := createResp.Task.ID
+
+		// Broadcast @all BEFORE spawning latecomer.
+		var preAll protocol.PostMessageResponse
+		lead.callTool("swarm_post", map[string]any{
+			"task_id": taskID,
+			"body":    "@all PRE_SPAWN_ALL_BROADCAST_MARKER historical announcement",
+		}, &preAll)
+		if !slices.Contains(preAll.Post.Recipients, protocol.MemberAll) {
+			t.Fatalf("expected @all recipient on pre-spawn broadcast, got %v", preAll.Post.Recipients)
+		}
+
+		// Spawn latecomer AFTER the @all post.
+		var lateSpawn protocol.SpawnWorkerResponse
+		lead.callTool("swarm_spawn", map[string]any{
+			"task_id":    taskID,
+			"name":       "latecomer",
+			"role":       "general",
+			"profile_id": "self",
+			"brief":      "fresh assignment after broadcast",
+		}, &lateSpawn)
+		if lateSpawn.BriefPost == nil || lateSpawn.BriefPost.Seq != preAll.Post.Seq+1 {
+			t.Fatalf("expected brief post right after pre-spawn @all (#%d), got %+v", preAll.Post.Seq, lateSpawn.BriefPost)
+		}
+
+		waitUntilE2E(t, 5*time.Second, "latecomer completes initial turn", func() bool {
+			snap, err := rig.cli.GetTask(ctx, taskID)
+			mu.Lock()
+			n := len(latecomerPrompts)
+			mu.Unlock()
+			return err == nil && n == 1 && workerStatusByID(snap.Workers, lateSpawn.Worker.ID) == protocol.WorkerIdle
+		})
+
+		mu.Lock()
+		turn1Prompt := latecomerPrompts[0]
+		mu.Unlock()
+		if strings.Contains(turn1Prompt, "PRE_SPAWN_ALL_BROADCAST_MARKER") || strings.Contains(turn1Prompt, "Additional messages:") {
+			t.Fatalf("expected pre-spawn @all broadcast to be excluded from latecomer first prompt, got:\n%s", turn1Prompt)
+		}
+		if !strings.Contains(turn1Prompt, "fresh assignment after broadcast") {
+			t.Fatalf("expected latecomer brief in first prompt, got:\n%s", turn1Prompt)
+		}
+
+		// Verify cursor started at board head (preAll.Seq) and advanced to BriefPost.Seq, leaving Inbox unread empty.
+		cur, err := rig.srv.Coordinator().Store().GetMemberCursor(ctx, taskID, "latecomer")
+		if err != nil || cur.LastReadSeq != lateSpawn.BriefPost.Seq || cur.LastProcessedSeq != lateSpawn.BriefPost.Seq {
+			t.Fatalf("expected latecomer cursor at brief seq #%d, got %+v (%v)", lateSpawn.BriefPost.Seq, cur, err)
+		}
+		inbox, err := rig.cli.Inbox(ctx, taskID, "latecomer")
+		if err != nil || len(inbox.UnreadPosts) != 0 {
+			t.Fatalf("expected 0 unread posts for latecomer after brief, got %+v (%v)", inbox, err)
+		}
+
+		// Positive control: a new @all broadcast AFTER spawn DOES wake latecomer on turn 2.
+		var postAll protocol.PostMessageResponse
+		lead.callTool("swarm_post", map[string]any{
+			"task_id": taskID,
+			"body":    "@all POST_SPAWN_ALL_BROADCAST_MARKER live update",
+		}, &postAll)
+		waitUntilE2E(t, 5*time.Second, "latecomer woken by post-spawn @all", func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return len(latecomerPrompts) == 2
+		})
+		mu.Lock()
+		turn2Prompt := latecomerPrompts[1]
+		mu.Unlock()
+		if !strings.Contains(turn2Prompt, "POST_SPAWN_ALL_BROADCAST_MARKER") {
+			t.Fatalf("expected post-spawn @all in turn 2 prompt, got:\n%s", turn2Prompt)
+		}
+	})
+}
+
 // --- Helpers ---
+
+var (
+	rePromptSubmitSeq     = regexp.MustCompile(`(?m)^- #(\d+) \[submit_verify\]`)
+	rePromptSubmitSeqMeta = regexp.MustCompile(`(?m)^\s*submit_post_seq:\s*#(\d+)\s*$`)
+)
+
+func extractPromptSubmitSeq(promptText string) (int64, bool) {
+	m := rePromptSubmitSeq.FindStringSubmatch(promptText)
+	if len(m) < 2 {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(m[1], 10, 64)
+	return v, err == nil && v > 0
+}
+
+func extractPromptSubmitPostSeqRef(promptText string) (int64, bool) {
+	m := rePromptSubmitSeqMeta.FindStringSubmatch(promptText)
+	if len(m) < 2 {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(m[1], 10, 64)
+	return v, err == nil && v > 0
+}
+
+func extractPromptMetaField(promptText, key string) string {
+	re := regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(key) + `:\s*(.+?)\s*$`)
+	m := re.FindStringSubmatch(promptText)
+	if len(m) < 2 {
+		return ""
+	}
+	return strings.TrimSpace(m[1])
+}
+
+func metaString(meta map[string]any, key string) string {
+	if len(meta) == 0 {
+		return ""
+	}
+	v, _ := meta[key].(string)
+	return strings.TrimSpace(v)
+}
+
+func metaInt64(meta map[string]any, key string) int64 {
+	if len(meta) == 0 {
+		return 0
+	}
+	switch v := meta[key].(type) {
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case float64:
+		return int64(v)
+	default:
+		return 0
+	}
+}
+
+func metaStringSlice(meta map[string]any, key string) []string {
+	if len(meta) == 0 {
+		return nil
+	}
+	switch raw := meta[key].(type) {
+	case []string:
+		return raw
+	case []any:
+		out := make([]string, 0, len(raw))
+		for _, item := range raw {
+			if s, ok := item.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func workerStatusByID(workers []protocol.Worker, id string) protocol.WorkerStatus {
+	for _, w := range workers {
+		if w.ID == id {
+			return w.Status
+		}
+	}
+	return ""
+}
+
+func waitUntilE2E(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out after %s waiting for: %s", timeout, desc)
+}
+
+func runCommandInDir(dir, cmdLine string) (string, bool) {
+	fields := strings.Fields(cmdLine)
+	if len(fields) == 0 {
+		return "empty command", false
+	}
+	cmd := exec.Command(fields[0], fields[1:]...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	out, err := cmd.CombinedOutput()
+	return string(out), err == nil
+}
 
 func runGoTest(dir string) (string, bool) {
 	cmd := exec.Command("go", "test", "-v", "./...")
