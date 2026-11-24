@@ -74,17 +74,19 @@ type MCPServerConfig struct {
 
 // SessionSpec configures how a worker session is opened or resumed.
 type SessionSpec struct {
-	WorkerID        string
-	Cwd             string
-	Model           string // empty inherits official CLI default
-	ForegroundModel string // if set, select and verify this model before opening the session
-	Thinking        string // empty inherits official CLI default
-	Mode            string // optional ACP session mode
-	ResumeSessionID string // non-empty triggers cross-process session/load
-	MCPServers      []MCPServerConfig
-	Env             map[string]string
-	OnEvent         EventHandler
-	OnPermission    PermissionHandler
+	OnNewSessionConfig func([]ConfigOption) error
+	VerifySelection    bool
+	WorkerID           string
+	Cwd                string
+	Model              string // empty inherits official CLI default
+	ForegroundModel    string // if set, select and verify this model before opening the session
+	Thinking           string // empty inherits official CLI default
+	Mode               string // optional ACP session mode
+	ResumeSessionID    string // non-empty triggers cross-process session/load
+	MCPServers         []MCPServerConfig
+	Env                map[string]string
+	OnEvent            EventHandler
+	OnPermission       PermissionHandler
 }
 
 // SessionCapabilities summarizes agent capabilities negotiated during ACP

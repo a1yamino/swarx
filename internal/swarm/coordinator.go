@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -44,6 +45,7 @@ type workerActivityBuffer struct {
 // permission approvals, rework escalation, @monitor stall checks, authorized
 // merges, swarm_wait, and SSE broadcasts.
 type Coordinator struct {
+	catalog    catalogCache
 	cfg        Config
 	store      *store.Store
 	runtime    Runtime
@@ -97,6 +99,7 @@ func New(cfg Config) (*Coordinator, error) {
 
 	c := &Coordinator{
 		cfg:                 cfg,
+		catalog:             catalogCache{entries: make(map[catalogKey]protocol.ModelCatalog), flights: make(map[catalogKey]*catalogFlight)},
 		store:               cfg.Store,
 		runtime:             cfg.Runtime,
 		worktree:            wt,
@@ -498,6 +501,12 @@ func (c *Coordinator) ListProfiles(ctx context.Context, req protocol.ListProfile
 	resp := protocol.ListProfilesResponse{
 		Profiles: resolved.Profiles,
 	}
+	if req.IncludeModels || req.Refresh {
+		resp.Catalogs, err = c.listCatalogs(ctx, opts.RepoRoot, resolved, req.Refresh)
+		if err != nil {
+			return protocol.ListProfilesResponse{}, err
+		}
+	}
 	if req.IncludeDetect {
 		resp.Candidates = resolved.Candidates
 	}
@@ -609,13 +618,18 @@ func (c *Coordinator) resolveProfileOptions(
 		if err != nil {
 			return profile.ResolveOptions{}, err
 		}
-		if workspacePath == "" {
-			if ws, werr := c.store.GetWorkspace(ctx, task.WorkspaceID); werr == nil {
-				workspacePath = ws.RootPath
-			}
+		ws, err := c.store.GetWorkspace(ctx, task.WorkspaceID)
+		if err != nil {
+			return profile.ResolveOptions{}, err
 		}
-		if leadAgent == "" {
-			leadAgent = task.LeadAgent
+		workspacePath = ws.RootPath
+		leadAgent = task.LeadAgent
+		if len(task.AllowedProfiles) > 0 {
+			for _, id := range taskAllowlist {
+				if !slices.Contains(task.AllowedProfiles, strings.TrimSpace(id)) {
+					return profile.ResolveOptions{}, protocol.Errorf(protocol.ErrProfileNotAllowed, "profile %q is outside this task's allowlist", id)
+				}
+			}
 		}
 		if len(taskAllowlist) == 0 && len(task.AllowedProfiles) > 0 {
 			taskAllowlist = task.AllowedProfiles
@@ -671,6 +685,16 @@ func (c *Coordinator) CreateTask(ctx context.Context, req protocol.CreateTaskReq
 
 	conventions := cleanStringList(req.Conventions)
 	allowedProfiles := cleanStringList(req.AllowedProfiles)
+	if reusing && len(existing.AllowedProfiles) > 0 {
+		if len(allowedProfiles) == 0 {
+			allowedProfiles = existing.AllowedProfiles
+		}
+		for _, id := range allowedProfiles {
+			if !slices.Contains(existing.AllowedProfiles, id) {
+				return protocol.CreateTaskResponse{}, protocol.Errorf(protocol.ErrProfileNotAllowed, "profile %q is outside the existing task allowlist", id)
+			}
+		}
+	}
 
 	// Validate requested task allowlist against configured + synthesized profiles
 	// without ever auto-authorizing other local CLIs.
@@ -723,6 +747,7 @@ func (c *Coordinator) CreateTask(ctx context.Context, req protocol.CreateTaskReq
 		_, _ = c.store.MarkRead(ctx, existing.ID, protocol.MemberLead, 0)
 		c.touchTaskActivity(existing.ID)
 		c.events.PublishStream(protocol.StreamTaskUpdated, existing.ID, existing)
+		c.warmCatalogs(existing.ID)
 		return protocol.CreateTaskResponse{Task: existing}, nil
 	}
 
@@ -748,6 +773,7 @@ func (c *Coordinator) CreateTask(ctx context.Context, req protocol.CreateTaskReq
 	c.touchTaskActivity(task.ID)
 	c.events.PublishStream(protocol.StreamTaskUpdated, task.ID, task)
 
+	c.warmCatalogs(task.ID)
 	return protocol.CreateTaskResponse{Task: task}, nil
 }
 

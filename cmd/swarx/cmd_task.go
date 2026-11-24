@@ -169,20 +169,24 @@ func currentSelfModel(ctx context.Context, cli *client.Client, taskID, profileID
 
 func (a *App) cmdSpawn(ctx context.Context, g *globalOpts, args []string) int {
 	var (
-		taskID          string
-		name            string
-		roleStr         = string(protocol.RoleGeneral)
-		profileID       string
-		foregroundModel string
-		brief           string
-		worktreeStr     string
-		verifier        string
+		taskID                 string
+		name                   string
+		roleStr                = string(protocol.RoleGeneral)
+		profileID              string
+		agent, model, thinking string
+		foregroundModel        string
+		brief                  string
+		worktreeStr            string
+		verifier               string
 	)
 	fs := a.newFlagSet("spawn", g)
 	fs.StringVar(&taskID, "task", "", "Task ID (required)")
 	fs.StringVar(&name, "name", "", "Worker name (required)")
 	fs.StringVar(&roleStr, "role", roleStr, "Worker role: fixer | verifier | general")
-	fs.StringVar(&profileID, "profile", "", "Allowlisted profile ID (required)")
+	fs.StringVar(&profileID, "profile", "", "Allowlisted preset ID (alternative to --agent and --model)")
+	fs.StringVar(&agent, "agent", "", "Driver from profiles list; pair with --model")
+	fs.StringVar(&model, "model", "", "Exact catalog model ID for this worker")
+	fs.StringVar(&thinking, "thinking", "", "Optional ACP thinking level for a catalog model")
 	fs.StringVar(&profileID, "profile-id", "", "Alias for --profile")
 	fs.StringVar(&brief, "brief", "", "Worker assignment brief (required)")
 	fs.StringVar(&foregroundModel, "foreground-model", "", "Model for the synthesized self worker; current reads the active foreground turn")
@@ -203,8 +207,8 @@ func (a *App) cmdSpawn(ctx context.Context, g *globalOpts, args []string) int {
 	if !role.Valid() {
 		return a.fail(*g, protocol.Errorf(protocol.ErrInvalidArgument, "invalid --role %q", roleStr))
 	}
-	if strings.TrimSpace(profileID) == "" {
-		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--profile is required"))
+	if strings.TrimSpace(profileID) == "" && (agent == "" || model == "") {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--profile or both --agent and --model are required"))
 	}
 	if strings.TrimSpace(brief) == "" {
 		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--brief is required"))
@@ -233,6 +237,9 @@ func (a *App) cmdSpawn(ctx context.Context, g *globalOpts, args []string) int {
 		Name:            name,
 		Role:            role,
 		ProfileID:       profileID,
+		Agent:           agent,
+		Model:           model,
+		Thinking:        thinking,
 		ForegroundModel: foregroundModel,
 		Brief:           brief,
 		Worktree:        wt,
@@ -243,7 +250,7 @@ func (a *App) cmdSpawn(ctx context.Context, g *globalOpts, args []string) int {
 	}
 	return a.succeed(*g, resp, func(w io.Writer) {
 		fmt.Fprintf(w, "Spawned worker %s (%s, role=%s, profile=%s, status=%s)\n",
-			resp.Worker.ID, resp.Worker.Name, resp.Worker.Role, resp.Worker.ProfileID, resp.Worker.Status)
+			resp.Worker.ID, resp.Worker.Name, resp.Worker.Role, resp.Worker.SelectionLabel(), resp.Worker.Status)
 	})
 }
 
@@ -467,7 +474,7 @@ func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) int {
 				fmt.Fprintln(w, "  Workers:")
 				for _, wk := range snap.Workers {
 					fmt.Fprintf(w, "    %-14s id=%-10s role=%-8s profile=%-10s status=%-18s branch=%s sha=%s rework=%d\n",
-						wk.Name, wk.ID, wk.Role, wk.ProfileID, wk.Status, wk.BranchName, shortSHA(wk.HeadSHA), wk.ReworkCount)
+						wk.Name, wk.ID, wk.Role, wk.SelectionLabel(), wk.Status, wk.BranchName, shortSHA(wk.HeadSHA), wk.ReworkCount)
 					if st, ok := stateByWorker[wk.ID]; ok {
 						lastAct := "-"
 						if st.LastActivityAt != nil && !st.LastActivityAt.IsZero() {
@@ -937,7 +944,7 @@ func (a *App) cmdSwitch(ctx context.Context, g *globalOpts, args []string) int {
 	}
 	return a.succeed(*g, resp, func(w io.Writer) {
 		fmt.Fprintf(w, "Switched worker %s to profile %s (handoff=%s, status=%s)\n",
-			resp.Worker.ID, resp.Worker.ProfileID, resp.Handoff, resp.Worker.Status)
+			resp.Worker.ID, resp.Worker.SelectionLabel(), resp.Handoff, resp.Worker.Status)
 	})
 }
 

@@ -688,8 +688,8 @@ func (w *Workbench) renderMemberRow(c *ui.Context, task protocol.Task, wk protoc
 			ui.Column(c.Key("identity")).Gap(2).Grow(1).Children(func() {
 				ui.Text(c, "@"+wk.Name).FontSize(12).FontWeight(600).TextColor(t.Text).SingleLine()
 				sub := workerRoleLabel(wk.Role)
-				if wk.ProfileID != "" {
-					sub += " · " + wk.ProfileID
+				if selection := wk.SelectionLabel(); selection != "" {
+					sub += " · " + selection
 				}
 				ui.Text(c, sub).FontSize(11).TextColor(t.TextMuted).SingleLine()
 			})

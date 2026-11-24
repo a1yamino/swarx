@@ -41,7 +41,7 @@ func TestDefaultSelfSynthesisNeverAuthorizesOtherLocalCLIs(t *testing.T) {
 		t.Fatalf("Resolve: %v", err)
 	}
 
-	// Only `self` should be authorized — never codex/pi/claude silently!
+	// Default catalog drivers do not create persistent or named profiles.
 	if len(res.Profiles) != 1 || res.Profiles[0].ID != "self" {
 		t.Fatalf("expected only synthesized self profile, got %+v", res.Profiles)
 	}
@@ -58,7 +58,10 @@ func TestDefaultSelfSynthesisNeverAuthorizesOtherLocalCLIs(t *testing.T) {
 	if !found["agy"].Installed || !found["agy"].Authorized {
 		t.Fatalf("expected agy installed+authorized, got %+v", found["agy"])
 	}
-	for _, unauth := range []string{"codex", "pi", "claude"} {
+	if !found["codex"].Authorized || !res.CatalogDriverAllowed("codex") {
+		t.Fatalf("expected default Codex catalog authorization")
+	}
+	for _, unauth := range []string{"pi", "claude"} {
 		c := found[unauth]
 		if !c.Installed {
 			t.Fatalf("expected %s detected as installed candidate", unauth)

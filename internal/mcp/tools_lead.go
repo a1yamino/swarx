@@ -20,12 +20,13 @@ func resolveMCPTaskID(taskID string) string {
 func (s *Server) registerLeadTools() {
 	s.registerTool(Tool{
 		Name:        "swarm_list_profiles",
-		Description: "List authorized and locally available member profiles (and optional detected CLI candidates) for a workspace or task.",
+		Description: "List authorized member presets and runtime ACP model choices for a workspace or task.",
 		InputSchema: objectSchema(map[string]any{
 			"workspace_path": strProp("Project root directory path."),
 			"task_id":        strProp("Optional task ID to apply task-level profile allowlist."),
 			"lead_agent":     strProp("Pass the foreground client identifier (e.g. codex or agy) to include self before creating a task. For an existing task, omit to use its lead."),
 			"task_allowlist": strArrayProp("Optional profile ID allowlist filter."),
+			"refresh":        boolProp("Re-query authorized ACP drivers for model choices."),
 			"include_detect": boolProp("Include locally installed unauthorized CLI candidates."),
 		}, nil),
 	}, s.handleSwarmListProfiles)
@@ -51,17 +52,20 @@ func (s *Server) registerLeadTools() {
 
 	s.registerTool(Tool{
 		Name:        "swarm_spawn",
-		Description: "Spawn a background worker on a task using an allowlisted profile ID.",
+		Description: "Spawn a worker with an allowed profile_id or an agent and exact catalog model ID.",
 		InputSchema: objectSchema(map[string]any{
 			"task_id":          strProp("Task ID."),
 			"name":             strProp("Short unique worker name within the task."),
 			"role":             enumProp("Worker role.", "fixer", "verifier", "general"),
 			"profile_id":       strProp("Allowlisted profile ID from swarm_list_profiles."),
+			"agent":            strProp("Authorized driver for a direct catalog selection."),
+			"model":            strProp("Exact catalog model ID. Supply with agent instead of profile_id."),
+			"thinking":         strProp("Optional ACP thinking level for a direct catalog selection."),
 			"foreground_model": strProp("For synthesized self, pass the model ID from the active foreground turn. Read it locally in the foreground shell with swarx current-model --lead-agent codex (or agy)."),
 			"brief":            strProp("Assignment brief stating ownership, boundaries, and acceptance criteria."),
 			"worktree":         enumProp("Override worktree mode for this worker.", "auto", "on", "off"),
 			"verifier":         strProp("Optional paired verifier worker name for verification routing."),
-		}, []string{"task_id", "name", "role", "profile_id", "brief"}),
+		}, []string{"task_id", "name", "role", "brief"}),
 	}, s.handleSwarmSpawn)
 
 	s.registerTool(Tool{
@@ -182,6 +186,7 @@ func (s *Server) handleSwarmListProfiles(ctx context.Context, raw json.RawMessag
 	if err := decodeArgs(raw, &req); err != nil {
 		return nil, err
 	}
+	req.IncludeModels = true
 	req.TaskID = resolveMCPTaskID(req.TaskID)
 	if req.TaskID == "" {
 		if req.WorkspacePath == "" {
@@ -231,6 +236,9 @@ func (s *Server) handleSwarmSpawn(ctx context.Context, raw json.RawMessage) (any
 		Role            protocol.WorkerRole   `json:"role"`
 		ProfileID       string                `json:"profile_id"`
 		Profile         string                `json:"profile"` // ergonomic alias
+		Agent           string                `json:"agent"`
+		Model           string                `json:"model"`
+		Thinking        string                `json:"thinking"`
 		ForegroundModel string                `json:"foreground_model"`
 		Brief           string                `json:"brief"`
 		Worktree        protocol.WorktreeMode `json:"worktree"`
@@ -252,8 +260,8 @@ func (s *Server) handleSwarmSpawn(ctx context.Context, raw json.RawMessage) (any
 	if !args.Role.Valid() {
 		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "invalid role %q", args.Role)
 	}
-	if strings.TrimSpace(args.ProfileID) == "" {
-		return nil, protocol.NewError(protocol.ErrInvalidArgument, "profile_id is required")
+	if strings.TrimSpace(args.ProfileID) == "" && (args.Agent == "" || args.Model == "") {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "profile_id or both agent and model are required")
 	}
 	if strings.TrimSpace(args.Brief) == "" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "brief is required")
@@ -265,6 +273,9 @@ func (s *Server) handleSwarmSpawn(ctx context.Context, raw json.RawMessage) (any
 		Name:            args.Name,
 		Role:            args.Role,
 		ProfileID:       args.ProfileID,
+		Agent:           args.Agent,
+		Model:           args.Model,
+		Thinking:        args.Thinking,
 		ForegroundModel: strings.TrimSpace(args.ForegroundModel),
 		Brief:           args.Brief,
 		Worktree:        args.Worktree,

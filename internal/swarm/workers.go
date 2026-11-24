@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -94,7 +95,7 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 	if err != nil {
 		return protocol.SpawnWorkerResponse{}, err
 	}
-	prof, err := resolved.Get(req.ProfileID)
+	prof, err := c.resolveSelection(ctx, ws.RootPath, resolved, req)
 	if err != nil {
 		return protocol.SpawnWorkerResponse{}, err
 	}
@@ -146,7 +147,7 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 		}
 	}
 
-	worker, err := c.store.CreateWorker(ctx, protocol.Worker{
+	newWorker := protocol.Worker{
 		TaskID:           taskID,
 		Name:             name,
 		Role:             role,
@@ -155,7 +156,12 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 		ForegroundModel:  foregroundModel,
 		AssignedVerifier: assignedVerifier,
 		Status:           initialStatus,
-	})
+	}
+	if prof.ID == "" {
+		newWorker.Model = prof.Model
+		newWorker.Thinking = prof.Thinking
+	}
+	worker, err := c.store.CreateWorker(ctx, newWorker)
 	if err != nil {
 		return protocol.SpawnWorkerResponse{}, err
 	}
@@ -269,7 +275,7 @@ func (c *Coordinator) RetryWorker(ctx context.Context, taskID, workerID string, 
 	if err != nil {
 		return protocol.WorkerActionResponse{}, err
 	}
-	prof, err := resolved.Get(worker.ProfileID)
+	prof, err := c.storedSelection(ctx, ws.RootPath, resolved, worker)
 	if err != nil {
 		return protocol.WorkerActionResponse{}, err
 	}
@@ -327,7 +333,7 @@ func (c *Coordinator) resumeOrSwitchWorker(
 	// A restored session can retain its last model. Clear a foreground binding
 	// in a fresh session when the target preset requests the driver default.
 	needsDefaultModel := targetProf.Model == "" && (clearBinding || (targetProf.Agent == protocol.AgentCodex && profileChanged))
-	canLoad := targetProf.Agent == worker.Driver && worker.NativeSessionID != "" && !needsDefaultModel
+	canLoad := targetProf.Agent == worker.Driver && worker.NativeSessionID != "" && !needsDefaultModel && !(profileChanged && worker.Model != "")
 	handoff := "context_injection"
 
 	c.mu.Lock()
@@ -1161,6 +1167,7 @@ func (c *Coordinator) openSessionForWorker(
 		Profile:         prof,
 		ForegroundModel: worker.ForegroundModel,
 		Cwd:             cwd,
+		OnCatalog:       func(entry protocol.ModelCatalog) error { return c.saveCatalog(ctx, filepath.Clean(cwd), entry) },
 		ResumeSessionID: resumeSessionID,
 		MCPServers:      mcpServers,
 		OnActivity: func(ev protocol.WorkerActivityEvent) {
@@ -1452,7 +1459,7 @@ func (c *Coordinator) reviveWorker(ctx context.Context, taskID, workerID, reason
 	if err != nil {
 		return err
 	}
-	prof, err := resolved.Get(worker.ProfileID)
+	prof, err := c.storedSelection(ctx, ws.RootPath, resolved, worker)
 	if err != nil {
 		return err
 	}

@@ -377,7 +377,7 @@ func scanTask(sc scanner) (protocol.Task, error) {
 
 // --- Workers ---
 
-const workerSelectCols = `id, task_id, name, role, profile_id, driver, foreground_model, native_session_id,
+const workerSelectCols = `id, task_id, name, role, profile_id, driver, model, thinking, foreground_model, native_session_id,
        worktree_path, branch_name, base_sha, head_sha, verified_sha, assigned_verifier,
        status, rework_count, last_error, last_activity_at, updated_at`
 
@@ -426,11 +426,11 @@ func (s *Store) CreateWorker(ctx context.Context, w protocol.Worker) (protocol.W
 		}
 		_, err := conn.ExecContext(ctx, `
 INSERT INTO workers(
-	id, task_id, name, role, profile_id, driver, foreground_model, native_session_id,
+	id, task_id, name, role, profile_id, driver, model, thinking, foreground_model, native_session_id,
 	worktree_path, branch_name, base_sha, head_sha, verified_sha, assigned_verifier,
 	status, rework_count, last_error, last_activity_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			w.ID, w.TaskID, w.Name, string(w.Role), w.ProfileID, w.Driver, w.ForegroundModel, w.NativeSessionID,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			w.ID, w.TaskID, w.Name, string(w.Role), w.ProfileID, w.Driver, w.Model, w.Thinking, w.ForegroundModel, w.NativeSessionID,
 			w.WorktreePath, w.BranchName, w.BaseSHA, w.HeadSHA, w.VerifiedSHA, w.AssignedVerifier,
 			string(w.Status), w.ReworkCount, w.LastError, lastActivityRaw, formatTime(w.UpdatedAt),
 		)
@@ -513,8 +513,8 @@ func (s *Store) UpdateWorkerStatus(ctx context.Context, workerID string, status 
 func (s *Store) UpdateWorkerSession(ctx context.Context, workerID, nativeSessionID, profileID, driver, foregroundModel string) error {
 	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx,
-			"UPDATE workers SET native_session_id = ?, profile_id = ?, driver = ?, foreground_model = ?, updated_at = ? WHERE id = ?",
-			nativeSessionID, profileID, driver, foregroundModel, formatTime(time.Now().UTC()), workerID,
+			"UPDATE workers SET native_session_id = ?, profile_id = ?, driver = ?, foreground_model = ?, model = CASE WHEN ? = '' THEN model ELSE '' END, thinking = CASE WHEN ? = '' THEN thinking ELSE '' END, updated_at = ? WHERE id = ?",
+			nativeSessionID, profileID, driver, foregroundModel, profileID, profileID, formatTime(time.Now().UTC()), workerID,
 		)
 		if err != nil {
 			return err
@@ -590,7 +590,7 @@ func scanWorker(sc scanner) (protocol.Worker, error) {
 	var w protocol.Worker
 	var roleRaw, statusRaw, lastActivityRaw, updatedRaw string
 	if err := sc.Scan(
-		&w.ID, &w.TaskID, &w.Name, &roleRaw, &w.ProfileID, &w.Driver, &w.ForegroundModel, &w.NativeSessionID,
+		&w.ID, &w.TaskID, &w.Name, &roleRaw, &w.ProfileID, &w.Driver, &w.Model, &w.Thinking, &w.ForegroundModel, &w.NativeSessionID,
 		&w.WorktreePath, &w.BranchName, &w.BaseSHA, &w.HeadSHA, &w.VerifiedSHA, &w.AssignedVerifier,
 		&statusRaw, &w.ReworkCount, &w.LastError, &lastActivityRaw, &updatedRaw,
 	); err != nil {

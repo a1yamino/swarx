@@ -43,13 +43,33 @@ type ListProfilesRequest struct {
 	LeadAgent     string   `json:"lead_agent,omitempty"`
 	TaskAllowlist []string `json:"task_allowlist,omitempty"`
 	IncludeDetect bool     `json:"include_detect,omitempty"`
+	Refresh       bool     `json:"refresh,omitempty"`
+	IncludeModels bool     `json:"include_models,omitempty"`
 }
 
 // ListProfilesResponse returns authorized profiles and (optionally) detected
 // unauthorized local CLI candidates.
 type ListProfilesResponse struct {
-	Profiles   []ProfileView `json:"profiles"`
-	Candidates []DetectedCLI `json:"candidates,omitempty"`
+	Profiles   []ProfileView  `json:"profiles"`
+	Candidates []DetectedCLI  `json:"candidates,omitempty"`
+	Catalogs   []ModelCatalog `json:"catalogs,omitempty"`
+}
+
+// ModelCatalog reports ACP choices observed before applying worker-specific settings.
+type ModelCatalog struct {
+	Agent           string          `json:"agent"`
+	ProfileID       string          `json:"profile_id,omitempty"` // populated when restricted to a preset
+	Models          []CatalogChoice `json:"models,omitempty"`
+	DefaultModel    string          `json:"default_model,omitempty"`
+	Thinking        []CatalogChoice `json:"thinking,omitempty"`
+	DefaultThinking string          `json:"default_thinking,omitempty"`
+	ObservedAt      time.Time       `json:"observed_at,omitzero"`
+	Error           string          `json:"error,omitempty"`
+}
+
+type CatalogChoice struct {
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"`
 }
 
 // SetProfileRequest adds or updates a profile in global or repo profiles.yaml.
@@ -191,7 +211,10 @@ type CancelTaskRequest struct {
 type SpawnWorkerRequest struct {
 	Name            string       `json:"name"`
 	Role            WorkerRole   `json:"role"`
-	ProfileID       string       `json:"profile_id"`
+	ProfileID       string       `json:"profile_id,omitempty"`
+	Agent           string       `json:"agent,omitempty"`
+	Model           string       `json:"model,omitempty"`
+	Thinking        string       `json:"thinking,omitempty"`
 	Brief           string       `json:"brief"`
 	Worktree        WorktreeMode `json:"worktree,omitempty"`
 	ForegroundModel string       `json:"foreground_model,omitempty"` // synthesized self only

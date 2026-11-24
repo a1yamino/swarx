@@ -89,6 +89,12 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 			return acp.PermissionResolution{Outcome: acp.PermissionRejectOnce}, nil
 		},
 	}
+	if cfg.OnCatalog != nil {
+		spec.OnNewSessionConfig = func(options []acp.ConfigOption) error {
+			return cfg.OnCatalog(catalogFromOptions(cfg.Profile.Agent, options))
+		}
+	}
+	spec.VerifySelection = cfg.Profile.Source == "catalog"
 	// Codex ACP otherwise discards the restricted worker server when Codex
 	// already has a server with the same name. Scope the override to the
 	// worker subprocess and its single Swarx injection.

@@ -1739,8 +1739,8 @@ func (w *Workbench) renderWorkerConsolePane(c *ui.Context, wk protocol.Worker) {
 			ui.Row(c.Key("console-title-wrap")).Gap(8).AlignItems(ui.Center).Grow(1).Children(func() {
 				ui.Text(c.Key("console-title"), "@"+wk.Name).FontSize(13).FontWeight(600).TextColor(t.Text).SingleLine()
 				swarxPill(c.Key("console-role"), workerRoleLabel(wk.Role), t.TextMuted, p.SurfaceSubtle)
-				if wk.ProfileID != "" {
-					ui.Text(c.Key("console-profile"), wk.ProfileID).FontSize(11).TextColor(t.TextMuted).SingleLine()
+				if selection := wk.SelectionLabel(); selection != "" {
+					ui.Text(c.Key("console-profile"), selection).FontSize(11).TextColor(t.TextMuted).SingleLine()
 				}
 			})
 

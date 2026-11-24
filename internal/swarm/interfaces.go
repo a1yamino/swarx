@@ -51,6 +51,7 @@ type ActivityHandler func(ev protocol.WorkerActivityEvent)
 // SessionConfig configures how Runtime opens or resumes a background worker
 // session.
 type SessionConfig struct {
+	OnCatalog       func(protocol.ModelCatalog) error
 	TaskID          string
 	WorkerID        string
 	WorkerName      string

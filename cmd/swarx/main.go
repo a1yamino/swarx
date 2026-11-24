@@ -119,6 +119,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return a.cmdDaemon(ctx, &globals, subArgs)
 	case "mcp":
 		return a.cmdMCP(ctx, &globals, subArgs)
+	case "models":
+		return a.cmdProfilesList(ctx, &globals, subArgs)
 	case "profiles":
 		return a.cmdProfiles(ctx, &globals, subArgs)
 	case "create", "create-task":
@@ -279,6 +281,7 @@ Usage:
 Commands:
   daemon         Run the swarxd local daemon
   mcp            Start stdio JSON-RPC 2.0 MCP server (--mode=lead|worker)
+  models         List authorized runtime model choices (profiles list)
   profiles       Manage member profiles (list | set | allow | validate)
   create         Create a new swarm task (alias: create-task)
   current-model  Read the model ID of the active foreground turn

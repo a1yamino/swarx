@@ -175,6 +175,18 @@ CREATE TABLE IF NOT EXISTS task_session_bindings (
 );
 `,
 	},
+	{
+		version: 6, name: "model_catalog",
+		sql: `
+ALTER TABLE workers ADD COLUMN model TEXT NOT NULL DEFAULT '';
+ALTER TABLE workers ADD COLUMN thinking TEXT NOT NULL DEFAULT '';
+CREATE TABLE model_catalogs (
+ cwd TEXT NOT NULL,
+ agent TEXT NOT NULL,
+ catalog_json TEXT NOT NULL,
+ PRIMARY KEY (cwd, agent)
+);`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

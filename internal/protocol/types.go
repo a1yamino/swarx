@@ -40,6 +40,8 @@ type Worker struct {
 	Role             WorkerRole   `json:"role"`
 	ProfileID        string       `json:"profile_id"`
 	Driver           string       `json:"driver"`
+	Model            string       `json:"model,omitempty"` // worker-scoped catalog selection
+	Thinking         string       `json:"thinking,omitempty"`
 	ForegroundModel  string       `json:"foreground_model,omitempty"` // model requested for this worker's synthesized self profile
 	NativeSessionID  string       `json:"native_session_id,omitempty"`
 	WorktreePath     string       `json:"worktree_path,omitempty"`
@@ -53,6 +55,18 @@ type Worker struct {
 	LastError        string       `json:"last_error,omitempty"`
 	LastActivityAt   *time.Time   `json:"last_activity_at,omitempty"`
 	UpdatedAt        time.Time    `json:"updated_at"`
+}
+
+// SelectionLabel identifies both named presets and worker-scoped selections in status views.
+func (w Worker) SelectionLabel() string {
+	if w.ProfileID != "" || w.Model == "" {
+		return w.ProfileID
+	}
+	label := w.Driver + "/" + w.Model
+	if w.Thinking != "" {
+		label += " (" + w.Thinking + ")"
+	}
+	return label
 }
 
 // BoardPost is an immutable entry in a task's append-only message board.

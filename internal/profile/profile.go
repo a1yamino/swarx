@@ -45,6 +45,7 @@ type DriverCapability struct {
 	ACPArgs          []string
 	FallbackBinary   string
 	FallbackArgs     []string
+	DefaultCatalog   bool // explicitly authorized for discovery without a preset
 	SupportsThinking bool
 	ThinkingLevels   map[string]bool
 }
@@ -55,6 +56,7 @@ var knownDrivers = map[string]DriverCapability{
 		CLIBinary:        "agy",
 		ACPBinary:        "agy",
 		ACPArgs:          []string{"acp", "--stdio"},
+		DefaultCatalog:   true,
 		SupportsThinking: true,
 		ThinkingLevels: map[string]bool{
 			"minimal": true, "low": true, "medium": true, "high": true, "xhigh": true, "max": true,
@@ -64,6 +66,7 @@ var knownDrivers = map[string]DriverCapability{
 		Agent:            protocol.AgentCodex,
 		CLIBinary:        "codex",
 		ACPBinary:        "codex-acp",
+		DefaultCatalog:   true,
 		FallbackBinary:   "npx",
 		FallbackArgs:     []string{"-y", "--package=@agentclientprotocol/codex-acp", "--", "codex-acp"},
 		SupportsThinking: true,
@@ -249,6 +252,13 @@ func Resolve(opts ResolveOptions) (*ResolvedSet, error) {
 		}
 	}
 
+	if len(repoAllow) == 0 && len(taskAllow) == 0 {
+		for agent, spec := range knownDrivers {
+			if spec.DefaultCatalog {
+				authAgents[agent] = true
+			}
+		}
+	}
 	candidates := DetectCandidates(lookPath, authAgents)
 	views := buildProfileViews(effective, lookPath)
 
@@ -261,6 +271,21 @@ func Resolve(opts ResolveOptions) (*ResolvedSet, error) {
 		TaskAllowlist: taskAllow,
 		lookPath:      lookPath,
 	}, nil
+}
+
+// CatalogDriverAllowed enforces runtime driver authorization and both allowlists
+// before discovery. A synthesized lead does not authorize a new executable.
+func (r *ResolvedSet) CatalogDriverAllowed(agent string) bool {
+	restricted := len(r.RepoAllowlist) > 0 || len(r.TaskAllowlist) > 0
+	if !restricted && knownDrivers[agent].DefaultCatalog {
+		return true
+	}
+	for _, p := range r.ByID {
+		if p.Agent == agent && p.Source != "synthesized" && (!restricted || p.Model != "") {
+			return true
+		}
+	}
+	return false
 }
 
 // Get returns an authorized profile by ID, distinguishing between an unknown

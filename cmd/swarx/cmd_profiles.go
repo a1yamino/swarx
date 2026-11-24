@@ -59,12 +59,14 @@ func (a *App) cmdProfilesList(ctx context.Context, g *globalOpts, args []string)
 		leadAgent     string
 		allowlist     stringSliceFlag
 		includeDetect bool
+		refresh       bool
 	)
 	fs := a.newFlagSet("profiles list", g)
 	fs.StringVar(&workspace, "workspace", "", "Workspace root path (defaults to the task workspace, or cwd without a task)")
 	fs.StringVar(&taskID, "task", "", "Task ID (defaults to $SWARX_TASK_ID)")
 	fs.StringVar(&leadAgent, "lead-agent", "", "Foreground client identifier for the self profile (defaults to the task's lead)")
 	fs.Var(&allowlist, "allow", "Task-level allowlist profile IDs (repeatable or comma-separated)")
+	fs.BoolVar(&refresh, "refresh", false, "Force authorized ACP drivers to refresh their model choices")
 	fs.BoolVar(&includeDetect, "detect", false, "Include locally installed unauthorized CLI candidates")
 
 	if code, ok := a.parseFlags(fs, args, g); !ok {
@@ -84,6 +86,8 @@ func (a *App) cmdProfilesList(ctx context.Context, g *globalOpts, args []string)
 		LeadAgent:     leadAgent,
 		TaskAllowlist: allowlist,
 		IncludeDetect: includeDetect,
+		IncludeModels: true,
+		Refresh:       refresh,
 	})
 	if err != nil {
 		return a.fail(*g, err)
@@ -112,6 +116,38 @@ func (a *App) cmdProfilesList(ctx context.Context, g *globalOpts, args []string)
 					fmt.Fprintf(w, "  %s", p.BestFor)
 				}
 				fmt.Fprintln(w)
+			}
+		}
+		for _, cat := range resp.Catalogs {
+			fmt.Fprintf(w, "Models for %s", cat.Agent)
+			if cat.ProfileID != "" {
+				fmt.Fprintf(w, " (profile %s)", cat.ProfileID)
+			}
+			fmt.Fprintln(w, ":")
+			if cat.Error != "" {
+				fmt.Fprintln(w, "  "+cat.Error)
+				continue
+			}
+			if len(cat.Models) == 0 {
+				fmt.Fprintln(w, "  Driver returned no selectable models.")
+			}
+			for _, m := range cat.Models {
+				suffix := ""
+				if m.ID == cat.DefaultModel {
+					suffix = " (default)"
+				}
+				fmt.Fprintf(w, "  %s  %s%s\n", m.ID, m.Name, suffix)
+			}
+			if len(cat.Thinking) > 0 {
+				levels := make([]string, 0, len(cat.Thinking))
+				for _, level := range cat.Thinking {
+					id := level.ID
+					if id == cat.DefaultThinking {
+						id += " (default)"
+					}
+					levels = append(levels, id)
+				}
+				fmt.Fprintf(w, "  Thinking: %s\n", strings.Join(levels, ", "))
 			}
 		}
 		if len(resp.Candidates) > 0 {

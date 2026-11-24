@@ -201,6 +201,11 @@ func (d *ACPDriver) Open(ctx context.Context, spec SessionSpec) (Session, error)
 		}
 		s.sessionID = resp.SessionId
 		s.setConfigOptions(convertConfigOptions(resp.ConfigOptions))
+		if spec.OnNewSessionConfig != nil {
+			if err := spec.OnNewSessionConfig(s.ConfigOptions()); err != nil {
+				return fail(err)
+			}
+		}
 	}
 
 	if mode := strings.TrimSpace(spec.Mode); mode != "" {
@@ -227,6 +232,18 @@ func (d *ACPDriver) Open(ctx context.Context, spec SessionSpec) (Session, error)
 	if thinking := strings.TrimSpace(spec.Thinking); thinking != "" {
 		if err := s.SetThinking(ctx, thinking); err != nil {
 			return fail(err)
+		}
+	}
+	if spec.VerifySelection {
+		selected, _ := s.findConfigOption("model", s.adapter.ModelConfigID())
+		if selected.CurrentValue != spec.Model {
+			return fail(protocol.Errorf(protocol.ErrDriverUnavailable, "driver reported model %q after selecting %q", selected.CurrentValue, spec.Model))
+		}
+		if spec.Thinking != "" {
+			selected, _ := s.findConfigOption("thought_level", s.adapter.ThoughtConfigID())
+			if selected.CurrentValue != spec.Thinking {
+				return fail(protocol.Errorf(protocol.ErrDriverUnavailable, "driver reported thinking %q after selecting %q", selected.CurrentValue, spec.Thinking))
+			}
 		}
 	}
 	if foregroundModel != "" {
