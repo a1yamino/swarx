@@ -469,11 +469,12 @@ var allowedWorkerMCPTools = map[string]bool{
 	"worker_report_verify": true,
 	"worker_ask_lead":      true,
 	"worker_read_board":    true,
+	"worker_diff":          true,
 }
 
 func evaluateBaselineMCPTool(toolName string) Evaluation {
 	name := strings.ToLower(strings.TrimSpace(toolName))
-	if strings.HasPrefix(name, "swarm_") || strings.Contains(name, "_swarm_") {
+	if strings.HasPrefix(name, "swarm_") || strings.Contains(name, "_swarm_") || strings.Contains(name, ".swarm_") {
 		return Evaluation{
 			Verdict:      protocol.VerdictDeny,
 			MatchedRule:  "baseline:forbidden-worker-tool",
@@ -481,13 +482,17 @@ func evaluateBaselineMCPTool(toolName string) Evaluation {
 			NonDelegable: true,
 		}
 	}
-	for allowed := range allowedWorkerMCPTools {
-		if name == allowed || strings.HasSuffix(name, "_"+allowed) {
-			return Evaluation{
-				Verdict:     protocol.VerdictAllow,
-				MatchedRule: "baseline:worker-mcp-tool",
-				Reason:      fmt.Sprintf("worker coordination tool %q allowed", toolName),
-			}
+	for _, prefix := range []string{"mcp_swarx_", "mcp.swarx."} {
+		if tool, ok := strings.CutPrefix(name, prefix); ok {
+			name = tool
+			break
+		}
+	}
+	if allowedWorkerMCPTools[name] {
+		return Evaluation{
+			Verdict:     protocol.VerdictAllow,
+			MatchedRule: "baseline:worker-mcp-tool",
+			Reason:      fmt.Sprintf("worker coordination tool %q allowed", toolName),
 		}
 	}
 	return Evaluation{

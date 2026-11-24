@@ -44,6 +44,7 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 		})
 	}
 
+	scopedWorkerMCP := hasScopedCodexWorkerMCP(cfg, mcpServers)
 	spec := acp.SessionSpec{
 		WorkerID:        cfg.WorkerID,
 		Cwd:             cfg.Cwd,
@@ -60,18 +61,18 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 				}
 			}
 		},
-		OnPermission: func(pctx context.Context, req acp.PermissionPrompt) (acp.PermissionResolution, error) {
-			if cfg.OnPermission == nil {
-				return acp.PermissionResolution{Outcome: acp.PermissionRejectOnce, Reason: "no permission handler configured"}, nil
-			}
+	}
+	if cfg.OnPermission != nil {
+		spec.OnPermission = func(pctx context.Context, req acp.PermissionPrompt) (acp.PermissionResolution, error) {
 			prompt := swarm.PermissionPrompt{
-				ToolName:      req.Normalized.ToolName,
-				Action:        classifyNormalizedAction(req.Normalized),
-				Command:       req.Normalized.Command,
-				Paths:         req.Normalized.Paths,
-				Cwd:           req.Normalized.Cwd,
-				CommandOrPath: req.Normalized.CommandOrPath,
-				RawParams:     req.Normalized.RawParams,
+				ToolName:           req.Normalized.ToolName,
+				Action:             classifyNormalizedAction(req.Normalized),
+				Command:            req.Normalized.Command,
+				Paths:              req.Normalized.Paths,
+				Cwd:                req.Normalized.Cwd,
+				CommandOrPath:      req.Normalized.CommandOrPath,
+				RawParams:          req.Normalized.RawParams,
+				UserApprovalReason: codexUserApprovalReason(req, scopedWorkerMCP),
 			}
 			if len(req.Normalized.Paths) > 0 {
 				prompt.Path = req.Normalized.Paths[0]
@@ -87,7 +88,7 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 				return acp.PermissionResolution{Outcome: acp.PermissionAllowOnce}, nil
 			}
 			return acp.PermissionResolution{Outcome: acp.PermissionRejectOnce}, nil
-		},
+		}
 	}
 	if cfg.OnCatalog != nil {
 		spec.OnNewSessionConfig = func(options []acp.ConfigOption) error {
@@ -98,15 +99,10 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 	// Codex ACP otherwise discards the restricted worker server when Codex
 	// already has a server with the same name. Scope the override to the
 	// worker subprocess and its single Swarx injection.
-	if cfg.Profile.Agent == protocol.AgentCodex && len(mcpServers) == 1 {
-		server := mcpServers[0]
-		socketPath := server.Env["SWARX_SOCKET"]
-		if server.Name == "swarx" && server.Command != "" && socketPath != "" && server.Env["SWARX_WORKER_TOKEN"] != "" &&
-			slices.Equal(server.Args, swarxWorkerMCPArgs(socketPath, cfg.TaskID, cfg.WorkerID)) {
-			spec.Env = make(map[string]string, len(cfg.Env)+1)
-			maps.Copy(spec.Env, cfg.Env)
-			spec.Env["DISABLE_MCP_CONFIG_FILTERING"] = "true"
-		}
+	if scopedWorkerMCP {
+		spec.Env = make(map[string]string, len(cfg.Env)+1)
+		maps.Copy(spec.Env, cfg.Env)
+		spec.Env["DISABLE_MCP_CONFIG_FILTERING"] = "true"
 	}
 
 	sess, err := a.pool.Open(ctx, cfg.Profile.Agent, spec)
@@ -114,6 +110,29 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 		return nil, err
 	}
 	return &acpSessionAdapter{sess: sess}, nil
+}
+
+func hasScopedCodexWorkerMCP(cfg swarm.SessionConfig, servers []acp.MCPServerConfig) bool {
+	if cfg.Profile.Agent != protocol.AgentCodex || len(servers) != 1 {
+		return false
+	}
+	server := servers[0]
+	socketPath := server.Env["SWARX_SOCKET"]
+	return server.Name == "swarx" && server.Command != "" && socketPath != "" && server.Env["SWARX_WORKER_TOKEN"] != "" &&
+		slices.Equal(server.Args, swarxWorkerMCPArgs(socketPath, cfg.TaskID, cfg.WorkerID))
+}
+
+func codexUserApprovalReason(req acp.PermissionPrompt, scopedWorkerMCP bool) string {
+	if req.Driver != protocol.AgentCodex {
+		return ""
+	}
+	if req.Normalized.ToolName == "request_permissions" {
+		return "Additional sandbox access requires user approval. Review the requested scopes in the permission details."
+	}
+	if server := req.Normalized.MCPServer; server != "" && !(scopedWorkerMCP && server == "swarx") {
+		return "This MCP tool is outside the task's scoped Swarx server and requires user approval."
+	}
+	return ""
 }
 
 type acpSessionAdapter struct {

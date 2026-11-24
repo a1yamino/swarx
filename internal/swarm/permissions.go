@@ -93,6 +93,13 @@ func (c *Coordinator) EvaluateWorkerPermission(
 	}
 
 	ev := eng.EvaluateWithMode(policyReq, task.LeadApprovalMode)
+	if prompt.UserApprovalReason != "" && ev.Decision != protocol.DecisionDeny {
+		ev.Decision = protocol.DecisionPending
+		ev.DecidedBy = ""
+		ev.NonDelegable = true
+		ev.MatchedRule = "runtime:user-approval-required"
+		ev.Reason = prompt.UserApprovalReason
+	}
 	c.touchWorkerActivity(taskID, workerID, time.Now().UTC(), true)
 
 	permRecord := protocol.PermissionRequest{

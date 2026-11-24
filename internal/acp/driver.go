@@ -215,6 +215,10 @@ func (d *ACPDriver) Open(ctx context.Context, spec SessionSpec) (Session, error)
 		}); err != nil {
 			return fail(err)
 		}
+	} else if _, isCodex := d.adapter.(*CodexAdapter); isCodex && spec.OnPermission != nil {
+		if err := s.routeCodexApprovals(ctx); err != nil {
+			return fail(err)
+		}
 	}
 
 	// Empty model/thinking intentionally stays unset to inherit official CLI defaults.
@@ -273,6 +277,7 @@ type ACPSession struct {
 	configOptions []ConfigOption
 	warnings      []string
 	turnBuf       *strings.Builder
+	codexMCPCalls map[string]NormalizedToolCall
 
 	permMu      sync.Mutex
 	permCancels map[string]context.CancelFunc
@@ -313,6 +318,7 @@ func (s *ACPSession) Prompt(ctx context.Context, text string) (PromptResult, err
 		s.mu.Lock()
 		if s.turnBuf == &buf {
 			s.turnBuf = nil
+			clear(s.codexMCPCalls)
 		}
 		s.mu.Unlock()
 	}()
@@ -561,6 +567,17 @@ type clientBridge struct {
 func (b *clientBridge) RequestPermission(ctx context.Context, params sdk.RequestPermissionRequest) (sdk.RequestPermissionResponse, error) {
 	s := b.session
 	norm := s.adapter.NormalizeToolCall(params.ToolCall)
+	if _, isCodex := s.adapter.(*CodexAdapter); isCodex && string(params.Meta[codexMCPApprovalMarker]) == "true" {
+		call, ok := normalizeCodexMCPCall(norm)
+		if !ok {
+			call, ok = s.lookupCodexMCPCall(string(params.ToolCall.ToolCallId))
+		}
+		if !ok || params.SessionId != s.sessionID {
+			s.recordWarning("Codex ACP approval cancelled because the request lacks a matching MCP tool identity.")
+			return selectPermissionResponse(params.Options, PermissionResolution{Outcome: PermissionCancelled}), nil
+		}
+		norm = call
+	}
 
 	opts := make([]PermissionOptionView, 0, len(params.Options))
 	for _, o := range params.Options {
@@ -660,6 +677,12 @@ func (b *clientBridge) SessionUpdate(_ context.Context, params sdk.SessionNotifi
 			Locations:  sdk.PatchSet(u.ToolCall.Locations),
 		}
 		norm := s.adapter.NormalizeToolCall(tcUpdate)
+		if _, isCodex := s.adapter.(*CodexAdapter); isCodex && params.SessionId == s.sessionID {
+			if call, ok := normalizeCodexMCPCall(norm); ok {
+				norm = call
+				s.rememberCodexMCPCall(call)
+			}
+		}
 		s.emit(Event{
 			Type:       EventToolCall,
 			SessionID:  sid,
@@ -682,6 +705,11 @@ func (b *clientBridge) SessionUpdate(_ context.Context, params sdk.SessionNotifi
 		var status string
 		if st, ok := u.ToolCallUpdate.Status.Value(); ok {
 			status = string(st)
+		}
+		if status == string(sdk.ToolCallStatusCompleted) || status == string(sdk.ToolCallStatusFailed) {
+			s.mu.Lock()
+			delete(s.codexMCPCalls, string(u.ToolCallUpdate.ToolCallId))
+			s.mu.Unlock()
 		}
 		var rawOut []byte
 		if ro, ok := u.ToolCallUpdate.RawOutput.Value(); ok {
@@ -768,7 +796,7 @@ func selectPermissionResponse(options []sdk.PermissionOption, res PermissionReso
 	var preferredKinds []sdk.PermissionOptionKind
 	switch res.Outcome {
 	case PermissionAllowOnce:
-		preferredKinds = []sdk.PermissionOptionKind{sdk.PermissionOptionKindAllowOnce, sdk.PermissionOptionKindAllowAlways}
+		preferredKinds = []sdk.PermissionOptionKind{sdk.PermissionOptionKindAllowOnce}
 	case PermissionAllowAlways:
 		preferredKinds = []sdk.PermissionOptionKind{sdk.PermissionOptionKindAllowAlways, sdk.PermissionOptionKindAllowOnce}
 	case PermissionRejectAlways:

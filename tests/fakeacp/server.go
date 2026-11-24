@@ -74,6 +74,7 @@ type Config struct {
 	AgentName             string            `json:"agent_name,omitempty"`
 	AgentVersion          string            `json:"agent_version,omitempty"`
 	DisableLoadSession    bool              `json:"disable_load_session,omitempty"`
+	InitialMode           string            `json:"initial_mode,omitempty"`
 	IgnoreModelChanges    bool              `json:"ignore_model_changes,omitempty"`
 	StateFile             string            `json:"state_file,omitempty"`
 	FailRounds            int               `json:"fail_rounds,omitempty"`
@@ -901,6 +902,7 @@ func (s *Server) defaultConfigValues() map[string]string {
 		return map[string]string{
 			"model":            "gpt-5-codex",
 			"reasoning_effort": "medium",
+			"mode":             s.cfg.InitialMode,
 		}
 	case DialectNoThinking:
 		return map[string]string{
@@ -932,6 +934,10 @@ func (s *Server) allowedConfigValues(configID string) []string {
 	case "reasoning_effort":
 		if s.cfg.Dialect == DialectCodex {
 			return []string{"low", "medium", "high", "xhigh"}
+		}
+	case "mode":
+		if s.cfg.Dialect == DialectCodex && s.cfg.InitialMode != "" {
+			return []string{"agent", "workspace-write", "read-only"}
 		}
 	}
 	return nil
@@ -972,6 +978,9 @@ func (s *Server) buildConfigOptions(current map[string]string) []sdk.SessionConf
 		opts = append(opts, makeSelect("thought_level", "Thought Level", thoughtCat, s.allowedConfigValues("thought_level"), current["thought_level"]))
 	case DialectCodex:
 		opts = append(opts, makeSelect("reasoning_effort", "Reasoning Effort", thoughtCat, s.allowedConfigValues("reasoning_effort"), current["reasoning_effort"]))
+		if choices := s.allowedConfigValues("mode"); len(choices) > 0 {
+			opts = append(opts, makeSelect("mode", "Mode", sdk.SessionConfigOptionCategoryMode, choices, current["mode"]))
+		}
 	case DialectNoThinking:
 		// Intentionally omit thinking option.
 	}
