@@ -1509,6 +1509,7 @@ func buildInitialWorkerPrompt(task protocol.Task, worker protocol.Worker, brief 
 
 	b.WriteString("\nMessaging & Cost Discipline:\n")
 	b.WriteString("- Every @mention wakes the recipient and costs them a full model turn. Treat @name as a wakeup doorbell, never a CC.\n")
+	b.WriteString("- When another actor must finish work first, agree who will address you on completion and return from this turn. An addressed board post wakes you; do not sleep or poll the workspace for a handoff.\n")
 	b.WriteString("- Do NOT use @all for progress updates or routine chatter.\n")
 	b.WriteString("- Do NOT send greetings, acknowledgements, or \"on it\" replies; post only actionable results or blockers.\n")
 	b.WriteString("- Address ONLY the next actor who must act next.\n")

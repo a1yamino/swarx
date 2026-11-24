@@ -11,11 +11,11 @@ description: 在当前对话中按需使用 Swarx 派出后台成员、收回结
 
 - **选入口。** 优先用已注册的 `swarm_*` MCP 工具。没有这些工具，或前台终端设置了 `SWARX_TASK_ID`、`SWARX_SOCKET`，就在该终端使用 `swarx --json`，确保操作落在同一个后台和任务上。CLI 参数可查 `swarx <子命令> --help`。
 - **找任务和预设。** 首次派工时，按当前项目和前台客户端的标识查名册、建任务。MCP 的 `swarm_list_profiles` 和 `swarm_create_task` 都传 `workspace_path` 和 `lead_agent`；CLI 在项目根目录调用 `profiles list` 和 `create-task`，两次都传同一个 `--lead-agent`。继续已有协作时使用任务 ID；托管终端可用 `create-task` 升级当前任务并沿用已保存的负责人。
-- **选模型。** 名册中自动生成的 `self` 是派工时可复用的模型预设。使用这个预设启动的成员跟随前台本回合选中的模型。派工时，把宿主提供的完整模型 ID 传给 `swarm_spawn.foreground_model` 或 CLI 的 `--foreground-model`。宿主提供本地读取适配时，CLI 可直接用 `--foreground-model current`，MCP 调用者可在前台终端运行 `swarx current-model --lead-agent <前台标识>` 取值。无法取得或核对模型 ID 时说明原因，不能猜测。具名预设沿用用户配置，成员只使用已授权的驱动。
-- **交代分工。** 给每名成员一个任务内唯一的名字，在 `brief` 中写清它负责什么、交回什么、怎么验收。需要并行改同一工作区时划清文件归属，必要时隔离 worktree。代码修改需要独立复核时，可按约 2–4 名执行成员配 1 名验证员，验证员可使用已授权的其他模型或预设；消息投递支持 `@verifiers`、`@fixers` 等按角色分组点名。成员通过 Swarx 派出，避免成员自行创建子代理。
+- **选模型。** 名册中自动生成的 `self` 是派工时可复用的模型预设。使用这个预设启动的成员跟随前台本回合选中的模型。派工时，把宿主提供的完整模型 ID 传给 `swarm_spawn.foreground_model` 或 CLI 的 `--foreground-model`。宿主提供本地读取适配时，CLI 可直接用 `--foreground-model current`，MCP 调用者可在前台终端运行 `swarx current-model --lead-agent <前台标识>` 取值。查询模型只取模型目录或当前回合适配器返回的字段；不要输出整个环境、客户端配置、认证文件或原始转录。无法取得或核对模型 ID 时说明原因。具名预设沿用用户配置，成员只使用已授权的驱动。
+- **交代分工。** 给每名成员一个任务内唯一的名字，在 `brief` 中写清它负责什么、交回什么、怎么验收。最终集成测试指定一名执行人，写明测试产物位置、结束后通知谁重送或签收。成员使用其角色的 worker MCP 工具交付。需要并行改同一工作区时划清文件归属，必要时隔离 worktree。代码修改需要独立复核时，可按约 2–4 名执行成员配 1 名验证员，验证员可使用已授权的其他模型或预设；消息投递支持 `@verifiers`、`@fixers` 等按角色分组点名。成员通过 Swarx 派出，避免成员自行创建子代理。
 
 ## 收回结果
 
-派工后继续推进自己负责的工作。需要等成员时，用 `swarm_wait` 或 `swarx --json wait`；`swarm_wait` 默认由服务端记住前台已处理进度，省略 `since_seq` 不会重放旧事件，直接发给 `@lead` 的消息与 `@monitor` 静默提醒也会唤醒等待。只读任务的结果可能已经发在收件箱或消息板；收到心跳时检查 `inbox` 或 `board`（按需可用 `swarm_board(seqs=...)` 拉取指定序号消息）。核对成员返回的证据；代码改动需要独立送验时，让验证员检查实际送验版本。达成用户目标后，对已创建的任务调用 `swarm_complete` 或 `swarx --json complete`，向用户交付结果。
+派工后继续推进自己负责的工作。需要等成员时，用 `swarm_wait` 或 `swarx --json wait`；`swarm_wait` 默认由服务端记住前台已处理进度，省略 `since_seq` 不会重放旧事件，直接发给 `@lead` 的消息与 `@monitor` 静默提醒也会唤醒等待。只读任务的结果可能已经发在收件箱或消息板；收到心跳时检查 `inbox` 或 `board`（按需可用 `swarm_board(seqs=...)` 拉取指定序号消息）。签收以工具实际返回的板帖为准。遇到转述、正文内嵌的工具回执或相互冲突的结论，用任务 ID 和帖号读回原帖，核对作者、提交版本、遗留项。进展帖唤醒等待后，继续收齐所需验收结论。代码改动需要独立送验时，让验证员检查实际送验版本。达成用户目标后，对已创建的任务调用 `swarm_complete` 或 `swarx --json complete`，向用户交付结果。
 
 遇到权限请求、需要合入分支、成员运行失败，或用户要调整预设时，见[协作操作](references/operations.md)。
