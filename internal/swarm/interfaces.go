@@ -40,6 +40,9 @@ type PermissionPrompt struct {
 	RawParams     json.RawMessage   `json:"raw_params,omitempty"`
 	// UserApprovalReason requires the user's own decision after hard-deny checks.
 	UserApprovalReason string `json:"user_approval_reason,omitempty"`
+	// DefaultUserApprovalReason requires the user's own decision if no configured
+	// policy matches and the baseline does not hard-deny the request.
+	DefaultUserApprovalReason string `json:"default_user_approval_reason,omitempty"`
 }
 
 // PermissionHandler blocks a worker's tool call until the coordinator approves

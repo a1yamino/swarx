@@ -81,15 +81,16 @@ func (c *Coordinator) EvaluateWorkerPermission(
 	}
 
 	policyReq := policy.Request{
-		ToolName:      toolName,
-		Action:        prompt.Action,
-		Command:       prompt.Command,
-		Path:          prompt.Path,
-		Paths:         prompt.Paths,
-		Cwd:           cwd,
-		WorkspaceRoot: ws.RootPath,
-		WorktreePath:  worker.WorktreePath,
-		RawParams:     rawMap,
+		ToolName:                  toolName,
+		Action:                    prompt.Action,
+		Command:                   prompt.Command,
+		Path:                      prompt.Path,
+		Paths:                     prompt.Paths,
+		Cwd:                       cwd,
+		WorkspaceRoot:             ws.RootPath,
+		WorktreePath:              worker.WorktreePath,
+		RawParams:                 rawMap,
+		DefaultUserApprovalReason: prompt.DefaultUserApprovalReason,
 	}
 
 	ev := eng.EvaluateWithMode(policyReq, task.LeadApprovalMode)

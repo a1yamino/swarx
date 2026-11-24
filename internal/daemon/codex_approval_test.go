@@ -78,7 +78,27 @@ func TestDaemonCodexApprovalRouting(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(repo, ".swarx"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	const rules = "rules:\n  - id: deny-diff\n    action: mcp_tool\n    tool: mcp.swarx.worker_diff\n    verdict: deny\n"
+	const rules = `rules:
+  - id: deny-diff
+    action: mcp_tool
+    tool: mcp.swarx.worker_diff
+    verdict: deny
+  - id: allow-trusted-read
+    action: mcp_tool
+    tool: mcp.trusted.read_snapshot
+    verdict: allow
+  - id: ask-trusted-inspect
+    action: mcp_tool
+    tool: mcp.trusted.inspect_diff
+    verdict: ask
+  - id: deny-unapproved-read
+    action: mcp_tool
+    tool: mcp.trusted.read_unapproved
+    verdict: deny
+  - id: allow-sandbox-test
+    tool: request_permissions
+    verdict: allow
+`
 	if err := os.WriteFile(filepath.Join(repo, ".swarx", "policy.yaml"), []byte(rules), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -131,18 +151,22 @@ func TestDaemonCodexApprovalRouting(t *testing.T) {
 	want := map[string]struct {
 		decision protocol.Decision
 		actor    protocol.DecidedBy
+		rule     string
 	}{
-		"mcp.swarx.worker_read_board":     {protocol.DecisionAllow, protocol.DecidedByPolicyAuto},
-		"mcp.swarx.worker_diff":           {protocol.DecisionDeny, protocol.DecidedByPolicyAuto},
-		"mcp.untrusted.worker_read_board": {protocol.DecisionDeny, protocol.DecidedByUser},
-		"request_permissions":             {protocol.DecisionDeny, protocol.DecidedByUser},
+		"mcp.swarx.worker_read_board":     {protocol.DecisionAllow, protocol.DecidedByPolicyAuto, "baseline:worker-mcp-tool"},
+		"mcp.swarx.worker_diff":           {protocol.DecisionDeny, protocol.DecidedByPolicyAuto, "repo:deny-diff"},
+		"mcp.trusted.read_snapshot":       {protocol.DecisionAllow, protocol.DecidedByPolicyAuto, "repo:allow-trusted-read"},
+		"mcp.trusted.inspect_diff":        {protocol.DecisionAllow, protocol.DecidedByAlwaysAllow, "repo:ask-trusted-inspect"},
+		"mcp.trusted.read_unapproved":     {protocol.DecisionDeny, protocol.DecidedByPolicyAuto, "repo:deny-unapproved-read"},
+		"mcp.untrusted.worker_read_board": {protocol.DecisionDeny, protocol.DecidedByUser, "runtime:user-approval-required"},
+		"request_permissions":             {protocol.DecisionDeny, protocol.DecidedByUser, "runtime:user-approval-required"},
 	}
 	if len(audit.Permissions) != len(want) {
-		t.Fatalf("expected exactly the four attributable permission decisions, got %+v", audit.Permissions)
+		t.Fatalf("expected %d attributable permission decisions, got %+v", len(want), audit.Permissions)
 	}
 	for _, permission := range audit.Permissions {
 		expected, ok := want[permission.ToolName]
-		if !ok || permission.WorkerID != worker.Worker.ID || permission.Decision != expected.decision || permission.DecidedBy != expected.actor {
+		if !ok || permission.WorkerID != worker.Worker.ID || permission.Decision != expected.decision || permission.DecidedBy != expected.actor || permission.MatchedRule != expected.rule {
 			t.Fatalf("unexpected permission decision: %+v", permission)
 		}
 		delete(want, permission.ToolName)
@@ -162,6 +186,9 @@ func exerciseCodexApprovals(ctx context.Context, turn *fakeacp.TurnContext) erro
 	}{
 		{"swarx", "worker_read_board", "allow_once"},
 		{"swarx", "worker_diff", "reject_once"},
+		{"trusted", "read_snapshot", "allow_once"},
+		{"trusted", "inspect_diff", "allow_once"},
+		{"trusted", "read_unapproved", "reject_once"},
 		{"untrusted", "worker_read_board", "reject_once"},
 	} {
 		id := sdk.ToolCallId(tc.server + "." + tc.tool)

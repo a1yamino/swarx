@@ -64,15 +64,17 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 	}
 	if cfg.OnPermission != nil {
 		spec.OnPermission = func(pctx context.Context, req acp.PermissionPrompt) (acp.PermissionResolution, error) {
+			userApprovalReason, defaultUserApprovalReason := codexUserApprovalReasons(req, scopedWorkerMCP)
 			prompt := swarm.PermissionPrompt{
-				ToolName:           req.Normalized.ToolName,
-				Action:             classifyNormalizedAction(req.Normalized),
-				Command:            req.Normalized.Command,
-				Paths:              req.Normalized.Paths,
-				Cwd:                req.Normalized.Cwd,
-				CommandOrPath:      req.Normalized.CommandOrPath,
-				RawParams:          req.Normalized.RawParams,
-				UserApprovalReason: codexUserApprovalReason(req, scopedWorkerMCP),
+				ToolName:                  req.Normalized.ToolName,
+				Action:                    classifyNormalizedAction(req.Normalized),
+				Command:                   req.Normalized.Command,
+				Paths:                     req.Normalized.Paths,
+				Cwd:                       req.Normalized.Cwd,
+				CommandOrPath:             req.Normalized.CommandOrPath,
+				RawParams:                 req.Normalized.RawParams,
+				UserApprovalReason:        userApprovalReason,
+				DefaultUserApprovalReason: defaultUserApprovalReason,
 			}
 			if len(req.Normalized.Paths) > 0 {
 				prompt.Path = req.Normalized.Paths[0]
@@ -122,17 +124,17 @@ func hasScopedCodexWorkerMCP(cfg swarm.SessionConfig, servers []acp.MCPServerCon
 		slices.Equal(server.Args, swarxWorkerMCPArgs(socketPath, cfg.TaskID, cfg.WorkerID))
 }
 
-func codexUserApprovalReason(req acp.PermissionPrompt, scopedWorkerMCP bool) string {
+func codexUserApprovalReasons(req acp.PermissionPrompt, scopedWorkerMCP bool) (required, fallback string) {
 	if req.Driver != protocol.AgentCodex {
-		return ""
+		return "", ""
 	}
 	if req.Normalized.ToolName == "request_permissions" {
-		return "Additional sandbox access requires user approval. Review the requested scopes in the permission details."
+		return "Additional sandbox access requires user approval. Review the requested scopes in the permission details.", ""
 	}
 	if server := req.Normalized.MCPServer; server != "" && !(scopedWorkerMCP && server == "swarx") {
-		return "This MCP tool is outside the task's scoped Swarx server and requires user approval."
+		return "", "This MCP tool is outside the task's scoped Swarx server and has no matching policy rule. User approval is required."
 	}
-	return ""
+	return "", ""
 }
 
 type acpSessionAdapter struct {

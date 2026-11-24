@@ -43,6 +43,9 @@ type Request struct {
 	WorkspaceRoot string
 	WorktreePath  string
 	RawParams     map[string]any
+	// DefaultUserApprovalReason applies only when no repo or global rule
+	// matches and the baseline does not hard-deny the request.
+	DefaultUserApprovalReason string
 }
 
 // Evaluation is the deterministic output of the policy engine.
@@ -228,7 +231,16 @@ func (e *Engine) Evaluate(req Request) Evaluation {
 		return ev
 	}
 	// 3) Option A default baseline.
-	return e.evaluateBaseline(req, baseDir, allowedRoots)
+	baseline := e.evaluateBaseline(req, baseDir, allowedRoots)
+	if req.DefaultUserApprovalReason == "" || baseline.Verdict == protocol.VerdictDeny {
+		return baseline
+	}
+	return Evaluation{
+		Verdict:      protocol.VerdictAsk,
+		MatchedRule:  "runtime:user-approval-required",
+		Reason:       req.DefaultUserApprovalReason,
+		NonDelegable: true,
+	}
 }
 
 // EvaluateWithMode combines the deterministic policy verdict with the task's
