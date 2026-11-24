@@ -424,6 +424,22 @@ func TestApprovalModesAndHardDenyNeverBypassed(t *testing.T) {
 	if evLeadInbox.Verdict != protocol.VerdictDeny || evLeadInbox.Decision != protocol.DecisionDeny {
 		t.Fatalf("expected any swarm_* tool hard-denied for workers, got %+v", evLeadInbox)
 	}
+
+	// A server outside the task's injection may use the same name as Swarx.
+	unscopedMCP := Request{
+		ToolName:                  "mcp.swarx.worker_read_board",
+		Action:                    ActionMCPTool,
+		DefaultUserApprovalReason: "Unscoped MCP needs user approval",
+	}
+	evUnscopedMCP := eng.EvaluateWithMode(unscopedMCP, protocol.ApprovalAlwaysAllow)
+	if evUnscopedMCP.Decision != protocol.DecisionPending || !evUnscopedMCP.NonDelegable || evUnscopedMCP.DecidedBy != "" {
+		t.Fatalf("the unscoped server must not inherit the worker tool's baseline allow, got %+v", evUnscopedMCP)
+	}
+	unscopedMCP.ToolName = "mcp.swarx.swarm_inbox"
+	evUnscopedLeadMCP := eng.EvaluateWithMode(unscopedMCP, protocol.ApprovalAlwaysAllow)
+	if evUnscopedLeadMCP.Decision != protocol.DecisionDeny || evUnscopedLeadMCP.DecidedBy != protocol.DecidedByPolicyAuto {
+		t.Fatalf("the approval fallback must preserve baseline hard deny, got %+v", evUnscopedLeadMCP)
+	}
 }
 
 func TestSecurityBypassRegressions(t *testing.T) {
