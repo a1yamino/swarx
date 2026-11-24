@@ -12,6 +12,7 @@ import (
 	"github.com/a1yamino/swarx/internal/profile"
 	"github.com/a1yamino/swarx/internal/protocol"
 )
+	"github.com/a1yamino/swarx/internal/worktree"
 
 type workerRunner struct {
 	coord    *Coordinator
@@ -24,14 +25,15 @@ type workerRunner struct {
 	wakeCh chan struct{}
 	done   chan struct{}
 
-	mu           sync.Mutex
-	session      WorkerSession
-	initPrompt   string
-	initBriefSeq int64
-	profile      profile.Profile
-	resumeID     string
-	workingDir   string
-	workerToken  string
+	mu                      sync.Mutex
+	session                 WorkerSession
+	initPrompt              string
+	initBriefSeq            int64
+	profile                 profile.Profile
+	resumeID                string
+	workingDir              string
+	workerToken             string
+	needsVerificationOutput bool
 }
 
 func (r *workerRunner) wake() {
@@ -1075,21 +1077,22 @@ func (c *Coordinator) launchWorkerRunner(
 ) {
 	rctx, cancel := context.WithCancel(context.Background())
 	runner := &workerRunner{
-		coord:        c,
-		taskID:       worker.TaskID,
-		workerID:     worker.ID,
-		name:         worker.Name,
-		ctx:          rctx,
-		cancel:       cancel,
-		wakeCh:       make(chan struct{}, 1),
-		done:         make(chan struct{}),
-		session:      preOpened,
-		initPrompt:   initPrompt,
-		initBriefSeq: initBriefSeq,
-		profile:      prof,
-		resumeID:     resumeID,
-		workingDir:   worker.WorktreePath,
-		workerToken:  token,
+		coord:                   c,
+		taskID:                  worker.TaskID,
+		workerID:                worker.ID,
+		name:                    worker.Name,
+		ctx:                     rctx,
+		cancel:                  cancel,
+		wakeCh:                  make(chan struct{}, 1),
+		done:                    make(chan struct{}),
+		session:                 preOpened,
+		initPrompt:              initPrompt,
+		initBriefSeq:            initBriefSeq,
+		profile:                 prof,
+		resumeID:                resumeID,
+		workingDir:              worker.WorktreePath,
+		workerToken:             token,
+		needsVerificationOutput: worker.Role == protocol.RoleVerifier && worker.BranchName == "",
 	}
 
 	c.mu.Lock()
@@ -1309,6 +1312,16 @@ func (r *workerRunner) run() {
 		_ = r.coord.setWorkerStatus(r.ctx, r.taskID, r.workerID, protocol.WorkerRunning, "")
 
 		_, err = sess.Prompt(r.ctx, promptText)
+		if r.needsVerificationOutput {
+			dir, err := worktree.NewVerificationOutput(r.workingDir)
+			if err != nil {
+				r.handleTurnError(err)
+				return
+			}
+			promptText += fmt.Sprintf("\n\nVerification output directory: %q. Write temporary check scripts, screenshots and logs there. Include the paths of retained evidence in your report. Changes to deliverable source, dependencies or committed tests require a fresh submission before acceptance.", dir)
+			r.needsVerificationOutput = false
+		}
+
 		if err != nil {
 			if r.ctx.Err() != nil {
 				return

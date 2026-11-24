@@ -632,6 +632,20 @@ func TestSharedWorkspaceAnchorAndDriftDetection(t *testing.T) {
 		t.Fatalf("VerifyAnchor failed on unchanged dirty workspace: %v", err)
 	}
 
+	// Independent evidence generated after submission stays outside the anchor.
+	output, err := NewVerificationOutput(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"browser-check.mjs", "screen.png"} {
+		if err := os.WriteFile(filepath.Join(output, name), []byte("evidence"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := mgr.VerifyAnchor(ctx, h, dirtyAnchor.HeadSHA); err != nil {
+		t.Fatalf("verification output invalidated the submitted workspace: %v", err)
+	}
+
 	// 3. Modifying tracked file after anchor must return ErrSHADrift.
 	if err := os.WriteFile(filepath.Join(repoDir, "exporter.go"), []byte("package csvexport\n// v3 sneaky\n"), 0o644); err != nil {
 		t.Fatalf("modify tracked file post-anchor: %v", err)

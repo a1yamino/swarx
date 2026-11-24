@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -267,6 +268,9 @@ func newTestCoordinator(t *testing.T, rt Runtime, wt WorktreeManager, monitorInt
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "state.db")
 	repoDir := filepath.Join(tmp, "repo")
+	if err := os.Mkdir(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	homeDir := filepath.Join(tmp, "home")
 	globalProfiles := filepath.Join(tmp, "config", "profiles.yaml")
 	globalPolicy := filepath.Join(tmp, "config", "policy.yaml")

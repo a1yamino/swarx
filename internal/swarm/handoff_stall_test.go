@@ -53,9 +53,13 @@ func TestSubmitVerifyMetadataAndVerifierWakeupPrompt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SpawnWorker verifier: %v", err)
 	}
-	// Drain verifier initial prompt.
+	// The verifier receives an actual evidence directory under its workspace.
 	select {
-	case <-verifierPrompts:
+	case prompt := <-verifierPrompts:
+		outputDirs, err := filepath.Glob(filepath.Join(repoDir, ".swarx-verify-*"))
+		if err != nil || len(outputDirs) != 1 || !strings.Contains(prompt, outputDirs[0]) {
+			t.Fatalf("missing verification output handoff: dirs=%v, err=%v", outputDirs, err)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("verifier initial turn did not run")
 	}
