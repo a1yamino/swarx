@@ -1464,7 +1464,10 @@ func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm rail
 			row.Background(ui.Transparent)
 		}
 		row.Children(func() {
-			ui.Text(c, vm.Task.Title).SingleLine().FontSize(12).FontWeight(fw).TextColor(fg)
+			ui.Text(c, vm.Task.Title).SingleLine().FontSize(12).FontWeight(fw).TextColor(fg).Grow(1)
+			if vm.Task.Status.Terminal() {
+				ui.Text(c.Key("task-status"), taskStatusLabel(vm.Task.Status)).SingleLine().FontSize(11).TextColor(t.TextMuted).Shrink(0)
+			}
 		})
 		if row.Clicked() {
 			w.focusedWorkerID = ""
