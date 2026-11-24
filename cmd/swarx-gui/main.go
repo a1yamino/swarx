@@ -62,7 +62,7 @@ func main() {
 	cmdFlag := flag.String("cmd", "", "override the foreground command (defaults to the selected task lead)")
 	taskFlag := flag.String("task", "", "focus the given task ID on startup")
 	verifyStartup := flag.Bool("verify-startup", false, "verify libghostty-vt loading and notification capability inside App.WhenReady, then exit")
-	bundleOut := flag.String("bundle-app", "", "build a minimal macOS .app bundle at the target path (with CFBundleIdentifier and libghostty-vt.dylib) and exit")
+	bundleOut := flag.String("bundle-app", "", "build a minimal macOS .app bundle at the target path (with CFBundleIdentifier, AppIcon.icns, and libghostty-vt.dylib) and exit")
 	bundleID := flag.String("bundle-id", defaultBundleID, "CFBundleIdentifier used with --bundle-app")
 	flag.Parse()
 
@@ -182,6 +182,9 @@ func main() {
 	// ALL mygo backend calls (NotificationsSupported, NewTray, NewWindow) MUST
 	// execute strictly inside App.WhenReady after App.Run initializes the backend.
 	mygo.App.WhenReady(func() {
+		if !mygo.App.IsPackaged() && len(embeddedAppIconPNG) > 0 {
+			_ = mygo.App.Dock.SetIcon(embeddedAppIconPNG)
+		}
 		notifySupported := mygo.NotificationsSupported()
 
 		mygo.App.SetMenu(buildAppMenu(

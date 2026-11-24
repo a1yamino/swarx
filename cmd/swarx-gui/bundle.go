@@ -1,6 +1,7 @@
 package main
 
 import (
+	_ "embed"
 	"fmt"
 	"io"
 	"os"
@@ -11,19 +12,27 @@ import (
 )
 
 const (
-	defaultBundleID   = "io.swarx.workbench"
-	defaultBundleName = "Swarx"
-	defaultExecName   = "swarx-gui"
-	defaultAppVersion = "0.1.0"
+	defaultBundleID     = "io.swarx.workbench"
+	defaultBundleName   = "Swarx"
+	defaultExecName     = "swarx-gui"
+	defaultAppVersion   = "0.1.0"
+	defaultIconFileName = "AppIcon.icns"
 )
 
+//go:embed assets/AppIcon.icns
+var embeddedAppIconICNS []byte
+
+//go:embed assets/AppIcon.png
+var embeddedAppIconPNG []byte
+
 // BundleOptions configures generating a minimal macOS .app bundle containing
-// Info.plist (with CFBundleIdentifier so UNUserNotificationCenter is enabled)
-// and libghostty-vt.dylib inside Contents/Resources/.
+// Info.plist (with CFBundleIdentifier so UNUserNotificationCenter is enabled),
+// AppIcon.icns, and libghostty-vt.dylib inside Contents/Resources/.
 type BundleOptions struct {
 	OutputDir      string
 	BinaryPath     string
 	GhosttyLibPath string
+	IconPath       string
 	BundleID       string
 	AppName        string
 	Version        string
@@ -33,6 +42,7 @@ type BundleOptions struct {
 //
 //	<OutputDir>/Contents/Info.plist
 //	<OutputDir>/Contents/MacOS/swarx-gui
+//	<OutputDir>/Contents/Resources/AppIcon.icns
 //	<OutputDir>/Contents/Resources/libghostty-vt.dylib
 func BuildAppBundle(opts BundleOptions) (string, error) {
 	if strings.TrimSpace(opts.OutputDir) == "" {
@@ -90,7 +100,25 @@ func BuildAppBundle(opts BundleOptions) (string, error) {
 		return "", fmt.Errorf("copy libghostty-vt into bundle resources: %w", err)
 	}
 
-	plist := renderInfoPlist(opts.BundleID, opts.AppName, defaultExecName, opts.Version)
+	iconName := defaultIconFileName
+	if strings.TrimSpace(opts.IconPath) != "" {
+		iconName = filepath.Base(opts.IconPath)
+		if iconName == "" || iconName == "." || iconName == string(filepath.Separator) {
+			return "", fmt.Errorf("invalid icon path %q", opts.IconPath)
+		}
+		if err := copyFile(opts.IconPath, filepath.Join(resDir, iconName), 0o644); err != nil {
+			return "", fmt.Errorf("copy app icon into bundle resources: %w", err)
+		}
+	} else {
+		if len(embeddedAppIconICNS) == 0 {
+			return "", fmt.Errorf("embedded app icon is empty")
+		}
+		if err := os.WriteFile(filepath.Join(resDir, iconName), embeddedAppIconICNS, 0o644); err != nil {
+			return "", fmt.Errorf("write embedded app icon into bundle resources: %w", err)
+		}
+	}
+
+	plist := renderInfoPlist(opts.BundleID, opts.AppName, defaultExecName, opts.Version, iconName)
 	plistPath := filepath.Join(contentsDir, "Info.plist")
 	if err := os.WriteFile(plistPath, []byte(plist), 0o644); err != nil {
 		return "", fmt.Errorf("write Info.plist: %w", err)
@@ -98,7 +126,7 @@ func BuildAppBundle(opts BundleOptions) (string, error) {
 	return appDir, nil
 }
 
-func renderInfoPlist(bundleID, appName, execName, version string) string {
+func renderInfoPlist(bundleID, appName, execName, version, iconFile string) string {
 	esc := func(s string) string {
 		r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 		return r.Replace(s)
@@ -112,6 +140,8 @@ func renderInfoPlist(bundleID, appName, execName, version string) string {
 	<key>CFBundleDisplayName</key>
 	<string>%s</string>
 	<key>CFBundleExecutable</key>
+	<string>%s</string>
+	<key>CFBundleIconFile</key>
 	<string>%s</string>
 	<key>CFBundleIdentifier</key>
 	<string>%s</string>
@@ -131,7 +161,7 @@ func renderInfoPlist(bundleID, appName, execName, version string) string {
 	<true/>
 </dict>
 </plist>
-`, esc(appName), esc(execName), esc(bundleID), esc(appName), esc(version), esc(version))
+`, esc(appName), esc(execName), esc(iconFile), esc(bundleID), esc(appName), esc(version), esc(version))
 }
 
 func copyFile(src, dst string, mode os.FileMode) error {

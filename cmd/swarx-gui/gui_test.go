@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"image/png"
 	"net"
 	"net/http"
 	"os"
@@ -76,6 +78,8 @@ func TestBuildAppBundle(t *testing.T) {
 		"<string>io.swarx.test.workbench</string>",
 		"<key>CFBundleExecutable</key>",
 		"<string>swarx-gui</string>",
+		"<key>CFBundleIconFile</key>",
+		"<string>AppIcon.icns</string>",
 		"<key>LSMinimumSystemVersion</key>",
 		"<string>13.0</string>",
 	} {
@@ -98,6 +102,126 @@ func TestBuildAppBundle(t *testing.T) {
 	}
 	if libInfo.Size() == 0 {
 		t.Fatal("bundled libghostty-vt.dylib is empty")
+	}
+
+	iconBytes, err := os.ReadFile(filepath.Join(appDir, "Contents", "Resources", "AppIcon.icns"))
+	if err != nil {
+		t.Fatalf("read bundled AppIcon.icns: %v", err)
+	}
+	if !bytes.HasPrefix(iconBytes, []byte("icns")) {
+		t.Fatalf("bundled AppIcon.icns missing icns header: %x", iconBytes[:min(4, len(iconBytes))])
+	}
+	if !bytes.Equal(iconBytes, embeddedAppIconICNS) {
+		t.Fatalf("bundled AppIcon.icns bytes (%d) do not match embedded icon (%d)", len(iconBytes), len(embeddedAppIconICNS))
+	}
+}
+
+func TestBuildAppBundleCustomIconPath(t *testing.T) {
+	if err := terminal.Load(); err != nil {
+		t.Fatalf("terminal.Load failed: %v", err)
+	}
+	libPath, err := terminal.LibraryPath()
+	if err != nil {
+		t.Fatalf("terminal.LibraryPath failed: %v", err)
+	}
+
+	tmp := t.TempDir()
+	fakeBin := filepath.Join(tmp, "swarx-gui-bin")
+	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
+		t.Fatalf("write fake binary: %v", err)
+	}
+
+	customIcon := filepath.Join(tmp, "CustomSwarx.icns")
+	customContent := []byte("icns\x00\x00\x00\x08")
+	if err := os.WriteFile(customIcon, customContent, 0o644); err != nil {
+		t.Fatalf("write custom icon: %v", err)
+	}
+
+	appDir, err := BuildAppBundle(BundleOptions{
+		OutputDir:      filepath.Join(tmp, "Custom"),
+		BinaryPath:     fakeBin,
+		GhosttyLibPath: libPath,
+		IconPath:       customIcon,
+	})
+	if err != nil {
+		t.Fatalf("BuildAppBundle with custom icon failed: %v", err)
+	}
+
+	plistBytes, err := os.ReadFile(filepath.Join(appDir, "Contents", "Info.plist"))
+	if err != nil {
+		t.Fatalf("read Info.plist: %v", err)
+	}
+	if !strings.Contains(string(plistBytes), "<string>CustomSwarx.icns</string>") {
+		t.Fatalf("Info.plist did not reference custom icon: %s", string(plistBytes))
+	}
+	gotIcon, err := os.ReadFile(filepath.Join(appDir, "Contents", "Resources", "CustomSwarx.icns"))
+	if err != nil {
+		t.Fatalf("read bundled custom icon: %v", err)
+	}
+	if !bytes.Equal(gotIcon, customContent) {
+		t.Fatalf("bundled custom icon mismatch: got %x want %x", gotIcon, customContent)
+	}
+
+	// Missing explicit IconPath must fail instead of silently falling back to embedded icon.
+	if _, err := BuildAppBundle(BundleOptions{
+		OutputDir:      filepath.Join(tmp, "MissingIcon"),
+		BinaryPath:     fakeBin,
+		GhosttyLibPath: libPath,
+		IconPath:       filepath.Join(tmp, "does-not-exist.icns"),
+	}); err == nil {
+		t.Fatal("expected error when explicit IconPath does not exist, got nil")
+	}
+}
+
+func TestEmbeddedAppIconGeometry(t *testing.T) {
+	img, err := png.Decode(bytes.NewReader(embeddedAppIconPNG))
+	if err != nil {
+		t.Fatalf("decode embedded AppIcon.png: %v", err)
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w != h || w < 256 {
+		t.Fatalf("unexpected embedded AppIcon.png dimensions: %dx%d", w, h)
+	}
+	for _, pt := range [][2]int{{b.Min.X, b.Min.Y}, {b.Max.X - 1, b.Min.Y}, {b.Min.X, b.Max.Y - 1}, {b.Max.X - 1, b.Max.Y - 1}} {
+		_, _, _, a := img.At(pt[0], pt[1]).RGBA()
+		if a != 0 {
+			t.Fatalf("expected transparent corner at (%d,%d), got alpha=%d", pt[0], pt[1], a>>8)
+		}
+	}
+
+	minX, minY, maxX, maxY := b.Max.X, b.Max.Y, b.Min.X, b.Min.Y
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			_, _, _, a := img.At(x, y).RGBA()
+			if a>>8 >= 128 {
+				if x < minX {
+					minX = x
+				}
+				if y < minY {
+					minY = y
+				}
+				if x+1 > maxX {
+					maxX = x + 1
+				}
+				if y+1 > maxY {
+					maxY = y + 1
+				}
+			}
+		}
+	}
+	contentW, contentH := maxX-minX, maxY-minY
+	diff := contentW - contentH
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > 2 {
+		t.Fatalf("icon opaque bounds must be square to avoid OS container framing, got %dx%d", contentW, contentH)
+	}
+	fillRatio := float64(contentW) / float64(w)
+	if fillRatio < 0.79 || fillRatio > 0.83 {
+		t.Fatalf("icon opaque fill ratio %.4f outside macOS HIG squircle grid [0.79, 0.83] (bbox %d..%d x %d..%d in %dx%d)",
+			fillRatio, minX, maxX, minY, maxY, w, h)
 	}
 }
 
