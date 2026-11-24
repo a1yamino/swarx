@@ -4,6 +4,20 @@
 
 使用当前客户端在 Swarx 中的标识。例如，内置的 Codex 读取适配使用 `codex`，Antigravity 使用 `agy`。其他已接入的宿主若能直接提供本回合模型 ID，可在派工请求中传入该值，无需调用本地读取命令。后台执行仍需相应的可用驱动。
 
+## CLI 派工速查
+
+首次派工时在项目目录查询名册。将示例中的任务 ID、成员名、模型、档位和职责替换为实际值；模型和档位使用该驱动返回的精确 ID。已设置 `SWARX_TASK_ID` 的托管终端会沿用当前任务。
+
+```sh
+swarx --json profiles list --lead-agent agy
+swarx --json create-task --lead-agent agy --title "任务标题" --goal "验收目标"
+swarx --json spawn --task TASK_ID --name MEMBER --agent codex --model MODEL_ID --thinking LEVEL --brief "负责范围、产物及验收条件"
+swarx --json wait --task TASK_ID
+swarx --json board --task TASK_ID --seqs 16
+```
+
+名册包含已授权的预设和驱动报告的模型选项。一次性选择可通过 `--agent`、`--model` 和可选的 `--thinking` 派工；MCP 的对应字段是 `agent`、`model`、`thinking`。用户需要刷新驱动目录时使用 `swarx models --refresh`。项目或任务限定预设时，直选也须符合该限制。查询失败时按返回的驱动和错误处理，避免将配置全文写入日志。
+
 ## 成员预设
 
 用户要求新增或调整预设时，用 `swarx profiles set`；需要收窄项目白名单时，用 `swarx profiles allow`。只填写用户指定的模型和推理档位。运行 `swarx profiles validate`，说明不兼容的档位，再查名册确认结果。发现本机装有某个 CLI 不代表用户已授权使用它的订阅。
@@ -15,6 +29,8 @@
 - 用 `swarm_approve`、`swarm_merge` 处理审批与合入（CLI 对应 `approve`、`merge`）。审批模式只能由用户通过桌面端或 `swarx approve-mode` CLI 切换，前台 LLM 不得自行切换审批模式。使用消息板或 API 沟通，勿向 PTY 注入输入或抓取终端画面。
 
 前台 CLI 连接本地 Swarx socket 时也要遵守宿主的沙箱权限。若出现连接权限错误，按宿主的正常授权流程处理。
+
+Codex 驱动支持时，Swarx 将默认自动复核模式切至同等沙箱的用户审批模式，使驱动转交的请求进入任务策略和审计。沙箱内可直接执行的动作仍由驱动处理。扩大沙箱权限或第三方 MCP 工具的特殊审批须由用户决定。诊断应检查实际生效模式、工具调用结果及权限记录。
 
 ## 查看与运维控制
 
@@ -29,3 +45,7 @@
 - `rework_escalated` 或 `merge_conflict`：查看消息板、失败记录和 diff，保留送验版本，向用户说明需要决定的事项。
 - `heartbeat`：检查成员状态、收件箱和消息板。配额耗尽或驱动出错时，可按预设的已授权 fallback，或经用户同意，用 `swarm_worker(action="switch_profile", ...)` 续跑。
 - `ready_for_lead`：核对任务目标、变更、验证结果和合入状态；仍有遗漏时通过 `swarm_post` 退回相应成员。只读任务可根据成员回帖直接验收。
+
+## 处理结单冲突
+
+`complete` 返回仍在工作的成员或待验帖时，先按序号读取原帖及之后的正式回执。指定给验证员的送验由验证员完成。直接路由给负责人的送验，经实际核验可用 `--accept-submit SEQ --reason "依据"` 签收，多份可重复传参。存在遗留且明确决定中断时，用 `--interrupt --reason "中断原因与遗留事项"` 并向用户披露。`--force-cleanup` 独立控制工作树清理。正常任务结单后可以继续使用前台终端。
