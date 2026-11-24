@@ -345,12 +345,15 @@ func (s *guiShell) ensureWindow(ctx context.Context) {
 	s.mu.Unlock()
 
 	win := mygo.NewWindow(mygo.WindowOptions{
-		Title:     "Swarx 工作台",
-		Width:     1380,
-		Height:    800,
-		MinWidth:  960,
-		MinHeight: 600,
-		StateKey:  "swarx-main-window",
+		Title:                "Swarx 工作台",
+		Width:                1420,
+		Height:               840,
+		MinWidth:             980,
+		MinHeight:            620,
+		TitleBarStyle:        mygo.TitleBarHiddenInset,
+		TrafficLightPosition: &mygo.Point{X: 16, Y: 14},
+		Vibrancy:             mygo.VibrancySidebar,
+		StateKey:             "swarx-main-window",
 		Content: ui.View(func(c *ui.Context) {
 			s.wb.View(c)
 		}),

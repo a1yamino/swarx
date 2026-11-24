@@ -2333,7 +2333,7 @@ func TestConversationLaunchProjectGroupingAndWorkerConsole(t *testing.T) {
 	}
 	waitUI(t, tt, "center pane switched to full @fixer execution console", func() bool {
 		return wb.focusedWorkerID == "w_coop_fixer" &&
-			tt.HasText("⬅ 回到主终端") &&
+			tt.HasText("回到主终端") &&
 			tt.HasText("完整执行流与工具调用（3 条）") &&
 			tt.HasText("步骤1：读取 auth.go 源码") &&
 			tt.HasText("步骤2：修复并发刷新锁") &&
@@ -2680,20 +2680,30 @@ func TestMemberRuntimeStateDisplay(t *testing.T) {
 		t.Fatalf("open Members tab: %v", err)
 	}
 	wantClock := actTime.Local().Format("15:04:05")
-	waitUI(t, tt, "member row shows WaitingOn, cursor, and LastActivityAt", func() bool {
-		return tt.HasText("等待 @verifier") &&
-			tt.HasText("游标 5/4 · 活动 "+wantClock)
+	waitUI(t, tt, "member row shows identity, status, and WaitingOn", func() bool {
+		return tt.HasText("@fixer") &&
+			tt.HasText("等待 @verifier")
 	})
 
 	if err := tt.Click("成员 @fixer task_csv"); err != nil {
 		t.Fatalf("open fixer worker console: %v", err)
 	}
-	waitUI(t, tt, "worker console shows runtime state details", func() bool {
+	waitUI(t, tt, "worker console shows runtime summary and collapsible details", func() bool {
 		return wb.focusedWorkerID == "w_fixer" &&
-			tt.HasText("游标 5/4") &&
+			tt.HasText("待验收送验 #2") &&
+			tt.HasText("运行详情")
+	})
+	if tt.HasText("游标 5/4") {
+		t.Fatalf("expected 游标 5/4 to be collapsed under 运行详情 initially")
+	}
+	if err := tt.Click("运行详情"); err != nil {
+		t.Fatalf("expand 运行详情 in worker console: %v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	waitUI(t, tt, "worker console shows expanded runtime state details", func() bool {
+		return tt.HasText("游标 5/4") &&
 			tt.HasText("验证: @verifier") &&
-			tt.HasText("最近活动: "+wantClock) &&
-			tt.HasText("待验收送验 #2")
+			tt.HasText("最近活动: "+wantClock)
 	})
 
 	if err := tt.Click("待验收送验 #2"); err != nil {

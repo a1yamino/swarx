@@ -364,82 +364,104 @@ func (w *Workbench) quickAuthorizeDriverPreset(rec recommendedDriverPreset) {
 func (w *Workbench) renderProfileEditor(c *ui.Context) {
 	e := &w.profileEditor
 	t := c.Theme()
+	p := swarxPaletteOf(c)
 	inModal := w.hasWorkspaceView()
 	root := ui.Column(c.Key("profile-root"))
 	if inModal {
-		root.Width(600).Height(620)
+		root.Width(640).Height(680)
 	} else {
 		root.Fill()
 	}
 	root.Children(func() {
-		ui.Row(c.Key("profile-header")).Padding(8, 12).Gap(10).AlignItems(ui.Center).FillWidth().Children(func() {
-			if ui.Button(c.Key("back"), "返回").Clicked() {
+		swarxHeaderBar(c, p, func() {
+			if swarxGhostButton(c.Key("back"), p, "返回", false).Clicked() {
 				w.closePage()
 			}
-			ui.Text(c, "成员预设").Bold().FontSize(16)
+			ui.Text(c, "成员预设").FontSize(14).FontWeight(600).Grow(1)
+			scope := e.scope
+			if ui.Segmented(c.Key("profile-scope"), &scope, "全局", "项目").Label("预设作用域").Disabled(e.busy).Changed() {
+				e.scope = scope
+				e.editing, e.notice = "", ""
+				e.draft = protocol.SetProfileRequest{}
+				w.loadProfileEditor()
+			}
 		})
-		ui.Scroll(c.Key("profile-scroll")).Grow(1).FillWidth().Padding(16).Children(func() {
-			ui.Column(c).Gap(12).FillWidth().Children(func() {
-				scope := e.scope
-				if ui.Segmented(c.Key("profile-scope"), &scope, "全局", "项目").Label("预设作用域").Disabled(e.busy).Changed() {
-					e.scope = scope
-					e.editing, e.notice = "", ""
-					e.draft = protocol.SetProfileRequest{}
-					w.loadProfileEditor()
-				}
-				if e.scope == profileScopeProject {
-					ui.Row(c.Key("profile-project")).Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
-						if e.workspace != "" {
-							ui.Text(c, e.workspace).FontSize(12).TextColor(t.TextMuted)
-						}
-						if ui.Button(c.Key("profile-pick"), "选择项目目录").Disabled(e.busy).Clicked() {
-							dir, err := w.pickProjectDir(e.workspace)
-							if err != nil {
-								e.problem = fmt.Sprintf("选择项目目录失败：%v", err)
-							} else if dir != "" && dir != e.workspace {
-								e.workspace, e.editing, e.notice = dir, "", ""
-								e.draft = protocol.SetProfileRequest{}
-								w.loadProfileEditor()
+		ui.Scroll(c.Key("profile-scroll")).Grow(1).FillWidth().Padding(12, 16).Children(func() {
+			ui.Column(c).FillWidth().AlignItems(ui.Center).Children(func() {
+				ui.Column(c).Gap(10).FillWidth().MaxWidth(640).Children(func() {
+					if e.scope == profileScopeProject {
+						ui.Row(c.Key("profile-project")).Gap(8).AlignItems(ui.Center).FillWidth().
+							Padding(6, 10).Radius(8).Background(p.SurfaceSubtle).Border(1, p.Hairline).Children(func() {
+							dirText := shortenHomePath(e.workspace)
+							if dirText == "" {
+								dirText = "未选择项目目录"
 							}
-						}
-					})
-				}
-				if e.busy {
-					ui.Text(c, "正在处理预设…").FontSize(12).TextColor(t.TextMuted)
-				}
-				if e.notice != "" {
-					ui.Text(c, e.notice).TextColor(t.Success)
-				}
-				if e.problem != "" {
-					ui.Text(c, e.problem).TextColor(t.Danger)
-				}
-				if !e.loaded {
-					if e.problem != "" && ui.Button(c.Key("profile-reload"), "重新读取").Disabled(e.busy).Clicked() {
-						w.loadProfileEditor()
-					}
-					return
-				}
-				if e.scope == profileScopeGlobal {
-					ui.Text(c, "全局预设会用于各项目，项目可按同一 ID 覆盖。项目和对话的授权仍然生效。").FontSize(12).TextColor(t.TextMuted)
-				} else {
-					ui.Text(c, "项目预设保存在该目录内，遵循项目和对话的授权范围。").FontSize(12).TextColor(t.TextMuted)
-				}
-				if recs := w.recommendedDriverPresets(); len(recs) > 0 {
-					ui.Column(c.Key("profile-recs")).Padding(10).Radius(8).Background(t.Surface).Border(1, t.Border).Gap(6).FillWidth().Children(func() {
-						ui.Text(c, "本机已探测可用驱动（需显式授权添加）").Bold().FontSize(12)
-						for _, rec := range recs {
-							r := rec
-							ui.Row(c.Key("rec-"+r.ID)).Gap(8).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
-								ui.Text(c, r.Detail).FontSize(11).TextColor(t.TextMuted).Wrap().Grow(1)
-								if ui.Button(c.Key("auth-"+r.ID), r.Title).Padding(3, 10).FontSize(11).Disabled(e.busy).Clicked() {
-									w.quickAuthorizeDriverPreset(r)
+							ui.Text(c, dirText).Font("monospace").FontSize(11).TextColor(t.TextMuted).
+								SingleLine().TruncateMiddle().Grow(1).Tooltip(e.workspace)
+							if swarxGhostButton(c.Key("profile-pick"), p, "选择项目目录", false).Padding(3, 8).Disabled(e.busy).Clicked() {
+								dir, err := w.pickProjectDir(e.workspace)
+								if err != nil {
+									e.problem = fmt.Sprintf("选择项目目录失败：%v", err)
+								} else if dir != "" && dir != e.workspace {
+									e.workspace, e.editing, e.notice = dir, "", ""
+									e.draft = protocol.SetProfileRequest{}
+									w.loadProfileEditor()
 								}
-							})
+							}
+						})
+					}
+					if e.busy {
+						ui.Text(c, "正在处理预设…").FontSize(11).TextColor(t.TextMuted)
+					}
+					if e.notice != "" {
+						ui.Row(c).Padding(6, 10).Radius(8).Background(p.SuccessTint).FillWidth().Children(func() {
+							ui.Text(c, e.notice).FontSize(12).TextColor(t.Success).Wrap()
+						})
+					}
+					if e.problem != "" {
+						ui.Row(c).Padding(6, 10).Radius(8).Background(p.DangerTint).FillWidth().Children(func() {
+							ui.Text(c, e.problem).FontSize(12).TextColor(t.Danger).Wrap()
+						})
+					}
+					if !e.loaded {
+						if e.problem != "" && ui.Button(c.Key("profile-reload"), "重新读取").Disabled(e.busy).Clicked() {
+							w.loadProfileEditor()
 						}
-					})
-				}
-				w.renderProfileDefinitions(c.Key("profile-definitions"))
-				w.renderProfileForm(c.Key("profile-form-" + e.editing))
+						return
+					}
+					if e.scope == profileScopeGlobal {
+						ui.Text(c, "全局预设会用于各项目，项目可按同一 ID 覆盖。项目和对话的授权仍然生效。").FontSize(11).TextColor(t.TextMuted).Wrap()
+					} else {
+						ui.Text(c, "项目预设保存在该目录内，遵循项目和对话的授权范围。").FontSize(11).TextColor(t.TextMuted).Wrap()
+					}
+					if recs := w.recommendedDriverPresets(); len(recs) > 0 {
+						swarxCard(c.Key("profile-recs"), p).Padding(10, 12).Gap(6).Children(func() {
+							swarxSectionLabel(c, "本机已探测可用驱动（需显式授权添加）")
+							for _, rec := range recs {
+								r := rec
+								ui.Row(c.Key("rec-" + r.ID)).Gap(8).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
+									ui.Text(c, r.Detail).FontSize(11).TextColor(t.TextMuted).Wrap().Grow(1)
+									authBtn := ui.ButtonBase(c.Key("auth-"+r.ID)).
+										Label(r.Title).
+										Padding(4, 10).Radius(6).
+										Background(p.AccentTint).Border(1, t.Accent.Alpha(0.25)).
+										Disabled(e.busy)
+									if authBtn.Hovered() && !e.busy {
+										authBtn.Background(t.Accent.Alpha(0.22))
+									}
+									authBtn.Children(func() {
+										ui.Text(c, r.Title).FontSize(11).FontWeight(500).SingleLine().TextColor(t.Accent)
+									})
+									if authBtn.Clicked() {
+										w.quickAuthorizeDriverPreset(r)
+									}
+								})
+							}
+						})
+					}
+					w.renderProfileDefinitions(c.Key("profile-definitions"))
+					w.renderProfileForm(c.Key("profile-form-" + e.editing))
+				})
 			})
 		})
 	})
@@ -448,53 +470,78 @@ func (w *Workbench) renderProfileEditor(c *ui.Context) {
 func (w *Workbench) renderProfileDefinitions(c *ui.Context) {
 	e := &w.profileEditor
 	t := c.Theme()
-	ui.Row(c).Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
-		for _, p := range e.checked.Profiles {
-			if p.Source != e.scopeName() {
+	p := swarxPaletteOf(c)
+	ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+		for _, prof := range e.checked.Profiles {
+			if prof.Source != e.scopeName() {
 				continue
 			}
-			if ui.Button(c.Key(p.ID), p.ID).Label("编辑预设 " + p.ID).Disabled(e.busy).Clicked() {
-				e.editing, e.notice, e.problem = p.ID, "", ""
+			active := prof.ID == e.editing
+			btn := ui.ButtonBase(c.Key(prof.ID)).
+				Label("编辑预设 "+prof.ID).
+				Padding(4, 10).Radius(6).
+				Disabled(e.busy)
+			bg := p.SurfaceSubtle
+			fg := t.Text
+			border := p.Hairline
+			switch {
+			case active:
+				bg = p.SelectionBg
+				fg = t.Accent
+				border = t.Accent
+			case btn.Pressed() && !e.busy:
+				bg = t.SurfacePressed
+			case btn.Hovered() && !e.busy:
+				bg = t.SurfaceHover
+			}
+			btn.Background(bg).Border(1, border).TextColor(fg)
+			btn.Children(func() {
+				ui.Text(c, prof.ID).FontSize(12).FontWeight(500).SingleLine().TextColor(fg)
+			})
+			if btn.Clicked() {
+				e.editing, e.notice, e.problem = prof.ID, "", ""
 				e.draft = protocol.SetProfileRequest{
-					ID: p.ID, Agent: p.Agent, Model: p.Model, Thinking: p.Thinking,
-					BestFor: p.BestFor, Fallback: p.Fallback,
+					ID: prof.ID, Agent: prof.Agent, Model: prof.Model, Thinking: prof.Thinking,
+					BestFor: prof.BestFor, Fallback: prof.Fallback,
 				}
 			}
 		}
-		if e.editing != "" && ui.Button(c.Key("profile-new"), "新增预设").Disabled(e.busy).Clicked() {
+		if e.editing != "" && swarxGhostButton(c.Key("profile-new"), p, "新增预设", false).Disabled(e.busy).Clicked() {
 			e.editing, e.notice, e.problem = "", "", ""
 			e.draft = protocol.SetProfileRequest{}
 		}
 	})
-	for _, p := range e.checked.Profiles {
-		if p.Source != e.scopeName() || p.ID != e.editing {
+	for _, prof := range e.checked.Profiles {
+		if prof.Source != e.scopeName() || prof.ID != e.editing {
 			continue
 		}
-		status, color := "驱动可用 · 已找到驱动", t.Success
-		if !supportedMemberAgent(p.Agent) {
-			status, color = "驱动不可用 · 此版本未注册该驱动", t.Danger
-		} else if !p.Available {
-			status, color = "驱动不可用 · 未找到驱动", t.Danger
+		status, color, tintBg := "驱动可用 · 已找到驱动", t.Success, p.SuccessTint
+		if !supportedMemberAgent(prof.Agent) {
+			status, color, tintBg = "驱动不可用 · 此版本未注册该驱动", t.Danger, p.DangerTint
+		} else if !prof.Available {
+			status, color, tintBg = "驱动不可用 · 未找到驱动", t.Danger, p.DangerTint
 		}
 		for _, issue := range e.checked.Issues {
-			if issue.ProfileID == p.ID && issue.Code == "driver_npx_fallback" {
-				status, color = "需通过 npx 加载 · 尚未启动驱动", t.Warning
+			if issue.ProfileID == prof.ID && issue.Code == "driver_npx_fallback" {
+				status, color, tintBg = "需通过 npx 加载 · 尚未启动驱动", t.Warning, p.WarningTint
 				break
 			}
 		}
-		ui.Text(c, p.ID+" · "+status).FontSize(12).TextColor(color)
-		if e.scope == profileScopeProject {
-			w.renderProjectProfileGrant(c.Key("profile-grant"), p)
-		}
+		ui.Row(c).Gap(8).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
+			swarxPill(c, prof.ID+" · "+status, color, tintBg)
+			if e.scope == profileScopeProject {
+				w.renderProjectProfileGrant(c.Key("profile-grant"), prof)
+			}
+		})
 		for _, issue := range e.checked.Issues {
-			if issue.ProfileID != p.ID || issue.Code == "driver_npx_fallback" {
+			if issue.ProfileID != prof.ID || issue.Code == "driver_npx_fallback" {
 				continue
 			}
 			issueColor := t.Warning
 			if issue.Severity == "error" {
 				issueColor = t.Danger
 			}
-			ui.Text(c, issue.Message).FontSize(12).TextColor(issueColor)
+			ui.Text(c, issue.Message).FontSize(11).TextColor(issueColor)
 		}
 		break
 	}
@@ -503,19 +550,20 @@ func (w *Workbench) renderProfileDefinitions(c *ui.Context) {
 func (w *Workbench) renderProjectProfileGrant(c *ui.Context, p protocol.ProfileView) {
 	e := &w.profileEditor
 	t := c.Theme()
+	pal := swarxPaletteOf(c)
 	allowlist := e.checked.RepoAllowlist
 	switch {
 	case allowlist == nil:
-		ui.Text(c, "项目派工权限未知 · 守护进程未返回白名单").FontSize(12).TextColor(t.Warning)
+		swarxPill(c, "项目派工权限未知 · 守护进程未返回白名单", t.Warning, pal.WarningTint)
 	case len(*allowlist) == 0 || slices.Contains(*allowlist, p.ID):
-		ui.Text(c, "本项目允许派工 · 仍需此对话授权").FontSize(12).TextColor(t.TextMuted)
+		swarxPill(c, "本项目允许派工 · 仍需此对话授权", t.TextMuted, pal.SurfaceSubtle)
 	default:
 		ui.Row(c).Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "本项目不允许派工 · 未列入项目白名单").FontSize(12).TextColor(t.Warning)
+			swarxPill(c, "本项目不允许派工 · 未列入项目白名单", t.Warning, pal.WarningTint)
 			if profileEditorCanAuthorize(e.checked, p) {
 				draftChanged := e.draft.Agent != p.Agent || strings.TrimSpace(e.draft.Model) != p.Model ||
 					strings.TrimSpace(e.draft.Thinking) != p.Thinking || strings.TrimSpace(e.draft.BestFor) != p.BestFor
-				if ui.Button(c.Key("grant"), "加入项目派工白名单").Disabled(e.busy || draftChanged).Clicked() {
+				if swarxGhostButton(c.Key("grant"), pal, "加入项目派工白名单", true).Padding(3, 8).Disabled(e.busy || draftChanged).Clicked() {
 					w.allowSelectedProjectProfile()
 				}
 			}
@@ -526,41 +574,60 @@ func (w *Workbench) renderProjectProfileGrant(c *ui.Context, p protocol.ProfileV
 func (w *Workbench) renderProfileForm(c *ui.Context) {
 	e := &w.profileEditor
 	t := c.Theme()
-	ui.Column(c).Padding(12).Radius(8).Background(t.Surface).Border(1, t.Border).Gap(6).FillWidth().Children(func() {
+	p := swarxPaletteOf(c)
+	swarxCard(c, p).Padding(12, 14).Gap(8).Children(func() {
 		title := "新增预设"
 		if e.editing != "" {
 			title = "编辑预设 " + e.editing
 		}
-		ui.Text(c, title).Bold()
-		ui.Text(c, "预设 ID").FontSize(12)
-		ui.TextInput(c.Key("id"), &e.draft.ID).Label("填写预设 ID").Placeholder("例如 codex-review").FillWidth().Disabled(e.busy || e.editing != "")
-		ui.Text(c, "驱动").FontSize(12)
-		const chooseAgent = "选择驱动"
-		agents := []string{chooseAgent, protocol.AgentAntigravity, protocol.AgentCodex}
-		if e.draft.Agent != "" && !slices.Contains(agents, e.draft.Agent) {
-			agents = append(agents, e.draft.Agent)
-		}
-		agent := e.draft.Agent
-		if agent == "" {
-			agent = chooseAgent
-		}
-		if ui.Select(c.Key("agent"), &agent, agents).Label("选择成员驱动").Disabled(e.busy).Changed() {
-			if agent == chooseAgent {
-				agent = ""
+		ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
+			ui.Text(c, title).FontSize(13).FontWeight(600).Grow(1)
+			if e.draft.Fallback != "" {
+				swarxPill(c, "回退预设："+e.draft.Fallback, t.TextMuted, p.SurfaceSubtle)
 			}
-			e.draft.Agent = agent
-		}
-		ui.Text(c, "模型").FontSize(12)
-		ui.TextInput(c.Key("model"), &e.draft.Model).Label("填写模型").Placeholder("留空沿用驱动默认模型").FillWidth().Disabled(e.busy)
-		ui.Text(c, "思考档位").FontSize(12)
-		ui.TextInput(c.Key("thinking"), &e.draft.Thinking).Label("填写思考档位").Placeholder("留空沿用默认档位").FillWidth().Disabled(e.busy)
-		ui.Text(c, "用途").FontSize(12)
-		ui.TextInput(c.Key("purpose"), &e.draft.BestFor).Label("填写预设用途").Placeholder("例如独立审查与回归测试").FillWidth().Disabled(e.busy)
-		if e.draft.Fallback != "" {
-			ui.Text(c, "回退预设："+e.draft.Fallback).FontSize(12).TextColor(t.TextMuted)
-		}
-		if ui.PrimaryButton(c.Key("profile-save"), "保存并校验").Disabled(e.busy).Clicked() {
-			w.saveProfileEditor()
-		}
+		})
+		ui.Row(c).Gap(10).FillWidth().Children(func() {
+			ui.Column(c).Gap(4).Grow(1).Children(func() {
+				swarxSectionLabel(c, "预设 ID")
+				ui.TextInput(c.Key("id"), &e.draft.ID).Label("填写预设 ID").Placeholder("例如 codex-review").FillWidth().Disabled(e.busy || e.editing != "")
+			})
+			ui.Column(c).Gap(4).Grow(1).Children(func() {
+				swarxSectionLabel(c, "驱动")
+				const chooseAgent = "选择驱动"
+				agents := []string{chooseAgent, protocol.AgentAntigravity, protocol.AgentCodex}
+				if e.draft.Agent != "" && !slices.Contains(agents, e.draft.Agent) {
+					agents = append(agents, e.draft.Agent)
+				}
+				agent := e.draft.Agent
+				if agent == "" {
+					agent = chooseAgent
+				}
+				if ui.Select(c.Key("agent"), &agent, agents).Label("选择成员驱动").FillWidth().Disabled(e.busy).Changed() {
+					if agent == chooseAgent {
+						agent = ""
+					}
+					e.draft.Agent = agent
+				}
+			})
+		})
+		ui.Row(c).Gap(10).FillWidth().Children(func() {
+			ui.Column(c).Gap(4).Grow(1).Children(func() {
+				swarxSectionLabel(c, "模型")
+				ui.TextInput(c.Key("model"), &e.draft.Model).Label("填写模型").Placeholder("留空沿用驱动默认模型").FillWidth().Disabled(e.busy)
+			})
+			ui.Column(c).Gap(4).Grow(1).Children(func() {
+				swarxSectionLabel(c, "思考档位")
+				ui.TextInput(c.Key("thinking"), &e.draft.Thinking).Label("填写思考档位").Placeholder("留空沿用默认档位").FillWidth().Disabled(e.busy)
+			})
+		})
+		ui.Column(c).Gap(4).FillWidth().Children(func() {
+			swarxSectionLabel(c, "用途")
+			ui.TextInput(c.Key("purpose"), &e.draft.BestFor).Label("填写预设用途").Placeholder("例如独立审查与回归测试").FillWidth().Disabled(e.busy)
+		})
+		ui.Row(c).Justify(ui.End).FillWidth().Padding(4, 0, 0, 0).Children(func() {
+			if ui.PrimaryButton(c.Key("profile-save"), "保存并校验").Disabled(e.busy).Clicked() {
+				w.saveProfileEditor()
+			}
+		})
 	})
 }

@@ -103,7 +103,9 @@ type cmdPaletteState struct {
 
 type paletteEntry struct {
 	id       string
+	group    string
 	badge    string
+	shortcut string
 	title    string
 	subtitle string
 	danger   bool
@@ -295,6 +297,7 @@ func (w *Workbench) buildCommandPaletteEntries(query string) []paletteEntry {
 		if matches(it.TaskTitle, it.Badge, it.Summary, it.WorkerName, it.ActionLabel) {
 			entries = append(entries, paletteEntry{
 				id:       "attn-" + it.TaskID + "-" + string(it.Kind),
+				group:    "待处理",
 				badge:    it.Badge,
 				title:    fmt.Sprintf("%s · %s", it.TaskTitle, it.ActionLabel),
 				subtitle: it.Summary,
@@ -315,6 +318,7 @@ func (w *Workbench) buildCommandPaletteEntries(query string) []paletteEntry {
 			}
 			entries = append(entries, paletteEntry{
 				id:       "task-" + v.Task.ID,
+				group:    "对话",
 				badge:    taskStatusLabel(v.Task.Status),
 				title:    v.Task.Title,
 				subtitle: sub,
@@ -330,37 +334,47 @@ func (w *Workbench) buildCommandPaletteEntries(query string) []paletteEntry {
 	// 3. Built-in workbench commands.
 	cmds := []paletteEntry{
 		{
-			id:    "cmd-new-conversation",
-			badge: "⌘N",
-			title: "新对话",
-			run:   func() { w.openConversationComposer("") },
+			id:       "cmd-new-conversation",
+			group:    "命令",
+			badge:    "命令",
+			shortcut: "⌘N",
+			title:    "新对话",
+			run:      func() { w.openConversationComposer("") },
 		},
 		{
 			id:       "cmd-profiles",
-			badge:    "⌘,",
+			group:    "命令",
+			badge:    "命令",
+			shortcut: "⌘,",
 			title:    "设置",
 			subtitle: "管理 Agent 预设及授权",
 			run:      func() { w.openWorkspaceProfiles() },
 		},
 		{
 			id:       "cmd-jump-attn",
-			badge:    "⌘J",
+			group:    "命令",
+			badge:    "命令",
+			shortcut: "⌘J",
 			title:    "跳至下一个阻塞项",
 			subtitle: "定位最高优先级的待批权限 / 待澄清 / 待合入",
 			run:      func() { w.jumpToNextAttention() },
 		},
 		{
 			id:       "cmd-toggle-inspector",
-			badge:    `⌘\`,
+			group:    "命令",
+			badge:    "命令",
+			shortcut: `⌘\`,
 			title:    "展开 / 收起侧栏",
 			subtitle: "在专注终端与协作审阅视图间切换",
 			run:      func() { w.toggleInspector() },
 		},
 		{
-			id:    "cmd-toggle-diff",
-			badge: "⌘⇧D",
-			title: "查看代码差异",
-			run:   func() { w.toggleDiffTab() },
+			id:       "cmd-toggle-diff",
+			group:    "命令",
+			badge:    "命令",
+			shortcut: "⌘⇧D",
+			title:    "查看代码差异",
+			run:      func() { w.toggleDiffTab() },
 		},
 	}
 	if w.uiSnap != nil && !w.uiSnap.Task.Status.Terminal() {
@@ -368,12 +382,14 @@ func (w *Workbench) buildCommandPaletteEntries(query string) []paletteEntry {
 		cmds = append(cmds,
 			paletteEntry{
 				id:    "cmd-spawn-member",
+				group: "命令",
 				badge: "协作",
 				title: "派出成员",
 				run:   func() { w.openMemberComposer() },
 			},
 			paletteEntry{
 				id:       "cmd-rename-task",
+				group:    "命令",
 				badge:    "重命名",
 				title:    "重命名当前对话",
 				subtitle: snap.Task.Title,
@@ -384,14 +400,16 @@ func (w *Workbench) buildCommandPaletteEntries(query string) []paletteEntry {
 	if w.uiTerm != nil && w.focusedWorkerID == "" {
 		cmds = append(cmds, paletteEntry{
 			id:       "cmd-term-find",
-			badge:    "⌘F",
+			group:    "命令",
+			badge:    "命令",
+			shortcut: "⌘F",
 			title:    "在当前终端内搜索",
 			subtitle: "查找终端滚动输出",
 			run:      func() { w.toggleTerminalFind() },
 		})
 	}
 	for _, cmd := range cmds {
-		if matches(cmd.title, cmd.subtitle, cmd.badge) {
+		if matches(cmd.title, cmd.subtitle, cmd.badge, cmd.shortcut) {
 			entries = append(entries, cmd)
 		}
 	}
@@ -403,6 +421,7 @@ func (w *Workbench) renderCommandPalette(c *ui.Context) {
 		return
 	}
 	t := c.Theme()
+	p := swarxPaletteOf(c)
 	ui.Modal(c.Key("cmd-palette-modal"), &w.cmdPalette.open, func() {
 		entries := w.buildCommandPaletteEntries(w.cmdPalette.query)
 		if len(entries) == 0 {
@@ -437,58 +456,85 @@ func (w *Workbench) renderCommandPalette(c *ui.Context) {
 			}
 		})
 
-		ui.Column(c.Key("cmd-palette-box")).MaxWidth(560).MinWidth(420).Gap(8).Children(func() {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
-				ui.Text(c, "快速跳转与命令").Bold().FontSize(13).Grow(1)
-				ui.Text(c, "↑↓ 选择 · Enter 执行 · Esc 关闭").FontSize(11).TextColor(t.TextMuted)
+		ui.Column(c.Key("cmd-palette-box")).Width(560).Gap(0).Children(func() {
+			ui.Row(c).Padding(10, 14, 4, 14).AlignItems(ui.Center).FillWidth().Children(func() {
+				swarxSectionLabel(c, "快速跳转与命令")
 			})
-			in := ui.TextInput(c.Key("cmd-palette-input"), &w.cmdPalette.query).
-				Label("搜索对话或命令").
-				Placeholder("搜索对话、项目或命令…").
-				FillWidth()
-			if w.cmdPalette.needFocus {
-				in.Focus()
-				w.cmdPalette.needFocus = false
-			}
-			if in.Changed() {
-				w.cmdPalette.selected = 0
-			}
-			if in.Submitted() && len(entries) > 0 && w.cmdPalette.selected >= 0 && w.cmdPalette.selected < len(entries) {
-				execEntry(entries[w.cmdPalette.selected])
-				return
-			}
-
-			ui.Scroll(c.Key("cmd-palette-list")).MaxHeight(340).FillWidth().Children(func() {
-				ui.Column(c).Gap(4).FillWidth().Children(func() {
-					if len(entries) == 0 {
-						ui.Text(c, "没有匹配的对话或命令。").FontSize(12).TextColor(t.TextMuted).Padding(12)
+			ui.Column(c).Padding(4, 14, 10, 14).FillWidth().
+				BorderWidth(0, 0, 1, 0).BorderColor(p.Hairline).Children(func() {
+				ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().
+					Padding(8, 12).Radius(8).Background(p.SurfaceSubtle).Border(1, p.Hairline).Children(func() {
+					ui.Icon(c, iconSearch).FontSize(15).TextColor(t.TextMuted).Shrink(0)
+					in := ui.TextInputBase(c.Key("cmd-palette-input"), &w.cmdPalette.query).
+						Label("搜索对话或命令").
+						Placeholder("搜索对话、项目或命令…").
+						FontSize(13).
+						Grow(1)
+					if w.cmdPalette.needFocus {
+						in.Focus()
+						w.cmdPalette.needFocus = false
+					}
+					if in.Changed() {
+						w.cmdPalette.selected = 0
+					}
+					if in.Submitted() && len(entries) > 0 && w.cmdPalette.selected >= 0 && w.cmdPalette.selected < len(entries) {
+						execEntry(entries[w.cmdPalette.selected])
 						return
 					}
+				})
+			})
+
+			ui.Scroll(c.Key("cmd-palette-list")).MaxHeight(420).FillWidth().Padding(8, 10).Children(func() {
+				ui.Column(c).Gap(2).FillWidth().Children(func() {
+					if len(entries) == 0 {
+						ui.Text(c, "没有匹配的对话或命令。").FontSize(12).TextColor(t.TextMuted).Padding(14)
+						return
+					}
+					lastGroup := ""
 					for i, entry := range entries {
 						e := entry
+						if e.group != "" && e.group != lastGroup {
+							lastGroup = e.group
+							ui.Row(c.Key("grp-"+e.group)).Padding(6, 8, 2, 8).Children(func() {
+								swarxSectionLabel(c, e.group)
+							})
+						}
 						isSel := i == w.cmdPalette.selected
 						row := ui.ButtonBase(c.Key("pal-"+e.id)).
 							Label("执行 "+e.title).
-							Padding(7, 10).Radius(6).FillWidth()
+							Padding(7, 10).Radius(8).FillWidth()
 						if isSel {
-							row.Background(t.Surface).Border(1.5, t.Accent)
-						} else {
-							row.Border(1, ui.Transparent)
+							row.Background(p.SelectionBg)
+						} else if row.Hovered() {
+							row.Background(p.SurfaceSubtle)
 						}
 						row.Children(func() {
-							ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
-								badge := ui.Badge(c, e.badge)
-								if e.danger {
-									badge.Background(t.Danger).TextColor(t.AccentText)
-								} else if isSel {
-									badge.Background(t.Accent).TextColor(t.AccentText)
+							ui.Row(c).Gap(10).AlignItems(ui.Center).FillWidth().Children(func() {
+								switch {
+								case e.danger:
+									swarxPill(c, e.badge, t.Danger, p.DangerTint)
+								case e.group == "待处理":
+									swarxPill(c, e.badge, t.Warning, p.WarningTint)
+								case isSel:
+									swarxPill(c, e.badge, t.Accent, p.AccentTint)
+								default:
+									swarxPill(c, e.badge, t.TextMuted, p.SurfaceSubtle)
 								}
-								ui.Column(c).Gap(2).Grow(1).Children(func() {
-									ui.Text(c, e.title).Bold().FontSize(12).SingleLine()
+								ui.Column(c).Gap(1).Grow(1).Children(func() {
+									titleColor := t.Text
+									if isSel {
+										titleColor = t.Accent
+									}
+									ui.Text(c, e.title).FontSize(12).FontWeight(600).TextColor(titleColor).SingleLine().TruncateMiddle()
 									if e.subtitle != "" {
-										ui.Text(c, e.subtitle).FontSize(11).TextColor(t.TextMuted).SingleLine()
+										ui.Text(c, e.subtitle).FontSize(11).TextColor(t.TextMuted).SingleLine().TruncateMiddle()
 									}
 								})
+								if e.shortcut != "" {
+									ui.Row(c).Padding(2, 6).Radius(5).Background(p.SurfaceSubtle).Border(1, p.Hairline).Shrink(0).Children(func() {
+										ui.Text(c, e.shortcut).Font("monospace").FontSize(11).TextColor(t.TextMuted).SingleLine()
+									})
+								}
 							})
 						})
 						if row.Clicked() {
@@ -496,6 +542,11 @@ func (w *Workbench) renderCommandPalette(c *ui.Context) {
 						}
 					}
 				})
+			})
+
+			ui.Row(c).Padding(8, 14).AlignItems(ui.Center).FillWidth().
+				BorderWidth(1, 0, 0, 0).BorderColor(p.Hairline).Children(func() {
+				ui.Text(c, "↑↓ 选择 · ↵ 执行 · Esc 关闭").FontSize(11).TextColor(t.TextMuted)
 			})
 		})
 	})

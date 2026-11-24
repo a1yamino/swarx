@@ -47,51 +47,66 @@ func (w *Workbench) openConversationComposer(projectPath string) {
 
 func (w *Workbench) renderConversationComposer(c *ui.Context) {
 	draft := &w.taskComposer
+	t := c.Theme()
+	p := swarxPaletteOf(c)
 	c = c.Key("new-conversation")
-	renderComposer(c, "新对话", func() {
-		ui.Text(c, "项目目录").Bold()
-		ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
-			pathInput := ui.TextInput(c.Key("workspace"), &draft.workspace).Label("项目目录路径").
-				Placeholder("输入绝对路径或选择目录").Disabled(draft.busy).Grow(1)
-			if pathInput.Changed() {
-				draft.issue = ""
-			}
-			if pathInput.Submitted() {
-				w.submitConversationComposer()
-			}
-			if ui.Button(c.Key("choose"), "选择目录").Disabled(draft.busy).Clicked() {
-				path, err := w.pickProjectDir(draft.workspace)
-				if err != nil {
-					draft.issue = fmt.Sprintf("选择项目目录失败：%v", err)
-				} else if path != "" {
-					draft.workspace = path
+	renderComposer(c, w.hasWorkspaceView(), "新对话", "选择项目目录并可选指定启动命令", func() {
+		ui.Column(c).Gap(6).FillWidth().Children(func() {
+			swarxSectionLabel(c, "项目目录")
+			ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
+				pathInput := ui.TextInput(c.Key("workspace"), &draft.workspace).Label("项目目录路径").
+					Placeholder("输入绝对路径或选择目录").Disabled(draft.busy).Grow(1)
+				if pathInput.Changed() {
 					draft.issue = ""
 				}
-				w.requestRedraw()
-			}
-		})
-		if len(w.uiRecentWorkspaces) > 0 {
-			ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "最近目录").FontSize(11).TextColor(c.Theme().TextMuted)
-				for i, dir := range w.uiRecentWorkspaces {
-					if ui.Button(c.Key(fmt.Sprintf("recent-%d", i)), filepath.Base(dir)).
-						Label("使用目录 "+dir).Padding(2, 6).FontSize(11).Disabled(draft.busy).Clicked() {
-						draft.workspace = dir
+				if pathInput.Submitted() {
+					w.submitConversationComposer()
+				}
+				if ui.Button(c.Key("choose"), "选择目录").Disabled(draft.busy).Clicked() {
+					path, err := w.pickProjectDir(draft.workspace)
+					if err != nil {
+						draft.issue = fmt.Sprintf("选择项目目录失败：%v", err)
+					} else if path != "" {
+						draft.workspace = path
 						draft.issue = ""
 					}
+					w.requestRedraw()
 				}
 			})
-		}
+			if len(w.uiRecentWorkspaces) > 0 {
+				ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+					ui.Text(c, "最近目录").FontSize(11).TextColor(t.TextMuted)
+					for i, dir := range w.uiRecentWorkspaces {
+						chip := ui.ButtonBase(c.Key(fmt.Sprintf("recent-%d", i))).
+							Label("使用目录 "+dir).Padding(3, 8).Radius(999).
+							Background(p.SurfaceSubtle).Border(1, p.Hairline).
+							Disabled(draft.busy)
+						if chip.Hovered() && !draft.busy {
+							chip.Background(t.SurfaceHover)
+						}
+						chip.Children(func() {
+							ui.Text(c, filepath.Base(dir)).FontSize(11).SingleLine().TextColor(t.Text)
+						})
+						if chip.Clicked() {
+							draft.workspace = dir
+							draft.issue = ""
+						}
+					}
+				})
+			}
+		})
 
-		ui.Text(c, "启动命令（可选）").Bold().Margin(4, 0, 0, 0)
-		cmdInput := ui.TextInput(c.Key("startup-command"), &draft.startupCommand).Label("自定义启动命令").
-			Placeholder("留空则打开空 Shell；也可输入命令，例如 codex 或 claude").Disabled(draft.busy).FillWidth()
-		if cmdInput.Changed() {
-			draft.issue = ""
-		}
-		if cmdInput.Submitted() {
-			w.submitConversationComposer()
-		}
+		ui.Column(c).Gap(6).FillWidth().Children(func() {
+			swarxSectionLabel(c, "启动命令（可选）")
+			cmdInput := ui.TextInput(c.Key("startup-command"), &draft.startupCommand).Label("自定义启动命令").
+				Placeholder("留空则打开空 Shell；也可输入命令，例如 codex 或 claude").Disabled(draft.busy).FillWidth()
+			if cmdInput.Changed() {
+				draft.issue = ""
+			}
+			if cmdInput.Submitted() {
+				w.submitConversationComposer()
+			}
+		})
 		w.renderComposerActions(c, "开始对话", "正在打开终端…", false, w.submitConversationComposer)
 	})
 }
@@ -228,54 +243,68 @@ func (w *Workbench) refreshMemberProfiles(taskID string) {
 
 func (w *Workbench) renderMemberComposer(c *ui.Context) {
 	draft := &w.taskComposer
+	t := c.Theme()
+	p := swarxPaletteOf(c)
 	c = c.Key("new-member")
-	renderComposer(c, "派出成员", func() {
+	subtitle := ""
+	if w.uiSnap != nil && w.uiSnap.Task.ID == draft.taskID {
+		subtitle = w.uiSnap.Task.Title
+	}
+	renderComposer(c, w.hasWorkspaceView(), "派出成员", subtitle, func() {
 		if w.uiSnap == nil || w.uiSnap.Task.ID != draft.taskID || w.uiSnap.Task.Status.Terminal() {
-			ui.Text(c, "对话已切换或协作已结束").TextColor(c.Theme().TextMuted)
+			ui.Text(c, "对话已切换或协作已结束").TextColor(t.TextMuted).FontSize(12)
 			w.renderComposerActions(c, "确认派出", "正在派出成员…", true, w.submitMemberComposer)
 			return
 		}
 		snap := w.uiSnap
-		ui.Text(c, snap.Task.Title).TextColor(c.Theme().TextMuted).Wrap()
 
-		ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
-			ui.Text(c, "成员预设").Bold().Grow(1)
-			if ui.Button(c.Key("settings"), "管理预设").Disabled(draft.busy).Clicked() {
-				w.showProfiles(snap.Workspace.RootPath, snap.Task.LeadAgent)
+		ui.Column(c).Gap(6).FillWidth().Children(func() {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
+				swarxSectionLabel(c, "成员预设").Grow(1)
+				if swarxGhostButton(c.Key("settings"), p, "管理预设", false).Disabled(draft.busy).Clicked() {
+					w.showProfiles(snap.Workspace.RootPath, snap.Task.LeadAgent)
+				}
+			})
+
+			profiles := availableMemberProfiles(w.uiProfiles)
+			if w.uiProfilesError != "" {
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, "加载成员预设失败："+w.uiProfilesError).TextColor(t.Danger).FontSize(12).Wrap().Grow(1)
+					if ui.Button(c.Key("reload-profiles"), "重试").Disabled(draft.busy).Clicked() {
+						w.refreshMemberProfiles(draft.taskID)
+					}
+				})
+			} else if !w.uiProfilesLoaded {
+				ui.Text(c, "正在加载成员预设…").FontSize(12).TextColor(t.TextMuted)
+			} else if len(profiles) == 0 {
+				ui.Text(c, "当前对话暂无可用的授权预设。可在管理预设中检查授权和驱动状态。").FontSize(12).TextColor(t.TextMuted).Wrap()
+			} else {
+				renderMemberProfile(c, draft, profiles)
 			}
 		})
 
+		ui.Column(c).Gap(6).FillWidth().Children(func() {
+			swarxSectionLabel(c, "成员名")
+			ui.TextInput(c.Key("name"), &draft.name).Label("填写成员名").
+				Placeholder("例如，导出验证").Disabled(draft.busy).FillWidth()
+		})
+
+		ui.Column(c).Gap(6).FillWidth().Children(func() {
+			swarxSectionLabel(c, "角色")
+			ui.RadioGroup(c.Key("role"), func() {
+				ui.Radio(c.Key("general"), &draft.role, protocol.RoleGeneral, "通用").Disabled(draft.busy)
+				ui.Radio(c.Key("fixer"), &draft.role, protocol.RoleFixer, "修复").Disabled(draft.busy)
+				ui.Radio(c.Key("verifier"), &draft.role, protocol.RoleVerifier, "验证").Disabled(draft.busy)
+			}).Label("角色").Row().Gap(16)
+		})
+
+		ui.Column(c).Gap(6).FillWidth().Children(func() {
+			swarxSectionLabel(c, "具体分工")
+			ui.TextArea(c.Key("brief"), &draft.brief).Label("填写具体分工").
+				Placeholder("说明成员负责什么，以及需要交付的结果").Disabled(draft.busy).FillWidth().Height(96)
+		})
+
 		profiles := availableMemberProfiles(w.uiProfiles)
-		if w.uiProfilesError != "" {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "加载成员预设失败："+w.uiProfilesError).TextColor(c.Theme().Danger).Wrap().Grow(1)
-				if ui.Button(c.Key("reload-profiles"), "重试").Disabled(draft.busy).Clicked() {
-					w.refreshMemberProfiles(draft.taskID)
-				}
-			})
-		} else if !w.uiProfilesLoaded {
-			ui.Text(c, "正在加载成员预设…").TextColor(c.Theme().TextMuted)
-		} else if len(profiles) == 0 {
-			ui.Text(c, "当前对话暂无可用的授权预设。可在管理预设中检查授权和驱动状态。").TextColor(c.Theme().TextMuted).Wrap()
-		} else {
-			renderMemberProfile(c, draft, profiles)
-		}
-
-		ui.Text(c, "成员名").Bold().Margin(6, 0, 0, 0)
-		ui.TextInput(c.Key("name"), &draft.name).Label("填写成员名").
-			Placeholder("例如，导出验证").Disabled(draft.busy).FillWidth()
-
-		ui.Text(c, "角色").Bold().Margin(6, 0, 0, 0)
-		ui.RadioGroup(c.Key("role"), func() {
-			ui.Radio(c.Key("general"), &draft.role, protocol.RoleGeneral, "通用").Disabled(draft.busy)
-			ui.Radio(c.Key("fixer"), &draft.role, protocol.RoleFixer, "修复").Disabled(draft.busy)
-			ui.Radio(c.Key("verifier"), &draft.role, protocol.RoleVerifier, "验证").Disabled(draft.busy)
-		}).Label("角色").Row().Gap(16)
-
-		ui.Text(c, "具体分工").Bold().Margin(6, 0, 0, 0)
-		ui.TextArea(c.Key("brief"), &draft.brief).Label("填写具体分工").
-			Placeholder("说明成员负责什么，以及需要交付的结果").Disabled(draft.busy).FillWidth().Height(96)
-
 		blocked := !w.uiProfilesLoaded || w.uiProfilesError != "" || len(profiles) == 0
 		w.renderComposerActions(c, "确认派出", "正在派出成员…", blocked, w.submitMemberComposer)
 	})
@@ -390,11 +419,30 @@ func (draft *taskComposer) spawnWorkerRequest(profiles []protocol.ProfileView) (
 	}, nil
 }
 
-func renderComposer(c *ui.Context, title string, form func()) {
-	ui.Scroll(c).MaxHeight(680).FillWidth().Children(func() {
-		ui.Column(c).FillWidth().AlignItems(ui.Center).Padding(12, 16).Children(func() {
-			ui.Column(c).FillWidth().MaxWidth(580).MinWidth(440).Gap(8).Children(func() {
-				ui.Text(c, title).Bold().FontSize(18).Margin(0, 0, 4, 0)
+func renderComposer(c *ui.Context, inModal bool, title, subtitle string, form func()) {
+	t := c.Theme()
+	p := swarxPaletteOf(c)
+	renderHeader := func() {
+		ui.Column(c).Gap(3).FillWidth().Padding(0, 0, 2, 0).Children(func() {
+			ui.Text(c, title).FontSize(16).FontWeight(600)
+			if subtitle != "" {
+				ui.Text(c, subtitle).FontSize(12).TextColor(t.TextMuted).Wrap()
+			}
+		})
+	}
+	if inModal {
+		ui.Scroll(c).MaxHeight(680).FillWidth().Children(func() {
+			ui.Column(c).FillWidth().Padding(18, 22).Gap(10).Children(func() {
+				renderHeader()
+				form()
+			})
+		})
+		return
+	}
+	ui.Scroll(c).Fill().Children(func() {
+		ui.Column(c).FillWidth().AlignItems(ui.Center).Padding(24, 20).Children(func() {
+			swarxCard(c, p).MaxWidth(560).MinWidth(440).Padding(20, 24).Gap(10).Children(func() {
+				renderHeader()
 				form()
 			})
 		})
@@ -404,12 +452,12 @@ func renderComposer(c *ui.Context, title string, form func()) {
 func (w *Workbench) renderComposerActions(c *ui.Context, label, busyLabel string, blocked bool, submit func()) {
 	draft := &w.taskComposer
 	if draft.issue != "" {
-		ui.Text(c, draft.issue).TextColor(c.Theme().Danger).Wrap()
+		ui.Text(c, draft.issue).FontSize(12).TextColor(c.Theme().Danger).Wrap()
 	}
 	if draft.busy {
 		label = busyLabel
 	}
-	ui.Row(c).Gap(8).Justify(ui.End).FillWidth().Margin(8, 0, 0, 0).Children(func() {
+	ui.Row(c).Gap(10).Justify(ui.End).FillWidth().Padding(6, 0, 0, 0).Children(func() {
 		if ui.Button(c.Key("cancel"), "返回").Disabled(draft.busy).Clicked() {
 			w.closePage()
 		}

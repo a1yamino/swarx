@@ -476,17 +476,22 @@ func findBranchSubmitPost(posts []protocol.BoardPost, diff protocol.BranchDiff, 
 }
 
 func (w *Workbench) renderBranchVerification(c *ui.Context, diff protocol.BranchDiff, board []protocol.BoardPost) {
-	if diff.HeadSHA != "" {
-		ui.Text(c, "提交 SHA "+diff.HeadSHA).FontSize(12)
-	}
+	t := c.Theme()
+	p := swarxPaletteOf(c)
 	post := latestBranchVerification(board, diff)
 	_, submitSeq := findBranchSubmitPost(board, diff, post)
 	if post == nil {
-		ui.Row(c.Key("verify-none-row")).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "未找到此提交的验证记录。").TextColor(c.Theme().TextMuted).FontSize(12)
+		ui.Row(c.Key("verify-none-row")).Padding(6, 10).Radius(8).Background(p.SurfaceSubtle).
+			Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
+			swarxStatusDot(c, t.TextMuted)
+			ui.Text(c, "未找到此提交的验证记录。").TextColor(t.TextMuted).FontSize(11).SingleLine()
+			if diff.HeadSHA != "" {
+				ui.Text(c, "提交 SHA "+diff.HeadSHA).Font("monospace").FontSize(10).TextColor(t.TextMuted).SingleLine().TruncateMiddle().Grow(1)
+			} else {
+				ui.Box(c).Grow(1)
+			}
 			if submitSeq > 0 {
-				if ui.Button(c.Key("jump-submit"), fmt.Sprintf("查看送验 #%d", submitSeq)).
-					Padding(2, 8).FontSize(11).Clicked() {
+				if swarxGhostButton(c.Key("jump-submit"), p, fmt.Sprintf("查看送验 #%d", submitSeq), false).Padding(2, 6).Clicked() {
 					w.jumpToBoardPost(submitSeq)
 				}
 			}
@@ -494,25 +499,37 @@ func (w *Workbench) renderBranchVerification(c *ui.Context, diff protocol.Branch
 		return
 	}
 	status := "验证通过"
+	fg := t.Success
+	bg := p.SuccessTint
+	icon := iconCheck
 	if post.Kind == protocol.PostVerifyFail {
 		status = "验证失败"
+		fg = t.Danger
+		bg = p.DangerTint
+		icon = iconAlert
 	}
-	ui.Row(c.Key("verify-hdr")).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-		ui.Text(c, status+" · @"+post.AuthorID).Bold().FontSize(12)
-		if post.Seq > 0 {
-			if ui.Button(c.Key("jump-verify"), fmt.Sprintf("查看验收 #%d", post.Seq)).
-				Padding(2, 8).FontSize(11).Clicked() {
-				w.jumpToBoardPost(post.Seq)
+	ui.Column(c.Key("verify-bar")).Padding(6, 10).Radius(8).Background(bg).Gap(3).FillWidth().Children(func() {
+		ui.Row(c.Key("verify-hdr")).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
+			ui.Icon(c, icon).FontSize(13).TextColor(fg).Shrink(0)
+			ui.Text(c, status+" · @"+post.AuthorID).FontSize(11).FontWeight(600).TextColor(fg).SingleLine()
+			if diff.HeadSHA != "" {
+				ui.Text(c, "提交 SHA "+diff.HeadSHA).Font("monospace").FontSize(10).TextColor(t.TextMuted).SingleLine().TruncateMiddle().Grow(1)
+			} else {
+				ui.Box(c).Grow(1)
 			}
-		}
-		if submitSeq > 0 {
-			if ui.Button(c.Key("jump-submit"), fmt.Sprintf("查看送验 #%d", submitSeq)).
-				Padding(2, 8).FontSize(11).Clicked() {
-				w.jumpToBoardPost(submitSeq)
+			if post.Seq > 0 {
+				if swarxGhostButton(c.Key("jump-verify"), p, fmt.Sprintf("查看验收 #%d", post.Seq), false).Padding(2, 6).Clicked() {
+					w.jumpToBoardPost(post.Seq)
+				}
 			}
+			if submitSeq > 0 {
+				if swarxGhostButton(c.Key("jump-submit"), p, fmt.Sprintf("查看送验 #%d", submitSeq), false).Padding(2, 6).Clicked() {
+					w.jumpToBoardPost(submitSeq)
+				}
+			}
+		})
+		if summary := strings.TrimSpace(post.Body); summary != "" {
+			ui.Text(c, summary).FontSize(11).TextColor(t.Text).SingleLine().Ellipsis("…").Tooltip(summary)
 		}
 	})
-	if summary := strings.TrimSpace(post.Body); summary != "" {
-		ui.Text(c, summary).FontSize(12)
-	}
 }

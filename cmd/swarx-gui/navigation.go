@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -117,12 +118,47 @@ func (w *Workbench) pickProjectDir(current string) (string, error) {
 	return paths[0], nil
 }
 
-func (w *Workbench) renderWelcome(c *ui.Context) {
-	ui.Column(c).Grow(1).FillWidth().AlignItems(ui.Center).Justify(ui.Center).Gap(12).Children(func() {
-		ui.Text(c, "Swarx").Bold().FontSize(22)
-		if ui.PrimaryButton(c.Key("start"), "新对话").Clicked() {
-			w.openConversationComposer("")
+var (
+	welcomeIconOnce   sync.Once
+	welcomeIconBitmap *ui.Bitmap
+)
+
+func loadWelcomeIconBitmap() *ui.Bitmap {
+	welcomeIconOnce.Do(func() {
+		if len(embeddedAppIconPNG) == 0 {
+			return
 		}
+		if bm, err := ui.DecodeBitmap(embeddedAppIconPNG); err == nil {
+			welcomeIconBitmap = bm
+		}
+	})
+	return welcomeIconBitmap
+}
+
+func (w *Workbench) renderWelcome(c *ui.Context) {
+	t := c.Theme()
+	p := swarxPaletteOf(c)
+	bar := c.TitleBar()
+	ui.Column(c).Fill().Children(func() {
+		ui.Box(c).Height(max(bar.Height, 36)).FillWidth().DragWindow()
+		ui.Column(c).Grow(1).FillWidth().Padding(32).AlignItems(ui.Center).Justify(ui.Center).Gap(16).Children(func() {
+			if bm := loadWelcomeIconBitmap(); bm != nil {
+				ui.Image(c, bm).Size(76, 76)
+			} else {
+				ui.Box(c).Size(64, 64).Radius(16).Background(p.AccentTint).Border(1, p.Hairline).
+					AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+					ui.Icon(c, iconSpark).FontSize(28).TextColor(t.Accent)
+				})
+			}
+			ui.Column(c).AlignItems(ui.Center).Gap(6).Children(func() {
+				ui.Text(c, "Swarx").FontSize(24).FontWeight(700).TextColor(t.Text)
+				ui.Text(c, "本地多智能体协同工作台").FontSize(13).TextColor(t.TextMuted)
+			})
+			if ui.PrimaryButton(c.Key("start"), "新对话").Padding(8, 24).FontSize(13).Clicked() {
+				w.openConversationComposer("")
+			}
+			ui.Text(c, "⌘N 新对话 · ⌘K 命令面板 · ⌘, 设置").FontSize(11).TextColor(t.TextMuted)
+		})
 	})
 }
 

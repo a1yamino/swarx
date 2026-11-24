@@ -203,6 +203,7 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 	if err != nil {
 		return err
 	}
+	term.SetTheme(swarxLightTerminal, swarxDarkTerminal)
 
 	var toClose []*cachedTerminal
 	w.mu.Lock()
