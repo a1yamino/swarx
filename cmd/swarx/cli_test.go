@@ -511,7 +511,7 @@ func TestAttachSubcommandPropagatesRemoteExitCode(t *testing.T) {
 func TestDoctorSubcommandRunningAndStoppedDaemon(t *testing.T) {
 	// 1. Stopped daemon: must NOT auto-start, reports daemon_running=false and detected CLIs via LookPath only.
 	appStopped, stdoutStopped, _ := newTestApp("/tmp/definitely-missing-osw.sock", nil)
-	if code := appStopped.Run(context.Background(), []string{"--json", "doctor"}); code != 0 {
+	if code := appStopped.Run(context.Background(), []string{"--json", "doctor", "--lead-agent", "codex"}); code != 0 {
 		t.Fatalf("doctor with stopped daemon should exit 0, got %d", code)
 	}
 	envStopped := decodeCLIEnvelope(t, stdoutStopped.Bytes())
@@ -529,7 +529,7 @@ func TestDoctorSubcommandRunningAndStoppedDaemon(t *testing.T) {
 	for _, c := range rep.DetectedCLIs {
 		if c.Agent == protocol.AgentCodex {
 			codexFound = true
-			if !c.ACPAvailable || !c.ViaFallback {
+			if !c.Authorized || !c.ACPAvailable || !c.ViaFallback {
 				t.Fatalf("expected codex npx fallback in doctor report, got %+v", c)
 			}
 		}

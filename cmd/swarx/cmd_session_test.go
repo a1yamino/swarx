@@ -333,3 +333,30 @@ exit 1
 		t.Fatal("expected setup codex to fail on conflicting disabled swarx MCP server")
 	}
 }
+
+func TestManagedAGYCreateBindsTheCallingConversation(t *testing.T) {
+	ctx := context.Background()
+	sock, cli, repo := startSessionTestDaemon(t)
+	task, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: repo, Title: "Shell", LeadAgent: "shell"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SWARX_SOCKET", sock)
+	t.Setenv("SWARX_TASK_ID", task.Task.ID)
+	t.Setenv("SWARX_PTY_SESSION_ID", "pty-test")
+	t.Setenv("CODEX_THREAD_ID", "unrelated-parent")
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
+	t.Setenv("ANTIGRAVITY_SOURCE_METADATA", `{"tool":{"conversationId":"test-agy-turn"}}`)
+	code, out, stderr := runCLI(t, "", "--json", "create", "--workspace", repo, "--title", "Task", "--goal", "test binding", "--lead-agent", "agy")
+	if code != 0 {
+		t.Fatalf("create: %s %s", out, stderr)
+	}
+	snap, err := cli.GetTask(ctx, task.Task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := snap.SessionBinding
+	if b == nil || b.Provider != "agy" || strings.Join(b.ResumeArgv, " ") != "agy --conversation test-agy-turn" || b.ExternalSessionID != "test-agy-turn" {
+		t.Fatalf("binding: %+v", b)
+	}
+}

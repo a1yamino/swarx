@@ -1668,21 +1668,30 @@ func truncatePromptBlock(s string, maxBytes int) string {
 	}
 	const suffix = "... (truncated)"
 	if maxBytes <= len(suffix) {
-		return s[:maxBytes]
+		return utf8Prefix(s, maxBytes)
 	}
-	cut := maxBytes - len(suffix)
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
+	return strings.TrimRight(utf8Prefix(s, maxBytes-len(suffix)), " \t\r\n") + suffix
+}
+
+func utf8Prefix(s string, limit int) string {
+	for limit > 0 && limit < len(s) && !utf8.RuneStart(s[limit]) {
+		limit--
 	}
-	return strings.TrimRight(s[:cut], " \t\r\n") + suffix
+	return s[:limit]
 }
 
 func truncateOneLine(s string, max int) string {
 	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " "))
+	if max <= 0 {
+		return ""
+	}
 	if len(s) <= max {
 		return s
 	}
-	return s[:max-3] + "..."
+	if max <= 3 {
+		return utf8Prefix(s, max)
+	}
+	return utf8Prefix(s, max-3) + "..."
 }
 
 func nonEmpty(a, b string) string {

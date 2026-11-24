@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 
 	"github.com/a1yamino/swarx/internal/client"
+	"github.com/a1yamino/swarx/internal/profile"
 	"github.com/a1yamino/swarx/internal/protocol"
 )
 
@@ -19,26 +20,29 @@ func defaultLookPath(file string) (string, error) {
 // DoctorReport summarizes read-only local environment, CLI candidate, and
 // daemon health checks produced by `swarx doctor`.
 type DoctorReport struct {
-	Version        string                              `json:"version"`
-	SocketPath     string                              `json:"socket_path"`
-	DaemonRunning  bool                                `json:"daemon_running"`
-	DaemonHealth   *protocol.HealthResponse            `json:"daemon_health,omitempty"`
-	DaemonError    string                              `json:"daemon_error,omitempty"`
-	GitPath        string                              `json:"git_path,omitempty"`
-	GitAvailable   bool                                `json:"git_available"`
-	ConfigDir      string                              `json:"config_dir"`
-	StateDir       string                              `json:"state_dir"`
-	ProfilesConfig bool                                `json:"profiles_config_exists"`
-	PolicyConfig   bool                                `json:"policy_config_exists"`
-	DetectedCLIs   []protocol.DetectedCLI              `json:"detected_clis"`
-	Validation     *protocol.ValidateProfilesResponse  `json:"validation,omitempty"`
+	Version        string                             `json:"version"`
+	SocketPath     string                             `json:"socket_path"`
+	ProfileError   string                             `json:"profile_error,omitempty"`
+	DaemonRunning  bool                               `json:"daemon_running"`
+	DaemonHealth   *protocol.HealthResponse           `json:"daemon_health,omitempty"`
+	DaemonError    string                             `json:"daemon_error,omitempty"`
+	GitPath        string                             `json:"git_path,omitempty"`
+	GitAvailable   bool                               `json:"git_available"`
+	ConfigDir      string                             `json:"config_dir"`
+	StateDir       string                             `json:"state_dir"`
+	ProfilesConfig bool                               `json:"profiles_config_exists"`
+	PolicyConfig   bool                               `json:"policy_config_exists"`
+	DetectedCLIs   []protocol.DetectedCLI             `json:"detected_clis"`
+	Validation     *protocol.ValidateProfilesResponse `json:"validation,omitempty"`
 }
 
 func (a *App) cmdDoctor(ctx context.Context, g *globalOpts, args []string) int {
-	var workspace string
+	var workspace, taskID, leadAgent string
 	fs := a.newFlagSet("doctor", g)
 	fs.StringVar(&workspace, "workspace", "", "Workspace root path for profile validation when daemon is running")
 
+	fs.StringVar(&taskID, "task", "", "Task context for profile authorization (defaults to $SWARX_TASK_ID)")
+	fs.StringVar(&leadAgent, "lead-agent", "", "Foreground client identifier, as for profiles list")
 	if code, ok := a.parseFlags(fs, args, g); !ok {
 		return code
 	}
@@ -66,21 +70,35 @@ func (a *App) cmdDoctor(ctx context.Context, g *globalOpts, args []string) int {
 		report.GitPath = gitPath
 	}
 
-	// LookPath-only candidate discovery: NEVER execute unauthorized CLIs (pi/claude).
-	report.DetectedCLIs = a.detectCLICandidates()
-
+	taskID = resolveTaskIDFlag(taskID)
+	if taskID == "" {
+		workspace = a.defaultWorkspace(workspace)
+	}
 	if health, err := cli.Health(ctx); err == nil {
 		report.DaemonRunning = true
 		report.DaemonHealth = health
-		if val, verr := cli.ValidateProfiles(ctx, protocol.ValidateProfilesRequest{
-			WorkspacePath: a.defaultWorkspace(workspace),
-		}); verr == nil {
+		profiles, err := cli.ListProfiles(ctx, protocol.ListProfilesRequest{WorkspacePath: workspace, TaskID: taskID, LeadAgent: leadAgent, IncludeDetect: true})
+		if err != nil {
+			report.ProfileError = err.Error()
+		} else {
+			report.DetectedCLIs = profiles.Candidates
+		}
+		if val, verr := cli.ValidateProfiles(ctx, protocol.ValidateProfilesRequest{WorkspacePath: workspace, LeadAgent: leadAgent}); verr == nil {
 			report.Validation = val
 		}
 	} else {
 		report.DaemonError = err.Error()
+		if taskID != "" {
+			report.ProfileError = "task authorization is unavailable while the daemon is offline"
+		} else {
+			resolved, resolveErr := profile.Resolve(profile.ResolveOptions{GlobalPath: filepath.Join(cfgDir, "profiles.yaml"), RepoRoot: workspace, LeadAgent: leadAgent, LookPath: a.LookPath})
+			if resolveErr != nil {
+				report.ProfileError = resolveErr.Error()
+			} else {
+				report.DetectedCLIs = resolved.Candidates
+			}
+		}
 	}
-
 	return a.succeed(*g, report, func(w io.Writer) {
 		fmt.Fprintf(w, "swarx doctor (version %s)\n", report.Version)
 		fmt.Fprintf(w, "  Socket:   %s\n", report.SocketPath)
@@ -96,6 +114,9 @@ func (a *App) cmdDoctor(ctx context.Context, g *globalOpts, args []string) int {
 		}
 		fmt.Fprintf(w, "  Config:   %s (profiles.yaml=%v, policy.yaml=%v)\n",
 			report.ConfigDir, report.ProfilesConfig, report.PolicyConfig)
+		if report.ProfileError != "" {
+			fmt.Fprintf(w, "  Profile authorization: %s\n", report.ProfileError)
+		}
 		fmt.Fprintln(w, "  CLIs (PATH lookup only, never auto-executed):")
 		for _, c := range report.DetectedCLIs {
 			acp := "no"
@@ -105,51 +126,13 @@ func (a *App) cmdDoctor(ctx context.Context, g *globalOpts, args []string) int {
 					acp += " (via npx fallback)"
 				}
 			}
-			fmt.Fprintf(w, "    %-8s installed=%-5v path=%-28s acp=%s\n", c.Agent, c.Installed, c.Path, acp)
+			fmt.Fprintf(w, "    %-8s installed=%-5v path=%-28s acp=%s authorized=%v\n", c.Agent, c.Installed, c.Path, acp, c.Authorized)
 		}
 		if report.Validation != nil {
 			fmt.Fprintf(w, "  Profiles: valid=%v (%d profile(s), %d issue(s))\n",
 				report.Validation.Valid, len(report.Validation.Profiles), len(report.Validation.Issues))
 		}
 	})
-}
-
-func (a *App) detectCLICandidates() []protocol.DetectedCLI {
-	npxPath, npxErr := a.LookPath("npx")
-
-	detect := func(agent, bin, acpBin string, npxFallback bool) protocol.DetectedCLI {
-		d := protocol.DetectedCLI{
-			Agent:     agent,
-			Binary:    bin,
-			ACPBinary: acpBin,
-		}
-		if p, err := a.LookPath(bin); err == nil {
-			d.Installed = true
-			d.Path = p
-		}
-		switch {
-		case acpBin == bin && d.Installed:
-			d.ACPPath = d.Path
-			d.ACPAvailable = true
-		case acpBin != "":
-			if ap, err := a.LookPath(acpBin); err == nil {
-				d.ACPPath = ap
-				d.ACPAvailable = true
-			} else if npxFallback && npxErr == nil {
-				d.ACPPath = npxPath
-				d.ACPAvailable = true
-				d.ViaFallback = true
-			}
-		}
-		return d
-	}
-
-	return []protocol.DetectedCLI{
-		detect(protocol.AgentAntigravity, "agy", "agy", false),
-		detect(protocol.AgentCodex, "codex", "codex-acp", true),
-		detect(protocol.AgentPi, "pi", "pi-acp", false),
-		detect(protocol.AgentClaude, "claude", "claude-code-acp", false),
-	}
 }
 
 func fileExists(path string) bool {

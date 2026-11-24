@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/a1yamino/swarx/internal/agysession"
 	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/protocol"
 	"github.com/a1yamino/swarx/internal/sessionhook"
@@ -273,6 +274,8 @@ func buildHookResumeArgv(provider, sessionID, cwd string, templateArgv []string)
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "codex":
 		return []string{"codex", "resume", sessionID}
+	case "agy", "antigravity":
+		return []string{"agy", "--conversation", sessionID}
 	case "claude", "claude-code":
 		return []string{"claude", "--resume", sessionID}
 	default:
@@ -390,12 +393,21 @@ func (a *App) cmdSessionHookStatus(g *globalOpts, args []string) int {
 // maybeAutoBindCurrentSession opportunistically records an active external CLI
 // session when `swarx` is invoked directly from inside a Swarx-managed
 // terminal (e.g. a Codex turn running `$swarx` without hooks installed).
-func (a *App) maybeAutoBindCurrentSession(ctx context.Context, cli *client.Client, taskID, cwd string) {
+func (a *App) maybeAutoBindCurrentSession(ctx context.Context, cli *client.Client, taskID, cwd, leadAgent string) {
 	managedTask := strings.TrimSpace(os.Getenv("SWARX_TASK_ID"))
 	if managedTask == "" || taskID == "" || managedTask != taskID {
 		return
 	}
-	threadID := strings.TrimSpace(os.Getenv("CODEX_THREAD_ID"))
+	var threadID string
+	switch leadAgent {
+	case "agy", "antigravity":
+		leadAgent = protocol.AgentAntigravity
+		threadID = agysession.CurrentConversationID()
+	case protocol.AgentCodex:
+		threadID = strings.TrimSpace(os.Getenv("CODEX_THREAD_ID"))
+	default:
+		return
+	}
 	if threadID == "" {
 		return
 	}
@@ -407,10 +419,10 @@ func (a *App) maybeAutoBindCurrentSession(ctx context.Context, cli *client.Clien
 	bindCtx, cancel := context.WithTimeout(ctx, hookReportTimeout)
 	defer cancel()
 	_, _ = cli.BindTaskSession(bindCtx, taskID, protocol.BindSessionRequest{
-		Provider:          protocol.AgentCodex,
+		Provider:          leadAgent,
 		ExternalSessionID: threadID,
 		PTYSessionID:      strings.TrimSpace(os.Getenv("SWARX_PTY_SESSION_ID")),
 		Cwd:               cwd,
-		ResumeArgv:        []string{protocol.AgentCodex, "resume", threadID},
+		ResumeArgv:        buildHookResumeArgv(leadAgent, threadID, cwd, nil),
 	})
 }

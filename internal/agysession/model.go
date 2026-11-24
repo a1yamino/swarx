@@ -23,6 +23,25 @@ type toolSource struct {
 	} `json:"toolCall"`
 }
 
+// CurrentConversationID identifies the foreground AGY conversation from the tool
+// invocation. If the host provides both identifiers they must agree.
+func CurrentConversationID() string {
+	id := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID"))
+	if raw := os.Getenv("ANTIGRAVITY_SOURCE_METADATA"); raw != "" {
+		var source struct {
+			Tool toolSource `json:"tool"`
+		}
+		if json.Unmarshal([]byte(raw), &source) != nil || source.Tool.ConversationID == "" || (id != "" && source.Tool.ConversationID != id) {
+			return ""
+		}
+		id = source.Tool.ConversationID
+	}
+	if id == "." || id == ".." || strings.ContainsAny(id, "/\\\r\n") {
+		return ""
+	}
+	return id
+}
+
 type transcriptRecord struct {
 	StepIndex *int   `json:"step_index"`
 	Type      string `json:"type"`
