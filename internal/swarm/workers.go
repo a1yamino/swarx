@@ -11,8 +11,8 @@ import (
 
 	"github.com/a1yamino/swarx/internal/profile"
 	"github.com/a1yamino/swarx/internal/protocol"
-)
 	"github.com/a1yamino/swarx/internal/worktree"
+)
 
 type workerRunner struct {
 	coord    *Coordinator
@@ -1308,10 +1308,6 @@ func (r *workerRunner) run() {
 			promptText = formatPostsForPrompt(posts)
 		}
 
-		r.coord.touchWorkerActivity(r.taskID, r.workerID, time.Now().UTC(), true)
-		_ = r.coord.setWorkerStatus(r.ctx, r.taskID, r.workerID, protocol.WorkerRunning, "")
-
-		_, err = sess.Prompt(r.ctx, promptText)
 		if r.needsVerificationOutput {
 			dir, err := worktree.NewVerificationOutput(r.workingDir)
 			if err != nil {
@@ -1322,6 +1318,10 @@ func (r *workerRunner) run() {
 			r.needsVerificationOutput = false
 		}
 
+		r.coord.touchWorkerActivity(r.taskID, r.workerID, time.Now().UTC(), true)
+		_ = r.coord.setWorkerStatus(r.ctx, r.taskID, r.workerID, protocol.WorkerRunning, "")
+
+		_, err = sess.Prompt(r.ctx, promptText)
 		if err != nil {
 			if r.ctx.Err() != nil {
 				return
