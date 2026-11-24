@@ -233,12 +233,12 @@ type testDaemonServer struct {
 	srv      *http.Server
 	ln       net.Listener
 
-	mu         sync.Mutex
-	tasks      []protocol.Task
-	snapshots  map[string]protocol.TaskSnapshot
-	boards     map[string][]protocol.BoardPost
-	inboxes    map[string]protocol.InboxResponse
-	diffs      map[string][]protocol.BranchDiff
+	mu              sync.Mutex
+	tasks           []protocol.Task
+	snapshots       map[string]protocol.TaskSnapshot
+	boards          map[string][]protocol.BoardPost
+	inboxes         map[string]protocol.InboxResponse
+	diffs           map[string][]protocol.BranchDiff
 	profiles        []protocol.ProfileView
 	candidates      []protocol.DetectedCLI
 	sseClients      map[chan protocol.StreamEvent]chan struct{}
@@ -256,6 +256,7 @@ type testDaemonServer struct {
 	boardPosts      []protocol.PostMessageRequest
 	merges          []protocol.MergeRequest
 	completedTasks  []string
+	completionReqs  []protocol.CompleteTaskRequest
 	cancelledTasks  []string
 	diffWorkerIDs   []string
 	failNextReply   bool
@@ -765,6 +766,16 @@ func (d *testDaemonServer) serveTaskSubroute(w http.ResponseWriter, r *http.Requ
 			}
 			return
 		case "complete":
+			var req protocol.CompleteTaskRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if taskID == "task_csv" && !req.Interrupt {
+				writeTestJSON(w, http.StatusConflict, protocol.NewError(protocol.ErrConflict, "unresolved submission").
+					WithDetails(map[string]any{
+						"pending_submissions": []protocol.CompletionSubmit{{Seq: 2, Author: "fixer", Verifier: "verifier", Failed: true}},
+					}))
+				return
+			}
+			d.completionReqs = append(d.completionReqs, req)
 			d.completedTasks = append(d.completedTasks, taskID)
 			snap := d.snapshots[taskID]
 			snap.Task.Status = protocol.TaskCompleted
@@ -2064,15 +2075,21 @@ func TestSwarmBoardMemberDiffAndLifecycle(t *testing.T) {
 	if err := tt.Click("标记完工 task_csv"); err != nil {
 		t.Fatalf("click 标记完工 task_csv: %v", err)
 	}
-	waitUI(t, tt, "complete task confirmation dialog shown", func() bool {
-		return tt.HasText("确认结束协作？") && tt.HasText("仍标记完工")
+	waitUI(t, tt, "server blockers shown in completion dialog", func() bool {
+		return tt.HasText("还有事项待处理") && tt.HasText("#2 @fixer · 验收退回")
 	})
-	if err := tt.Click("仍标记完工"); err != nil {
-		t.Fatalf("confirm complete task_csv: %v", err)
+	if err := tt.Click("结单理由"); err != nil {
+		t.Fatalf("enter completion reason: %v", err)
+	}
+	tt.Type("保留空行问题后续处理")
+	if err := tt.Click("中断并结单"); err != nil {
+		t.Fatalf("explicitly interrupt task_csv: %v", err)
 	}
 	waitUI(t, tt, "completed conversation remains in the list", func() bool {
 		daemon.mu.Lock()
-		done := len(daemon.completedTasks) == 1 && daemon.completedTasks[0] == "task_csv"
+		done := len(daemon.completedTasks) == 1 && daemon.completedTasks[0] == "task_csv" &&
+			len(daemon.completionReqs) == 1 && daemon.completionReqs[0].Interrupt &&
+			daemon.completionReqs[0].Reason == "保留空行问题后续处理" && !daemon.completionReqs[0].CleanupForced
 		daemon.mu.Unlock()
 		_, hasConversation := tt.AccessByRole(ui.RoleButton, "修复 CSV 导出")
 		return done && wb.uiSnap != nil && wb.uiSnap.Task.Status == protocol.TaskCompleted && hasConversation

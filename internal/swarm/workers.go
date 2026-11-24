@@ -1319,7 +1319,10 @@ func (r *workerRunner) run() {
 		}
 
 		r.coord.touchWorkerActivity(r.taskID, r.workerID, time.Now().UTC(), true)
-		_ = r.coord.setWorkerStatus(r.ctx, r.taskID, r.workerID, protocol.WorkerRunning, "")
+		if err := r.coord.setWorkerStatus(r.ctx, r.taskID, r.workerID, protocol.WorkerRunning, ""); err != nil {
+			r.handleTurnError(err)
+			return
+		}
 
 		_, err = sess.Prompt(r.ctx, promptText)
 		if err != nil {

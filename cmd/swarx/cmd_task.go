@@ -946,10 +946,23 @@ func (a *App) cmdComplete(ctx context.Context, g *globalOpts, args []string) int
 		taskID        string
 		summary       string
 		cleanupForced bool
+		acceptSubmits []int64
+		interrupt     bool
+		reason        string
 	)
 	fs := a.newFlagSet("complete", g)
 	fs.StringVar(&taskID, "task", "", "Task ID (required)")
 	fs.StringVar(&summary, "summary", "", "Final completion summary")
+	fs.Func("accept-submit", "Accept a pending lead-routed board submission by sequence number (repeatable; requires --reason)", func(raw string) error {
+		seq, err := strconv.ParseInt(strings.TrimPrefix(strings.TrimSpace(raw), "#"), 10, 64)
+		if err != nil || seq <= 0 {
+			return fmt.Errorf("expected a positive board sequence number")
+		}
+		acceptSubmits = append(acceptSubmits, seq)
+		return nil
+	})
+	fs.BoolVar(&interrupt, "interrupt", false, "Explicitly interrupt members or leave submissions unresolved (requires --reason)")
+	fs.StringVar(&reason, "reason", "", "Reason for accepting submissions or interrupting completion")
 	fs.BoolVar(&cleanupForced, "force-cleanup", false, "Force cleanup of temporary worktrees")
 
 	if code, ok := a.parseFlags(fs, args, g); !ok {
@@ -968,6 +981,9 @@ func (a *App) cmdComplete(ctx context.Context, g *globalOpts, args []string) int
 
 	task, err := cli.CompleteTask(ctx, taskID, protocol.CompleteTaskRequest{
 		Summary:       summary,
+		AcceptSubmits: acceptSubmits,
+		Interrupt:     interrupt,
+		Reason:        reason,
 		CleanupForced: cleanupForced,
 	})
 	if err != nil {

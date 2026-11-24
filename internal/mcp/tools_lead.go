@@ -165,10 +165,13 @@ func (s *Server) registerLeadTools() {
 
 	s.registerTool(Tool{
 		Name:        "swarm_complete",
-		Description: "Mark a task completed after final lead review.",
+		Description: "Complete a task after reviewing persisted board evidence. Without an explicit interruption the daemon rejects active workers or unresolved submissions.",
 		InputSchema: objectSchema(map[string]any{
 			"task_id":        strProp("Task ID."),
 			"summary":        strProp("Final delivery summary."),
+			"accept_submits": intArrayProp("Pending submission sequence numbers routed to the lead without a dedicated verifier. Read each post with swarm_board before accepting. Requires reason."),
+			"interrupt":      boolProp("Explicitly end the task while members or submissions remain unresolved. Requires reason."),
+			"reason":         strProp("Reason for the explicit acceptance or interruption."),
 			"cleanup_forced": boolProp("Force clean up remaining temporary worktrees."),
 		}, []string{"task_id"}),
 	}, s.handleSwarmComplete)
@@ -505,9 +508,12 @@ func (s *Server) handleSwarmWorker(ctx context.Context, raw json.RawMessage) (an
 
 func (s *Server) handleSwarmComplete(ctx context.Context, raw json.RawMessage) (any, error) {
 	var args struct {
-		TaskID        string `json:"task_id"`
-		Summary       string `json:"summary"`
-		CleanupForced bool   `json:"cleanup_forced"`
+		TaskID        string  `json:"task_id"`
+		Summary       string  `json:"summary"`
+		AcceptSubmits []int64 `json:"accept_submits"`
+		Interrupt     bool    `json:"interrupt"`
+		Reason        string  `json:"reason"`
+		CleanupForced bool    `json:"cleanup_forced"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
@@ -518,6 +524,9 @@ func (s *Server) handleSwarmComplete(ctx context.Context, raw json.RawMessage) (
 	}
 	return s.backend.CompleteTask(ctx, args.TaskID, protocol.CompleteTaskRequest{
 		Summary:       args.Summary,
+		AcceptSubmits: args.AcceptSubmits,
+		Interrupt:     args.Interrupt,
+		Reason:        args.Reason,
 		CleanupForced: args.CleanupForced,
 	})
 }

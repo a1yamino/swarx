@@ -24,6 +24,9 @@ func (s *Store) AppendBoardPost(ctx context.Context, post protocol.BoardPost) (p
 func (s *Store) AppendVerificationReport(ctx context.Context, workerID string, post protocol.BoardPost) (protocol.BoardPost, int, error) {
 	var reworkCount int
 	report, err := s.appendBoardPost(ctx, post, func(conn *sql.Conn, post *protocol.BoardPost) error {
+		if err := requireTaskOpen(ctx, conn, post.TaskID); err != nil {
+			return err
+		}
 		switch post.Kind {
 		case protocol.PostVerifyPass:
 			_, err := conn.ExecContext(ctx, "UPDATE workers SET verified_sha = ?, rework_count = 0, updated_at = ? WHERE id = ?",
@@ -45,6 +48,41 @@ WHERE id = ? RETURNING rework_count`, formatTime(post.CreatedAt), workerID).Scan
 		}
 	})
 	return report, reworkCount, err
+}
+
+// CompleteTask records the decision and closes the task in the same transaction
+// that checks its worker and board state.
+func (s *Store) CompleteTask(ctx context.Context, post protocol.BoardPost, review func(*protocol.BoardPost, []protocol.Worker, []protocol.BoardPost) error) (protocol.BoardPost, []protocol.Worker, error) {
+	var workers []protocol.Worker
+	completed, err := s.appendBoardPost(ctx, post, func(conn *sql.Conn, post *protocol.BoardPost) error {
+		if err := requireTaskOpen(ctx, conn, post.TaskID); err != nil {
+			return err
+		}
+		var err error
+		workers, err = listWorkers(ctx, conn, post.TaskID)
+		if err != nil {
+			return err
+		}
+		posts, err := listBoardPosts(ctx, conn, post.TaskID, 0, 0)
+		if err != nil {
+			return err
+		}
+		if err := review(post, workers, posts); err != nil {
+			return err
+		}
+		at := formatTime(post.CreatedAt)
+		if _, err := conn.ExecContext(ctx, "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
+			protocol.TaskCompleted, at, post.TaskID); err != nil {
+			return err
+		}
+		_, err = conn.ExecContext(ctx, `
+UPDATE workers SET status = ?, updated_at = ? WHERE task_id = ?
+AND status IN (?, ?, ?, ?, ?)`, protocol.WorkerStopped, at, post.TaskID,
+			protocol.WorkerStarting, protocol.WorkerRunning, protocol.WorkerIdle,
+			protocol.WorkerWaitingPermission, protocol.WorkerWaitingClarification)
+		return err
+	})
+	return completed, workers, err
 }
 
 func (s *Store) appendBoardPost(ctx context.Context, post protocol.BoardPost, beforeInsert func(*sql.Conn, *protocol.BoardPost) error) (protocol.BoardPost, error) {
@@ -145,6 +183,10 @@ FROM board_posts WHERE task_id = ? AND seq = ?`, taskID, seq)
 // ListBoardPosts returns board posts for taskID with seq > sinceSeq in
 // ascending sequence order. If limit > 0, at most limit posts are returned.
 func (s *Store) ListBoardPosts(ctx context.Context, taskID string, sinceSeq int64, limit int) ([]protocol.BoardPost, error) {
+	return listBoardPosts(ctx, s.db, taskID, sinceSeq, limit)
+}
+
+func listBoardPosts(ctx context.Context, db rowQuerier, taskID string, sinceSeq int64, limit int) ([]protocol.BoardPost, error) {
 	q := `
 SELECT id, task_id, seq, author_id, kind, recipients_json, ref_sha, body, metadata_json, created_at
 FROM board_posts
@@ -153,7 +195,7 @@ ORDER BY seq ASC`
 	if limit > 0 {
 		q += fmt.Sprintf(" LIMIT %d", limit)
 	}
-	return s.queryBoardPosts(ctx, q, taskID, sinceSeq)
+	return queryBoardPosts(ctx, db, q, taskID, sinceSeq)
 }
 
 // ListBoardPostsBySeqs returns board posts matching the deduplicated, strictly
@@ -204,7 +246,11 @@ ORDER BY seq ASC`, taskID, protocol.PostClarification, protocol.PostReply)
 }
 
 func (s *Store) queryBoardPosts(ctx context.Context, query string, args ...any) ([]protocol.BoardPost, error) {
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	return queryBoardPosts(ctx, s.db, query, args...)
+}
+
+func queryBoardPosts(ctx context.Context, db rowQuerier, query string, args ...any) ([]protocol.BoardPost, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

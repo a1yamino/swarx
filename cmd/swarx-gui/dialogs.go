@@ -93,28 +93,15 @@ func (w *Workbench) requestCompleteTask(snap *protocol.TaskSnapshot, inbox proto
 	if w.review.taskLifecyclePending[taskID] {
 		return
 	}
-	var runningWorkers []string
-	for _, wk := range snap.Workers {
-		if wk.Status == protocol.WorkerRunning || wk.Status == protocol.WorkerStarting {
-			runningWorkers = append(runningWorkers, "@"+wk.Name)
-		}
-	}
-	unmergedCount := len(inbox.WaitingMerge)
-	if len(runningWorkers) > 0 || unmergedCount > 0 {
-		var parts []string
-		if len(runningWorkers) > 0 {
-			parts = append(parts, fmt.Sprintf("仍有 %d 名成员执行中（%s）", len(runningWorkers), strings.Join(runningWorkers, "、")))
-		}
-		if unmergedCount > 0 {
-			parts = append(parts, fmt.Sprintf("仍有 %d 个 worktree 分支待合入", unmergedCount))
-		}
-		msg := strings.Join(parts, "，且") + "。直接完工将停止成员并清理可安全清理的临时 worktree。"
-		w.openConfirmDialog("确认结束协作？", msg, "暂不完工", "仍标记完工", func() {
-			w.completeTaskAction(taskID)
+	req := protocol.CompleteTaskRequest{Summary: "从桌面工作台确认完工"}
+	if len(inbox.WaitingMerge) > 0 {
+		msg := fmt.Sprintf("仍有 %d 个 worktree 分支待合入。完工后可继续检查这些分支。", len(inbox.WaitingMerge))
+		w.openConfirmDialog("确认结束协作？", msg, "暂不完工", "继续检查", func() {
+			w.completeTaskAction(taskID, req)
 		})
 		return
 	}
-	w.completeTaskAction(taskID)
+	w.completeTaskAction(taskID, req)
 }
 
 func (w *Workbench) stopWorkerAction(taskID string, wk protocol.Worker) {

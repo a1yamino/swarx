@@ -19,6 +19,7 @@ type reviewActions struct {
 	permsPending         map[string]bool
 	workerOpsPending     map[string]bool
 	branchDiff           *mergeDiffPreview
+	completionDialog     completionDialogState
 }
 
 type mergeDiffPreview struct {
@@ -305,22 +306,34 @@ func (w *Workbench) sendBoardInstruction(taskID, recipient, body string, onSent 
 	})
 }
 
-func (w *Workbench) completeTaskAction(taskID string) {
+func (w *Workbench) completeTaskAction(taskID string, req protocol.CompleteTaskRequest) {
 	if w.review.taskLifecyclePending[taskID] {
 		return
 	}
 	w.review.taskLifecyclePending[taskID] = true
 	w.runAction(func(ctx context.Context) {
-		task, err := w.client.CompleteTask(ctx, taskID, protocol.CompleteTaskRequest{
-			Summary: "从桌面工作台确认完工",
-		})
+		task, err := w.client.CompleteTask(ctx, taskID, req)
+		blockers, blocked := readCompletionBlockers(err)
 		w.postUI(func() {
 			delete(w.review.taskLifecyclePending, taskID)
-			if err == nil && w.uiTaskID == taskID {
-				w.focusedWorkerID = ""
+			if err == nil {
+				if w.uiTaskID == taskID {
+					w.focusedWorkerID = ""
+				}
+				if w.review.completionDialog.taskID == taskID {
+					w.review.completionDialog = completionDialogState{}
+				}
+			} else if blocked && w.uiTaskID == taskID {
+				w.review.completionDialog = completionDialogState{
+					open: true, taskID: taskID, blockers: blockers,
+					summary: req.Summary, reason: req.Reason,
+				}
 			}
 		})
 		if err != nil {
+			if blocked {
+				return
+			}
 			w.setNotice(fmt.Sprintf("标记完工失败: %v", err))
 			return
 		}

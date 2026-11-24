@@ -76,6 +76,8 @@ func boardPostKindLabel(k protocol.PostKind) string {
 		return "验证通过"
 	case protocol.PostVerifyFail:
 		return "验证失败"
+	case protocol.PostTaskCompleted:
+		return "完工"
 	case protocol.PostClarification:
 		return "待澄清"
 	case protocol.PostReply:

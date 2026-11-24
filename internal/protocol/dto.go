@@ -163,8 +163,21 @@ type ListTasksResponse struct {
 
 // CompleteTaskRequest marks a task completed after lead final review.
 type CompleteTaskRequest struct {
-	Summary       string `json:"summary,omitempty"`
-	CleanupForced bool   `json:"cleanup_forced,omitempty"`
+	Summary       string  `json:"summary,omitempty"`
+	AcceptSubmits []int64 `json:"accept_submits,omitempty"`
+	Interrupt     bool    `json:"interrupt,omitempty"`
+	Reason        string  `json:"reason,omitempty"`
+	CleanupForced bool    `json:"cleanup_forced,omitempty"`
+}
+
+// CompletionSubmit refers to a persisted submission requiring a verdict.
+type CompletionSubmit struct {
+	Seq           int64  `json:"seq"`
+	Author        string `json:"author"`
+	RefSHA        string `json:"ref_sha,omitempty"`
+	Verifier      string `json:"verifier,omitempty"`
+	Failed        bool   `json:"failed,omitempty"`
+	LeadCanAccept bool   `json:"lead_can_accept,omitempty"`
 }
 
 // CancelTaskRequest cancels a task and optionally discards unmerged worktrees.

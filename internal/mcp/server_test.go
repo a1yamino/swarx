@@ -424,8 +424,12 @@ func TestLeadModeAllThirteenTools(t *testing.T) {
 	}
 
 	// 11. swarm_complete
-	call(12, "swarm_complete", map[string]any{"task_id": "t-1", "summary": "all tests pass"})
-	if last := md.last(); last.Path != "/v1/tasks/t-1/complete" || last.Body["summary"] != "all tests pass" {
+	call(12, "swarm_complete", map[string]any{
+		"task_id": "t-1", "summary": "all tests pass", "accept_submits": []int64{42}, "reason": "reviewed submitted patch",
+	})
+	if last := md.last(); last.Path != "/v1/tasks/t-1/complete" || last.Body["summary"] != "all tests pass" ||
+		last.Body["reason"] != "reviewed submitted patch" || fmt.Sprint(last.Body["accept_submits"]) != "[42]" ||
+		last.Body["interrupt"] != nil || last.Body["cleanup_forced"] != nil {
 		t.Fatalf("swarm_complete mismatch: %+v", last)
 	}
 

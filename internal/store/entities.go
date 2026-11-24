@@ -226,6 +226,17 @@ func (s *Store) UpdateTaskStatus(ctx context.Context, taskID string, status prot
 	return s.execTaskUpdate(ctx, taskID, "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?", string(status), formatTime(time.Now().UTC()), taskID)
 }
 
+func requireTaskOpen(ctx context.Context, conn *sql.Conn, taskID string) error {
+	var status protocol.TaskStatus
+	if err := conn.QueryRowContext(ctx, "SELECT status FROM tasks WHERE id = ?", taskID).Scan(&status); err != nil {
+		return mapNotFound(err, "task", taskID)
+	}
+	if status.Terminal() {
+		return protocol.Errorf(protocol.ErrConflict, "task %q is already %s", taskID, status)
+	}
+	return nil
+}
+
 // UpdateTaskTitle updates a task's display title.
 func (s *Store) UpdateTaskTitle(ctx context.Context, taskID, title string) error {
 	trimmed := strings.TrimSpace(title)
@@ -410,6 +421,9 @@ func (s *Store) CreateWorker(ctx context.Context, w protocol.Worker) (protocol.W
 	}
 
 	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		if err := requireTaskOpen(ctx, conn, w.TaskID); err != nil {
+			return err
+		}
 		_, err := conn.ExecContext(ctx, `
 INSERT INTO workers(
 	id, task_id, name, role, profile_id, driver, foreground_model, native_session_id,
@@ -450,7 +464,15 @@ func (s *Store) GetWorkerByName(ctx context.Context, taskID, name string) (proto
 }
 
 func (s *Store) ListWorkers(ctx context.Context, taskID string) ([]protocol.Worker, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+workerSelectCols+` FROM workers WHERE task_id = ? ORDER BY name ASC`, taskID)
+	return listWorkers(ctx, s.db, taskID)
+}
+
+type rowQuerier interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func listWorkers(ctx context.Context, db rowQuerier, taskID string) ([]protocol.Worker, error) {
+	rows, err := db.QueryContext(ctx, `SELECT `+workerSelectCols+` FROM workers WHERE task_id = ? ORDER BY name ASC`, taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -472,16 +494,17 @@ func (s *Store) UpdateWorkerStatus(ctx context.Context, workerID string, status 
 		return protocol.Errorf(protocol.ErrInvalidArgument, "invalid worker status %q", status)
 	}
 	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		res, err := conn.ExecContext(ctx,
-			"UPDATE workers SET status = ?, last_error = ?, updated_at = ? WHERE id = ?",
-			string(status), lastError, formatTime(time.Now().UTC()), workerID,
-		)
-		if err != nil {
+		var taskID string
+		if err := conn.QueryRowContext(ctx, "SELECT task_id FROM workers WHERE id = ?", workerID).Scan(&taskID); err != nil {
+			return mapNotFound(err, "worker", workerID)
+		}
+		if err := requireTaskOpen(ctx, conn, taskID); err != nil {
 			return err
 		}
-		n, _ := res.RowsAffected()
-		if n == 0 {
-			return protocol.Errorf(protocol.ErrNotFound, "worker %q not found", workerID)
+		_, err := conn.ExecContext(ctx, "UPDATE workers SET status = ?, last_error = ?, updated_at = ? WHERE id = ?",
+			string(status), lastError, formatTime(time.Now().UTC()), workerID)
+		if err != nil {
+			return err
 		}
 		return nil
 	})

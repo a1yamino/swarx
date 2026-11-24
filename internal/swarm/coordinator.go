@@ -904,7 +904,7 @@ func (c *Coordinator) GetTaskSnapshot(ctx context.Context, taskID string) (proto
 			} else {
 				waitingOn = protocol.MemberLead
 			}
-		case hasUnverified && !w.Status.Active():
+		case hasUnverified && !task.Status.Terminal() && !w.Status.Active():
 			waitingOn = nonEmpty(sub.VerifierName, protocol.MemberLead)
 		}
 
@@ -1146,49 +1146,6 @@ func (c *Coordinator) ListTasks(ctx context.Context, workspaceID, workspacePath 
 	return protocol.ListTasksResponse{Tasks: tasks}, nil
 }
 
-func (c *Coordinator) CompleteTask(ctx context.Context, taskID string, req protocol.CompleteTaskRequest) (protocol.Task, error) {
-	task, err := c.store.GetTask(ctx, taskID)
-	if err != nil {
-		return protocol.Task{}, err
-	}
-	ws, err := c.store.GetWorkspace(ctx, task.WorkspaceID)
-	if err != nil {
-		return protocol.Task{}, err
-	}
-
-	c.stopAllTaskWorkers(ctx, taskID)
-
-	if workers, err := c.store.ListWorkers(ctx, taskID); err == nil {
-		for _, w := range workers {
-			if w.BranchName != "" {
-				handle := worktreeHandleFromWorker(w, ws.RootPath)
-				_ = c.worktree.Cleanup(ctx, ws.RootPath, handle, !req.CleanupForced, req.CleanupForced)
-			}
-		}
-	}
-
-	if err := c.store.UpdateTaskStatus(ctx, taskID, protocol.TaskCompleted); err != nil {
-		return protocol.Task{}, err
-	}
-	if strings.TrimSpace(req.Summary) != "" {
-		_, _ = c.store.AppendBoardPost(ctx, protocol.BoardPost{
-			TaskID:     taskID,
-			AuthorID:   protocol.MemberLead,
-			Kind:       protocol.PostProgress,
-			Recipients: []string{protocol.MemberAll},
-			Body:       "Task completed: " + strings.TrimSpace(req.Summary),
-		})
-	}
-	c.clearTaskTracking(taskID)
-
-	updated, err := c.store.GetTask(ctx, taskID)
-	if err != nil {
-		return protocol.Task{}, err
-	}
-	c.events.PublishStream(protocol.StreamTaskUpdated, taskID, updated)
-	return updated, nil
-}
-
 func (c *Coordinator) CancelTask(ctx context.Context, taskID string, req protocol.CancelTaskRequest) (protocol.Task, error) {
 	task, err := c.store.GetTask(ctx, taskID)
 	if err != nil {
@@ -1300,6 +1257,10 @@ func (c *Coordinator) PostMessage(ctx context.Context, taskID string, req protoc
 	kind := req.Kind
 	if kind == "" {
 		kind = protocol.PostProgress
+	}
+	switch kind {
+	case protocol.PostSubmitVerify, protocol.PostVerifyPass, protocol.PostVerifyFail, protocol.PostTaskCompleted:
+		return protocol.PostMessageResponse{}, protocol.Errorf(protocol.ErrForbidden, "post kind %q must be created by its dedicated task action", kind)
 	}
 	recipients := c.canonicalizeRecipients(ctx, taskID, author, mergeRecipients(req.Recipients, extractMentions(req.Body)))
 
@@ -2082,6 +2043,7 @@ type unverifiedSubmit struct {
 	AuthorID     string
 	AuthorName   string
 	VerifierName string
+	Failed       bool
 }
 
 type unverifiedSubmitTarget struct {
@@ -2092,6 +2054,10 @@ type unverifiedSubmitTarget struct {
 }
 
 func findUnverifiedSubmits(posts []protocol.BoardPost, workers []protocol.Worker) []unverifiedSubmit {
+	return findReviewSubmits(posts, workers, false)
+}
+
+func findReviewSubmits(posts []protocol.BoardPost, workers []protocol.Worker, includeFailed bool) []unverifiedSubmit {
 	workersByName := make(map[string]protocol.Worker, len(workers))
 	workersByID := make(map[string]protocol.Worker, len(workers))
 	for _, w := range workers {
@@ -2100,8 +2066,18 @@ func findUnverifiedSubmits(posts []protocol.BoardPost, workers []protocol.Worker
 	}
 
 	latestSubmit := make(map[string]protocol.BoardPost)
+	acceptedSubmits := make(map[int64]bool)
 	var authorOrder []string
 	for _, p := range posts {
+		if p.Kind == protocol.PostTaskCompleted {
+			if entries, ok := p.Metadata["accepted_submit_seqs"].([]any); ok {
+				for _, entry := range entries {
+					if number, ok := entry.(float64); ok {
+						acceptedSubmits[int64(number)] = true
+					}
+				}
+			}
+		}
 		if p.Kind != protocol.PostSubmitVerify {
 			continue
 		}
@@ -2118,6 +2094,9 @@ func findUnverifiedSubmits(posts []protocol.BoardPost, workers []protocol.Worker
 	var out []unverifiedSubmit
 	for _, authorKey := range authorOrder {
 		sub := latestSubmit[authorKey]
+		if acceptedSubmits[sub.Seq] {
+			continue
+		}
 		subWorkerID := metaString(sub.Metadata, "author_worker_id")
 		if subWorkerID == "" {
 			if w, ok := workersByName[authorKey]; ok {
@@ -2125,10 +2104,11 @@ func findUnverifiedSubmits(posts []protocol.BoardPost, workers []protocol.Worker
 			}
 		}
 
-		verified := false
-		for _, p := range posts {
+		var verdict protocol.PostKind
+		for i := len(posts) - 1; i >= 0; i-- {
+			p := posts[i]
 			if p.Seq <= sub.Seq {
-				continue
+				break
 			}
 			if p.Kind != protocol.PostVerifyPass && p.Kind != protocol.PostVerifyFail {
 				continue
@@ -2147,10 +2127,10 @@ func findUnverifiedSubmits(posts []protocol.BoardPost, workers []protocol.Worker
 			if sub.RefSHA != "" && p.RefSHA != "" && p.RefSHA != sub.RefSHA {
 				continue
 			}
-			verified = true
+			verdict = p.Kind
 			break
 		}
-		if verified {
+		if verdict == protocol.PostVerifyPass || (verdict == protocol.PostVerifyFail && !includeFailed) {
 			continue
 		}
 
@@ -2172,6 +2152,7 @@ func findUnverifiedSubmits(posts []protocol.BoardPost, workers []protocol.Worker
 			AuthorID:     subWorkerID,
 			AuthorName:   authorKey,
 			VerifierName: verifierName,
+			Failed:       verdict == protocol.PostVerifyFail,
 		})
 	}
 	return out

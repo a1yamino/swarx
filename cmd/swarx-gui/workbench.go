@@ -1205,6 +1205,7 @@ func (w *Workbench) View(c *ui.Context) {
 
 		w.renderCommandPalette(c)
 		w.renderRenameDialog(c)
+		w.renderCompletionDialog(c)
 		w.renderConfirmDialog(c)
 		w.renderToastViewport(c)
 	})

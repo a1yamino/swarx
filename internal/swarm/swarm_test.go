@@ -128,9 +128,6 @@ func newStubWorktree() *stubWorktree {
 }
 
 func (w *stubWorktree) Prepare(_ context.Context, repoRoot string, opts WorktreePrepareOptions) (WorktreeHandle, error) {
-	if err := os.MkdirAll(repoRoot, 0o755); err != nil {
-		return WorktreeHandle{}, err
-	}
 	isolated := opts.Mode == protocol.WorktreeOn || (opts.Mode == protocol.WorktreeAuto && opts.ExistingActiveWriters > 0)
 	if !isolated {
 		return WorktreeHandle{
@@ -271,6 +268,9 @@ func newTestCoordinator(t *testing.T, rt Runtime, wt WorktreeManager, monitorInt
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "state.db")
 	repoDir := filepath.Join(tmp, "repo")
+	if err := os.Mkdir(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	homeDir := filepath.Join(tmp, "home")
 	globalProfiles := filepath.Join(tmp, "config", "profiles.yaml")
 	globalPolicy := filepath.Join(tmp, "config", "policy.yaml")
@@ -1472,6 +1472,9 @@ func TestRestartRehydrationRecoveryAndRevival(t *testing.T) {
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "state.db")
 	repoDir := filepath.Join(tmp, "repo")
+	if err := os.Mkdir(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	homeDir := filepath.Join(tmp, "home")
 	globalProfiles := filepath.Join(tmp, "config", "profiles.yaml")
 	globalPolicy := filepath.Join(tmp, "config", "policy.yaml")

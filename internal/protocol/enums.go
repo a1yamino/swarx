@@ -101,6 +101,7 @@ const (
 	PostSubmitVerify  PostKind = "submit_verify"
 	PostVerifyPass    PostKind = "verify_pass"
 	PostVerifyFail    PostKind = "verify_fail"
+	PostTaskCompleted PostKind = "task_completed"
 	PostClarification PostKind = "clarification"
 	PostReply         PostKind = "reply"
 	PostEscalation    PostKind = "escalation"
@@ -114,6 +115,7 @@ var PostKinds = []PostKind{
 	PostSubmitVerify,
 	PostVerifyPass,
 	PostVerifyFail,
+	PostTaskCompleted,
 	PostClarification,
 	PostReply,
 	PostEscalation,
