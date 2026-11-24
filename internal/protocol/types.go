@@ -113,6 +113,20 @@ type PTYSession struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
+// SessionBinding records an external interactive CLI session reported inside a
+// task's foreground terminal (for example via a CLI hook or `swarx session bind`)
+// so the workbench can offer a generic resume action without hardcoding any
+// specific agent CLI.
+type SessionBinding struct {
+	TaskID            string    `json:"task_id"`
+	PTYSessionID      string    `json:"pty_session_id,omitempty"`
+	Provider          string    `json:"provider"`
+	ExternalSessionID string    `json:"external_session_id,omitempty"`
+	Cwd               string    `json:"cwd,omitempty"`
+	ResumeArgv        []string  `json:"resume_argv,omitempty"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
 // ProfileView is the wire representation of an authorized member profile
 // exposed to leads, CLI users, and the desktop workbench.
 type ProfileView struct {

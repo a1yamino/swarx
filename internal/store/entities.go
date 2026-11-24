@@ -691,6 +691,119 @@ func scanPTYSession(sc scanner) (protocol.PTYSession, error) {
 	return sess, nil
 }
 
+// --- Task Session Bindings ---
+
+// UpsertTaskSessionBinding stores or replaces the latest external CLI session
+// binding recorded for a task.
+func (s *Store) UpsertTaskSessionBinding(ctx context.Context, binding protocol.SessionBinding) (protocol.SessionBinding, error) {
+	binding.TaskID = strings.TrimSpace(binding.TaskID)
+	binding.Provider = strings.TrimSpace(binding.Provider)
+	binding.ExternalSessionID = strings.TrimSpace(binding.ExternalSessionID)
+	binding.PTYSessionID = strings.TrimSpace(binding.PTYSessionID)
+	binding.Cwd = strings.TrimSpace(binding.Cwd)
+	if binding.TaskID == "" {
+		return protocol.SessionBinding{}, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
+	}
+	if binding.Provider == "" {
+		return protocol.SessionBinding{}, protocol.NewError(protocol.ErrInvalidArgument, "provider is required")
+	}
+	if binding.Cwd != "" {
+		binding.Cwd = filepath.Clean(binding.Cwd)
+	}
+	if binding.UpdatedAt.IsZero() {
+		binding.UpdatedAt = time.Now().UTC()
+	}
+
+	cleanedArgv := make([]string, 0, len(binding.ResumeArgv))
+	for _, arg := range binding.ResumeArgv {
+		if arg != "" {
+			cleanedArgv = append(cleanedArgv, arg)
+		}
+	}
+	binding.ResumeArgv = cleanedArgv
+
+	argvJSON, err := marshalStringSlice(binding.ResumeArgv)
+	if err != nil {
+		return protocol.SessionBinding{}, err
+	}
+
+	err = s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		var exists int
+		if err := conn.QueryRowContext(ctx, "SELECT 1 FROM tasks WHERE id = ?", binding.TaskID).Scan(&exists); err != nil {
+			return mapNotFound(err, "task", binding.TaskID)
+		}
+		_, err := conn.ExecContext(ctx, `
+INSERT INTO task_session_bindings(
+	task_id, pty_session_id, provider, external_session_id, cwd, resume_argv_json, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(task_id) DO UPDATE SET
+	pty_session_id = excluded.pty_session_id,
+	provider = excluded.provider,
+	external_session_id = excluded.external_session_id,
+	cwd = excluded.cwd,
+	resume_argv_json = excluded.resume_argv_json,
+	updated_at = excluded.updated_at`,
+			binding.TaskID, binding.PTYSessionID, binding.Provider, binding.ExternalSessionID,
+			binding.Cwd, argvJSON, formatTime(binding.UpdatedAt),
+		)
+		return err
+	})
+	if err != nil {
+		return protocol.SessionBinding{}, err
+	}
+	return binding, nil
+}
+
+// GetTaskSessionBinding returns the session binding for a task, or nil when
+// none is recorded.
+func (s *Store) GetTaskSessionBinding(ctx context.Context, taskID string) (*protocol.SessionBinding, error) {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
+	}
+	var (
+		b          protocol.SessionBinding
+		argvJSON   string
+		updatedRaw string
+	)
+	err := s.db.QueryRowContext(ctx, `
+SELECT task_id, pty_session_id, provider, external_session_id, cwd, resume_argv_json, updated_at
+FROM task_session_bindings WHERE task_id = ?`, taskID).Scan(
+		&b.TaskID, &b.PTYSessionID, &b.Provider, &b.ExternalSessionID,
+		&b.Cwd, &argvJSON, &updatedRaw,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if b.ResumeArgv, err = unmarshalStringSlice(argvJSON); err != nil {
+		return nil, err
+	}
+	if b.UpdatedAt, err = parseTime(updatedRaw); err != nil {
+		return nil, err
+	}
+	return &b, nil
+}
+
+// DeleteTaskSessionBinding removes any stored session binding for a task.
+// Deleting when no binding exists is a no-op as long as the task exists.
+func (s *Store) DeleteTaskSessionBinding(ctx context.Context, taskID string) error {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
+	}
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		var exists int
+		if err := conn.QueryRowContext(ctx, "SELECT 1 FROM tasks WHERE id = ?", taskID).Scan(&exists); err != nil {
+			return mapNotFound(err, "task", taskID)
+		}
+		_, err := conn.ExecContext(ctx, "DELETE FROM task_session_bindings WHERE task_id = ?", taskID)
+		return err
+	})
+}
+
 // --- JSON Helpers ---
 
 func marshalStringSlice(v []string) (string, error) {

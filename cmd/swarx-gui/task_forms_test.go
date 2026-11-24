@@ -5,7 +5,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -26,9 +25,10 @@ func TestWorkbenchConversationAndDispatchForms(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(state) })
 
-	// Never run a real foreground CLI in this test. The daemon has no ACP
-	// runtime and its resolver uses synthetic availability for codex-acp.
+	// Never run a real foreground CLI in this test. Force SHELL to a missing binary
+	// so foreground shell launch deterministically fails and exercises error feedback.
 	t.Setenv("PATH", t.TempDir())
+	t.Setenv("SHELL", "/nonexistent-swarx-test-shell")
 	st, err := store.Open(ctx, filepath.Join(state, "db.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -94,8 +94,8 @@ func TestWorkbenchConversationAndDispatchForms(t *testing.T) {
 		t.Fatalf("editing draft created tasks: %+v (%v)", tasks, err)
 	}
 	click("开始对话")
-	waitUI(t, tester, "created conversation selected after foreground launch failure", func() bool {
-		return wb.page == pageWorkbench && wb.uiSnap != nil && wb.uiSnap.Task.Title == "Codex"
+	waitUI(t, tester, "created shell conversation selected after foreground launch failure", func() bool {
+		return wb.page == pageWorkbench && wb.uiSnap != nil && wb.uiSnap.Task.Title == "Shell"
 	})
 	if !tester.HasText("对话已创建，终端未能打开") {
 		t.Fatalf("missing foreground failure feedback: %q", tester.Texts())
@@ -105,7 +105,7 @@ func TestWorkbenchConversationAndDispatchForms(t *testing.T) {
 		t.Fatal(err)
 	}
 	if snap.Workspace.RootPath != project || snap.Task.Goal != "" || len(snap.Workers) != 0 ||
-		snap.Task.LeadAgent != protocol.AgentCodex || snap.Task.LeadApprovalMode != protocol.ApprovalLeadDelegated || snap.Task.AllowLeadMerge {
+		snap.Task.LeadAgent != "shell" || snap.Task.LeadApprovalMode != protocol.ApprovalLeadDelegated || snap.Task.AllowLeadMerge {
 		t.Fatalf("unexpected conversation defaults: %+v", snap)
 	}
 
@@ -158,28 +158,18 @@ func TestWorkbenchConversationAndDispatchForms(t *testing.T) {
 		t.Fatalf("new conversation did not prefill active project: %+v", wb.taskComposer)
 	}
 	click("开始对话")
-	waitUI(t, tester, "second conversation distinguished in the same project", func() bool {
-		return wb.page == pageWorkbench && wb.uiSnap != nil && wb.uiSnap.Task.Title == "Codex 2"
+	waitUI(t, tester, "second shell conversation distinguished in the same project", func() bool {
+		return wb.page == pageWorkbench && wb.uiSnap != nil && wb.uiSnap.Task.Title == "Shell 2"
 	})
-	otherProject := t.TempDir()
+	// Optional startup command works without preset dropdowns.
 	tester.Key(ui.Cmd, ui.KeyN)
-	waitUI(t, tester, "conversation presets loaded for the active project", func() bool {
-		return slices.Contains(wb.conversationLaunchOptions(), "预设: verify (codex)")
-	})
-	click("选择 Agent")
-	click("预设: verify (codex)")
-	click("项目目录路径")
-	tester.Key(ui.Cmd, ui.KeyA)
-	tester.Type(otherProject)
-	waitUI(t, tester, "conversation presets loaded for the new project", func() bool {
-		profiles := wb.taskComposer.launchProfiles
-		return profiles != nil && profiles.project == otherProject && !profiles.loading
-	})
+	click("自定义启动命令")
+	tester.Type("mycli --fast")
 	click("开始对话")
-	if !tester.HasText("请选择当前项目可用的 Agent") {
-		t.Fatalf("old project preset did not prompt for a new selection: %q", tester.Texts())
-	}
-	if tasks, err := cli.ListTasks(ctx, client.ListTasksFilter{}); err != nil || len(tasks.Tasks) != 2 {
-		t.Fatalf("expired preset started a conversation: %+v (%v)", tasks, err)
+	waitUI(t, tester, "custom startup command conversation created", func() bool {
+		return wb.page == pageWorkbench && wb.uiSnap != nil && wb.uiSnap.Task.LeadAgent == "mycli --fast" && wb.uiSnap.Task.Title == "mycli"
+	})
+	if tasks, err := cli.ListTasks(ctx, client.ListTasksFilter{}); err != nil || len(tasks.Tasks) != 3 {
+		t.Fatalf("expected 3 created tasks, got %+v (%v)", tasks, err)
 	}
 }

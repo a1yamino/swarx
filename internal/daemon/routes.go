@@ -297,6 +297,38 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, task)
 
+	case "session-binding":
+		if len(segs) != 2 {
+			http.NotFound(w, r)
+			return
+		}
+		if err := s.rejectIfWorkerRequest(r); err != nil {
+			writeError(w, err)
+			return
+		}
+		switch r.Method {
+		case http.MethodPut:
+			var req protocol.BindSessionRequest
+			if err := decodeJSONBody(r, &req, false); err != nil {
+				writeError(w, err)
+				return
+			}
+			resp, err := s.coord.BindTaskSession(r.Context(), taskID, req)
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, resp)
+		case http.MethodDelete:
+			if err := s.coord.ClearTaskSessionBinding(r.Context(), taskID); err != nil {
+				writeError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"cleared": true, "task_id": taskID})
+		default:
+			writeMethodNotAllowed(w, http.MethodPut, http.MethodDelete)
+		}
+
 	case "workers":
 		if err := s.rejectIfWorkerRequest(r); err != nil {
 			writeError(w, err)

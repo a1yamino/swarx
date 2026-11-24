@@ -607,6 +607,39 @@ func (d *testDaemonServer) serveTaskSubroute(w http.ResponseWriter, r *http.Requ
 				Posts:  d.boards[taskID],
 			})
 			return
+		case "session-binding":
+			snap, ok := d.snapshots[taskID]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			switch r.Method {
+			case http.MethodPut:
+				var req protocol.BindSessionRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				b := protocol.SessionBinding{
+					TaskID:            taskID,
+					PTYSessionID:      req.PTYSessionID,
+					Provider:          strings.TrimSpace(req.Provider),
+					ExternalSessionID: strings.TrimSpace(req.ExternalSessionID),
+					Cwd:               strings.TrimSpace(req.Cwd),
+					ResumeArgv:        append([]string(nil), req.ResumeArgv...),
+					UpdatedAt:         time.Now().UTC(),
+				}
+				snap.SessionBinding = &b
+				d.snapshots[taskID] = snap
+				writeTestJSON(w, http.StatusOK, protocol.BindSessionResponse{Binding: b})
+			case http.MethodDelete:
+				snap.SessionBinding = nil
+				d.snapshots[taskID] = snap
+				writeTestJSON(w, http.StatusOK, map[string]any{"cleared": true, "task_id": taskID})
+			default:
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			}
+			return
 		case "complete":
 			d.completedTasks = append(d.completedTasks, taskID)
 			snap := d.snapshots[taskID]
@@ -1995,36 +2028,24 @@ func TestConversationLaunchProjectGroupingAndWorkerConsole(t *testing.T) {
 
 	tt := ui.NewTester(wb.View, 1380, 800)
 
-	// 1. Start a conversation from the welcome screen.
+	// 1. Start a shell-first conversation from the welcome screen.
 	if err := tt.Click("新对话"); err != nil {
 		t.Fatalf("open the welcome conversation composer: %v", err)
 	}
-	waitUI(t, tt, "welcome opens a project and Agent selector", func() bool {
+	waitUI(t, tt, "welcome opens a project and optional startup command composer", func() bool {
 		project, hasProject := tt.Access("项目目录路径")
-		_, hasAgent := tt.Access("选择 Agent")
-		profiles := wb.taskComposer.launchProfiles
-		return hasProject && project.Value == wsDir && hasAgent && profiles != nil && !profiles.loading
+		_, hasStartupCmd := tt.Access("自定义启动命令")
+		_, hasAgentDropdown := tt.Access("选择 Agent")
+		return hasProject && project.Value == wsDir && hasStartupCmd && !hasAgentDropdown
 	})
 
-	if err := tt.Click("选择 Agent"); err != nil {
-		t.Fatalf("open welcome Agent selector: %v", err)
-	}
-	waitUI(t, tt, "extensible launcher targets listed", func() bool {
-		return tt.HasText("claude") &&
-			tt.HasText("预设: codex-verify (codex)") &&
-			tt.HasText("终端: Shell") &&
-			tt.HasText("自定义命令…")
-	})
-	if err := tt.Click("codex"); err != nil {
-		t.Fatalf("select codex target: %v", err)
-	}
 	if err := tt.Click("开始对话"); err != nil {
 		t.Fatalf("start the welcome conversation: %v", err)
 	}
-	waitUI(t, tt, "solo codex session launched with collapsed inspector", func() bool {
+	waitUI(t, tt, "solo shell session launched with collapsed inspector", func() bool {
 		_, canExpand := tt.Access("展开侧栏")
 		return wb.uiSnap != nil &&
-			wb.uiSnap.Task.LeadAgent == protocol.AgentCodex &&
+			wb.uiSnap.Task.LeadAgent == "shell" &&
 			wb.uiSnap.Task.Goal == "" &&
 			wb.uiSnap.Task.LeadApprovalMode == protocol.ApprovalLeadDelegated &&
 			!wb.uiSnap.Task.AllowLeadMerge &&
@@ -2075,14 +2096,14 @@ func TestConversationLaunchProjectGroupingAndWorkerConsole(t *testing.T) {
 		return !wb.shouldShowInspector() && !tt.HasText("Members") && canExpand
 	})
 
-	// 3. Both left-rail launch entries open the same selector.
+	// 3. Both left-rail launch entries open the same shell-first composer.
 	if err := tt.Click("新对话"); err != nil {
 		t.Fatalf("open the global conversation composer: %v", err)
 	}
-	waitUI(t, tt, "global entry offers project and Agent selection", func() bool {
+	waitUI(t, tt, "global entry offers project and optional startup command", func() bool {
 		_, hasProject := tt.Access("项目目录路径")
-		_, hasAgent := tt.Access("选择 Agent")
-		return hasProject && hasAgent
+		_, hasStartupCmd := tt.Access("自定义启动命令")
+		return hasProject && hasStartupCmd
 	})
 	if err := tt.Click("返回"); err != nil {
 		t.Fatalf("dismiss the global conversation composer: %v", err)
@@ -2092,31 +2113,26 @@ func TestConversationLaunchProjectGroupingAndWorkerConsole(t *testing.T) {
 	}
 	waitUI(t, tt, "project uses the same conversation composer", func() bool {
 		project, hasProject := tt.Access("项目目录路径")
-		_, hasAgent := tt.Access("选择 Agent")
+		_, hasStartupCmd := tt.Access("自定义启动命令")
 		_, canStart := tt.Access("开始对话")
-		return len(wb.uiTasks) == 1 && hasProject && project.Value == wsDir && hasAgent && canStart
+		return len(wb.uiTasks) == 1 && hasProject && project.Value == wsDir && hasStartupCmd && canStart
 	})
-	if err := tt.Click("选择 Agent"); err != nil {
-		t.Fatalf("open project Agent selector: %v", err)
+	if err := tt.Click("自定义启动命令"); err != nil {
+		t.Fatalf("focus optional startup command: %v", err)
 	}
-	waitUI(t, tt, "agy option visible", func() bool {
-		return tt.HasText("agy")
-	})
-	if err := tt.Click("agy"); err != nil {
-		t.Fatalf("select agy target: %v", err)
-	}
+	tt.Type("agy")
 	if err := tt.Click("开始对话"); err != nil {
 		t.Fatalf("start the project's second conversation: %v", err)
 	}
 	waitUI(t, tt, "second parallel session visible under workspace group", func() bool {
 		_, hasProject := tt.AccessByRole(ui.RoleButton, "折叠项目 "+wsDir)
-		_, hasCodex := tt.AccessByRole(ui.RoleButton, soloTitle)
+		_, hasFirst := tt.AccessByRole(ui.RoleButton, soloTitle)
 		_, hasAgy := tt.AccessByRole(ui.RoleButton, "Antigravity")
 		return len(wb.uiTasks) == 2 &&
 			wb.uiSnap != nil &&
 			wb.uiSnap.Task.LeadAgent == protocol.AgentAntigravity &&
 			wb.uiSessionID != "" && wb.uiSessionID != soloSessionID &&
-			hasProject && hasCodex && hasAgy
+			hasProject && hasFirst && hasAgy
 	})
 	secondSessionID, secondTitle := wb.uiSessionID, wb.uiSnap.Task.Title
 	if err := tt.Click("折叠项目 " + wsDir); err != nil {

@@ -15,9 +15,8 @@ import (
 )
 
 type guiPrefs struct {
-	RailWidth         float32 `json:"rail_width,omitempty"`
-	SplitWidth        float32 `json:"split_width,omitempty"`
-	QuickLaunchTarget string  `json:"quick_launch_target,omitempty"`
+	RailWidth  float32 `json:"rail_width,omitempty"`
+	SplitWidth float32 `json:"split_width,omitempty"`
 }
 
 func defaultGUIPrefsPath() string {
@@ -59,12 +58,8 @@ func (w *Workbench) loadPrefs() {
 	if p.SplitWidth >= 280 && p.SplitWidth <= 900 {
 		w.splitW = p.SplitWidth
 	}
-	if strings.TrimSpace(p.QuickLaunchTarget) != "" {
-		w.quickLaunchTarget = p.QuickLaunchTarget
-	}
 	w.lastSavedRailW = w.railW
 	w.lastSavedSplitW = w.splitW
-	w.lastSavedTarget = w.quickLaunchTarget
 	w.prefsLoaded = true
 }
 
@@ -73,8 +68,7 @@ func (w *Workbench) maybeSavePrefs() {
 		return
 	}
 	if w.railW == w.lastSavedRailW &&
-		w.splitW == w.lastSavedSplitW &&
-		w.quickLaunchTarget == w.lastSavedTarget {
+		w.splitW == w.lastSavedSplitW {
 		return
 	}
 	now := time.Now()
@@ -84,12 +78,10 @@ func (w *Workbench) maybeSavePrefs() {
 	w.prefsSaveAt = now
 	w.lastSavedRailW = w.railW
 	w.lastSavedSplitW = w.splitW
-	w.lastSavedTarget = w.quickLaunchTarget
 
 	p := guiPrefs{
-		RailWidth:         w.railW,
-		SplitWidth:        w.splitW,
-		QuickLaunchTarget: w.quickLaunchTarget,
+		RailWidth:  w.railW,
+		SplitWidth: w.splitW,
 	}
 	path := w.prefsPath
 	go func() {

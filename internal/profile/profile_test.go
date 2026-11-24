@@ -324,3 +324,21 @@ profiles:
 		t.Fatalf("unexpected list-form parse: %+v", listCfg)
 	}
 }
+
+func TestShellLeadDoesNotSynthesizeBrokenSelfProfile(t *testing.T) {
+	res, err := Resolve(ResolveOptions{
+		DisableGlobal: true,
+		LeadAgent:     "shell",
+		LookPath:      fakeLookPath(map[string]string{}),
+	})
+	if err != nil {
+		t.Fatalf("Resolve(shell): %v", err)
+	}
+	if _, hasSelf := res.AllDefined["self"]; hasSelf {
+		t.Fatalf("shell lead must not synthesize a self ACP profile, got %+v", res.AllDefined["self"])
+	}
+	report := res.Validate()
+	if !report.Valid || len(report.Issues) != 0 {
+		t.Fatalf("shell lead validation should be clean, got valid=%v issues=%+v", report.Valid, report.Issues)
+	}
+}

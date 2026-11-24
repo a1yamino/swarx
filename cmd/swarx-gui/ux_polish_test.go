@@ -252,7 +252,7 @@ func TestKeyboardShortcutsCommandPaletteAndPrefsPersistence(t *testing.T) {
 	})
 	tt.Key(0, ui.KeyEnter)
 	waitUI(t, tt, "palette opens the conversation composer", func() bool {
-		return wb.page == pageNewTask && tt.HasText("选择 Agent") && !tt.HasText("任务目标")
+		return wb.page == pageNewTask && tt.HasText("自定义启动命令") && !tt.HasText("任务目标")
 	})
 	tt.Key(0, ui.KeyEscape)
 	waitUI(t, tt, "Escape closed the conversation composer", func() bool {
@@ -303,7 +303,6 @@ func TestKeyboardShortcutsCommandPaletteAndPrefsPersistence(t *testing.T) {
 	// Mutate prefs & trigger frame; prefs file persists and reloads into a fresh Workbench.
 	wb.railW = 312
 	wb.splitW = 544
-	wb.quickLaunchTarget = launchTargetShell
 	tt.Frame()
 	waitUI(t, tt, "prefs persisted on disk", func() bool {
 		b, err := os.ReadFile(prefsPath)
@@ -312,9 +311,8 @@ func TestKeyboardShortcutsCommandPaletteAndPrefsPersistence(t *testing.T) {
 
 	wb2 := NewWorkbench(client, "", "")
 	wb2.EnablePrefs(prefsPath)
-	if wb2.railW != 312 || wb2.splitW != 544 || wb2.quickLaunchTarget != launchTargetShell {
-		t.Fatalf("expected persisted prefs (312, 544, %q), got (%v, %v, %q)",
-			launchTargetShell, wb2.railW, wb2.splitW, wb2.quickLaunchTarget)
+	if wb2.railW != 312 || wb2.splitW != 544 {
+		t.Fatalf("expected persisted prefs (312, 544), got (%v, %v)", wb2.railW, wb2.splitW)
 	}
 }
 

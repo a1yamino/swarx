@@ -776,6 +776,10 @@ func (c *Coordinator) GetTaskSnapshot(ctx context.Context, taskID string) (proto
 	if err != nil {
 		return protocol.TaskSnapshot{}, err
 	}
+	sessionBinding, err := c.store.GetTaskSessionBinding(ctx, taskID)
+	if err != nil {
+		return protocol.TaskSnapshot{}, err
+	}
 	workers, err := c.store.ListWorkers(ctx, taskID)
 	if err != nil {
 		return protocol.TaskSnapshot{}, err
@@ -923,6 +927,7 @@ func (c *Coordinator) GetTaskSnapshot(ctx context.Context, taskID string) (proto
 	return protocol.TaskSnapshot{
 		Task:               task,
 		Workspace:          ws,
+		SessionBinding:     sessionBinding,
 		Workers:            workers,
 		MemberCursors:      cursors,
 		WorkerStates:       workerStates,
@@ -936,6 +941,46 @@ func (c *Coordinator) GetTaskSnapshot(ctx context.Context, taskID string) (proto
 func hasWaitingMergeForWorker(m map[string]protocol.MergeConflictInfo, workerID string) bool {
 	_, ok := m[workerID]
 	return ok
+}
+
+// BindTaskSession records or replaces the latest external interactive CLI
+// session bound to a task and broadcasts a task_updated event.
+func (c *Coordinator) BindTaskSession(ctx context.Context, taskID string, req protocol.BindSessionRequest) (protocol.BindSessionResponse, error) {
+	task, err := c.store.GetTask(ctx, taskID)
+	if err != nil {
+		return protocol.BindSessionResponse{}, err
+	}
+	provider := strings.TrimSpace(req.Provider)
+	if provider == "" {
+		return protocol.BindSessionResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "provider is required")
+	}
+	binding, err := c.store.UpsertTaskSessionBinding(ctx, protocol.SessionBinding{
+		TaskID:            task.ID,
+		PTYSessionID:      req.PTYSessionID,
+		Provider:          provider,
+		ExternalSessionID: req.ExternalSessionID,
+		Cwd:               req.Cwd,
+		ResumeArgv:        req.ResumeArgv,
+	})
+	if err != nil {
+		return protocol.BindSessionResponse{}, err
+	}
+	c.events.PublishStream(protocol.StreamTaskUpdated, task.ID, task)
+	return protocol.BindSessionResponse{Binding: binding}, nil
+}
+
+// ClearTaskSessionBinding removes any stored external CLI session binding for
+// a task and broadcasts a task_updated event.
+func (c *Coordinator) ClearTaskSessionBinding(ctx context.Context, taskID string) error {
+	task, err := c.store.GetTask(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	if err := c.store.DeleteTaskSessionBinding(ctx, task.ID); err != nil {
+		return err
+	}
+	c.events.PublishStream(protocol.StreamTaskUpdated, task.ID, task)
+	return nil
 }
 
 // RenameTask updates a task's display title and broadcasts a task_updated event.

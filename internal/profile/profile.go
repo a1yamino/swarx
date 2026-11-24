@@ -159,7 +159,9 @@ func Resolve(opts ResolveOptions) (*ResolvedSet, error) {
 
 	// 1) Synthesize default `self` profile matching foreground lead CLI with
 	// empty model/thinking so official CLI defaults are inherited automatically.
-	if lead := normalizeAgent(opts.LeadAgent); lead != "" {
+	// Plain shell sessions ("shell") are interactive terminals rather than ACP
+	// background drivers, so skip synthesizing `self` for them.
+	if lead := normalizeAgent(opts.LeadAgent); lead != "" && lead != "shell" && lead != "终端" && !strings.ContainsAny(lead, " \t") {
 		defined["self"] = Profile{
 			ID:      "self",
 			Agent:   lead,

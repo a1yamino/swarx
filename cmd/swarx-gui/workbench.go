@@ -17,6 +17,7 @@ import (
 
 	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/sessionhook"
 )
 
 const (
@@ -101,14 +102,12 @@ type Workbench struct {
 	copyTextFn   func(string)
 
 	// UI-thread-only state (accessed exclusively inside View).
-	page                 workbenchPage
-	profileBack          workbenchPage
-	profileEditor        profileEditor
-	taskComposer         taskComposer
-	selectedWorkspace    string
-	quickLaunchTarget    string
-	quickLaunchCustomCmd string
-	collapsedProjects    map[string]bool
+	page              workbenchPage
+	profileBack       workbenchPage
+	profileEditor     profileEditor
+	taskComposer      taskComposer
+	selectedWorkspace string
+	collapsedProjects map[string]bool
 	focusTerminal        bool
 	railW                float32
 	splitW               float32
@@ -152,7 +151,11 @@ type Workbench struct {
 	lastSavedRailW  float32
 	lastSavedSplitW float32
 
-	lastSavedTarget string
+	autoHooksEnabled bool
+	autoHooksBinary  string
+	autoHooksOpts    *sessionhook.Options
+	autoHooksOnce    sync.Once
+
 	lastOSBadge     int
 	lastOSTitle     string
 	lastOSTopKey    string
@@ -1364,6 +1367,12 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 			label := "终端"
 			if w.uiSnap != nil {
 				label = formatAgentName(w.uiSnap.Task.LeadAgent)
+				if b := w.uiSnap.SessionBinding; b != nil && strings.TrimSpace(b.Provider) != "" {
+					providerLabel := formatAgentName(b.Provider)
+					if !strings.EqualFold(label, providerLabel) {
+						label = label + " · " + providerLabel
+					}
+				}
 			}
 			ui.Text(c, label).Bold().FontSize(12).SingleLine().Grow(1)
 			taskID := w.uiTaskID
@@ -1396,6 +1405,9 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 							w.setNotice(fmt.Sprintf("重连终端失败：%v", err))
 						}
 					})
+				}
+				if m.Item("清除会话绑定").Disabled(w.uiSnap == nil || w.uiSnap.SessionBinding == nil).Chosen() {
+					w.clearSessionBinding(taskID)
 				}
 				if m.Item("查看 Diff").Disabled(taskID == "").Chosen() {
 					w.inspectorOverride[taskID] = true
@@ -1443,8 +1455,28 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 					ui.Text(c, "终端未连接").Bold().FontSize(14)
 					ui.Text(c, w.uiSnap.Workspace.RootPath).TextColor(t.TextMuted).FontSize(12)
 					if !w.uiSnap.Task.Status.Terminal() {
-						if ui.PrimaryButton(c.Key("center-open-lead"), "打开终端").Padding(6, 16).Clicked() {
-							w.openLead(w.uiSnap.Task.ID)
+						if b := w.uiSnap.SessionBinding; b != nil && len(b.ResumeArgv) > 0 {
+							providerLabel := formatAgentName(b.Provider)
+							hint := fmt.Sprintf("已记录 %s 会话", providerLabel)
+							if sid := strings.TrimSpace(b.ExternalSessionID); sid != "" {
+								if len(sid) > 12 {
+									sid = sid[:12] + "…"
+								}
+								hint += " (" + sid + ")"
+							}
+							ui.Text(c, hint).TextColor(t.TextMuted).FontSize(12)
+							ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+								if ui.PrimaryButton(c.Key("center-resume-bound"), fmt.Sprintf("恢复 %s 会话", providerLabel)).Padding(6, 16).Clicked() {
+									w.resumeBoundSession(w.uiSnap.Task.ID)
+								}
+								if ui.Button(c.Key("center-open-shell"), "打开空 Shell").Padding(6, 14).Clicked() {
+									w.openShell(w.uiSnap.Task.ID)
+								}
+							})
+						} else {
+							if ui.PrimaryButton(c.Key("center-open-lead"), "打开终端").Padding(6, 16).Clicked() {
+								w.openLead(w.uiSnap.Task.ID)
+							}
 						}
 					}
 				}

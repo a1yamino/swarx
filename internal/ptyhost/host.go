@@ -182,9 +182,20 @@ func (m *Manager) Start(opts StartOptions) (*Session, error) {
 		cwd, _ = os.Getwd()
 	}
 
+	ptyEnv := make(map[string]string, len(opts.Env)+2)
+	for k, v := range opts.Env {
+		ptyEnv[k] = v
+	}
+	ptyEnv["SWARX_PTY_SESSION_ID"] = opts.ID
+	if strings.TrimSpace(opts.TaskID) != "" {
+		if _, exists := ptyEnv["SWARX_TASK_ID"]; !exists {
+			ptyEnv["SWARX_TASK_ID"] = opts.TaskID
+		}
+	}
+
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = cwd
-	cmd.Env = buildPTYEnv(opts.Env)
+	cmd.Env = buildPTYEnv(ptyEnv)
 
 	ws := &pty.Winsize{
 		Cols: uint16(opts.Cols),

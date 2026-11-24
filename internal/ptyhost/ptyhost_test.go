@@ -654,3 +654,33 @@ func TestBuildPTYEnvStripsNoColorAndHeadlessVars(t *testing.T) {
 		t.Fatalf("SWARX_TASK_ID = %q, want task_abc", got["SWARX_TASK_ID"])
 	}
 }
+
+func TestSessionInjectsSwarxPTYAndTaskEnv(t *testing.T) {
+	mgr := NewManager()
+
+	outFile := filepath.Join(t.TempDir(), "pty-env.txt")
+	sess, err := mgr.Start(StartOptions{
+		WorkspaceID:   "ws_1",
+		TaskID:        "task_env_1",
+		Command:       "/bin/sh",
+		Args:          []string{"-c", `printf '%s|%s\n' "$SWARX_PTY_SESSION_ID" "$SWARX_TASK_ID" > ` + outFile},
+		Cwd:           t.TempDir(),
+		DisableMirror: true,
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = mgr.CloseSession(sess.ID()) })
+	waitUntil(t, 3*time.Second, "env file written by PTY child", func() bool {
+		b, err := os.ReadFile(outFile)
+		return err == nil && len(bytes.TrimSpace(b)) > 0
+	})
+	raw, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	want := sess.ID() + "|task_env_1"
+	if got := strings.TrimSpace(string(raw)); got != want {
+		t.Fatalf("PTY child env = %q, want %q", got, want)
+	}
+}

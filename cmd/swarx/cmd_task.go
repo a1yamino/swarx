@@ -110,6 +110,7 @@ func (a *App) cmdCreate(ctx context.Context, g *globalOpts, args []string) int {
 	if err != nil {
 		return a.fail(*g, err)
 	}
+	a.maybeAutoBindCurrentSession(ctx, cli, resp.Task.ID, req.WorkspacePath)
 	return a.succeed(*g, resp, func(w io.Writer) {
 		fmt.Fprintf(w, "Created task %s: %s (status=%s, approval=%s, allow_lead_merge=%v)\n",
 			resp.Task.ID, resp.Task.Title, resp.Task.Status, resp.Task.LeadApprovalMode, resp.Task.AllowLeadMerge)

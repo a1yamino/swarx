@@ -1,11 +1,8 @@
 package main
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +15,7 @@ import (
 
 	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/sessionhook"
 )
 
 const maxCachedTerminals = 4
@@ -36,6 +34,7 @@ const (
 	findTerminal terminalAction = iota
 	startTerminal
 	resumeTerminal
+	openShellTerminal
 	reconnectTerminal
 )
 
@@ -49,6 +48,50 @@ func (w *Workbench) StartAndAttachPTY(ctx context.Context, taskID string) error 
 
 func (w *Workbench) ResumeAndAttachPTY(ctx context.Context, taskID string) error {
 	return w.connectTaskTerminal(ctx, taskID, resumeTerminal)
+}
+
+func (w *Workbench) OpenShellAndAttachPTY(ctx context.Context, taskID string) error {
+	return w.connectTaskTerminal(ctx, taskID, openShellTerminal)
+}
+
+// EnableAutoSessionHooks lazily registers Swarx's SessionStart hook once per
+// desktop session when the first interactive terminal is started, touching only
+// supported CLIs that are already installed and have an existing config dir.
+// Set SWARX_NO_AUTO_HOOKS=1 to opt out.
+func (w *Workbench) EnableAutoSessionHooks(swarxBinary string) {
+	w.mu.Lock()
+	w.autoHooksEnabled = true
+	w.autoHooksBinary = strings.TrimSpace(swarxBinary)
+	w.mu.Unlock()
+}
+
+func (w *Workbench) ensureAutoSessionHooksOnce() {
+	w.mu.Lock()
+	enabled := w.autoHooksEnabled
+	bin := w.autoHooksBinary
+	customOpts := w.autoHooksOpts
+	w.mu.Unlock()
+	if !enabled || strings.TrimSpace(os.Getenv("SWARX_NO_AUTO_HOOKS")) != "" {
+		return
+	}
+	w.autoHooksOnce.Do(func() {
+		opts := sessionhook.Options{BinaryPath: bin}
+		if customOpts != nil {
+			opts = *customOpts
+			if opts.BinaryPath == "" {
+				opts.BinaryPath = bin
+			}
+		}
+		if opts.BinaryPath == "" {
+			if found, err := exec.LookPath("swarx"); err == nil {
+				opts.BinaryPath = found
+			}
+		}
+		if opts.BinaryPath == "" {
+			return
+		}
+		_, _ = sessionhook.EnsureDetectedOnce(opts)
+	})
 }
 
 // A task switch and an SSE refresh can both request a connection. Serialize
@@ -119,14 +162,15 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 			closeTerminalView(stale.term, stale.conn)
 		}
 
-		if action != startTerminal && action != resumeTerminal {
+		if action != startTerminal && action != resumeTerminal && action != openShellTerminal {
 			w.requestRedraw()
 			return nil
 		}
 		if !hasTask {
 			return fmt.Errorf("请先选择对话")
 		}
-		req, err := w.leadTerminalRequest(snap, action == resumeTerminal)
+		w.ensureAutoSessionHooksOnce()
+		req, err := w.leadTerminalRequest(snap, action)
 		if err != nil {
 			return err
 		}
@@ -281,7 +325,7 @@ func (w *Workbench) handleTerminalLink(taskID, link string) bool {
 	return true
 }
 
-func (w *Workbench) leadTerminalRequest(snap protocol.TaskSnapshot, resume bool) (protocol.CreatePTYRequest, error) {
+func (w *Workbench) leadTerminalRequest(snap protocol.TaskSnapshot, action terminalAction) (protocol.CreatePTYRequest, error) {
 	task := snap.Task
 	req := protocol.CreatePTYRequest{
 		TaskID: task.ID, WorkspacePath: snap.Workspace.RootPath, Cwd: snap.Workspace.RootPath,
@@ -292,10 +336,42 @@ func (w *Workbench) leadTerminalRequest(snap protocol.TaskSnapshot, resume bool)
 		req.Command = w.defaultCmd
 		return req, nil
 	}
+
+	if action == openShellTerminal {
+		return w.loginShellRequest(req, snap.Workspace.RootPath)
+	}
+
+	// Generic resume path: when an external CLI bound a resumable command for
+	// this task (via `swarx session bind` or a CLI hook), execute it directly
+	// without hardcoding any specific agent CLI.
+	if action == resumeTerminal && snap.SessionBinding != nil && len(snap.SessionBinding.ResumeArgv) > 0 {
+		argv := snap.SessionBinding.ResumeArgv
+		bin, err := exec.LookPath(argv[0])
+		if err != nil {
+			return req, fmt.Errorf("未找到恢复命令程序 %s，请安装后重试", argv[0])
+		}
+		absBin, err := filepath.Abs(bin)
+		if err != nil {
+			return req, err
+		}
+		req.Command = absBin
+		if len(argv) > 1 {
+			req.Args = append([]string(nil), argv[1:]...)
+		}
+		req.Cwd = pickExistingDir(snap.SessionBinding.Cwd, req.Cwd, w.workspaceDir)
+		return req, nil
+	}
+
+	rawLead := strings.TrimSpace(task.LeadAgent)
+	agent := strings.ToLower(rawLead)
+	if rawLead == "" || agent == "shell" || agent == "终端" {
+		return w.loginShellRequest(req, snap.Workspace.RootPath)
+	}
+
 	// Agent startup arguments are passed directly as argv. Nothing is typed
 	// into a running terminal, including when a window simply reconnects.
-	// When Goal is empty (quick-launch clean session), start the interactive CLI
-	// cleanly with zero injected prompt while keeping SWARX_SOCKET/SWARX_TASK_ID.
+	// When Goal is empty, start the CLI cleanly with zero injected prompt while
+	// preserving SWARX_SOCKET/SWARX_TASK_ID.
 	goal := strings.TrimSpace(task.Goal)
 	var prompt string
 	if goal != "" {
@@ -308,54 +384,26 @@ func (w *Workbench) leadTerminalRequest(snap protocol.TaskSnapshot, resume bool)
 			task.ID, task.ID, task.LeadApprovalMode, mergeAuth, task.Goal,
 		)
 	}
-	var sessionCwd string
-	rawLead := strings.TrimSpace(task.LeadAgent)
-	agent := strings.ToLower(rawLead)
+
 	switch agent {
 	case protocol.AgentCodex, "codex-acp":
 		agent = protocol.AgentCodex
-		if resume {
-			if sid, scwd := findCodexSessionForTask(snap); sid != "" {
-				req.Args = []string{"resume", sid}
-				sessionCwd = scwd
-			} else if goal == "" {
-				req.Args = []string{"resume", "--last"}
-			} else {
-				req.Args = []string{prompt}
-			}
-		} else if goal != "" {
+		if goal != "" {
 			req.Args = []string{prompt}
 		}
 	case "antigravity", protocol.AgentAntigravity:
 		agent = protocol.AgentAntigravity
-		if resume && goal == "" {
-			req.Args = []string{"--continue"}
-		} else if goal != "" {
+		if goal != "" {
 			req.Args = []string{"--prompt-interactive", prompt}
 		}
-	case "shell", "终端":
-		shellBin := strings.TrimSpace(os.Getenv("SHELL"))
-		if shellBin == "" {
-			shellBin = "/bin/zsh"
-		}
-		bin, err := exec.LookPath(shellBin)
-		if err != nil {
-			return req, fmt.Errorf("未找到终端程序 %s，请安装后重试", shellBin)
-		}
-		req.Command, err = filepath.Abs(bin)
-		if err == nil {
-			req.Args = []string{"-l"}
-		}
-		req.Cwd = pickExistingDir(req.Cwd, sessionCwd, w.workspaceDir)
-		return req, err
 	default:
 		fields := strings.Fields(rawLead)
 		if len(fields) == 0 {
-			return req, fmt.Errorf("请指定负责人或启动命令")
+			return w.loginShellRequest(req, snap.Workspace.RootPath)
 		}
 		bin, err := exec.LookPath(fields[0])
 		if err != nil {
-			return req, fmt.Errorf("未找到负责人程序 %s，请安装后重试", fields[0])
+			return req, fmt.Errorf("未找到启动程序 %s，请安装后重试", fields[0])
 		}
 		req.Command, err = filepath.Abs(bin)
 		if err != nil {
@@ -367,7 +415,7 @@ func (w *Workbench) leadTerminalRequest(snap protocol.TaskSnapshot, resume bool)
 		if goal != "" {
 			req.Args = append(req.Args, prompt)
 		}
-		req.Cwd = pickExistingDir(req.Cwd, sessionCwd, w.workspaceDir)
+		req.Cwd = pickExistingDir(req.Cwd, w.workspaceDir)
 		return req, nil
 	}
 	bin, err := exec.LookPath(agent)
@@ -376,8 +424,25 @@ func (w *Workbench) leadTerminalRequest(snap protocol.TaskSnapshot, resume bool)
 	}
 	req.Command, err = filepath.Abs(bin)
 	if err == nil {
-		req.Cwd = pickExistingDir(req.Cwd, sessionCwd, w.workspaceDir)
+		req.Cwd = pickExistingDir(req.Cwd, w.workspaceDir)
 	}
+	return req, err
+}
+
+func (w *Workbench) loginShellRequest(req protocol.CreatePTYRequest, workspacePath string) (protocol.CreatePTYRequest, error) {
+	shellBin := strings.TrimSpace(os.Getenv("SHELL"))
+	if shellBin == "" {
+		shellBin = "/bin/zsh"
+	}
+	bin, err := exec.LookPath(shellBin)
+	if err != nil {
+		return req, fmt.Errorf("未找到终端程序 %s，请安装后重试", shellBin)
+	}
+	req.Command, err = filepath.Abs(bin)
+	if err == nil {
+		req.Args = []string{"-l"}
+	}
+	req.Cwd = pickExistingDir(workspacePath, req.Cwd, w.workspaceDir)
 	return req, err
 }
 
@@ -395,159 +460,6 @@ func pickExistingDir(candidates ...string) string {
 		return home
 	}
 	return "/"
-}
-
-type codexRolloutMeta struct {
-	Timestamp string `json:"timestamp"`
-	Type      string `json:"type"`
-	Payload   struct {
-		ID             string `json:"id"`
-		SessionID      string `json:"session_id"`
-		ParentThreadID string `json:"parent_thread_id"`
-		Timestamp      string `json:"timestamp"`
-		Cwd            string `json:"cwd"`
-	} `json:"payload"`
-}
-
-func findCodexSessionForTask(snap protocol.TaskSnapshot) (sessionID, sessionCwd string) {
-	codexHome := strings.TrimSpace(os.Getenv("CODEX_HOME"))
-	if codexHome == "" {
-		home, err := os.UserHomeDir()
-		if err != nil || home == "" {
-			return "", ""
-		}
-		codexHome = filepath.Join(home, ".codex")
-	}
-	sessionsRoot := filepath.Join(codexHome, "sessions")
-	if info, err := os.Stat(sessionsRoot); err != nil || !info.IsDir() {
-		return "", ""
-	}
-
-	workerSessions := make(map[string]bool, len(snap.Workers))
-	for _, wk := range snap.Workers {
-		if id := strings.TrimSpace(wk.NativeSessionID); id != "" {
-			workerSessions[id] = true
-		}
-	}
-
-	taskCreated := snap.Task.CreatedAt
-	taskRoot := cleanPathForCompare(snap.Workspace.RootPath)
-
-	var (
-		bestByTaskID    string
-		bestByTaskCwd   string
-		bestByTaskDelta = math.MaxFloat64
-
-		bestByCwd    string
-		bestByCwdDir string
-		bestCwdDelta = math.MaxFloat64
-	)
-
-	_ = filepath.WalkDir(sessionsRoot, func(path string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
-			return nil
-		}
-		if !taskCreated.IsZero() {
-			if info, err := d.Info(); err == nil && info.ModTime().Before(taskCreated.Add(-1*time.Minute)) {
-				return nil
-			}
-		}
-
-		meta, mentionsTask, sessTime, ok := readCodexRolloutCandidate(path, snap.Task.ID)
-		if !ok {
-			return nil
-		}
-		if meta.Payload.ParentThreadID != "" {
-			return nil
-		}
-		sid := strings.TrimSpace(meta.Payload.ID)
-		if sid == "" {
-			sid = strings.TrimSpace(meta.Payload.SessionID)
-		}
-		if sid == "" || workerSessions[sid] {
-			return nil
-		}
-
-		delta := 0.0
-		if !taskCreated.IsZero() && !sessTime.IsZero() {
-			delta = math.Abs(sessTime.Sub(taskCreated).Seconds())
-		}
-
-		if mentionsTask {
-			if bestByTaskID == "" || delta < bestByTaskDelta {
-				bestByTaskID = sid
-				bestByTaskCwd = meta.Payload.Cwd
-				bestByTaskDelta = delta
-			}
-		}
-
-		if taskRoot != "" && cleanPathForCompare(meta.Payload.Cwd) == taskRoot {
-			if taskCreated.IsZero() || sessTime.IsZero() || !sessTime.Before(taskCreated.Add(-15*time.Second)) {
-				if bestByCwd == "" || delta < bestCwdDelta {
-					bestByCwd = sid
-					bestByCwdDir = meta.Payload.Cwd
-					bestCwdDelta = delta
-				}
-			}
-		}
-		return nil
-	})
-
-	if bestByTaskID != "" {
-		return bestByTaskID, bestByTaskCwd
-	}
-	return bestByCwd, bestByCwdDir
-}
-
-func readCodexRolloutCandidate(path, taskID string) (meta codexRolloutMeta, mentionsTask bool, sessTime time.Time, ok bool) {
-	f, err := os.Open(path)
-	if err != nil {
-		return meta, false, time.Time{}, false
-	}
-	defer f.Close()
-
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	if !scanner.Scan() {
-		return meta, false, time.Time{}, false
-	}
-	firstLine := scanner.Text()
-	if err := json.Unmarshal([]byte(firstLine), &meta); err != nil || meta.Type != "session_meta" {
-		return meta, false, time.Time{}, false
-	}
-	tsRaw := strings.TrimSpace(meta.Payload.Timestamp)
-	if tsRaw == "" {
-		tsRaw = strings.TrimSpace(meta.Timestamp)
-	}
-	if tsRaw != "" {
-		if parsed, err := time.Parse(time.RFC3339Nano, tsRaw); err == nil {
-			sessTime = parsed
-		}
-	}
-	if taskID != "" {
-		if strings.Contains(firstLine, taskID) {
-			mentionsTask = true
-		} else {
-			for scanner.Scan() {
-				if strings.Contains(scanner.Text(), taskID) {
-					mentionsTask = true
-					break
-				}
-			}
-		}
-	}
-	return meta, mentionsTask, sessTime, true
-}
-
-func cleanPathForCompare(p string) string {
-	p = strings.TrimSpace(p)
-	if p == "" {
-		return ""
-	}
-	if resolved, err := filepath.EvalSymlinks(p); err == nil {
-		return filepath.Clean(resolved)
-	}
-	return filepath.Clean(p)
 }
 
 func (w *Workbench) terminalExited(id string, code int) {

@@ -33,8 +33,8 @@ After executable changes to the CLI, daemon, MCP server, or desktop app pass fin
 ```bash
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-./install.py --without-codex
-# Use --with-codex when the user selects the Codex skill and MCP integration.
+./install.sh
+# Client integrations (skills, MCP, hooks) are configured on demand via `swarx setup <codex|agy|claude>`.
 
 # Verify the installed binaries, startup, and signature.
 which swarx swarx-gui

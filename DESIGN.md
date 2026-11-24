@@ -14,19 +14,19 @@ Swarx 是一个本地多智能体协作运行时与工作台。核心采用 **Sk
 
 ### 在桌面工作台开始
 
-选择「新对话」，选定项目目录和前台 Agent 或 Shell 后打开终端。项目旁的加号会预选该项目。切换对话可接回仍在运行的终端。需要协作时再派出成员。
+选择「新对话」，选定项目目录即可打开干净的空 Shell 终端（也可按需填写自定义启动命令）。项目旁的加号会预选该项目。切换对话可接回仍在运行的终端；若在终端内运行的外部 CLI 通过通用 `swarx session bind` 或可选 hook 上报了会话映射，终端退出或重启后可直接按记录的恢复命令续接，也可随时选择打开空 Shell 或清除绑定。需要协作时再派出成员。
 
 「成员配置」可新增或编辑全局、项目预设。保存后可查看驱动是否可用。项目已有派工白名单时，加入白名单需单独授权。在 Swarm 面板的 Members 页点击「派出成员」，选择本任务可用的预设，填写成员名、角色和分工。合入卡上的「仅本次合入」只处理当前分支，任务级的持续代合入可单独开启或关闭。
 
-### 在 Codex 或 Antigravity CLI 中启用
+### 在 Codex、Antigravity 或 Claude Code 中启用
 
-从仓库根目录运行 `./install.py`，在“接入 Codex”提示中选择 `y`。安装器会安装 CLI、链接本仓库的 Swarx 技能，并用 Codex 注册前台 MCP 服务。在 macOS 上还会安装桌面应用。安装需要 Go 和 Python 3，选择接入时还需要已安装的 Codex CLI。技能链接指向当前仓库，请保留该目录。
+从仓库根目录运行 `./install.sh`，仅安装 `swarx` CLI（在 macOS 上同时安装 `swarx-gui` 与 `/Applications/Swarx.app`），安装过程不改动任何外部客户端配置、不依赖 Python。
 
-脚本环境可直接使用 `./install.py --with-codex`。使用 `--without-codex` 可以跳过 Codex 接入。无交互且未指定任何接入选项时只安装 Swarx。再次接入会复用相同配置；若已有同名服务被禁用或启动命令不同，安装器会提示并保留原配置。接入时会检查运行中的后台是否支持成员专用 MCP 工具；旧后台需在任务和终端结束后重启。桌面托管终端或使用专用 socket 的会话由技能调用本地 CLI，从而连接到该终端对应的任务和后台。运行 `codex mcp get swarx` 可检查注册结果。
-
-在 Codex 输入 `$swarx 帮我拆分这个任务`，或输入 `/skills` 搜索 `swarx`。如果已打开的会话尚未显示新技能，重新启动 Codex。
-
-在 Antigravity CLI 中，运行 `./install.py --with-agy` 安装同一份技能，然后在前台输入 `/swarx` 和任务。两种客户端都需要时可同时指定 `--with-codex --with-agy`。
+- **桌面端懒注册会话记录**：在桌面工作台首次打开空 Shell 时，自动检测本机已安装且已有配置目录的 CLI（如 `~/.codex`、`~/.claude`），无损注册一次 `SessionStart` hook（在非 Swarx 终端内零开销静默退出；可用 `swarx session hook-uninstall <provider|all>` 随时移除，或设 `SWARX_NO_AUTO_HOOKS=1` 关闭）。即使未装任何 hook，在托管终端内调用 `swarx` CLI 时也会按需自动记录当前会话。
+- **按需接入客户端技能与 MCP**：
+  - Codex：运行 `swarx setup codex`（链接技能、在项目目录外校验并注册全局 MCP 服务并安装会话 hook；若已有冲突的同名配置则提示并保留，可用 `codex mcp get swarx` 检查）。随后在 Codex 中输入 `$swarx 帮我拆分这个任务` 或在 `/skills` 选择 `swarx`。
+  - Antigravity CLI：运行 `swarx setup agy` 链接同一份技能，随后在前台输入 `/swarx` 和任务。
+  - Claude Code：运行 `swarx setup claude` 注册会话恢复 hook。
 
 ## 前台对话与后台成员
 

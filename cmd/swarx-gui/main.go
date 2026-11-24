@@ -121,6 +121,7 @@ func main() {
 	daemonCli := newDaemonClient(*socketFlag)
 	wb := NewWorkbench(daemonCli, *workspaceFlag, *cmdFlag)
 	wb.EnablePrefs("")
+	wb.EnableAutoSessionHooks(findSwarxBinary())
 	ctx, cancel := context.WithCancel(context.Background())
 
 	shell := &guiShell{

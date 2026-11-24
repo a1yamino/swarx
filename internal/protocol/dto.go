@@ -112,6 +112,21 @@ type UpdateTaskRequest struct {
 	Title string `json:"title"`
 }
 
+// BindSessionRequest binds an external interactive CLI session to a task so
+// clients can surface and resume it generically.
+type BindSessionRequest struct {
+	Provider          string   `json:"provider"`
+	ExternalSessionID string   `json:"external_session_id,omitempty"`
+	PTYSessionID      string   `json:"pty_session_id,omitempty"`
+	Cwd               string   `json:"cwd,omitempty"`
+	ResumeArgv        []string `json:"resume_argv,omitempty"`
+}
+
+// BindSessionResponse returns the persisted session binding for a task.
+type BindSessionResponse struct {
+	Binding SessionBinding `json:"binding"`
+}
+
 // WorkerRuntimeState captures per-worker live activity, board cursor, and
 // coordination wait/submission state inside TaskSnapshot.
 type WorkerRuntimeState struct {
@@ -131,6 +146,7 @@ type WorkerRuntimeState struct {
 type TaskSnapshot struct {
 	Task               Task                  `json:"task"`
 	Workspace          Workspace             `json:"workspace"`
+	SessionBinding     *SessionBinding       `json:"session_binding,omitempty"`
 	Workers            []Worker              `json:"workers"`
 	MemberCursors      []MemberCursor        `json:"member_cursors,omitempty"`
 	WorkerStates       []WorkerRuntimeState  `json:"worker_states,omitempty"`

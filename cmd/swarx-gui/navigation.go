@@ -133,9 +133,49 @@ func (w *Workbench) openLead(taskID string) {
 		return
 	}
 	w.runAction(func(ctx context.Context) {
-		if err := w.ResumeAndAttachPTY(ctx, taskID); err != nil {
-			w.setNotice(fmt.Sprintf("打开对话失败：%v", err))
+		if err := w.StartAndAttachPTY(ctx, taskID); err != nil {
+			w.setNotice(fmt.Sprintf("打开终端失败：%v", err))
 		}
+	})
+}
+
+func (w *Workbench) resumeBoundSession(taskID string) {
+	if w.uiTerm != nil {
+		w.focusTerminal = true
+		w.requestRedraw()
+		return
+	}
+	w.runAction(func(ctx context.Context) {
+		if err := w.ResumeAndAttachPTY(ctx, taskID); err != nil {
+			w.setNotice(fmt.Sprintf("恢复会话失败：%v", err))
+		}
+	})
+}
+
+func (w *Workbench) openShell(taskID string) {
+	if w.uiTerm != nil {
+		w.focusTerminal = true
+		w.requestRedraw()
+		return
+	}
+	w.runAction(func(ctx context.Context) {
+		if err := w.OpenShellAndAttachPTY(ctx, taskID); err != nil {
+			w.setNotice(fmt.Sprintf("打开空 Shell 失败：%v", err))
+		}
+	})
+}
+
+func (w *Workbench) clearSessionBinding(taskID string) {
+	if strings.TrimSpace(taskID) == "" {
+		return
+	}
+	w.runAction(func(ctx context.Context) {
+		if err := w.client.ClearTaskSessionBinding(ctx, taskID); err != nil {
+			w.setNotice(fmt.Sprintf("清除会话绑定失败：%v", err))
+			return
+		}
+		_ = w.RefreshTask(ctx, taskID)
+		w.setNotice("已清除会话绑定")
 	})
 }
 

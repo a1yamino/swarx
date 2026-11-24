@@ -1434,3 +1434,96 @@ func TestDaemonBoardSeqsApprovalModeAndRemovedRoutes(t *testing.T) {
 		t.Fatalf("expected 405 for GET %s, got %d", protocol.PathProfiles, profResp.StatusCode)
 	}
 }
+
+func TestTaskSessionBindingAPIAndSSE(t *testing.T) {
+	ctx := context.Background()
+	srv, cli, repoDir := startTestDaemon(t, nil)
+
+	created, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: repoDir,
+		Title:         "Empty shell",
+		LeadAgent:     "shell",
+	})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	taskID := created.Task.ID
+
+	// Subscribe to SSE before binding so we observe live updates.
+	sseCtx, sseCancel := context.WithCancel(ctx)
+	defer sseCancel()
+	stream, err := cli.SubscribeEvents(sseCtx, client.SubscribeOptions{TaskID: taskID})
+	if err != nil {
+		t.Fatalf("SubscribeEvents: %v", err)
+	}
+	defer stream.Close()
+	eventsCh := stream.Events()
+
+	// Missing provider must fail with invalid_argument.
+	if _, err := cli.BindTaskSession(ctx, taskID, protocol.BindSessionRequest{ExternalSessionID: "s-1"}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for empty provider, got %v", err)
+	}
+
+	// Worker-authenticated client must be rejected with ErrForbidden.
+	workerCli := client.New(client.Options{
+		SocketPath:       srv.SocketPath(),
+		DisableAutoStart: true,
+		WorkerID:         "w_fake",
+		WorkerToken:      "tok_fake",
+	})
+	defer workerCli.Close()
+	if _, err := workerCli.BindTaskSession(ctx, taskID, protocol.BindSessionRequest{Provider: "mycli"}); !protocol.IsCode(err, protocol.ErrForbidden) {
+		t.Fatalf("expected ErrForbidden for worker bind attempt, got %v", err)
+	}
+
+	// Bind a non-Codex custom CLI session.
+	resp, err := cli.BindTaskSession(ctx, taskID, protocol.BindSessionRequest{
+		Provider:          "mycli",
+		ExternalSessionID: "ext-42",
+		PTYSessionID:      "pty_abc",
+		Cwd:               repoDir,
+		ResumeArgv:        []string{"mycli", "resume", "ext-42"},
+	})
+	if err != nil {
+		t.Fatalf("BindTaskSession: %v", err)
+	}
+	if resp.Binding.Provider != "mycli" || resp.Binding.ExternalSessionID != "ext-42" || resp.Binding.PTYSessionID != "pty_abc" {
+		t.Fatalf("unexpected bind response: %+v", resp.Binding)
+	}
+
+	// Snapshot must expose the binding.
+	snap, err := cli.GetTask(ctx, taskID)
+	if err != nil || snap.SessionBinding == nil {
+		t.Fatalf("expected SessionBinding in TaskSnapshot, got %+v (%v)", snap, err)
+	}
+	if snap.SessionBinding.Provider != "mycli" || len(snap.SessionBinding.ResumeArgv) != 3 || snap.SessionBinding.ResumeArgv[2] != "ext-42" {
+		t.Fatalf("unexpected snapshot binding: %+v", snap.SessionBinding)
+	}
+
+	// SSE must have pushed StreamTaskUpdated.
+	waitTaskUpdated := func(label string) {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case ev := <-eventsCh:
+				if ev.Type == protocol.StreamTaskUpdated && ev.TaskID == taskID {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for StreamTaskUpdated (%s)", label)
+			}
+		}
+	}
+	waitTaskUpdated("bind")
+
+	// Clear the binding and verify both snapshot and SSE update.
+	if err := cli.ClearTaskSessionBinding(ctx, taskID); err != nil {
+		t.Fatalf("ClearTaskSessionBinding: %v", err)
+	}
+	waitTaskUpdated("clear")
+	snapAfter, err := cli.GetTask(ctx, taskID)
+	if err != nil || snapAfter.SessionBinding != nil {
+		t.Fatalf("expected SessionBinding cleared in TaskSnapshot, got %+v (%v)", snapAfter.SessionBinding, err)
+	}
+}

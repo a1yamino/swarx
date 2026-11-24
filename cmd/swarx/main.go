@@ -157,6 +157,10 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return a.cmdComplete(ctx, &globals, subArgs)
 	case "attach":
 		return a.cmdAttach(ctx, &globals, subArgs)
+	case "session":
+		return a.cmdSession(ctx, &globals, subArgs)
+	case "setup":
+		return a.cmdSetup(ctx, &globals, subArgs)
 	case "open":
 		return a.cmdOpen(ctx, &globals, subArgs)
 	case "doctor":
@@ -294,6 +298,8 @@ Commands:
   switch         Switch a worker to another allowlisted profile
   complete       Complete a task after final review
   attach         Attach raw terminal to a daemon-hosted foreground PTY session
+  session        Bind, clear, or manage hooks for external CLI sessions on a task
+  setup          Connect Codex, Antigravity, or Claude Code to Swarx on demand
   open           Open the desktop workbench (optionally focused on --task)
   doctor         Inspect local environment, CLI availability, and daemon status
 

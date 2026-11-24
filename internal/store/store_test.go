@@ -46,11 +46,11 @@ func TestOpenWALForeignKeysAndIdempotentMigrations(t *testing.T) {
 		t.Fatalf("expected foreign_keys=ON, got enabled=%v err=%v", fk, err)
 	}
 	v, err := s.SchemaVersion(ctx)
-	if err != nil || v != 4 {
-		t.Fatalf("expected schema version 4, got v=%d err=%v", v, err)
+	if err != nil || v != 5 {
+		t.Fatalf("expected schema version 5, got v=%d err=%v", v, err)
 	}
 
-	// Verify all 8 required tables exist.
+	// Verify all 9 required tables exist.
 	requiredTables := []string{
 		"workspaces",
 		"tasks",
@@ -60,6 +60,7 @@ func TestOpenWALForeignKeysAndIdempotentMigrations(t *testing.T) {
 		"permission_requests",
 		"pty_sessions",
 		"waiting_merges",
+		"task_session_bindings",
 	}
 	for _, tbl := range requiredTables {
 		var name string
@@ -86,8 +87,8 @@ func TestOpenWALForeignKeysAndIdempotentMigrations(t *testing.T) {
 		t.Fatalf("re-open: %v", err)
 	}
 	defer s2.Close()
-	if v2, err := s2.SchemaVersion(ctx); err != nil || v2 != 4 {
-		t.Fatalf("expected schema version 4 on reopen, got %d (%v)", v2, err)
+	if v2, err := s2.SchemaVersion(ctx); err != nil || v2 != 5 {
+		t.Fatalf("expected schema version 5 on reopen, got %d (%v)", v2, err)
 	}
 }
 
@@ -127,8 +128,8 @@ VALUES ('worker-1', 'task-1', 'Existing worker', 'general', 'self', 'codex', 'se
 	if err != nil || task.LeadWaitSeq != 0 {
 		t.Fatalf("expected legacy task to migrate with lead_wait_seq=0, got %+v (%v)", task, err)
 	}
-	if v, err := s.SchemaVersion(ctx); err != nil || v != 4 {
-		t.Fatalf("expected legacy DB upgraded to schema version 4, got %d (%v)", v, err)
+	if v, err := s.SchemaVersion(ctx); err != nil || v != 5 {
+		t.Fatalf("expected legacy DB upgraded to schema version 5, got %d (%v)", v, err)
 	}
 }
 
@@ -833,5 +834,84 @@ func TestStoreV4LastActivityMemberCursorsBySeqsAndReservedNames(t *testing.T) {
 	}
 	if len(bySeqs) != 3 || bySeqs[0].Seq != 1 || bySeqs[1].Seq != 2 || bySeqs[2].Seq != 4 {
 		t.Fatalf("expected seqs [1, 2, 4] in ASC order, got %+v", bySeqs)
+	}
+}
+
+func TestTaskSessionBindingCRUDAndCascade(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	ws, err := s.EnsureWorkspace(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("EnsureWorkspace: %v", err)
+	}
+	task, err := s.CreateTask(ctx, protocol.Task{
+		WorkspaceID: ws.ID,
+		Title:       "Shell window",
+		LeadAgent:   "shell",
+	})
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	// Initially absent.
+	got, err := s.GetTaskSessionBinding(ctx, task.ID)
+	if err != nil || got != nil {
+		t.Fatalf("expected nil binding initially, got %+v (%v)", got, err)
+	}
+
+	// Missing required fields fail explicitly.
+	if _, err := s.UpsertTaskSessionBinding(ctx, protocol.SessionBinding{TaskID: task.ID}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for missing provider, got %v", err)
+	}
+	if _, err := s.UpsertTaskSessionBinding(ctx, protocol.SessionBinding{TaskID: "task_missing", Provider: "mycli"}); !protocol.IsCode(err, protocol.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for unknown task, got %v", err)
+	}
+
+	// Upsert with arbitrary provider & resume argv.
+	first, err := s.UpsertTaskSessionBinding(ctx, protocol.SessionBinding{
+		TaskID:            task.ID,
+		PTYSessionID:      "pty_1",
+		Provider:          "mycli",
+		ExternalSessionID: "sess-a",
+		Cwd:               ws.RootPath,
+		ResumeArgv:        []string{"mycli", "continue", "sess-a"},
+	})
+	if err != nil {
+		t.Fatalf("UpsertTaskSessionBinding first: %v", err)
+	}
+	if first.Provider != "mycli" || first.ExternalSessionID != "sess-a" || len(first.ResumeArgv) != 3 {
+		t.Fatalf("unexpected first binding: %+v", first)
+	}
+
+	// Replace with another provider (same shell switching CLIs).
+	if _, err := s.UpsertTaskSessionBinding(ctx, protocol.SessionBinding{
+		TaskID:            task.ID,
+		PTYSessionID:      "pty_1",
+		Provider:          "claude",
+		ExternalSessionID: "sess-b",
+		Cwd:               ws.RootPath,
+		ResumeArgv:        []string{"claude", "--resume", "sess-b"},
+	}); err != nil {
+		t.Fatalf("UpsertTaskSessionBinding second: %v", err)
+	}
+	got, err = s.GetTaskSessionBinding(ctx, task.ID)
+	if err != nil || got == nil || got.Provider != "claude" || got.ExternalSessionID != "sess-b" || len(got.ResumeArgv) != 3 || got.ResumeArgv[2] != "sess-b" {
+		t.Fatalf("expected replaced binding, got %+v (%v)", got, err)
+	}
+
+	// Delete clears binding and is idempotent.
+	if err := s.DeleteTaskSessionBinding(ctx, task.ID); err != nil {
+		t.Fatalf("DeleteTaskSessionBinding: %v", err)
+	}
+	if err := s.DeleteTaskSessionBinding(ctx, task.ID); err != nil {
+		t.Fatalf("second DeleteTaskSessionBinding should be idempotent, got %v", err)
+	}
+	got, err = s.GetTaskSessionBinding(ctx, task.ID)
+	if err != nil || got != nil {
+		t.Fatalf("expected nil after delete, got %+v (%v)", got, err)
+	}
+	if err := s.DeleteTaskSessionBinding(ctx, "task_missing"); !protocol.IsCode(err, protocol.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound deleting binding on unknown task, got %v", err)
 	}
 }

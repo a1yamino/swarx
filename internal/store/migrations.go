@@ -160,6 +160,21 @@ CREATE TABLE IF NOT EXISTS waiting_merges (
 		name:    "worker_last_activity",
 		sql:     `ALTER TABLE workers ADD COLUMN last_activity_at TEXT NOT NULL DEFAULT '';`,
 	},
+	{
+		version: 5,
+		name:    "task_session_bindings",
+		sql: `
+CREATE TABLE IF NOT EXISTS task_session_bindings (
+	task_id             TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+	pty_session_id      TEXT NOT NULL DEFAULT '',
+	provider            TEXT NOT NULL,
+	external_session_id TEXT NOT NULL DEFAULT '',
+	cwd                 TEXT NOT NULL DEFAULT '',
+	resume_argv_json    TEXT NOT NULL DEFAULT '[]',
+	updated_at          TEXT NOT NULL
+);
+`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

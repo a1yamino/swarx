@@ -279,6 +279,26 @@ func (c *Client) RenameTask(ctx context.Context, taskID, title string) (*protoco
 	return &resp, nil
 }
 
+// BindTaskSession records or replaces an external CLI session binding for a task.
+func (c *Client) BindTaskSession(ctx context.Context, taskID string, req protocol.BindSessionRequest) (*protocol.BindSessionResponse, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	var resp protocol.BindSessionResponse
+	if err := c.doJSON(ctx, http.MethodPut, taskPath(taskID, "session-binding"), nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// ClearTaskSessionBinding removes any stored external CLI session binding for a task.
+func (c *Client) ClearTaskSessionBinding(ctx context.Context, taskID string) error {
+	if err := requireID("task_id", taskID); err != nil {
+		return err
+	}
+	return c.doJSON(ctx, http.MethodDelete, taskPath(taskID, "session-binding"), nil, nil, nil)
+}
+
 // CompleteTask marks a task completed after lead final review.
 func (c *Client) CompleteTask(ctx context.Context, taskID string, req protocol.CompleteTaskRequest) (*protocol.Task, error) {
 	if err := requireID("task_id", taskID); err != nil {
