@@ -12,6 +12,7 @@ import (
 
 	"github.com/a1yamino/swarx/internal/profile"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/store"
 	"github.com/a1yamino/swarx/internal/worktree"
 )
 
@@ -82,6 +83,11 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 	}
 
 	ws, err := c.store.GetWorkspace(ctx, task.WorkspaceID)
+	if err != nil {
+		return protocol.SpawnWorkerResponse{}, err
+	}
+
+	verifyPaths, err := normalizeVerifyPaths(req.VerifyPaths)
 	if err != nil {
 		return protocol.SpawnWorkerResponse{}, err
 	}
@@ -202,12 +208,18 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 	if briefBody == "" {
 		briefBody = fmt.Sprintf("Assigned role %s for task %q.", role, task.Title)
 	}
+	var assignmentMetadata map[string]any
+	if len(verifyPaths) > 0 {
+		assignmentMetadata = map[string]any{"verify_paths": verifyPaths}
+	}
 	briefPost, err := c.store.AppendBoardPost(ctx, protocol.BoardPost{
+		ID:         store.WorkerAssignmentID(worker.ID),
 		TaskID:     taskID,
 		AuthorID:   protocol.MemberLead,
 		Kind:       protocol.PostBrief,
 		Recipients: []string{worker.Name},
 		Body:       briefBody,
+		Metadata:   assignmentMetadata,
 	})
 	if err != nil {
 		return protocol.SpawnWorkerResponse{}, err
@@ -447,7 +459,10 @@ func (c *Coordinator) SubmitVerify(ctx context.Context, taskID string, req proto
 		return protocol.SubmitVerifyResponse{}, err
 	}
 
-	handle := worktreeHandleFromWorker(worker, ws.RootPath)
+	handle, err := c.verificationHandle(ctx, worker, ws.RootPath)
+	if err != nil {
+		return protocol.SubmitVerifyResponse{}, err
+	}
 	commitMsg := strings.TrimSpace(req.CommitMessage)
 	if commitMsg == "" {
 		commitMsg = fmt.Sprintf("swarm(%s): %s", worker.Name, truncateOneLine(req.Summary, 72))
@@ -548,6 +563,9 @@ func (c *Coordinator) SubmitVerify(ctx context.Context, taskID string, req proto
 		"author_worker_name": worker.Name,
 		"branch_name":        branchName,
 		"worktree_path":      handle.Path,
+	}
+	if len(handle.VerifyPaths) > 0 {
+		meta["verify_paths"] = handle.VerifyPaths
 	}
 	if len(anchor.ChangedFiles) > 0 {
 		meta["changed_files"] = anchor.ChangedFiles
@@ -665,7 +683,10 @@ func (c *Coordinator) ReportVerify(ctx context.Context, taskID string, req proto
 		return protocol.ReportVerifyResponse{}, protocol.Errorf(protocol.ErrSHADrift, "verification ref_sha %q does not match worker %q head_sha %q", refSHA, target.Name, target.HeadSHA)
 	}
 	if refSHA != "" {
-		handle := worktreeHandleFromWorker(target, ws.RootPath)
+		handle, err := c.verificationHandle(ctx, target, ws.RootPath)
+		if err != nil {
+			return protocol.ReportVerifyResponse{}, err
+		}
 		if err := c.worktree.VerifyAnchor(ctx, ws.RootPath, handle, refSHA); err != nil {
 			return protocol.ReportVerifyResponse{}, err
 		}
@@ -1500,6 +1521,9 @@ func buildInitialWorkerPrompt(task protocol.Task, worker protocol.Worker, brief 
 		fmt.Fprintf(&b, "Workspace: isolated git worktree %s (branch %s).\n", worker.WorktreePath, worker.BranchName)
 	} else {
 		fmt.Fprintf(&b, "Workspace: shared directory %s.\n", worker.WorktreePath)
+		if paths := metaStringSlice(brief.Metadata, "verify_paths"); len(paths) > 0 {
+			fmt.Fprintf(&b, "Verification inputs: %q\n", paths)
+		}
 	}
 	if worker.AssignedVerifier != "" {
 		fmt.Fprintf(&b, "Assigned Verifier: @%s\n", worker.AssignedVerifier)
@@ -1653,6 +1677,9 @@ func formatPostsForPrompt(posts []protocol.BoardPost) string {
 		}
 		if files := metaStringSlice(p.Metadata, "changed_files"); len(files) > 0 {
 			fmt.Fprintf(&b, "  changed_files: %s\n", strings.Join(files, ", "))
+		}
+		if paths := metaStringSlice(p.Metadata, "verify_paths"); len(paths) > 0 {
+			fmt.Fprintf(&b, "  verify_paths: %q\n", paths)
 		}
 		if samples := metaStringSlice(p.Metadata, "sample_paths"); len(samples) > 0 {
 			fmt.Fprintf(&b, "  sample_paths: %s\n", strings.Join(samples, ", "))

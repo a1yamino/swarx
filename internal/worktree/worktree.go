@@ -91,15 +91,16 @@ type PrepareOptions struct {
 // Handle identifies a prepared working directory for a worker (either the
 // shared repository root or an isolated Git worktree on its own branch).
 type Handle struct {
-	TaskID     string                `json:"task_id"`
-	WorkerID   string                `json:"worker_id,omitempty"`
-	WorkerName string                `json:"worker_name"`
-	Mode       protocol.WorktreeMode `json:"mode"`
-	Shared     bool                  `json:"shared"`
-	Path       string                `json:"path"`
-	BranchName string                `json:"branch_name,omitempty"`
-	BaseSHA    string                `json:"base_sha"`
-	HeadSHA    string                `json:"head_sha"`
+	VerifyPaths []string              `json:"verify_paths,omitempty"`
+	TaskID      string                `json:"task_id"`
+	WorkerID    string                `json:"worker_id,omitempty"`
+	WorkerName  string                `json:"worker_name"`
+	Mode        protocol.WorktreeMode `json:"mode"`
+	Shared      bool                  `json:"shared"`
+	Path        string                `json:"path"`
+	BranchName  string                `json:"branch_name,omitempty"`
+	BaseSHA     string                `json:"base_sha"`
+	HeadSHA     string                `json:"head_sha"`
 }
 
 // Anchor is the immutable commit snapshot created when a worker submits work
@@ -347,7 +348,7 @@ func (m *Manager) CommitAnchor(ctx context.Context, handle Handle, commitMessage
 		return Anchor{}, protocol.NewError(protocol.ErrInvalidArgument, "worktree handle path is required")
 	}
 	if handle.Shared {
-		anchor, _, err := sharedWorkspaceAnchor(ctx, handle.Path)
+		anchor, err := sharedHandleAnchor(ctx, handle)
 		if err != nil {
 			return Anchor{}, err
 		}
@@ -359,7 +360,7 @@ func (m *Manager) CommitAnchor(ctx context.Context, handle Handle, commitMessage
 			BaseSHA:      handle.BaseSHA,
 			HeadSHA:      anchor,
 			Committed:    false,
-			HasChanges:   anchor != handle.BaseSHA || len(diff.ChangedFiles) > 0,
+			HasChanges:   len(diff.ChangedFiles) > 0 || (len(handle.VerifyPaths) == 0 && anchor != handle.BaseSHA),
 			ChangedFiles: diff.ChangedFiles,
 			Stat:         diff.Stat,
 			PatchSummary: truncateSummary(diff.Patch, 4096),
@@ -434,15 +435,8 @@ func (m *Manager) VerifyAnchor(ctx context.Context, handle Handle, expectedSHA s
 		if repoPath == "" {
 			repoPath = m.repoRoot
 		}
-		actual, _, err := sharedWorkspaceAnchor(ctx, repoPath)
-		if err != nil {
-			return err
-		}
-		if actual != expectedSHA {
-			return protocol.Errorf(protocol.ErrSHADrift, "shared workspace drifted from %s to %s", expectedSHA, actual).
-				WithDetails(map[string]any{"expected_sha": expectedSHA, "actual_sha": actual})
-		}
-		return nil
+		handle.Path = repoPath
+		return VerifySharedAnchor(ctx, handle, expectedSHA)
 	}
 
 	if strings.TrimSpace(handle.BranchName) == "" {
@@ -494,9 +488,15 @@ func (m *Manager) Diff(ctx context.Context, handle Handle) (protocol.BranchDiff,
 			return protocol.BranchDiff{}, protocol.WrapError(protocol.ErrInternal, "read HEAD SHA", err)
 		}
 		headSHA = strings.TrimSpace(headSHA)
-		stat, _ := runGit(ctx, handle.Path, "diff", "--stat", "HEAD")
-		patch, _ := runGit(ctx, handle.Path, "diff", "HEAD")
-		_, dirtyFiles, err := isDirty(ctx, handle.Path)
+		stat, err := runGit(ctx, handle.Path, verificationGitArgs([]string{"diff", "--stat", "HEAD"}, handle.VerifyPaths)...)
+		if err != nil {
+			return protocol.BranchDiff{}, err
+		}
+		patch, err := runGit(ctx, handle.Path, verificationGitArgs([]string{"diff", "HEAD"}, handle.VerifyPaths)...)
+		if err != nil {
+			return protocol.BranchDiff{}, err
+		}
+		_, dirtyFiles, err := isDirty(ctx, handle.Path, handle.VerifyPaths...)
 		if err != nil {
 			return protocol.BranchDiff{}, err
 		}
@@ -884,8 +884,16 @@ func branchExists(ctx context.Context, repoRoot, branch string) bool {
 	return err == nil
 }
 
-func isDirty(ctx context.Context, dir string) (bool, []string, error) {
-	out, err := runGit(ctx, dir, "status", "--porcelain")
+func verificationGitArgs(args, paths []string) []string {
+	if len(paths) == 0 {
+		return args
+	}
+	scoped := append([]string{"--literal-pathspecs"}, args...)
+	return append(append(scoped, "--"), paths...)
+}
+
+func isDirty(ctx context.Context, dir string, paths ...string) (bool, []string, error) {
+	out, err := runGit(ctx, dir, verificationGitArgs([]string{"status", "--porcelain"}, paths)...)
 	if err != nil {
 		return false, nil, protocol.WrapError(protocol.ErrInternal, "check git status", err)
 	}

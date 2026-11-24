@@ -104,15 +104,16 @@ type WorktreePrepareOptions struct {
 // WorktreeHandle identifies a worker's prepared working directory (shared
 // workspace or isolated git worktree on an independent branch).
 type WorktreeHandle struct {
-	TaskID     string                `json:"task_id"`
-	WorkerID   string                `json:"worker_id,omitempty"`
-	WorkerName string                `json:"worker_name"`
-	Mode       protocol.WorktreeMode `json:"mode"`
-	Shared     bool                  `json:"shared"`
-	Path       string                `json:"path"`
-	BranchName string                `json:"branch_name,omitempty"`
-	BaseSHA    string                `json:"base_sha,omitempty"`
-	HeadSHA    string                `json:"head_sha,omitempty"`
+	VerifyPaths []string
+	TaskID      string                `json:"task_id"`
+	WorkerID    string                `json:"worker_id,omitempty"`
+	WorkerName  string                `json:"worker_name"`
+	Mode        protocol.WorktreeMode `json:"mode"`
+	Shared      bool                  `json:"shared"`
+	Path        string                `json:"path"`
+	BranchName  string                `json:"branch_name,omitempty"`
+	BaseSHA     string                `json:"base_sha,omitempty"`
+	HeadSHA     string                `json:"head_sha,omitempty"`
 }
 
 // WorktreeAnchor is the immutable commit snapshot created at submit_verify.

@@ -61,6 +61,7 @@ func (s *Server) registerLeadTools() {
 			"agent":            strProp("Authorized driver for a direct catalog selection."),
 			"model":            strProp("Exact catalog model ID. Supply with agent instead of profile_id."),
 			"thinking":         strProp("Optional ACP thinking level for a direct catalog selection."),
+			"verify_paths":     strArrayProp("Literal project-relative input files or directories, including dependencies, for shared-workspace verification. Omit to verify the whole workspace."),
 			"foreground_model": strProp("For synthesized self, pass the model ID from the active foreground turn. Read it locally in the foreground shell with swarx current-model --lead-agent codex (or agy)."),
 			"brief":            strProp("Assignment brief stating ownership, boundaries, and acceptance criteria."),
 			"worktree":         enumProp("Override worktree mode for this worker.", "auto", "on", "off"),
@@ -235,6 +236,7 @@ func (s *Server) handleSwarmSpawn(ctx context.Context, raw json.RawMessage) (any
 		Name            string                `json:"name"`
 		Role            protocol.WorkerRole   `json:"role"`
 		ProfileID       string                `json:"profile_id"`
+		VerifyPaths     []string              `json:"verify_paths"`
 		Profile         string                `json:"profile"` // ergonomic alias
 		Agent           string                `json:"agent"`
 		Model           string                `json:"model"`
@@ -271,6 +273,7 @@ func (s *Server) handleSwarmSpawn(ctx context.Context, raw json.RawMessage) (any
 	}
 	return s.backend.SpawnWorker(ctx, args.TaskID, protocol.SpawnWorkerRequest{
 		Name:            args.Name,
+		VerifyPaths:     args.VerifyPaths,
 		Role:            args.Role,
 		ProfileID:       args.ProfileID,
 		Agent:           args.Agent,

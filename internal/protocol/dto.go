@@ -209,6 +209,7 @@ type CancelTaskRequest struct {
 // SpawnWorkerRequest spawns a background worker on a task using an allowlisted
 // profile ID.
 type SpawnWorkerRequest struct {
+	VerifyPaths     []string     `json:"verify_paths,omitempty"`
 	Name            string       `json:"name"`
 	Role            WorkerRole   `json:"role"`
 	ProfileID       string       `json:"profile_id,omitempty"`

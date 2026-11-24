@@ -248,6 +248,10 @@ func (w *worktreeManagerAdapter) Prepare(ctx context.Context, repoRoot string, o
 func (w *worktreeManagerAdapter) CommitAndAnchor(ctx context.Context, repoRoot string, handle swarm.WorktreeHandle, commitMessage string) (swarm.WorktreeAnchor, error) {
 	m, err := w.managerFor(repoRoot)
 	if err != nil {
+		if handle.Shared && len(handle.VerifyPaths) > 0 {
+			sha, err := worktree.SharedInputAnchor(ctx, handle.Path, handle.VerifyPaths)
+			return swarm.WorktreeAnchor{HeadSHA: sha}, err
+		}
 		if handle.Shared {
 			return swarm.WorktreeAnchor{
 				BranchName: handle.BranchName,
@@ -276,6 +280,9 @@ func (w *worktreeManagerAdapter) CommitAndAnchor(ctx context.Context, repoRoot s
 func (w *worktreeManagerAdapter) VerifyAnchor(ctx context.Context, repoRoot string, handle swarm.WorktreeHandle, expectedSHA string) error {
 	m, err := w.managerFor(repoRoot)
 	if err != nil {
+		if handle.Shared && len(handle.VerifyPaths) > 0 {
+			return worktree.VerifySharedAnchor(ctx, fromSwarmHandle(handle), expectedSHA)
+		}
 		if handle.Shared {
 			return nil
 		}
@@ -363,15 +370,16 @@ func toSwarmHandle(h worktree.Handle) swarm.WorktreeHandle {
 
 func fromSwarmHandle(h swarm.WorktreeHandle) worktree.Handle {
 	return worktree.Handle{
-		TaskID:     h.TaskID,
-		WorkerID:   h.WorkerID,
-		WorkerName: h.WorkerName,
-		Mode:       h.Mode,
-		Shared:     h.Shared,
-		Path:       h.Path,
-		BranchName: h.BranchName,
-		BaseSHA:    h.BaseSHA,
-		HeadSHA:    h.HeadSHA,
+		VerifyPaths: h.VerifyPaths,
+		TaskID:      h.TaskID,
+		WorkerID:    h.WorkerID,
+		WorkerName:  h.WorkerName,
+		Mode:        h.Mode,
+		Shared:      h.Shared,
+		Path:        h.Path,
+		BranchName:  h.BranchName,
+		BaseSHA:     h.BaseSHA,
+		HeadSHA:     h.HeadSHA,
 	}
 }
 

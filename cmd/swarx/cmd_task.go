@@ -174,6 +174,7 @@ func (a *App) cmdSpawn(ctx context.Context, g *globalOpts, args []string) int {
 		roleStr                = string(protocol.RoleGeneral)
 		profileID              string
 		agent, model, thinking string
+		verifyPaths            []string
 		foregroundModel        string
 		brief                  string
 		worktreeStr            string
@@ -187,6 +188,10 @@ func (a *App) cmdSpawn(ctx context.Context, g *globalOpts, args []string) int {
 	fs.StringVar(&agent, "agent", "", "Driver from profiles list; pair with --model")
 	fs.StringVar(&model, "model", "", "Exact catalog model ID for this worker")
 	fs.StringVar(&thinking, "thinking", "", "Optional ACP thinking level for a catalog model")
+	fs.Func("verify-path", "Shared-workspace verification input file or directory, including dependencies (literal, project-relative, repeatable; omit for whole workspace)", func(path string) error {
+		verifyPaths = append(verifyPaths, path)
+		return nil
+	})
 	fs.StringVar(&profileID, "profile-id", "", "Alias for --profile")
 	fs.StringVar(&brief, "brief", "", "Worker assignment brief (required)")
 	fs.StringVar(&foregroundModel, "foreground-model", "", "Model for the synthesized self worker; current reads the active foreground turn")
@@ -235,6 +240,7 @@ func (a *App) cmdSpawn(ctx context.Context, g *globalOpts, args []string) int {
 
 	resp, err := cli.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
 		Name:            name,
+		VerifyPaths:     verifyPaths,
 		Role:            role,
 		ProfileID:       profileID,
 		Agent:           agent,
