@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 
 	"github.com/a1yamino/swarx/internal/protocol"
 )
@@ -20,6 +21,7 @@ type guiLaunchResult struct {
 	Args    []string `json:"args"`
 	TaskID  string   `json:"task_id,omitempty"`
 	Socket  string   `json:"socket,omitempty"`
+	Mode    string   `json:"mode,omitempty"`
 }
 
 func (a *App) cmdOpen(_ context.Context, g *globalOpts, args []string) int {
@@ -47,12 +49,8 @@ func (a *App) cmdOpen(_ context.Context, g *globalOpts, args []string) int {
 		return a.fail(*g, err)
 	}
 
-	cmd := exec.Command(bin, cmdArgs...)
-	if err := cmd.Start(); err != nil {
+	if err := launchDetachedGUI(bin, cmdArgs...); err != nil {
 		return a.fail(*g, protocol.WrapError(protocol.ErrInternal, "launch swarx desktop workbench", err))
-	}
-	if cmd.Process != nil {
-		_ = cmd.Process.Release()
 	}
 
 	res := guiLaunchResult{
@@ -70,6 +68,54 @@ func (a *App) cmdOpen(_ context.Context, g *globalOpts, args []string) int {
 	})
 }
 
+func (a *App) cmdTray(_ context.Context, g *globalOpts, args []string) int {
+	fs := a.newFlagSet("tray", g)
+	if code, ok := a.parseFlags(fs, args, g); !ok {
+		return code
+	}
+	exePath, _ := os.Executable()
+	bin, cmdArgs, err := resolveGUILaunchCommandWithFlags(
+		runtime.GOOS,
+		exePath,
+		strings.TrimSpace(g.socketPath),
+		"",
+		true,
+		os.Stat,
+		a.LookPath,
+	)
+	if err != nil {
+		return a.fail(*g, err)
+	}
+
+	if err := launchDetachedGUI(bin, cmdArgs...); err != nil {
+		return a.fail(*g, protocol.WrapError(protocol.ErrInternal, "launch swarx tray companion", err))
+	}
+
+	res := guiLaunchResult{
+		Command: bin,
+		Args:    cmdArgs,
+		Socket:  strings.TrimSpace(g.socketPath),
+		Mode:    "tray",
+	}
+	return a.succeed(*g, res, func(w io.Writer) {
+		fmt.Fprintln(w, "Started Swarx menu bar tray companion (--tray)")
+	})
+}
+
+func launchDetachedGUI(bin string, args ...string) error {
+	cmd := exec.Command(bin, args...)
+	if runtime.GOOS != "windows" {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	if cmd.Process != nil {
+		_ = cmd.Process.Release()
+	}
+	return nil
+}
+
 func resolveGUILaunchCommand(
 	goos string,
 	exePath string,
@@ -78,10 +124,25 @@ func resolveGUILaunchCommand(
 	statFn func(string) (os.FileInfo, error),
 	lookPathFn func(string) (string, error),
 ) (string, []string, error) {
+	return resolveGUILaunchCommandWithFlags(goos, exePath, socketPath, taskID, false, statFn, lookPathFn)
+}
+
+func resolveGUILaunchCommandWithFlags(
+	goos string,
+	exePath string,
+	socketPath string,
+	taskID string,
+	trayOnly bool,
+	statFn func(string) (os.FileInfo, error),
+	lookPathFn func(string) (string, error),
+) (string, []string, error) {
 	if statFn == nil {
 		statFn = os.Stat
 	}
 	var guiArgs []string
+	if trayOnly {
+		guiArgs = append(guiArgs, "--tray")
+	}
 	if strings.TrimSpace(socketPath) != "" {
 		guiArgs = append(guiArgs, "--socket", strings.TrimSpace(socketPath))
 	}
@@ -92,6 +153,9 @@ func resolveGUILaunchCommand(
 	if goos == "darwin" {
 		if info, err := statFn(macOSAppBundlePath); err == nil && info.IsDir() {
 			openArgs := []string{"-a", macOSAppBundlePath}
+			if trayOnly {
+				openArgs = append(openArgs, "--hide")
+			}
 			if len(guiArgs) > 0 {
 				openArgs = append(openArgs, "--args")
 				openArgs = append(openArgs, guiArgs...)

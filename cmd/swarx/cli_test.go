@@ -944,3 +944,72 @@ func TestPolicyShowSubcommand(t *testing.T) {
 		t.Fatalf("unexpected policy show human output:\n%s", outH.String())
 	}
 }
+
+func TestTrayLaunchCommandAndSetupTrayPlist(t *testing.T) {
+	tmp := t.TempDir()
+	guiBin := filepath.Join(tmp, "swarx-gui")
+	if err := os.WriteFile(guiBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	guiInfo, err := os.Stat(guiBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd, args, err := resolveGUILaunchCommandWithFlags(
+		"darwin",
+		filepath.Join(tmp, "swarx"),
+		"/tmp/tray.sock",
+		"",
+		true,
+		func(p string) (os.FileInfo, error) {
+			if p == guiBin {
+				return guiInfo, nil
+			}
+			return nil, os.ErrNotExist
+		},
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("resolveGUILaunchCommandWithFlags tray: %v", err)
+	}
+	if cmd != guiBin || strings.Join(args, "|") != "--tray|--socket|/tmp/tray.sock" {
+		t.Fatalf("unexpected tray launch args: cmd=%q args=%v", cmd, args)
+	}
+
+	plistDir := filepath.Join(tmp, "LaunchAgents")
+	app1, out1, err1 := newTestApp("", nil)
+	if code := app1.Run(context.Background(), []string{"--json", "setup", "tray", "--enable", "--plist-dir", plistDir, "--gui-bin", guiBin}); code != 0 {
+		t.Fatalf("setup tray --enable failed: code=%d stderr=%s", code, err1.String())
+	}
+	env1 := decodeCLIEnvelope(t, out1.Bytes())
+	if !env1.OK {
+		t.Fatalf("expected ok envelope, got %+v", env1)
+	}
+	plistPath := filepath.Join(plistDir, "io.swarx.tray.plist")
+	rawPlist, err := os.ReadFile(plistPath)
+	if err != nil {
+		t.Fatalf("read generated plist: %v", err)
+	}
+	if !strings.Contains(string(rawPlist), guiBin) || !strings.Contains(string(rawPlist), "<string>--tray</string>") || !strings.Contains(string(rawPlist), "<key>RunAtLoad</key>") {
+		t.Fatalf("unexpected LaunchAgent plist:\n%s", string(rawPlist))
+	}
+
+	app2, out2, err2 := newTestApp("", nil)
+	if code := app2.Run(context.Background(), []string{"--json", "setup", "tray", "--status", "--plist-dir", plistDir}); code != 0 {
+		t.Fatalf("setup tray --status failed: code=%d stderr=%s", code, err2.String())
+	}
+	if !strings.Contains(out2.String(), `"enabled":true`) {
+		t.Fatalf("expected enabled=true in status output: %s", out2.String())
+	}
+
+	app3, out3, err3 := newTestApp("", nil)
+	if code := app3.Run(context.Background(), []string{"--json", "setup", "tray", "--disable", "--plist-dir", plistDir}); code != 0 {
+		t.Fatalf("setup tray --disable failed: code=%d stderr=%s", code, err3.String())
+	}
+	if !strings.Contains(out3.String(), `"enabled":false`) {
+		t.Fatalf("expected enabled=false after disable: %s", out3.String())
+	}
+	if _, statErr := os.Stat(plistPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected plist removed after disable, stat err=%v", statErr)
+	}
+}

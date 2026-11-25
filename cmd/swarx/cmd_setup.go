@@ -1,14 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -46,24 +49,180 @@ func (a *App) cmdSetup(ctx context.Context, g *globalOpts, args []string) int {
 		return a.cmdSetupAgy(g, rest)
 	case "claude", "claude-code":
 		return a.cmdSetupClaude(g, rest)
+	case "tray":
+		return a.cmdSetupTray(g, rest)
 	default:
-		return a.fail(*g, protocol.Errorf(protocol.ErrInvalidArgument, "unknown setup target %q (supported: codex, agy, claude)", target))
+		return a.fail(*g, protocol.Errorf(protocol.ErrInvalidArgument, "unknown setup target %q (supported: codex, agy, claude, tray)", target))
 	}
 }
 
 func (a *App) printSetupUsage(w io.Writer) {
 	fmt.Fprint(w, `Usage:
-  swarx setup <codex|agy|claude> [flags]
+  swarx setup <codex|agy|claude|tray> [flags]
 
-Connect an external CLI to Swarx on demand (idempotent, preserves existing user configs):
+Connect an external CLI or launch companion to Swarx on demand (idempotent, preserves existing user configs):
   codex   Link Swarx skill (~/.agents/skills/swarx), register global Codex MCP server, and install SessionStart hook
   agy     Link Swarx skill (~/.gemini/config/skills/swarx)
   claude  Install Claude Code SessionStart hook (and optionally link skill)
+  tray    Install or manage user LaunchAgent (~/Library/LaunchAgents/io.swarx.tray.plist) with --enable|--disable|--status
 
 Flags:
   --skill-dir <path>   Override the Swarx skill source directory (default: repo ./skills/swarx or ~/.local/share/swarx/skills/swarx)
   --no-hook            Skip installing the SessionStart hook (codex/claude)
+  --enable|--disable|--status   Manage menu bar tray LaunchAgent (tray)
 `)
+}
+
+const trayLaunchAgentLabel = "io.swarx.tray"
+
+func (a *App) cmdSetupTray(g *globalOpts, args []string) int {
+	var (
+		enable   bool
+		disable  bool
+		status   bool
+		plistDir string
+		guiBin   string
+	)
+	fs := a.newFlagSet("setup tray", g)
+	fs.BoolVar(&enable, "enable", false, "Install and enable the user-level LaunchAgent for swarx tray")
+	fs.BoolVar(&disable, "disable", false, "Remove the user-level LaunchAgent for swarx tray")
+	fs.BoolVar(&status, "status", false, "Inspect LaunchAgent installation status")
+	fs.StringVar(&plistDir, "plist-dir", "", "Override LaunchAgents directory (defaults to ~/Library/LaunchAgents)")
+	fs.StringVar(&guiBin, "gui-bin", "", "Override swarx-gui executable path written into the LaunchAgent plist")
+	if code, ok := a.parseFlags(fs, args, g); !ok {
+		return code
+	}
+	if enable && disable {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--enable and --disable cannot be used together"))
+	}
+
+	customDir := false
+	dir := strings.TrimSpace(plistDir)
+	if dir == "" {
+		dir = strings.TrimSpace(os.Getenv("SWARX_LAUNCH_AGENTS_DIR"))
+	}
+	if dir != "" {
+		customDir = true
+	} else {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return a.fail(*g, err)
+		}
+		dir = filepath.Join(home, "Library", "LaunchAgents")
+	}
+	plistPath := filepath.Join(dir, trayLaunchAgentLabel+".plist")
+
+	if !enable && !disable {
+		status = true
+	}
+
+	if enable {
+		targetBin := strings.TrimSpace(guiBin)
+		if targetBin == "" {
+			targetBin = resolveTrayBinaryForPlist(a.LookPath)
+		}
+		if targetBin == "" {
+			return a.fail(*g, protocol.NewError(protocol.ErrNotFound, "could not locate swarx-gui binary or /Applications/Swarx.app"))
+		}
+		var escaped bytes.Buffer
+		_ = xml.EscapeText(&escaped, []byte(targetBin))
+		plistBody := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>%s</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>%s</string>
+		<string>--tray</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<false/>
+</dict>
+</plist>
+`, trayLaunchAgentLabel, escaped.String())
+		if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
+			return a.fail(*g, err)
+		}
+		if err := os.WriteFile(plistPath, []byte(plistBody), 0o644); err != nil {
+			return a.fail(*g, err)
+		}
+		if runtime.GOOS == "darwin" && !customDir {
+			domain := fmt.Sprintf("gui/%d", os.Getuid())
+			_ = exec.Command("launchctl", "bootout", domain, plistPath).Run()
+			_ = exec.Command("launchctl", "bootstrap", domain, plistPath).Run()
+		}
+		return a.succeed(*g, map[string]any{
+			"target":     "tray",
+			"enabled":    true,
+			"plist_path": plistPath,
+			"gui_bin":    targetBin,
+		}, func(w io.Writer) {
+			fmt.Fprintf(w, "Enabled Swarx tray LaunchAgent: %s (%s --tray)\n", plistPath, targetBin)
+		})
+	}
+
+	if disable {
+		if runtime.GOOS == "darwin" && !customDir {
+			domain := fmt.Sprintf("gui/%d", os.Getuid())
+			_ = exec.Command("launchctl", "bootout", domain, plistPath).Run()
+		}
+		existed := false
+		if err := os.Remove(plistPath); err == nil {
+			existed = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return a.fail(*g, err)
+		}
+		return a.succeed(*g, map[string]any{
+			"target":     "tray",
+			"enabled":    false,
+			"removed":    existed,
+			"plist_path": plistPath,
+		}, func(w io.Writer) {
+			if existed {
+				fmt.Fprintf(w, "Disabled Swarx tray LaunchAgent: removed %s\n", plistPath)
+			} else {
+				fmt.Fprintf(w, "Swarx tray LaunchAgent already disabled (%s not present)\n", plistPath)
+			}
+		})
+	}
+
+	_ = status
+	_, err := os.Stat(plistPath)
+	enabled := err == nil
+	return a.succeed(*g, map[string]any{
+		"target":     "tray",
+		"enabled":    enabled,
+		"plist_path": plistPath,
+	}, func(w io.Writer) {
+		state := "disabled"
+		if enabled {
+			state = "enabled"
+		}
+		fmt.Fprintf(w, "Swarx tray LaunchAgent is %s (%s)\n", state, plistPath)
+	})
+}
+
+func resolveTrayBinaryForPlist(lookPath func(string) (string, error)) string {
+	appBin := filepath.Join(macOSAppBundlePath, "Contents", "MacOS", "swarx-gui")
+	if info, err := os.Stat(appBin); err == nil && !info.IsDir() {
+		return appBin
+	}
+	if exe, err := os.Executable(); err == nil {
+		cand := filepath.Join(filepath.Dir(exe), "swarx-gui")
+		if info, statErr := os.Stat(cand); statErr == nil && !info.IsDir() {
+			return cand
+		}
+	}
+	if lookPath != nil {
+		if p, err := lookPath("swarx-gui"); err == nil && strings.TrimSpace(p) != "" {
+			return p
+		}
+	}
+	return ""
 }
 
 func (a *App) resolveSkillSourceDir(explicit string) (string, error) {

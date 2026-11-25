@@ -171,6 +171,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return a.cmdSetup(ctx, &globals, subArgs)
 	case "open":
 		return a.cmdOpen(ctx, &globals, subArgs)
+	case "tray":
+		return a.cmdTray(ctx, &globals, subArgs)
 	case "doctor":
 		return a.cmdDoctor(ctx, &globals, subArgs)
 	default:
@@ -315,6 +317,7 @@ Commands:
   session        Bind, clear, or manage hooks for external CLI sessions on a task
   setup          Connect Codex, Antigravity, or Claude Code to Swarx on demand
   open           Open the desktop workbench (optionally focused on --task)
+  tray           Start the menu bar companion tray mode silently (--tray)
   doctor         Inspect local environment, CLI availability, and daemon status
 
 Run 'swarx <command> --help' for subcommand flags.

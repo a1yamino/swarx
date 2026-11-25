@@ -386,36 +386,7 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, triage tri
 								Label("允许并持续同意 " + pr.ID).
 								Disabled(permBusy)
 							if alwaysBtn.Clicked() {
-								w.review.permsPending[pr.ID] = true
-								w.removePendingPermissionLocal(taskID, pr.ID)
-								w.runAction(func(ctx context.Context) {
-									_, err := w.client.ApprovePermission(ctx, taskID, pr.ID, protocol.ApprovePermissionRequest{
-										Decision:  protocol.DecisionAllow,
-										DecidedBy: protocol.DecidedByUser,
-										Reason:    "approved and switched to always_allow in desktop workbench",
-									})
-									if err != nil {
-										w.postUI(func() {
-											delete(w.review.permsPending, pr.ID)
-										})
-										w.setNotice(fmt.Sprintf("放行权限失败: %v", err))
-										_ = w.RefreshTask(ctx, taskID)
-										return
-									}
-									_, modeErr := w.client.SetApprovalMode(ctx, taskID, protocol.SetApprovalModeRequest{
-										Mode:      protocol.ApprovalAlwaysAllow,
-										UpdatedBy: protocol.MemberUser,
-									})
-									w.postUI(func() {
-										delete(w.review.permsPending, pr.ID)
-									})
-									if modeErr != nil {
-										w.setNotice(fmt.Sprintf("已允许 %s，但开启持续同意失败: %v", pr.ToolName, modeErr))
-									} else {
-										w.setNotice(fmt.Sprintf("已允许 %s 并开启本次协作持续同意", pr.ToolName))
-									}
-									_ = w.RefreshTask(ctx, taskID)
-								})
+								w.approvePermissionAndAlwaysAllow(taskID, pr)
 							}
 						}
 						denyBtn := swarxSecondaryButton(pc.Key("deny"), p, "").
@@ -613,6 +584,48 @@ func (w *Workbench) approvePermissionOnce(taskID string, pr protocol.PermissionR
 			return
 		}
 		w.setNotice(fmt.Sprintf("已允许一次: %s", pr.ToolName))
+		_ = w.RefreshTask(ctx, taskID)
+	})
+}
+
+func (w *Workbench) approvePermissionAndAlwaysAllow(taskID string, pr protocol.PermissionRequest) {
+	if pr.NonDelegable {
+		return
+	}
+	if w.review.permsPending == nil {
+		w.review.permsPending = make(map[string]bool)
+	}
+	if w.review.permsPending[pr.ID] {
+		return
+	}
+	w.review.permsPending[pr.ID] = true
+	w.removePendingPermissionLocal(taskID, pr.ID)
+	w.runAction(func(ctx context.Context) {
+		_, err := w.client.ApprovePermission(ctx, taskID, pr.ID, protocol.ApprovePermissionRequest{
+			Decision:  protocol.DecisionAllow,
+			DecidedBy: protocol.DecidedByUser,
+			Reason:    "approved and switched to always_allow in desktop workbench",
+		})
+		if err != nil {
+			w.postUI(func() {
+				delete(w.review.permsPending, pr.ID)
+			})
+			w.setNotice(fmt.Sprintf("放行权限失败: %v", err))
+			_ = w.RefreshTask(ctx, taskID)
+			return
+		}
+		_, modeErr := w.client.SetApprovalMode(ctx, taskID, protocol.SetApprovalModeRequest{
+			Mode:      protocol.ApprovalAlwaysAllow,
+			UpdatedBy: protocol.MemberUser,
+		})
+		w.postUI(func() {
+			delete(w.review.permsPending, pr.ID)
+		})
+		if modeErr != nil {
+			w.setNotice(fmt.Sprintf("已允许 %s，但开启持续同意失败: %v", pr.ToolName, modeErr))
+		} else {
+			w.setNotice(fmt.Sprintf("已允许 %s 并开启本次协作持续同意", pr.ToolName))
+		}
 		_ = w.RefreshTask(ctx, taskID)
 	})
 }

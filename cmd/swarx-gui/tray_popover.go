@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -10,10 +11,11 @@ import (
 )
 
 type trayPermItem struct {
-	TaskID     string
-	TaskTitle  string
-	WorkerName string
-	Perm       protocol.PermissionRequest
+	TaskID       string
+	TaskTitle    string
+	WorkerName   string
+	ApprovalMode protocol.ApprovalMode
+	Perm         protocol.PermissionRequest
 }
 
 type trayClarifyItem struct {
@@ -23,17 +25,29 @@ type trayClarifyItem struct {
 }
 
 type trayMergeItem struct {
-	TaskID    string
-	TaskTitle string
-	Merge     protocol.MergeConflictInfo
+	TaskID         string
+	TaskTitle      string
+	AllowLeadMerge bool
+	Merge          protocol.MergeConflictInfo
+}
+
+type trayWorkerItem struct {
+	TaskID       string
+	TaskTitle    string
+	Worker       protocol.Worker
+	ReworkLimit  int
+	AltProfileID string
+	Reason       string
 }
 
 type trayTriageSnapshot struct {
 	Connected       bool
 	ActiveTaskCount int
+	FocusTaskID     string
 	Perms           []trayPermItem
 	Clarifications  []trayClarifyItem
 	Merges          []trayMergeItem
+	Interventions   []trayWorkerItem
 	Total           int
 }
 
@@ -59,6 +73,8 @@ func (w *Workbench) collectGlobalTrayTriage() trayTriageSnapshot {
 	var out trayTriageSnapshot
 	w.mu.Lock()
 	out.Connected = w.store.connected
+	out.FocusTaskID = w.trayFocusTaskID
+	baseProfiles := availableMemberProfiles(w.store.baseProfiles)
 	for _, task := range w.store.tasks {
 		if task.Archived || task.Status.Closed() {
 			continue
@@ -78,6 +94,11 @@ func (w *Workbench) collectGlobalTrayTriage() trayTriageSnapshot {
 			}
 		}
 		inbox := w.store.inboxes[task.ID]
+		board := w.store.boards[task.ID]
+		limit := task.ReworkLimit
+		if limit <= 0 {
+			limit = protocol.DefaultReworkLimit
+		}
 
 		for _, pr := range collectPendingPerms(snapPtr, inbox) {
 			wName := workerNames[pr.WorkerID]
@@ -85,10 +106,11 @@ func (w *Workbench) collectGlobalTrayTriage() trayTriageSnapshot {
 				wName = pr.WorkerID
 			}
 			out.Perms = append(out.Perms, trayPermItem{
-				TaskID:     task.ID,
-				TaskTitle:  title,
-				WorkerName: wName,
-				Perm:       pr,
+				TaskID:       task.ID,
+				TaskTitle:    title,
+				WorkerName:   wName,
+				ApprovalMode: task.LeadApprovalMode,
+				Perm:         pr,
 			})
 		}
 		for _, post := range inboxClarificationPosts(inbox) {
@@ -100,10 +122,40 @@ func (w *Workbench) collectGlobalTrayTriage() trayTriageSnapshot {
 		}
 		for _, m := range inbox.WaitingMerge {
 			out.Merges = append(out.Merges, trayMergeItem{
-				TaskID:    task.ID,
-				TaskTitle: title,
-				Merge:     m,
+				TaskID:         task.ID,
+				TaskTitle:      title,
+				AllowLeadMerge: task.AllowLeadMerge,
+				Merge:          m,
 			})
+		}
+		if snapPtr != nil {
+			profs := availableMemberProfiles(w.store.profiles[task.ID].items)
+			if len(profs) == 0 {
+				profs = baseProfiles
+			}
+			for _, wk := range snapPtr.Workers {
+				if wk.ReworkCount >= limit || wk.Status == protocol.WorkerQuotaExhausted || wk.Status == protocol.WorkerFailed {
+					alt := ""
+					for _, pf := range profs {
+						if pf.ID != "" && pf.ID != wk.ProfileID {
+							alt = pf.ID
+							break
+						}
+					}
+					reason := LatestWorkerFailureSummary(wk, board)
+					if reason == "" {
+						reason = strings.TrimSpace(wk.LastError)
+					}
+					out.Interventions = append(out.Interventions, trayWorkerItem{
+						TaskID:       task.ID,
+						TaskTitle:    title,
+						Worker:       wk,
+						ReworkLimit:  limit,
+						AltProfileID: alt,
+						Reason:       reason,
+					})
+				}
+			}
 		}
 	}
 	w.mu.Unlock()
@@ -126,8 +178,40 @@ func (w *Workbench) collectGlobalTrayTriage() trayTriageSnapshot {
 		}
 		out.Clarifications = filtered
 	}
+	if len(out.Merges) > 0 && len(w.review.mergesPending) > 0 {
+		filtered := out.Merges[:0]
+		for _, item := range out.Merges {
+			key := item.TaskID + "|" + item.Merge.WorkerID + "|" + item.Merge.BranchName
+			if !w.review.mergesPending[key] {
+				filtered = append(filtered, item)
+			}
+		}
+		out.Merges = filtered
+	}
+	if len(out.Interventions) > 0 && len(w.review.workerOpsPending) > 0 {
+		filtered := out.Interventions[:0]
+		for _, item := range out.Interventions {
+			if !w.review.workerOpsPending[item.Worker.ID] {
+				filtered = append(filtered, item)
+			}
+		}
+		out.Interventions = filtered
+	}
 
-	out.Total = len(out.Perms) + len(out.Clarifications) + len(out.Merges)
+	if focus := out.FocusTaskID; focus != "" {
+		pinFirst := func(taskID string) int {
+			if taskID == focus {
+				return 0
+			}
+			return 1
+		}
+		slices.SortStableFunc(out.Perms, func(a, b trayPermItem) int { return pinFirst(a.TaskID) - pinFirst(b.TaskID) })
+		slices.SortStableFunc(out.Clarifications, func(a, b trayClarifyItem) int { return pinFirst(a.TaskID) - pinFirst(b.TaskID) })
+		slices.SortStableFunc(out.Merges, func(a, b trayMergeItem) int { return pinFirst(a.TaskID) - pinFirst(b.TaskID) })
+		slices.SortStableFunc(out.Interventions, func(a, b trayWorkerItem) int { return pinFirst(a.TaskID) - pinFirst(b.TaskID) })
+	}
+
+	out.Total = len(out.Perms) + len(out.Clarifications) + len(out.Merges) + len(out.Interventions)
 	return out
 }
 
@@ -149,12 +233,10 @@ func (w *Workbench) TrayView(c *ui.Context) {
 
 	headerLED := ledRunning
 	switch {
-	case len(triage.Perms) > 0:
+	case !triage.Connected || len(triage.Interventions) > 0:
 		headerLED = ledRedline
 	case triage.Total > 0:
 		headerLED = ledAttention
-	case !triage.Connected:
-		headerLED = ledRedline
 	}
 
 	root := ui.Column(c.Key("tray-root")).Width(328).Gap(0)
@@ -170,7 +252,7 @@ func (w *Workbench) TrayView(c *ui.Context) {
 			if triage.Total > 0 {
 				badgeFg := p.LEDAttention
 				badgeBg := p.WarningTint
-				if len(triage.Perms) > 0 {
+				if len(triage.Interventions) > 0 {
 					badgeFg = p.LEDRedline
 					badgeBg = p.DangerTint
 				}
@@ -202,6 +284,10 @@ func (w *Workbench) TrayView(c *ui.Context) {
 					return
 				}
 
+				for _, item := range triage.Interventions {
+					it := item
+					w.renderTrayWorkerCard(c.Key("tray-wk-"+it.TaskID+"-"+it.Worker.ID), p, it)
+				}
 				for _, item := range triage.Perms {
 					it := item
 					w.renderTrayPermCard(c.Key("tray-perm-"+it.Perm.ID), p, it)
@@ -247,14 +333,20 @@ func (w *Workbench) TrayView(c *ui.Context) {
 func (w *Workbench) renderTrayPermCard(c *ui.Context, p swarxPalette, item trayPermItem) {
 	t := c.Theme()
 	ui.Row(c).FillWidth().BorderWidth(0, 0, 1, 0).BorderColor(p.Hairline).Children(func() {
-		ui.Box(c).Width(2.5).FillHeight().Background(t.Danger).Shrink(0)
+		ui.Box(c).Width(2.5).FillHeight().Background(p.LEDAttention).Shrink(0)
 		ui.Column(c).Grow(1).Padding(10, 12).Gap(6).Children(func() {
 			ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
 				ui.Text(c, item.TaskTitle).FontSize(11.5).FontWeight(600).TextColor(t.Text).SingleLine().TruncateMiddle().Grow(1)
 				if item.WorkerName != "" {
 					ui.Text(c, "@"+item.WorkerName).FontSize(10.5).TextColor(t.TextMuted).SingleLine()
 				}
+				if item.Perm.NonDelegable {
+					swarxPill(c.Key("redline"), "不可委托红线", t.Danger, p.DangerTint)
+				}
 			})
+			if item.Perm.MatchedRule != "" {
+				ui.Text(c.Key("rule"), "规则: "+item.Perm.MatchedRule).FontSize(10).TextColor(t.TextMuted).SingleLine().TruncateMiddle()
+			}
 			cmdText := strings.TrimSpace(item.Perm.CommandOrPath)
 			if cmdText == "" {
 				cmdText = strings.TrimSpace(item.Perm.Reason)
@@ -269,9 +361,14 @@ func (w *Workbench) renderTrayPermCard(c *ui.Context, p swarxPalette, item trayP
 			ui.Column(c).FillWidth().Padding(5, 8).Radius(6).Background(p.SurfaceSubtle).Border(1, p.Hairline).Children(func() {
 				ui.Text(c, firstLineClipped(cmdText, 76)).Font("monospace").FontSize(10.5).TextColor(t.Text).SingleLine().TruncateMiddle()
 			})
-			ui.Row(c).Gap(6).Justify(ui.End).FillWidth().Children(func() {
+			ui.Row(c).Gap(6).Wrap().Justify(ui.End).FillWidth().Children(func() {
 				if swarxSecondaryButton(c.Key("deny"), p, "拒绝").Padding(3, 9).Clicked() {
 					w.denyPermission(item.TaskID, item.Perm)
+				}
+				if !item.Perm.NonDelegable && item.ApprovalMode != protocol.ApprovalAlwaysAllow {
+					if swarxSecondaryButton(c.Key("allow-always"), p, "允许并持续同意").Padding(3, 8).Clicked() {
+						w.approvePermissionAndAlwaysAllow(item.TaskID, item.Perm)
+					}
 				}
 				if swarxPrimaryButton(c.Key("allow"), p, "允许一次").Padding(3, 9).Clicked() {
 					w.approvePermissionOnce(item.TaskID, item.Perm)
@@ -327,22 +424,84 @@ func (w *Workbench) renderTrayClarifyCard(c *ui.Context, p swarxPalette, item tr
 
 func (w *Workbench) renderTrayMergeCard(c *ui.Context, p swarxPalette, item trayMergeItem) {
 	t := c.Theme()
+	hasConflict := len(item.Merge.ConflictedFiles) > 0 ||
+		item.Merge.Reason == "merge_conflict" ||
+		item.Merge.Reason == "dirty_worktree" ||
+		item.Merge.Reason == "sha_drift"
+	stripe := p.LEDAttention
+	if hasConflict {
+		stripe = p.LEDRedline
+	}
+	branchText := item.Merge.BranchName
+	if branchText == "" {
+		branchText = item.Merge.WorkerName
+	}
 	ui.Row(c).FillWidth().BorderWidth(0, 0, 1, 0).BorderColor(p.Hairline).Children(func() {
-		ui.Box(c).Width(2.5).FillHeight().Background(t.Warning).Shrink(0)
-		ui.Row(c).Grow(1).Padding(10, 12).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Column(c).Gap(2).Grow(1).Children(func() {
-				ui.Text(c, item.TaskTitle).FontSize(11.5).FontWeight(600).TextColor(t.Text).SingleLine().TruncateMiddle()
-				branchText := item.Merge.BranchName
-				if branchText == "" {
-					branchText = item.Merge.WorkerName
-				}
-				ui.Text(c, "等待合入 · "+branchText).Font("monospace").FontSize(10.5).TextColor(t.TextMuted).SingleLine().TruncateMiddle()
+		ui.Box(c).Width(2.5).FillHeight().Background(stripe).Shrink(0)
+		ui.Column(c).Grow(1).Padding(10, 12).Gap(6).Children(func() {
+			ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
+				ui.Text(c, item.TaskTitle).FontSize(11.5).FontWeight(600).TextColor(t.Text).SingleLine().TruncateMiddle().Grow(1)
+				swarxPill(c.Key("reason"), mergeReasonLabel(item.Merge.Reason), t.Warning, p.WarningTint)
 			})
-			if swarxSecondaryButton(c.Key("inspect-merge"), p, "定位审阅").Padding(3, 8).Clicked() {
-				w.selectTask(item.TaskID)
-				w.sideTab = sideTabDiff
-				w.openWorkbenchFromTray()
+			ui.Text(c, "等待合入 · "+branchText).Font("monospace").FontSize(10.5).TextColor(t.TextMuted).SingleLine().TruncateMiddle()
+			ui.Row(c).Gap(6).Wrap().Justify(ui.End).FillWidth().Children(func() {
+				if swarxSecondaryButton(c.Key("diff-merge"), p, "查看 Diff").Padding(3, 8).Clicked() {
+					w.selectTask(item.TaskID)
+					w.showMergeDiff(item.TaskID, item.Merge)
+					w.openWorkbenchFromTray()
+				}
+				if !hasConflict {
+					mergeLabel := "立即合入"
+					enableLead := !item.AllowLeadMerge
+					if enableLead {
+						mergeLabel = "授权并合入"
+					}
+					if swarxPrimaryButton(c.Key("quick-merge"), p, mergeLabel).Padding(3, 8).Clicked() {
+						w.mergeBranch(item.TaskID, item.Merge, enableLead)
+					}
+				} else if swarxSecondaryButton(c.Key("inspect-merge"), p, "定位审阅").Padding(3, 8).Clicked() {
+					w.selectTask(item.TaskID)
+					w.sideTab = sideTabDiff
+					w.openWorkbenchFromTray()
+				}
+			})
+		})
+	})
+}
+
+func (w *Workbench) renderTrayWorkerCard(c *ui.Context, p swarxPalette, item trayWorkerItem) {
+	t := c.Theme()
+	ui.Row(c).FillWidth().BorderWidth(0, 0, 1, 0).BorderColor(p.Hairline).Children(func() {
+		ui.Box(c).Width(2.5).FillHeight().Background(p.LEDRedline).Shrink(0)
+		ui.Column(c).Grow(1).Padding(10, 12).Gap(6).Children(func() {
+			ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
+				ui.Text(c, item.TaskTitle).FontSize(11.5).FontWeight(600).TextColor(t.Text).SingleLine().TruncateMiddle().Grow(1)
+				ui.Text(c, "@"+item.Worker.Name).FontSize(10.5).TextColor(t.TextMuted).SingleLine()
+				badge := workerStatusLabel(item.Worker.Status)
+				if item.Worker.ReworkCount >= item.ReworkLimit {
+					badge = fmt.Sprintf("返工 %d/%d", item.Worker.ReworkCount, item.ReworkLimit)
+				}
+				swarxPill(c.Key("status"), badge, t.Danger, p.DangerTint)
+			})
+			if item.Reason != "" {
+				ui.Text(c, firstLineClipped(item.Reason, 76)).FontSize(10.5).TextColor(t.TextMuted).Wrap()
 			}
+			ui.Row(c).Gap(6).Wrap().Justify(ui.End).FillWidth().Children(func() {
+				if swarxSecondaryButton(c.Key("open-wk"), p, "打开工作台").Padding(3, 8).Clicked() {
+					w.selectTask(item.TaskID)
+					w.focusedWorkerID = item.Worker.ID
+					w.sideTab = sideTabMembers
+					w.openWorkbenchFromTray()
+				}
+				if item.AltProfileID != "" {
+					if swarxSecondaryButton(c.Key("switch-wk"), p, "切至 "+item.AltProfileID).Padding(3, 8).Clicked() {
+						w.triggerSwitchProfile(item.TaskID, item.Worker, item.AltProfileID)
+					}
+				}
+				if swarxPrimaryButton(c.Key("retry-wk"), p, "重试").Padding(3, 8).Clicked() {
+					w.triggerWorkerRetry(item.TaskID, item.Worker, "")
+				}
+			})
 		})
 	})
 }

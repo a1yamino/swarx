@@ -141,6 +141,8 @@ type Workbench struct {
 	nativeHistAt      time.Time
 	nativeHistHome    string
 	trayReplyDrafts   map[string]string
+	trayFocusTaskID   string
+	notifiedKeys      map[string]bool
 
 	boardScroll         ui.ScrollState
 	highlightedBoardSeq int64
@@ -361,12 +363,38 @@ func (w *Workbench) requestRedraw() {
 }
 
 func (w *Workbench) sendNotification(id, title, subtitle, body string) {
+	w.sendNotificationDedup(id, id, title, subtitle, body)
+}
+
+func (w *Workbench) sendNotificationDedup(id, dedupKey, title, subtitle, body string) {
 	w.mu.Lock()
+	if dedupKey != "" {
+		if w.notifiedKeys == nil {
+			w.notifiedKeys = make(map[string]bool)
+		}
+		if w.notifiedKeys[dedupKey] {
+			w.mu.Unlock()
+			return
+		}
+		w.notifiedKeys[dedupKey] = true
+		if len(w.notifiedKeys) > 512 {
+			clear(w.notifiedKeys)
+			w.notifiedKeys[dedupKey] = true
+		}
+	}
 	fn := w.notifyFn
 	w.mu.Unlock()
 	if fn != nil {
 		fn(id, title, subtitle, body)
 	}
+}
+
+func (w *Workbench) FocusTrayTask(taskID string) {
+	w.mu.Lock()
+	w.trayFocusTaskID = strings.TrimSpace(taskID)
+	w.store.bump()
+	w.mu.Unlock()
+	w.requestRedraw()
 }
 
 func (w *Workbench) setNotice(msg string) {
@@ -781,11 +809,14 @@ func (w *Workbench) HandleStreamEvent(ctx context.Context, ev protocol.StreamEve
 		var perm protocol.PermissionRequest
 		if json.Unmarshal(ev.Payload, &perm) == nil && perm.Decision == protocol.DecisionPending {
 			nid := "perm:" + perm.TaskID
+			dedup := "perm:" + perm.TaskID + ":" + perm.ID
 			if perm.TaskID == "" {
 				nid = "perm-" + perm.ID
+				dedup = nid
 			}
-			w.sendNotification(
+			w.sendNotificationDedup(
 				nid,
+				dedup,
 				"Swarx 权限待确认",
 				perm.ToolName,
 				perm.CommandOrPath,
@@ -812,23 +843,28 @@ func (w *Workbench) HandleStreamEvent(ctx context.Context, ev protocol.StreamEve
 }
 
 func (w *Workbench) notifyWaitEvent(we protocol.WaitEvent) {
+	seqKey := fmt.Sprintf("%s:%s:%d", we.Type, we.TaskID, we.Seq)
 	switch we.Type {
 	case protocol.EventPermissionRequested:
 		body := we.Summary
+		dedup := seqKey
 		if we.Permission != nil {
 			body = fmt.Sprintf("%s: %s", we.Permission.ToolName, we.Permission.CommandOrPath)
+			if we.Permission.ID != "" {
+				dedup = "perm:" + we.TaskID + ":" + we.Permission.ID
+			}
 		}
-		w.sendNotification("perm:"+we.TaskID, "Swarx 权限审批", we.WorkerName, body)
+		w.sendNotificationDedup("perm:"+we.TaskID, dedup, "Swarx 权限审批", we.WorkerName, body)
 	case protocol.EventClarificationRequested:
-		w.sendNotification("clarify:"+we.TaskID, "Swarx 设计问题待答复", we.WorkerName, we.Summary)
+		w.sendNotificationDedup("clarify:"+we.TaskID, seqKey, "Swarx 设计问题待答复", we.WorkerName, we.Summary)
 	case protocol.EventReworkEscalated:
-		w.sendNotification("rework:"+we.TaskID, "Swarx 返工熔断升级", we.WorkerName, we.Summary)
+		w.sendNotificationDedup("rework:"+we.TaskID, seqKey, "Swarx 返工熔断升级", we.WorkerName, we.Summary)
 	case protocol.EventMergeConflict:
-		w.sendNotification("merge:"+we.TaskID, "Swarx 合并暂停", we.WorkerName, we.Summary)
+		w.sendNotificationDedup("merge:"+we.TaskID, seqKey, "Swarx 合并暂停", we.WorkerName, we.Summary)
 	case protocol.EventReadyForLead:
-		w.sendNotification("ready:"+we.TaskID, "Swarx 验证通过待终审", we.WorkerName, we.Summary)
+		w.sendNotificationDedup("ready:"+we.TaskID, seqKey, "Swarx 验证通过待终审", we.WorkerName, we.Summary)
 	case protocol.EventMonitorPing:
-		w.sendNotification("monitor:"+we.TaskID, "Swarx 任务静默提醒", protocol.MemberMonitor, we.Summary)
+		w.sendNotificationDedup("monitor:"+we.TaskID, seqKey, "Swarx 任务静默提醒", protocol.MemberMonitor, we.Summary)
 	}
 }
 

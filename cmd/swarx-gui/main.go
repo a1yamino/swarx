@@ -35,17 +35,18 @@ func newDaemonClient(socketPath string) *client.Client {
 }
 
 type guiShell struct {
-	mu             sync.Mutex
-	wb             *Workbench
-	win            *mygo.Window
-	tray           *mygo.Tray
-	trayPanel      *mygo.Window
-	cancel         context.CancelFunc
-	ready          bool
-	pendingTaskID  string
-	pendingNotifID string
-	lastAttnCount  int
-	lastTopItems   []AttentionItem
+	mu                sync.Mutex
+	wb                *Workbench
+	win               *mygo.Window
+	tray              *mygo.Tray
+	trayPanel         *mygo.Window
+	cancel            context.CancelFunc
+	ready             bool
+	pendingTaskID     string
+	pendingNotifID    string
+	pendingTrayOnly   bool
+	lastAttnCount     int
+	lastTopItems      []AttentionItem
 }
 
 func parseTaskFlagFromArgs(args []string) string {
@@ -63,12 +64,39 @@ func parseTaskFlagFromArgs(args []string) string {
 	return ""
 }
 
+func hasArgFlag(args []string, flags ...string) bool {
+	for _, raw := range args {
+		arg := strings.TrimSpace(raw)
+		for _, flag := range flags {
+			if arg == flag || strings.HasPrefix(arg, flag+"=") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isTrayOnlySecondInstance(args []string) bool {
+	if hasArgFlag(args, "--open-window", "-open-window") {
+		return false
+	}
+	if parseTaskFlagFromArgs(args) != "" {
+		return false
+	}
+	return hasArgFlag(args, "--tray", "-tray")
+}
+
+func notificationClickOpensWindow(hasOpenWindow bool) bool {
+	return hasOpenWindow
+}
+
 func main() {
 	socketFlag := flag.String("socket", client.DefaultSocketPath(), "path to swarxd Unix socket (default: $SWARX_SOCKET or ~/.local/state/swarx/swarxd.sock)")
 	workspaceFlag := flag.String("workspace", "", "default workspace directory when starting a new foreground PTY session")
 	cmdFlag := flag.String("cmd", "", "override the command for a new ordinary terminal (uses the task agent for automatic continuation and the bound command for resume)")
 	taskFlag := flag.String("task", "", "focus the given task ID on startup")
 	trayFlag := flag.Bool("tray", false, "start in silent menu bar companion mode without opening the main workbench window")
+	openWindowFlag := flag.Bool("open-window", false, "explicitly open the main workbench window even if --tray was also passed")
 	verifyStartup := flag.Bool("verify-startup", false, "verify libghostty-vt loading and notification capability inside App.WhenReady, then exit")
 	bundleOut := flag.String("bundle-app", "", "build a minimal macOS .app bundle at the target path (with CFBundleIdentifier, AppIcon.icns, and libghostty-vt.dylib) and exit")
 	bundleID := flag.String("bundle-id", defaultBundleID, "CFBundleIdentifier used with --bundle-app")
@@ -149,13 +177,23 @@ func main() {
 
 	mygo.App.OnSecondInstance(func(args []string, _ string) {
 		tid := parseTaskFlagFromArgs(args)
+		trayOnly := isTrayOnlySecondInstance(args)
 		shell.mu.Lock()
 		ready := shell.ready
-		if !ready && tid != "" {
-			shell.pendingTaskID = tid
+		if !ready {
+			if tid != "" {
+				shell.pendingTaskID = tid
+			}
+			if trayOnly {
+				shell.pendingTrayOnly = true
+			}
 		}
 		shell.mu.Unlock()
 		if !ready {
+			return
+		}
+		if trayOnly {
+			shell.ensureTrayFlyout(ctx)
 			return
 		}
 		shell.ensureWindow(ctx)
@@ -176,6 +214,7 @@ func main() {
 	mygo.App.OnNotificationClick(func(id string) {
 		shell.mu.Lock()
 		ready := shell.ready
+		hasWin := shell.win != nil
 		if !ready {
 			shell.pendingNotifID = id
 		}
@@ -183,8 +222,13 @@ func main() {
 		if !ready {
 			return
 		}
-		shell.ensureWindow(ctx)
-		wb.HandleNotificationClick(id)
+		if notificationClickOpensWindow(hasWin) {
+			shell.ensureWindow(ctx)
+			wb.HandleNotificationClick(id)
+			return
+		}
+		wb.FocusTrayTask(notificationTaskID(id))
+		shell.ensureTrayFlyout(ctx)
 	})
 
 	// ALL mygo backend calls (NotificationsSupported, NewTray, NewWindow) MUST
@@ -300,12 +344,19 @@ func main() {
 		shell.ready = true
 		pendingTask := shell.pendingTaskID
 		pendingNotif := shell.pendingNotifID
+		pendingTrayOnly := shell.pendingTrayOnly
 		shell.pendingTaskID = ""
 		shell.pendingNotifID = ""
+		shell.pendingTrayOnly = false
 		shell.mu.Unlock()
 
-		if *trayFlag && pendingTask == "" && pendingNotif == "" {
+		silentTray := (*trayFlag && !*openWindowFlag && pendingTask == "") || (pendingTrayOnly && pendingTask == "")
+		if silentTray {
 			mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
+			if pendingNotif != "" {
+				wb.FocusTrayTask(notificationTaskID(pendingNotif))
+				shell.ensureTrayFlyout(ctx)
+			}
 		} else {
 			shell.ensureWindow(ctx)
 			if pendingNotif != "" {
@@ -452,14 +503,31 @@ func (s *guiShell) closeTrayFlyout() {
 func (s *guiShell) toggleTrayFlyout(ctx context.Context) {
 	s.mu.Lock()
 	existing := s.trayPanel
-	tray := s.tray
 	s.mu.Unlock()
 	if existing != nil {
 		s.closeTrayFlyout()
 		return
 	}
+	s.ensureTrayFlyout(ctx)
+}
+
+func (s *guiShell) ensureTrayFlyout(ctx context.Context) {
+	s.mu.Lock()
+	existing := s.trayPanel
+	tray := s.tray
+	s.mu.Unlock()
+	if existing != nil {
+		existing.Show()
+		existing.Focus()
+		existing.Invalidate()
+		go func() {
+			rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
+			defer rcancel()
+			_ = s.wb.RefreshAll(rctx)
+		}()
+		return
+	}
 	if tray == nil {
-		s.ensureWindow(ctx)
 		return
 	}
 	go func() {
