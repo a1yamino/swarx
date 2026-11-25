@@ -32,6 +32,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc(protocol.PathProfilesValidate, s.handleProfilesValidate)
 	mux.HandleFunc(protocol.PathTasks, s.handleTasksRoot)
 	mux.HandleFunc(protocol.PathTasks+"/", s.handleTasksSubroutes)
+	mux.HandleFunc(protocol.PathWorkspaces+"/", s.handleWorkspaceDeletion)
 	mux.HandleFunc(protocol.PathEvents, s.handleEventsSSE)
 	mux.HandleFunc(protocol.PathPTYSessions, s.handlePTY)
 	mux.HandleFunc(protocol.PathPTYSessions+"/", s.handlePTY)
@@ -57,6 +58,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		ForegroundModelForAllDrivers: true,
 		WorkerMCPOverridesGlobal:     true,
 		LeadOwnershipSupported:       true,
+		SidebarLifecycleSupported:    true,
 	})
 }
 
@@ -168,6 +170,15 @@ func (s *Server) handleTasksRoot(w http.ResponseWriter, r *http.Request) {
 			writeError(w, protocol.Errorf(protocol.ErrInvalidArgument, "invalid status filter %q", status))
 			return
 		}
+		if wsID == "" && wsPath == "" && status == "" && q.Get("include_workspaces") == "true" {
+			tasks, workspaces, err := s.store.ListTasksAndWorkspaces(r.Context())
+			if err != nil {
+				writeError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, protocol.ListTasksResponse{Tasks: tasks, Workspaces: workspaces})
+			return
+		}
 		resp, err := s.coord.ListTasks(r.Context(), wsID, wsPath, status)
 		if err != nil {
 			writeError(w, err)
@@ -225,8 +236,18 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if len(segs) == 2 && segs[1] == "takeover" {
-		s.handleTakeover(w, r, taskID)
+	if len(segs) == 2 {
+		switch segs[1] {
+		case "takeover":
+			s.handleTakeover(w, r, taskID)
+			return
+		case "archive":
+			s.handleConversationArchive(w, r, taskID)
+			return
+		}
+	}
+	if len(segs) == 1 && r.Method == http.MethodDelete {
+		s.handleConversationDeletion(w, r, taskID)
 		return
 	}
 	_, _, worker := extractWorkerAuth(r)
@@ -274,7 +295,7 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 			}
 			writeJSON(w, http.StatusOK, task)
 		default:
-			writeMethodNotAllowed(w, http.MethodGet, http.MethodPatch)
+			writeMethodNotAllowed(w, http.MethodGet, http.MethodPatch, http.MethodDelete)
 		}
 		return
 	}
@@ -1020,6 +1041,11 @@ func (s *Server) handlePTY(w http.ResponseWriter, r *http.Request) {
 	if s.ptyHandler == nil {
 		writeError(w, protocol.NewError(protocol.ErrDriverUnavailable, "PTY host is not configured on this daemon"))
 		return
+	}
+
+	if (r.Method == http.MethodPost && r.URL.Path == protocol.PathPTYSessions) || r.Method == http.MethodDelete {
+		s.ptyLifecycle.Lock()
+		defer s.ptyLifecycle.Unlock()
 	}
 
 	if r.Method == http.MethodPost && r.URL.Path == protocol.PathPTYSessions && s.ptyMgr != nil && s.ptyHandler == s.ptyMgr {

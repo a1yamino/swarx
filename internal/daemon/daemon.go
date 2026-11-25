@@ -105,16 +105,17 @@ type Server struct {
 	sseKeepalive time.Duration
 	startedAt    time.Time
 
-	store      *store.Store
-	ownsStore  bool
-	coord      *swarm.Coordinator
-	ownsCoord  bool
-	acpPool    *acp.ClientPool
-	ownsPool   bool
-	ptyMgr     *ptyhost.Manager
-	ownsPTY    bool
-	ptyHandler http.Handler
-	handler    http.Handler
+	store        *store.Store
+	ownsStore    bool
+	coord        *swarm.Coordinator
+	ownsCoord    bool
+	acpPool      *acp.ClientPool
+	ownsPool     bool
+	ptyMgr       *ptyhost.Manager
+	ownsPTY      bool
+	ptyHandler   http.Handler
+	handler      http.Handler
+	ptyLifecycle sync.Mutex // serializes hosted terminal start/stop with deletion
 
 	leadLocks    sync.Map // task ID -> *sync.Mutex; serializes handoff with admitted writes
 	mu           sync.Mutex
@@ -481,23 +482,33 @@ func (s *Server) syncPTYSessionToStore(meta protocol.PTYSession) {
 		if meta.Status.Valid() {
 			_ = s.store.UpdatePTYSessionStatus(ctx, meta.ID, meta.Status)
 		}
-		return
 	}
+}
 
-	wsID := strings.TrimSpace(meta.WorkspaceID)
-	if wsID == "" && meta.Cwd != "" {
-		wsID = meta.Cwd
-	}
-	if wsID != "" {
-		if _, err := s.store.GetWorkspace(ctx, wsID); err != nil {
-			if ws, werr := s.store.EnsureWorkspace(ctx, wsID); werr == nil {
-				meta.WorkspaceID = ws.ID
-			}
+// Initial registration is confined to the start request. Resize and exit
+// callbacks can arrive after a conversation has been deleted.
+func (s *Server) registerPTYSession(meta protocol.PTYSession, workspaceID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if workspaceID == "" {
+		root := strings.TrimSpace(meta.WorkspaceID)
+		if root == "" {
+			root = meta.Cwd
 		}
+		if root == "" {
+			return
+		}
+		ws, err := s.store.GetWorkspace(ctx, root)
+		if protocol.IsCode(err, protocol.ErrNotFound) {
+			ws, err = s.store.EnsureWorkspace(ctx, root)
+		}
+		if err != nil {
+			return
+		}
+		workspaceID = ws.ID
 	}
-	if meta.WorkspaceID != "" && meta.Command != "" {
-		_, _ = s.store.CreatePTYSession(ctx, meta)
-	}
+	meta.WorkspaceID = workspaceID
+	_, _ = s.store.CreatePTYSession(ctx, meta)
 }
 
 func writePIDFile(pidPath string) error {

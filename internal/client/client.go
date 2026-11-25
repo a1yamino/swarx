@@ -238,9 +238,10 @@ func (c *Client) ValidateProfiles(ctx context.Context, req protocol.ValidateProf
 
 // ListTasksFilter filters tasks returned by ListTasks.
 type ListTasksFilter struct {
-	WorkspaceID   string
-	WorkspacePath string
-	Status        protocol.TaskStatus
+	WorkspaceID       string
+	WorkspacePath     string
+	Status            protocol.TaskStatus
+	IncludeWorkspaces bool // Include projects, even empty ones, with an unfiltered task list.
 }
 
 // ListTasks returns tasks matching the optional filter.
@@ -254,6 +255,9 @@ func (c *Client) ListTasks(ctx context.Context, filter ListTasksFilter) (*protoc
 	}
 	if filter.Status != "" {
 		q.Set("status", string(filter.Status))
+	}
+	if filter.IncludeWorkspaces {
+		q.Set("include_workspaces", "true")
 	}
 	var resp protocol.ListTasksResponse
 	if err := c.doJSON(ctx, http.MethodGet, protocol.PathTasks, q, nil, &resp); err != nil {
@@ -298,6 +302,31 @@ func (c *Client) RenameTask(ctx context.Context, taskID, title string) (*protoco
 		return nil, err
 	}
 	return &resp, nil
+}
+
+// SetTaskArchived archives or restores a conversation in the task list.
+func (c *Client) SetTaskArchived(ctx context.Context, taskID string, archived bool) error {
+	if err := requireID("task_id", taskID); err != nil {
+		return err
+	}
+	return c.doJSON(ctx, http.MethodPut, taskPath(taskID, "archive"), nil, protocol.SetTaskArchivedRequest{Archived: &archived}, nil)
+}
+
+// DeleteTask deletes a conversation and its Swarx records.
+func (c *Client) DeleteTask(ctx context.Context, taskID string) error {
+	if err := requireID("task_id", taskID); err != nil {
+		return err
+	}
+	return c.doJSON(ctx, http.MethodDelete, taskPath(taskID), nil, nil, nil)
+}
+
+// DeleteWorkspace deletes a project and all its conversations from Swarx.
+func (c *Client) DeleteWorkspace(ctx context.Context, workspaceID string) error {
+	if err := requireID("workspace_id", workspaceID); err != nil {
+		return err
+	}
+	path := protocol.PathWorkspaces + "/" + url.PathEscape(workspaceID)
+	return c.doJSON(ctx, http.MethodDelete, path, nil, nil, nil)
 }
 
 // BindTaskSession records or replaces an external CLI session binding for a task.

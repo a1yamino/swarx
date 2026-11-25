@@ -189,6 +189,7 @@ CREATE TABLE model_catalogs (
 	},
 	{version: 7, name: "task_lead_owner", sql: "ALTER TABLE tasks ADD COLUMN lead_owner TEXT NOT NULL DEFAULT '';"},
 	{version: 8, name: "managed_task_session_bindings", sql: "ALTER TABLE task_session_bindings ADD COLUMN managed INTEGER NOT NULL DEFAULT 0;"},
+	{version: 9, name: "task_archived", sql: "ALTER TABLE tasks ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;"},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

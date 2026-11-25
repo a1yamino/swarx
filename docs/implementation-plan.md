@@ -98,7 +98,8 @@ swarx/
 ### 1. SQLite 核心表（`~/.local/state/swarx/state.db`）
 
 - `workspaces (id, root_path, created_at)`：按项目目录唯一映射。
-- `tasks (id, workspace_id, title, goal, conventions_json, lead_agent, lead_profile, lead_approval_mode, allow_lead_merge, status, active_worktree_mode, rework_limit, created_at, updated_at)`
+- `tasks (id, workspace_id, title, goal, conventions_json, lead_agent, lead_profile, lead_approval_mode, allow_lead_merge, status, archived, active_worktree_mode, rework_limit, created_at, updated_at)`
+  - `archived` 控制对话在侧栏中的分组，默认为否。
   - 任务状态：`active` / `waiting_confirmation` / `waiting_merge` / `completed` / `failed` / `cancelled`。
   - `lead_approval_mode`：`manual` / `lead_delegated` / `always_allow`（随时可开关；控制命中 `ask` 的权限是否允许授权前台 LLM 代为审批或自动持续放行）。
   - `allow_lead_merge`：布尔值（在用户显式授权下允许前台模型调用 `swarm_merge` 代为将已验证的 worktree 分支合入主分支/主工作区）。
@@ -224,7 +225,7 @@ stateDiagram-v2
 
 - 实现 `internal/ptyhost`：由 `swarxd` 托管前台官方 CLI PTY 并维护服务端 `terminal.Terminal` + `NewMirror()`（或回退环缓冲），通过 Unix Socket 暴露流式 attach/detach 与 resize；同步支持 `swarx attach` 终端附着。
 - 实现 `cmd/swarx-gui`（MyGo Native UI，通过 `swarx-gui --bundle-app` 打包 `Swarx.app`，完整交付步骤见 [本地交付规则](../AGENTS.md)）：
-  - **项目与对话**：左侧按项目展开或收起对话。点击对话切换前台终端，项目旁的加号打开「新对话」选择页。需要用户处理的对话提供直接跳转入口。主区采用 Ghostty 与守护进程托管的 PTY。
+  - **项目与对话**：左侧按项目展开或收起对话。点击对话切换前台终端，项目旁的加号打开「新对话」选择页。右键菜单支持归档、恢复、删除对话，以及删除整个项目的记录。需要用户处理的对话提供直接跳转入口。主区采用 Ghostty 与守护进程托管的 PTY。
   - **Swarm 面板**：Board 显示协作消息和待处理事项，Members 提供成员列表、控制台和派工入口，Diff 可按文件查看变更并处理合入。普通对话默认收起面板。
   - **常驻体验**：系统托盘（`OnWindowAllClosed` 保活）、权限审批/熔断/合并冲突/完工原生系统通知（`.app` bundle 下启用 `UNUserNotificationCenter`）、关闭窗口保持 `swarxd` 与前后台进程存活。
 - **里程碑 2（扩展路径验收）**：跑通 MyGo 桌面工作台连接同一 `swarxd` 的完整端到端验收。

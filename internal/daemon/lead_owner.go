@@ -103,6 +103,16 @@ func (s *Server) createHostedPTY(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	req.TaskID = strings.TrimSpace(req.TaskID)
+	var workspaceID string
+	if req.TaskID != "" {
+		task, err := s.store.GetTask(r.Context(), req.TaskID)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		workspaceID = task.WorkspaceID
+	}
 	id := ptyhost.NewSessionID()
 	owner := "pty:" + id
 	if req.ExpectedLeadOwner != nil {
@@ -124,5 +134,7 @@ func (s *Server) createHostedPTY(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	s.registerPTYSession(session.Metadata(), workspaceID)
+	s.syncPTYSessionToStore(session.Metadata())
 	writeJSON(w, http.StatusCreated, protocol.CreatePTYResponse{Session: session.Metadata()})
 }

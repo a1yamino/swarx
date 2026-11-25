@@ -126,8 +126,8 @@ VALUES ('worker-1', 'task-1', 'Existing worker', 'general', 'self', 'codex', 'se
 		t.Fatalf("expected legacy worker to keep its session with default recovery columns, got %+v (%v)", worker, err)
 	}
 	task, err := s.GetTask(ctx, "task-1")
-	if err != nil || task.LeadWaitSeq != 0 {
-		t.Fatalf("expected legacy task to migrate with lead_wait_seq=0, got %+v (%v)", task, err)
+	if err != nil || task.LeadWaitSeq != 0 || task.Archived {
+		t.Fatalf("expected legacy task to migrate as unarchived with lead_wait_seq=0, got %+v (%v)", task, err)
 	}
 	if v, err := s.SchemaVersion(ctx); err != nil || v != migrations[len(migrations)-1].version {
 		t.Fatalf("expected legacy DB upgraded to current schema version, got %d (%v)", v, err)

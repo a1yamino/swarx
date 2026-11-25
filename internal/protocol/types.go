@@ -26,6 +26,7 @@ type Task struct {
 	LeadApprovalMode   ApprovalMode `json:"lead_approval_mode"`
 	AllowLeadMerge     bool         `json:"allow_lead_merge"`
 	Status             TaskStatus   `json:"status"`
+	Archived           bool         `json:"archived,omitempty"`
 	ActiveWorktreeMode WorktreeMode `json:"active_worktree_mode"`
 	ReworkLimit        int          `json:"rework_limit"`
 	LeadWaitSeq        int64        `json:"lead_wait_seq,omitempty"`

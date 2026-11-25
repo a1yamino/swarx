@@ -47,10 +47,12 @@ type taskProfileList struct {
 }
 
 type workbenchStore struct {
+	listRevision   uint64
 	version        uint64
 	connected      bool
 	connError      string
 	daemonInfo     protocol.HealthResponse
+	workspaces     []protocol.Workspace
 	tasks          []protocol.Task
 	activeTaskID   string
 	snapshots      map[string]protocol.TaskSnapshot
@@ -90,6 +92,7 @@ type Workbench struct {
 	defaultCmd      string
 
 	mu           sync.Mutex
+	listMu       sync.Mutex
 	ptyMu        sync.Mutex // Serialize creation, reconnect and detach of this window's PTY view.
 	uiActions    []func()
 	store        workbenchStore
@@ -102,18 +105,19 @@ type Workbench struct {
 	copyTextFn   func(string)
 
 	// UI-thread-only state (accessed exclusively inside View).
-	page              workbenchPage
-	profileBack       workbenchPage
-	profileEditor     profileEditor
-	taskComposer      taskComposer
-	selectedWorkspace string
-	collapsedProjects map[string]bool
-	focusTerminal     bool
-	railW             float32
-	splitW            float32
-	sideTab           int
-	alwaysAllow       bool
-	focusedWorkerID   string
+	page                 workbenchPage
+	profileBack          workbenchPage
+	profileEditor        profileEditor
+	taskComposer         taskComposer
+	selectedWorkspace    string
+	collapsedProjects    map[string]bool
+	openArchivedProjects map[string]bool
+	focusTerminal        bool
+	railW                float32
+	splitW               float32
+	sideTab              int
+	alwaysAllow          bool
+	focusedWorkerID      string
 
 	boardScroll         ui.ScrollState
 	highlightedBoardSeq int64
@@ -167,6 +171,7 @@ type Workbench struct {
 	railBuildCount     uint64
 	uiConnected        bool
 	uiConnError        string
+	uiWorkspaces       []protocol.Workspace
 	uiTasks            []protocol.Task
 	uiRailTasks        []railTaskVM
 	uiAttentionQueue   []AttentionItem
@@ -194,23 +199,24 @@ type Workbench struct {
 
 func NewWorkbench(cli *client.Client, workspaceDir, defaultCmd string) *Workbench {
 	w := &Workbench{
-		client:             cli,
-		workspaceDir:       workspaceDir,
-		defaultCmd:         defaultCmd,
-		railW:              defaultRailWidth,
-		splitW:             defaultSplitWidth,
-		mdOpts:             markdown.Options{WrapCode: true},
-		inspectorOverride:  make(map[string]bool),
-		collapsedProjects:  make(map[string]bool),
-		workerConsoleDraft: make(map[string]string),
-		boardDrafts:        make(map[string]string),
-		switchChoice:       make(map[string]string),
-		replyDrafts:        make(map[string]string),
-		retryDrafts:        make(map[string]string),
-		permRawOpen:        make(map[string]*bool),
-		diffCache:          make(map[string]cachedParsedDiff),
-		diffFileOpen:       make(map[string]*bool),
-		workerDetailsOpen:  make(map[string]*bool),
+		client:               cli,
+		workspaceDir:         workspaceDir,
+		defaultCmd:           defaultCmd,
+		railW:                defaultRailWidth,
+		splitW:               defaultSplitWidth,
+		mdOpts:               markdown.Options{WrapCode: true},
+		inspectorOverride:    make(map[string]bool),
+		collapsedProjects:    make(map[string]bool),
+		openArchivedProjects: make(map[string]bool),
+		workerConsoleDraft:   make(map[string]string),
+		boardDrafts:          make(map[string]string),
+		switchChoice:         make(map[string]string),
+		replyDrafts:          make(map[string]string),
+		retryDrafts:          make(map[string]string),
+		permRawOpen:          make(map[string]*bool),
+		diffCache:            make(map[string]cachedParsedDiff),
+		diffFileOpen:         make(map[string]*bool),
+		workerDetailsOpen:    make(map[string]*bool),
 		review: reviewActions{
 			repliesPending:       make(map[string]bool),
 			mergeAuthPending:     make(map[string]bool),
@@ -382,42 +388,16 @@ func (w *Workbench) RefreshAll(ctx context.Context) error {
 		return err
 	}
 
-	tasksResp, err := w.client.ListTasks(ctx, client.ListTasksFilter{})
+	tasks, activeID, _, err := w.refreshTaskList(ctx)
 	if err != nil {
 		w.setNotice(fmt.Sprintf("读取对话列表失败: %v", err))
 		return err
-	}
-	var tasks []protocol.Task
-	if tasksResp != nil {
-		tasks = tasksResp.Tasks
 	}
 	w.mu.Lock()
 	w.store.connected = true
 	w.store.connError = ""
 	if health != nil {
 		w.store.daemonInfo = *health
-	}
-	w.store.tasks = tasks
-	activeID := w.store.activeTaskID
-	if activeID == "" && len(tasks) > 0 {
-		activeID = tasks[0].ID
-		w.store.activeTaskID = activeID
-	} else if activeID != "" {
-		found := false
-		for _, t := range tasks {
-			if t.ID == activeID {
-				found = true
-				break
-			}
-		}
-		if !found {
-			if len(tasks) > 0 {
-				activeID = tasks[0].ID
-			} else {
-				activeID = ""
-			}
-			w.store.activeTaskID = activeID
-		}
 	}
 	w.store.bump()
 	w.mu.Unlock()
@@ -469,6 +449,9 @@ func (w *Workbench) refreshTaskDetails(ctx context.Context, taskID string, loadP
 	if taskID == "" {
 		return nil
 	}
+	w.mu.Lock()
+	listRevision := w.store.listRevision
+	w.mu.Unlock()
 	snapPtr, err := w.client.GetTask(ctx, taskID)
 	if err != nil || snapPtr == nil {
 		if loadProfiles {
@@ -513,6 +496,14 @@ func (w *Workbench) refreshTaskDetails(ctx context.Context, taskID string, loadP
 	}
 
 	w.mu.Lock()
+	// A list refresh can archive or remove this task while its board and diff load.
+	index := slices.IndexFunc(w.store.tasks, func(t protocol.Task) bool { return t.ID == taskID })
+	if index >= 0 {
+		snap.Task.Archived = w.store.tasks[index].Archived
+	} else if listRevision != w.store.listRevision {
+		w.mu.Unlock()
+		return nil
+	}
 	previous := w.store.snapshots[taskID]
 	bindingChanged := !sameResumeBinding(previous.SessionBinding, snap.SessionBinding)
 	if bindingChanged {
@@ -528,7 +519,7 @@ func (w *Workbench) refreshTaskDetails(ctx context.Context, taskID string, loadP
 		w.store.activities[taskID] = mergeWorkerActivities(w.store.activities[taskID], snap.RecentActivities)
 	}
 	w.store.rememberTask(snap.Task)
-	if w.store.activeTaskID == "" {
+	if w.store.activeTaskID == "" && !snap.Task.Archived {
 		w.store.activeTaskID = taskID
 	}
 	if snap.Task.Status.Terminal() {
@@ -653,6 +644,12 @@ func (w *Workbench) HandleStreamEvent(ctx context.Context, ev protocol.StreamEve
 	switch ev.Type {
 	case protocol.StreamKeepalive:
 		return
+	case protocol.StreamTaskListUpdated:
+		w.runAction(func(ctx context.Context) {
+			if err := w.refreshSidebar(ctx); err != nil {
+				w.setNotice(fmt.Sprintf("刷新对话列表失败：%v", err))
+			}
+		})
 	case protocol.StreamPTYUpdated:
 		go func() {
 			rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -743,12 +740,7 @@ func (w *Workbench) HandleStreamEvent(ctx context.Context, ev protocol.StreamEve
 			rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
 			if targetTaskID != "" {
-				if tasksResp, err := w.client.ListTasks(rctx, client.ListTasksFilter{}); err == nil && tasksResp != nil {
-					w.mu.Lock()
-					w.store.tasks = tasksResp.Tasks
-					w.store.bump()
-					w.mu.Unlock()
-				}
+				_ = w.refreshSidebar(rctx)
 				_ = w.RefreshTask(rctx, targetTaskID)
 			} else {
 				_ = w.RefreshAll(rctx)
@@ -843,6 +835,11 @@ func (w *Workbench) syncUIState() {
 
 	railDirty := !w.uiRailCacheReady || w.uiRailCacheVer != ver
 	if railDirty {
+		if w.selectedWorkspace != "" && slices.ContainsFunc(w.uiWorkspaces, func(ws protocol.Workspace) bool { return ws.RootPath == w.selectedWorkspace }) &&
+			!slices.ContainsFunc(w.store.workspaces, func(ws protocol.Workspace) bool { return ws.RootPath == w.selectedWorkspace }) {
+			w.selectedWorkspace = ""
+		}
+		w.uiWorkspaces = slices.Clone(w.store.workspaces)
 		w.uiTasks = slices.Clone(w.store.tasks)
 		w.uiCandidates = slices.Clone(w.store.candidates)
 		w.uiSessions = slices.Clone(w.store.ptySessions)
@@ -852,6 +849,10 @@ func (w *Workbench) syncUIState() {
 		recentDirs := make([]string, 0, 3)
 		seenDirs := make(map[string]struct{})
 
+		workspacePaths := make(map[string]string, len(w.uiWorkspaces))
+		for _, ws := range w.uiWorkspaces {
+			workspacePaths[ws.ID] = ws.RootPath
+		}
 		for _, task := range w.uiTasks {
 			var snapPtr *protocol.TaskSnapshot
 			if s, ok := w.store.snapshots[task.ID]; ok {
@@ -876,12 +877,9 @@ func (w *Workbench) syncUIState() {
 				attnQueue = append(attnQueue, *taskAttn)
 			}
 
-			wsPath := ""
-			if snapPtr != nil {
+			wsPath := workspacePaths[task.WorkspaceID]
+			if wsPath == "" && snapPtr != nil {
 				wsPath = strings.TrimSpace(snapPtr.Workspace.RootPath)
-			}
-			if wsPath == "" {
-				wsPath = strings.TrimSpace(w.workspaceDir)
 			}
 
 			rail = append(rail, railTaskVM{
@@ -910,12 +908,21 @@ func (w *Workbench) syncUIState() {
 	}
 
 	if w.uiTaskID != activeID {
-		if snap, ok := w.store.snapshots[activeID]; ok {
-			key := snap.Task.WorkspaceID
-			if key == "" {
-				key = snap.Workspace.RootPath
+		if w.uiTaskID != "" && !slices.ContainsFunc(w.uiTasks, func(t protocol.Task) bool { return t.ID == w.uiTaskID && !t.Archived }) {
+			w.resetTaskView()
+		}
+		for _, row := range w.uiRailTasks {
+			if row.Task.ID == activeID {
+				key := row.Task.WorkspaceID
+				if key == "" {
+					key = row.WorkspacePath
+				}
+				delete(w.collapsedProjects, key)
+				if row.Task.Archived {
+					w.openArchivedProjects[key] = true
+				}
+				break
 			}
-			delete(w.collapsedProjects, key)
 		}
 	}
 	if railDirty || w.uiSyncedVer != ver || w.uiTaskID != activeID {
@@ -1001,21 +1008,25 @@ func (w *Workbench) selectTask(taskID string) {
 	w.store.activeTaskID = taskID
 	w.mu.Unlock()
 	if changed {
-		w.focusedWorkerID = ""
-		w.boardRecipient = ""
-		w.boardScroll.Y = 0
-		w.highlightedBoardSeq = 0
-		w.jumpBoardSeq = 0
-		w.diffRejectDraft = ""
-		w.diffRawPatch = ""
-		w.termFindOpen = false
-		w.termLastQuery = ""
+		w.resetTaskView()
 		w.requestRedraw()
 		w.runAction(func(ctx context.Context) {
 			_ = w.RefreshTask(ctx, taskID)
 			_ = w.EnsurePTYAttached(ctx, taskID)
 		})
 	}
+}
+
+func (w *Workbench) resetTaskView() {
+	w.focusedWorkerID = ""
+	w.boardRecipient = ""
+	w.boardScroll.Y = 0
+	w.highlightedBoardSeq = 0
+	w.jumpBoardSeq = 0
+	w.diffRejectDraft = ""
+	w.diffRawPatch = ""
+	w.termFindOpen = false
+	w.termLastQuery = ""
 }
 
 // jumpToAttention switches directly to the blocked task AND focuses the exact
@@ -1051,7 +1062,7 @@ func (w *Workbench) jumpToBoardPost(seq int64) {
 }
 
 func (w *Workbench) hasWorkspaceView() bool {
-	return len(w.uiTasks) > 0 || w.uiTerm != nil
+	return len(w.uiTasks) > 0 || len(w.uiWorkspaces) > 0 || w.uiTerm != nil
 }
 
 func (w *Workbench) pushOSChrome() {
@@ -1193,7 +1204,9 @@ func (w *Workbench) View(c *ui.Context) {
 				w.renderLeftRail(c)
 			}, func() {
 				renderCenter := func() {
-					if focused := w.focusedWorker(); focused != nil && w.page == pageWorkbench {
+					if w.uiTaskID == "" {
+						w.renderWelcome(c)
+					} else if focused := w.focusedWorker(); focused != nil && w.page == pageWorkbench {
 						w.renderWorkerConsolePane(c, *focused)
 					} else {
 						w.renderTerminalPane(c)
@@ -1317,9 +1330,51 @@ func (w *Workbench) renderReconnectBanner(c *ui.Context) {
 }
 
 type railWorkspaceGroup struct {
+	Key           string
+	WorkspaceID   string
 	WorkspacePath string
 	Label         string
 	Tasks         []railTaskVM
+	Archived      []railTaskVM
+}
+
+func groupRailTasks(tasks []railTaskVM, workspaces []protocol.Workspace) []railWorkspaceGroup {
+	var groups []railWorkspaceGroup
+	indices := make(map[string]int)
+	groupFor := func(workspaceID, path string) *railWorkspaceGroup {
+		key := workspaceID
+		if key == "" {
+			key = path
+		}
+		i, ok := indices[key]
+		if !ok {
+			i = len(groups)
+			indices[key] = i
+			label := key
+			if label == "" {
+				label = "项目"
+			}
+			groups = append(groups, railWorkspaceGroup{Key: key, WorkspaceID: workspaceID, Label: label})
+		}
+		group := &groups[i]
+		if group.WorkspacePath == "" && path != "" {
+			group.WorkspacePath = path
+			group.Label = filepath.Base(path)
+		}
+		return group
+	}
+	for _, vm := range tasks {
+		group := groupFor(vm.Task.WorkspaceID, vm.WorkspacePath)
+		if vm.Task.Archived {
+			group.Archived = append(group.Archived, vm)
+		} else {
+			group.Tasks = append(group.Tasks, vm)
+		}
+	}
+	for _, workspace := range workspaces {
+		groupFor(workspace.ID, workspace.RootPath)
+	}
+	return groups
 }
 
 func (w *Workbench) renderLeftRail(c *ui.Context) {
@@ -1361,73 +1416,59 @@ func (w *Workbench) renderLeftRail(c *ui.Context) {
 			})
 		}
 
-		groups := make([]railWorkspaceGroup, 0)
-		indices := make(map[string]int)
-		for _, vm := range w.uiRailTasks {
-			path := vm.WorkspacePath
-			key := vm.Task.WorkspaceID
-			if key == "" {
-				key = path
-			}
-			i, ok := indices[key]
-			if !ok {
-				i = len(groups)
-				indices[key] = i
-				label := filepath.Base(path)
-				if path == "" {
-					label = "项目"
-				}
-				groups = append(groups, railWorkspaceGroup{WorkspacePath: path, Label: label})
-			}
-			groups[i].Tasks = append(groups[i].Tasks, vm)
-		}
 		ui.Scroll(c).Grow(1).FillWidth().Padding(8, 8).Children(func() {
 			ui.Column(c).FillWidth().Gap(8).Children(func() {
-				for _, g := range groups {
+				for _, g := range groupRailTasks(w.uiRailTasks, w.uiWorkspaces) {
 					path := g.WorkspacePath
-					groupKey := g.Tasks[0].Task.WorkspaceID
-					if groupKey == "" {
-						groupKey = path
-					}
-					gc := c.Key("project-" + groupKey)
-					collapsed := w.collapsedProjects[groupKey]
-					ui.Column(gc.Key("group")).FillWidth().Gap(2).Children(func() {
-						ui.Row(gc).FillWidth().Gap(4).AlignItems(ui.Center).Margin(6, 0, 2, 0).Children(func() {
+					collapsed := w.collapsedProjects[g.Key]
+					ui.Column(c.Key("project-" + g.Key)).FillWidth().Gap(2).Children(func() {
+						ui.Row(c.Key("header")).FillWidth().Gap(4).AlignItems(ui.Center).Margin(6, 0, 2, 0).Children(func() {
 							chevron := iconChevronDown
 							action := "折叠项目 "
 							if collapsed {
 								chevron = iconChevronRight
 								action = "展开项目 "
 							}
-							folder := ui.ButtonBase(gc.Key("fold")).
+							folder := ui.ButtonBase(c.Key("fold")).
 								Grow(1).
 								Justify(ui.Start).
 								AlignItems(ui.Center).
 								Gap(5).
 								Padding(4, 6).
 								Radius(6).
-								Label(action + path)
+								Label(action + g.locationLabel()).
+								Expanded(!collapsed)
 							if folder.Pressed() {
 								folder.Background(t.SurfacePressed)
 							} else if folder.Hovered() {
 								folder.Background(t.SurfaceHover)
 							}
 							folder.Children(func() {
-								ui.Icon(gc, chevron).FontSize(12).TextColor(t.TextMuted).Shrink(0)
-								ui.Text(gc, g.Label).SingleLine().FontWeight(600).FontSize(12).TextColor(t.TextMuted).Grow(1)
+								ui.Icon(c, chevron).FontSize(12).TextColor(t.TextMuted).Shrink(0)
+								ui.Text(c, g.Label).SingleLine().FontWeight(600).FontSize(12).TextColor(t.TextMuted).Grow(1)
 							})
 							if folder.Clicked() {
-								w.collapsedProjects[groupKey] = !collapsed
+								w.collapsedProjects[g.Key] = !collapsed
 							}
 							if path != "" {
-								if swarxIconButton(gc.Key("add"), p, iconPlus, 24, "在项目新建对话 "+path, false).Clicked() {
+								if swarxIconButton(c.Key("add"), p, iconPlus, 24, "在项目新建对话 "+path, false).Clicked() {
 									w.openConversationComposer(path)
 								}
+							}
+							if g.WorkspaceID != "" {
+								folder.ContextMenu(func(m *ui.Menu) {
+									if m.Item("删除项目").Chosen() {
+										w.requestDeleteWorkspace(g.WorkspaceID, path, g.Label)
+									}
+								})
 							}
 						})
 						if !collapsed {
 							for _, vm := range g.Tasks {
-								w.renderConversationRow(gc, p, vm)
+								w.renderConversationRow(c, p, vm)
+							}
+							if len(g.Archived) > 0 {
+								w.renderArchivedConversations(c, p, g)
 							}
 						}
 					})
@@ -1463,12 +1504,55 @@ func (w *Workbench) renderLeftRail(c *ui.Context) {
 	})
 }
 
+func (g railWorkspaceGroup) locationLabel() string {
+	if g.WorkspacePath != "" {
+		return g.WorkspacePath
+	}
+	return g.Key
+}
+
+func (w *Workbench) renderArchivedConversations(c *ui.Context, p swarxPalette, g railWorkspaceGroup) {
+	t := c.Theme()
+	expanded := w.openArchivedProjects[g.Key]
+	chevron := iconChevronRight
+	action := "展开归档对话 "
+	if expanded {
+		chevron = iconChevronDown
+		action = "收起归档对话 "
+	}
+	archive := ui.ButtonBase(c.Key("archive")).
+		FillWidth().
+		Justify(ui.Start).
+		AlignItems(ui.Center).
+		Gap(5).
+		Padding(5, 10).
+		Radius(6).
+		Label(action + g.locationLabel()).
+		Expanded(expanded)
+	if archive.Pressed() {
+		archive.Background(t.SurfacePressed)
+	} else if archive.Hovered() {
+		archive.Background(t.SurfaceHover)
+	}
+	archive.Children(func() {
+		ui.Icon(c, chevron).FontSize(12).TextColor(t.TextMuted).Shrink(0)
+		ui.Text(c, fmt.Sprintf("已归档 (%d)", len(g.Archived))).SingleLine().FontSize(11).TextColor(t.TextMuted)
+	})
+	if archive.Clicked() {
+		w.openArchivedProjects[g.Key] = !expanded
+	}
+	if expanded {
+		for _, vm := range g.Archived {
+			w.renderConversationRow(c, p, vm)
+		}
+	}
+}
+
 func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm railTaskVM) {
 	t := c.Theme()
 	id := vm.Task.ID
 	selected := id == w.uiTaskID
-	c = c.Key("conversation-" + id)
-	ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+	ui.Row(c.Key("conversation-" + id)).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
 		row := ui.ButtonBase(c.Key("select")).
 			Grow(1).
 			Justify(ui.Start).
@@ -1510,6 +1594,17 @@ func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm rail
 			}
 			if m.Item("复制终端连接命令").Chosen() {
 				w.copyText("swarx attach --task "+id, "连接命令")
+			}
+			m.Separator()
+			archiveLabel := "归档对话"
+			if vm.Task.Archived {
+				archiveLabel = "恢复对话"
+			}
+			if m.Item(archiveLabel).Chosen() {
+				w.changeTaskArchive(vm, !vm.Task.Archived)
+			}
+			if m.Item("删除对话").Chosen() {
+				w.requestDeleteTask(vm)
 			}
 		})
 		if a := vm.Attention; a != nil {

@@ -41,7 +41,7 @@ func canResumeTask(snap protocol.TaskSnapshot) bool {
 }
 
 func canAutoResumeTask(snap protocol.TaskSnapshot) bool {
-	return canResumeTask(snap) && (snap.Task.LeadOwner == "" || snap.Task.Status.Terminal())
+	return !snap.Task.Archived && canResumeTask(snap) && (snap.Task.LeadOwner == "" || snap.Task.Status.Terminal())
 }
 
 func canStartAutomaticLead(task protocol.Task) bool {
@@ -75,6 +75,9 @@ const (
 )
 
 func (w *Workbench) EnsurePTYAttached(ctx context.Context, taskID string) error {
+	if taskID == "" {
+		return nil
+	}
 	return w.connectTaskTerminal(ctx, taskID, findTerminal, nil)
 }
 

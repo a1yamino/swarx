@@ -12,6 +12,7 @@ const (
 	PathProfilesAllow    = "/v1/profiles/allow"
 	PathProfilesValidate = "/v1/profiles/validate"
 	PathTasks            = "/v1/tasks"
+	PathWorkspaces       = "/v1/workspaces"
 	PathEvents           = "/v1/events"
 	PathPTYSessions      = "/v1/pty/sessions"
 )
@@ -34,6 +35,7 @@ type HealthResponse struct {
 	ForegroundModelSupported     bool      `json:"foreground_model_supported,omitempty"`
 	ForegroundModelForAllDrivers bool      `json:"foreground_model_for_all_drivers,omitempty"`
 	LeadOwnershipSupported       bool      `json:"lead_ownership_supported,omitempty"`
+	SidebarLifecycleSupported    bool      `json:"sidebar_lifecycle_supported,omitempty"`
 	WorkerMCPOverridesGlobal     bool      `json:"worker_mcp_overrides_global,omitempty"`
 }
 
@@ -134,6 +136,11 @@ type UpdateTaskRequest struct {
 	Title string `json:"title"`
 }
 
+// SetTaskArchivedRequest changes conversation visibility. A value is required.
+type SetTaskArchivedRequest struct {
+	Archived *bool `json:"archived"`
+}
+
 // BindSessionRequest binds an external interactive CLI session to a task so
 // clients can surface and resume it generically.
 type BindSessionRequest struct {
@@ -181,7 +188,8 @@ type TaskSnapshot struct {
 
 // ListTasksResponse returns tasks matching a workspace/status filter.
 type ListTasksResponse struct {
-	Tasks []Task `json:"tasks"`
+	Tasks      []Task      `json:"tasks"`
+	Workspaces []Workspace `json:"workspaces,omitempty"` // Included on request for the unfiltered list.
 }
 
 // CompleteTaskRequest marks a task completed after lead final review.

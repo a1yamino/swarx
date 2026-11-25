@@ -56,6 +56,9 @@ type Coordinator struct {
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 
+	conversationMu   sync.Mutex
+	conversationWork map[string]int
+
 	mu                  sync.Mutex
 	closed              bool
 	runners             map[string]*workerRunner                         // workerID -> active runner
@@ -107,6 +110,7 @@ func New(cfg Config) (*Coordinator, error) {
 		waitWindow:          waitTimeout,
 		baseCtx:             baseCtx,
 		baseCancel:          baseCancel,
+		conversationWork:    make(map[string]int),
 		runners:             make(map[string]*workerRunner),
 		reviving:            make(map[string]bool),
 		workerTokens:        make(map[string]string),
@@ -1194,6 +1198,7 @@ func (c *Coordinator) ListTasks(ctx context.Context, workspaceID, workspacePath 
 }
 
 func (c *Coordinator) CancelTask(ctx context.Context, taskID string, req protocol.CancelTaskRequest) (protocol.Task, error) {
+	defer c.trackConversationWork(taskID)()
 	task, err := c.store.GetTask(ctx, taskID)
 	if err != nil {
 		return protocol.Task{}, err
@@ -1458,6 +1463,7 @@ func (c *Coordinator) SetLeadMergeAuthorization(ctx context.Context, taskID stri
 }
 
 func (c *Coordinator) MergeWorker(ctx context.Context, taskID string, req protocol.MergeRequest) (protocol.MergeResponse, error) {
+	defer c.trackConversationWork(taskID)()
 	task, err := c.store.GetTask(ctx, taskID)
 	if err != nil {
 		return protocol.MergeResponse{}, err
@@ -1927,6 +1933,11 @@ func (c *Coordinator) markSubmitMonitorPinged(taskID string, submitSeq int64, ve
 }
 
 func (c *Coordinator) clearTaskTracking(taskID string) {
+	c.clearTaskMemory(taskID)
+	_ = c.store.DeleteTaskWaitingMerges(context.Background(), taskID)
+}
+
+func (c *Coordinator) clearTaskMemory(taskID string) {
 	c.mu.Lock()
 	delete(c.taskActivityAt, taskID)
 	delete(c.monitorPinged, taskID)
@@ -1944,8 +1955,6 @@ func (c *Coordinator) clearTaskTracking(taskID string) {
 	c.activityMu.Lock()
 	delete(c.workerActivities, taskID)
 	c.activityMu.Unlock()
-
-	_ = c.store.DeleteTaskWaitingMerges(context.Background(), taskID)
 }
 
 func (c *Coordinator) setTaskStatus(ctx context.Context, taskID string, status protocol.TaskStatus) error {

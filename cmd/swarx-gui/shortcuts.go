@@ -180,13 +180,29 @@ func (w *Workbench) toggleTerminalFind() {
 }
 
 func (w *Workbench) selectRailTaskByIndex(idx int) {
-	if idx < 0 || idx >= len(w.uiRailTasks) {
+	if idx < 0 {
 		return
 	}
-	w.focusedWorkerID = ""
-	w.selectTask(w.uiRailTasks[idx].Task.ID)
-	w.focusTerminal = true
-	w.requestRedraw()
+	for _, group := range groupRailTasks(w.uiRailTasks, w.uiWorkspaces) {
+		if w.collapsedProjects[group.Key] {
+			continue
+		}
+		sections := [2][]railTaskVM{group.Tasks, nil}
+		if w.openArchivedProjects[group.Key] {
+			sections[1] = group.Archived
+		}
+		for _, rows := range sections {
+			if idx >= len(rows) {
+				idx -= len(rows)
+				continue
+			}
+			w.focusedWorkerID = ""
+			w.selectTask(rows[idx].Task.ID)
+			w.focusTerminal = true
+			w.requestRedraw()
+			return
+		}
+	}
 }
 
 // Register Escape only when the workbench has an action for it. A registered
@@ -319,6 +335,10 @@ func (w *Workbench) buildCommandPaletteEntries(query string) []paletteEntry {
 	// 2. Tasks (switch active session).
 	for _, vm := range w.uiRailTasks {
 		v := vm
+		group := "对话"
+		if v.Task.Archived {
+			group = "已归档对话"
+		}
 		wsBase := filepath.Base(v.WorkspacePath)
 		if matches(v.Task.Title, v.Task.LeadAgent, v.Branch, wsBase, taskStatusLabel(v.Task.Status)) {
 			sub := fmt.Sprintf("%s · %s", formatAgentName(v.Task.LeadAgent), wsBase)
@@ -327,7 +347,7 @@ func (w *Workbench) buildCommandPaletteEntries(query string) []paletteEntry {
 			}
 			entries = append(entries, paletteEntry{
 				id:       "task-" + v.Task.ID,
-				group:    "对话",
+				group:    group,
 				badge:    taskStatusLabel(v.Task.Status),
 				title:    v.Task.Title,
 				subtitle: sub,

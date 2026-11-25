@@ -255,6 +255,7 @@ type StreamEventType string
 
 const (
 	StreamTaskUpdated       StreamEventType = "task_updated"
+	StreamTaskListUpdated   StreamEventType = "task_list_updated"
 	StreamWorkerUpdated     StreamEventType = "worker_updated"
 	StreamWorkerActivity    StreamEventType = "worker_activity"
 	StreamBoardPosted       StreamEventType = "board_posted"
@@ -267,6 +268,7 @@ const (
 // StreamEventTypes lists all valid StreamEventType values.
 var StreamEventTypes = []StreamEventType{
 	StreamTaskUpdated,
+	StreamTaskListUpdated,
 	StreamWorkerUpdated,
 	StreamWorkerActivity,
 	StreamBoardPosted,

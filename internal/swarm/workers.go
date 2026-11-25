@@ -60,6 +60,7 @@ func (r *workerRunner) stop() {
 // --- Worker Lifecycle ---
 
 func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protocol.SpawnWorkerRequest) (protocol.SpawnWorkerResponse, error) {
+	defer c.trackConversationWork(taskID)()
 	task, err := c.store.GetTask(ctx, taskID)
 	if err != nil {
 		return protocol.SpawnWorkerResponse{}, err
@@ -249,6 +250,7 @@ func isSynthesizedSelf(prof profile.Profile) bool {
 }
 
 func (c *Coordinator) StopWorker(ctx context.Context, taskID, workerID string, req protocol.StopWorkerRequest) (protocol.WorkerActionResponse, error) {
+	defer c.trackConversationWork(taskID)()
 	worker, err := c.resolveTargetWorker(ctx, taskID, workerID, "")
 	if err != nil {
 		return protocol.WorkerActionResponse{}, err
@@ -266,6 +268,7 @@ func (c *Coordinator) StopWorker(ctx context.Context, taskID, workerID string, r
 }
 
 func (c *Coordinator) RetryWorker(ctx context.Context, taskID, workerID string, req protocol.RetryWorkerRequest) (protocol.WorkerActionResponse, error) {
+	defer c.trackConversationWork(taskID)()
 	task, err := c.store.GetTask(ctx, taskID)
 	if err != nil {
 		return protocol.WorkerActionResponse{}, err
@@ -296,6 +299,7 @@ func (c *Coordinator) RetryWorker(ctx context.Context, taskID, workerID string, 
 }
 
 func (c *Coordinator) SwitchWorkerProfile(ctx context.Context, taskID, workerID string, req protocol.SwitchProfileRequest) (protocol.WorkerActionResponse, error) {
+	defer c.trackConversationWork(taskID)()
 	task, err := c.store.GetTask(ctx, taskID)
 	if err != nil {
 		return protocol.WorkerActionResponse{}, err
@@ -446,6 +450,7 @@ func (c *Coordinator) resumeOrSwitchWorker(
 // SubmitVerify commits a worker's isolated branch (capturing an immutable HEAD
 // SHA anchor), records a submit_verify post, and wakes verifier(s).
 func (c *Coordinator) SubmitVerify(ctx context.Context, taskID string, req protocol.SubmitVerifyRequest) (protocol.SubmitVerifyResponse, error) {
+	defer c.trackConversationWork(taskID)()
 	task, err := c.store.GetTask(ctx, taskID)
 	if err != nil {
 		return protocol.SubmitVerifyResponse{}, err
@@ -1469,6 +1474,7 @@ func (c *Coordinator) reviveWorkerAsync(taskID, workerID, reason string) {
 }
 
 func (c *Coordinator) reviveWorker(ctx context.Context, taskID, workerID, reason string) error {
+	defer c.trackConversationWork(taskID)()
 	task, err := c.store.GetTask(ctx, taskID)
 	if err != nil || task.Status.Terminal() {
 		return err

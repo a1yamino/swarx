@@ -150,12 +150,12 @@ func (s *Store) CreateTask(ctx context.Context, task protocol.Task) (protocol.Ta
 INSERT INTO tasks(
 	id, workspace_id, title, goal, conventions_json, allowed_profiles_json,
 	lead_agent, lead_profile, lead_approval_mode, allow_lead_merge,
-	status, active_worktree_mode, rework_limit, lead_wait_seq, created_at, updated_at, lead_owner
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	status, active_worktree_mode, rework_limit, lead_wait_seq, created_at, updated_at, lead_owner, archived
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			task.ID, task.WorkspaceID, task.Title, task.Goal, convJSON, allowJSON,
 			task.LeadAgent, task.LeadProfile, string(task.LeadApprovalMode), boolToInt(task.AllowLeadMerge),
 			string(task.Status), string(task.ActiveWorktreeMode), task.ReworkLimit, task.LeadWaitSeq,
-			formatTime(task.CreatedAt), formatTime(task.UpdatedAt), task.LeadOwner,
+			formatTime(task.CreatedAt), formatTime(task.UpdatedAt), task.LeadOwner, task.Archived,
 		)
 		return err
 	})
@@ -169,7 +169,7 @@ func (s *Store) GetTask(ctx context.Context, id string) (protocol.Task, error) {
 	row := s.db.QueryRowContext(ctx, `
 SELECT id, workspace_id, title, goal, conventions_json, allowed_profiles_json,
        lead_agent, lead_profile, lead_approval_mode, allow_lead_merge,
-       status, active_worktree_mode, rework_limit, lead_wait_seq, created_at, updated_at, lead_owner
+       status, active_worktree_mode, rework_limit, lead_wait_seq, created_at, updated_at, lead_owner, archived
 FROM tasks WHERE id = ?`, id)
 	task, err := scanTask(row)
 	if err != nil {
@@ -179,6 +179,10 @@ FROM tasks WHERE id = ?`, id)
 }
 
 func (s *Store) ListTasks(ctx context.Context, filter TaskFilter) ([]protocol.Task, error) {
+	return listTasks(ctx, s.db, filter)
+}
+
+func listTasks(ctx context.Context, db rowQuerier, filter TaskFilter) ([]protocol.Task, error) {
 	var conds []string
 	var args []any
 	if filter.WorkspaceID != "" {
@@ -192,7 +196,7 @@ func (s *Store) ListTasks(ctx context.Context, filter TaskFilter) ([]protocol.Ta
 
 	q := `SELECT id, workspace_id, title, goal, conventions_json, allowed_profiles_json,
 	             lead_agent, lead_profile, lead_approval_mode, allow_lead_merge,
-	             status, active_worktree_mode, rework_limit, lead_wait_seq, created_at, updated_at, lead_owner
+	             status, active_worktree_mode, rework_limit, lead_wait_seq, created_at, updated_at, lead_owner, archived
 	      FROM tasks`
 	if len(conds) > 0 {
 		q += " WHERE " + strings.Join(conds, " AND ")
@@ -202,7 +206,7 @@ func (s *Store) ListTasks(ctx context.Context, filter TaskFilter) ([]protocol.Ta
 		q += fmt.Sprintf(" LIMIT %d", filter.Limit)
 	}
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -364,7 +368,7 @@ func scanTask(sc scanner) (protocol.Task, error) {
 	if err := sc.Scan(
 		&t.ID, &t.WorkspaceID, &t.Title, &t.Goal, &convRaw, &allowRaw,
 		&t.LeadAgent, &t.LeadProfile, &modeRaw, &allowMerge,
-		&statusRaw, &wtRaw, &t.ReworkLimit, &t.LeadWaitSeq, &createdRaw, &updatedRaw, &t.LeadOwner,
+		&statusRaw, &wtRaw, &t.ReworkLimit, &t.LeadWaitSeq, &createdRaw, &updatedRaw, &t.LeadOwner, &t.Archived,
 	); err != nil {
 		return protocol.Task{}, err
 	}
