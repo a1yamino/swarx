@@ -33,20 +33,18 @@ func (s *Server) registerLeadTools() {
 
 	s.registerTool(Tool{
 		Name:        "swarm_create_task",
-		Description: "Create a new Swarx collaborative task in a workspace.",
+		Description: "Create a new Swarx collaborative task in a workspace. Task approval and merge defaults come strictly from user policy.yaml configuration (never set by foreground LLM).",
 		InputSchema: objectSchema(map[string]any{
-			"workspace_path":     strProp("Project root directory path (defaults to server working directory)."),
-			"reuse_task_id":      strProp("Upgrade an existing open task with no members in place. A closed task or one with members returns a conflict. Defaults to SWARX_TASK_ID when forwarded."),
-			"title":              strProp("Short human-readable task title."),
-			"goal":               strProp("Detailed task goal and acceptance criteria."),
-			"conventions":        strArrayProp("Project conventions and constraints workers must follow."),
-			"allowed_profiles":   strArrayProp("Task-scoped profile ID allowlist."),
-			"lead_agent":         strProp("Pass the foreground client identifier (e.g. codex or agy) for a new task unless configured on the MCP server. Omit when upgrading a hosted task to keep its lead."),
-			"lead_profile":       strProp("Optional foreground lead profile ID."),
-			"lead_approval_mode": enumProp("Permission approval mode for policy 'ask' verdicts.", "manual", "lead_delegated", "always_allow"),
-			"allow_lead_merge":   boolProp("Whether the user explicitly authorized the lead to merge verified worktree branches."),
-			"worktree_mode":      enumProp("Git worktree strategy for workers.", "auto", "on", "off"),
-			"rework_limit":       intProp("Maximum consecutive verification failures before escalating to lead (default 3)."),
+			"workspace_path":   strProp("Project root directory path (defaults to server working directory)."),
+			"reuse_task_id":    strProp("Upgrade an existing open task with no members in place. A closed task or one with members returns a conflict. Defaults to SWARX_TASK_ID when forwarded."),
+			"title":            strProp("Short human-readable task title."),
+			"goal":             strProp("Detailed task goal and acceptance criteria."),
+			"conventions":      strArrayProp("Project conventions and constraints workers must follow."),
+			"allowed_profiles": strArrayProp("Task-scoped profile ID allowlist."),
+			"lead_agent":       strProp("Pass the foreground client identifier (e.g. codex or agy) for a new task unless configured on the MCP server. Omit when upgrading a hosted task to keep its lead."),
+			"lead_profile":     strProp("Optional foreground lead profile ID."),
+			"worktree_mode":    enumProp("Git worktree strategy for workers.", "auto", "on", "off"),
+			"rework_limit":     intProp("Maximum consecutive verification failures before escalating to lead (default 3)."),
 		}, []string{"title", "goal"}),
 	}, s.handleSwarmCreateTask)
 
@@ -205,6 +203,9 @@ func (s *Server) handleSwarmCreateTask(ctx context.Context, raw json.RawMessage)
 	if err := decodeArgs(raw, &req); err != nil {
 		return nil, err
 	}
+	if req.LeadApprovalMode != "" || req.AllowLeadMerge || (req.AllowLeadMergeOverride != nil && *req.AllowLeadMergeOverride) {
+		return nil, protocol.NewError(protocol.ErrForbidden, "foreground lead cannot set lead_approval_mode or allow_lead_merge via MCP; configure default_approval_mode / default_allow_lead_merge in policy.yaml or ask the user to run swarx approve-mode")
+	}
 	if req.WorkspacePath == "" {
 		req.WorkspacePath = s.cfg.DefaultWorkspacePath
 	}
@@ -220,9 +221,6 @@ func (s *Server) handleSwarmCreateTask(ctx context.Context, raw json.RawMessage)
 	}
 	if strings.TrimSpace(req.Goal) == "" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "goal is required")
-	}
-	if req.LeadApprovalMode != "" && !req.LeadApprovalMode.Valid() {
-		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "invalid lead_approval_mode %q", req.LeadApprovalMode)
 	}
 	if req.WorktreeMode != "" && !req.WorktreeMode.Valid() {
 		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "invalid worktree_mode %q", req.WorktreeMode)

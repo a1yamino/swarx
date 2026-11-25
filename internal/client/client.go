@@ -280,6 +280,20 @@ func (c *Client) CreateTask(ctx context.Context, req protocol.CreateTaskRequest)
 	return &resp, nil
 }
 
+// GetPolicyDefaults returns the effective default approval and merge settings
+// for workspacePath resolved from repo -> global -> baseline.
+func (c *Client) GetPolicyDefaults(ctx context.Context, workspacePath string) (*protocol.PolicyDefaultsResponse, error) {
+	var q url.Values
+	if ws := strings.TrimSpace(workspacePath); ws != "" {
+		q = url.Values{"workspace_path": []string{ws}}
+	}
+	var resp protocol.PolicyDefaultsResponse
+	if err := c.doJSON(ctx, http.MethodGet, protocol.PathPolicyDefaults, q, nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 // GetTask fetches the aggregated TaskSnapshot for a task.
 func (c *Client) GetTask(ctx context.Context, taskID string) (*protocol.TaskSnapshot, error) {
 	if err := requireID("task_id", taskID); err != nil {

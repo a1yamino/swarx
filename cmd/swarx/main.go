@@ -123,6 +123,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return a.cmdProfilesList(ctx, &globals, subArgs)
 	case "profiles":
 		return a.cmdProfiles(ctx, &globals, subArgs)
+	case "policy":
+		return a.cmdPolicy(ctx, &globals, subArgs)
 	case "create", "create-task":
 		return a.cmdCreate(ctx, &globals, subArgs)
 	case "takeover":
@@ -288,6 +290,7 @@ Commands:
   mcp            Start stdio JSON-RPC 2.0 MCP server (--mode=lead|worker)
   models         List authorized runtime model choices (profiles list)
   profiles       Manage member profiles (list | set | allow | validate)
+  policy         Inspect effective default approval and merge policy (show)
   create         Create a new swarm task (alias: create-task)
   current-model  Read the model ID of the active foreground turn
   spawn          Spawn a background worker on a task

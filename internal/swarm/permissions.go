@@ -364,6 +364,24 @@ func (c *Coordinator) policyForRepo(repoRoot string) (*policy.Engine, error) {
 	})
 }
 
+// GetPolicyDefaults returns the effective default approval mode and lead merge
+// authorization resolved for workspacePath (repo > global > baseline).
+func (c *Coordinator) GetPolicyDefaults(_ context.Context, workspacePath string) (protocol.PolicyDefaultsResponse, error) {
+	ws := strings.TrimSpace(workspacePath)
+	eng, err := c.policyForRepo(ws)
+	if err != nil {
+		return protocol.PolicyDefaultsResponse{}, err
+	}
+	defs := eng.EffectiveDefaults()
+	return protocol.PolicyDefaultsResponse{
+		WorkspacePath:        ws,
+		ApprovalMode:         defs.ApprovalMode,
+		ApprovalModeSource:   defs.ApprovalModeSource,
+		AllowLeadMerge:       defs.AllowLeadMerge,
+		AllowLeadMergeSource: defs.AllowLeadMergeSource,
+	}, nil
+}
+
 // HasWorkerToken reports whether the coordinator has issued an auth token for
 // workerID.
 func (c *Coordinator) HasWorkerToken(workerID string) bool {

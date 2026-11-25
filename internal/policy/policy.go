@@ -76,9 +76,29 @@ type Rule struct {
 	cmdRe  *regexp.Regexp
 }
 
+// PolicyDefaults describes the effective configuration defaults resolved across
+// repo policy -> global policy -> baseline (`manual`, `false`).
+type PolicyDefaults struct {
+	ApprovalMode         protocol.ApprovalMode `json:"approval_mode"`
+	ApprovalModeSource   string                `json:"approval_mode_source"`
+	AllowLeadMerge       bool                  `json:"allow_lead_merge"`
+	AllowLeadMergeSource string                `json:"allow_lead_merge_source"`
+}
+
+func defaultPolicyDefaults() PolicyDefaults {
+	return PolicyDefaults{
+		ApprovalMode:         protocol.ApprovalManual,
+		ApprovalModeSource:   "baseline",
+		AllowLeadMerge:       false,
+		AllowLeadMergeSource: "baseline",
+	}
+}
+
 // PolicyFile is the on-disk schema for policy.yaml.
 type PolicyFile struct {
-	Rules []Rule `yaml:"rules,omitempty" json:"rules,omitempty"`
+	DefaultApprovalMode   *protocol.ApprovalMode `yaml:"default_approval_mode,omitempty" json:"default_approval_mode,omitempty"`
+	DefaultAllowLeadMerge *bool                  `yaml:"default_allow_lead_merge,omitempty" json:"default_allow_lead_merge,omitempty"`
+	Rules                 []Rule                 `yaml:"rules,omitempty" json:"rules,omitempty"`
 }
 
 // LoadOptions configures 2-layer policy loading.
@@ -96,6 +116,7 @@ type Engine struct {
 	repoRules   []Rule
 	globalRules []Rule
 	homeDir     string
+	defaults    PolicyDefaults
 }
 
 // DefaultGlobalPath returns `~/.config/swarx/policy.yaml` (honoring
@@ -125,6 +146,8 @@ func Load(opts LoadOptions) (*Engine, error) {
 		homeDir, _ = os.UserHomeDir()
 	}
 
+	defaults := defaultPolicyDefaults()
+
 	var globalRules []Rule
 	if !opts.DisableGlobal {
 		gp := opts.GlobalPath
@@ -140,6 +163,14 @@ func Load(opts LoadOptions) (*Engine, error) {
 			return nil, fmt.Errorf("load global policy %q: %w", gp, err)
 		}
 		globalRules = pf.Rules
+		if pf.DefaultApprovalMode != nil {
+			defaults.ApprovalMode = *pf.DefaultApprovalMode
+			defaults.ApprovalModeSource = "global"
+		}
+		if pf.DefaultAllowLeadMerge != nil {
+			defaults.AllowLeadMerge = *pf.DefaultAllowLeadMerge
+			defaults.AllowLeadMergeSource = "global"
+		}
 	}
 
 	var repoRules []Rule
@@ -153,12 +184,21 @@ func Load(opts LoadOptions) (*Engine, error) {
 			return nil, fmt.Errorf("load repo policy %q: %w", rp, err)
 		}
 		repoRules = pf.Rules
+		if pf.DefaultApprovalMode != nil {
+			defaults.ApprovalMode = *pf.DefaultApprovalMode
+			defaults.ApprovalModeSource = "repo"
+		}
+		if pf.DefaultAllowLeadMerge != nil {
+			defaults.AllowLeadMerge = *pf.DefaultAllowLeadMerge
+			defaults.AllowLeadMergeSource = "repo"
+		}
 	}
 
 	return &Engine{
 		repoRules:   repoRules,
 		globalRules: globalRules,
 		homeDir:     homeDir,
+		defaults:    defaults,
 	}, nil
 }
 
@@ -167,7 +207,16 @@ func NewDefault(homeDir string) *Engine {
 	if homeDir == "" {
 		homeDir, _ = os.UserHomeDir()
 	}
-	return &Engine{homeDir: homeDir}
+	return &Engine{homeDir: homeDir, defaults: defaultPolicyDefaults()}
+}
+
+// EffectiveDefaults returns the resolved task approval and merge defaults along
+// with their provenance ("repo", "global", or "baseline").
+func (e *Engine) EffectiveDefaults() PolicyDefaults {
+	if e == nil || !e.defaults.ApprovalMode.Valid() {
+		return defaultPolicyDefaults()
+	}
+	return e.defaults
 }
 
 // LoadFile parses and compiles a single policy.yaml file. Missing files return
@@ -186,6 +235,9 @@ func LoadFile(path string, source string) (PolicyFile, error) {
 	var pf PolicyFile
 	if err := yaml.Unmarshal(data, &pf); err != nil {
 		return PolicyFile{}, fmt.Errorf("parse %s: %w", path, err)
+	}
+	if pf.DefaultApprovalMode != nil && !pf.DefaultApprovalMode.Valid() {
+		return PolicyFile{}, protocol.Errorf(protocol.ErrInvalidArgument, "policy %s has invalid default_approval_mode %q", path, *pf.DefaultApprovalMode)
 	}
 	for i := range pf.Rules {
 		r := &pf.Rules[i]

@@ -11,6 +11,7 @@ const (
 	PathProfilesSet      = "/v1/profiles/set"
 	PathProfilesAllow    = "/v1/profiles/allow"
 	PathProfilesValidate = "/v1/profiles/validate"
+	PathPolicyDefaults   = "/v1/policy/defaults"
 	PathTasks            = "/v1/tasks"
 	PathWorkspaces       = "/v1/workspaces"
 	PathEvents           = "/v1/events"
@@ -111,19 +112,30 @@ type ValidateProfilesResponse struct {
 
 // CreateTaskRequest creates a new swarm task in a workspace.
 type CreateTaskRequest struct {
-	LeadSource       string       `json:"-"` // Set by the daemon from the calling foreground session.
-	WorkspacePath    string       `json:"workspace_path"`
-	Title            string       `json:"title"`
-	Goal             string       `json:"goal"`
-	Conventions      []string     `json:"conventions,omitempty"`
-	AllowedProfiles  []string     `json:"allowed_profiles,omitempty"`
-	LeadAgent        string       `json:"lead_agent"`
-	LeadProfile      string       `json:"lead_profile,omitempty"`
-	LeadApprovalMode ApprovalMode `json:"lead_approval_mode,omitempty"`
-	AllowLeadMerge   bool         `json:"allow_lead_merge,omitempty"`
-	WorktreeMode     WorktreeMode `json:"worktree_mode,omitempty"`
-	ReworkLimit      int          `json:"rework_limit,omitempty"`
-	ReuseTaskID      string       `json:"reuse_task_id,omitempty"`
+	LeadSource             string       `json:"-"` // Set by the daemon from the calling foreground session.
+	WorkspacePath          string       `json:"workspace_path"`
+	Title                  string       `json:"title"`
+	Goal                   string       `json:"goal"`
+	Conventions            []string     `json:"conventions,omitempty"`
+	AllowedProfiles        []string     `json:"allowed_profiles,omitempty"`
+	LeadAgent              string       `json:"lead_agent"`
+	LeadProfile            string       `json:"lead_profile,omitempty"`
+	LeadApprovalMode       ApprovalMode `json:"lead_approval_mode,omitempty"`
+	AllowLeadMerge         bool         `json:"allow_lead_merge,omitempty"`
+	AllowLeadMergeOverride *bool        `json:"allow_lead_merge_override,omitempty"`
+	WorktreeMode           WorktreeMode `json:"worktree_mode,omitempty"`
+	ReworkLimit            int          `json:"rework_limit,omitempty"`
+	ReuseTaskID            string       `json:"reuse_task_id,omitempty"`
+}
+
+// PolicyDefaultsResponse reports resolved default approval and merge settings
+// for a workspace (`repo` > `global` > `baseline`).
+type PolicyDefaultsResponse struct {
+	WorkspacePath        string       `json:"workspace_path"`
+	ApprovalMode         ApprovalMode `json:"approval_mode"`
+	ApprovalModeSource   string       `json:"approval_mode_source"`
+	AllowLeadMerge       bool         `json:"allow_lead_merge"`
+	AllowLeadMergeSource string       `json:"allow_lead_merge_source"`
 }
 
 // CreateTaskResponse returns the newly created task.

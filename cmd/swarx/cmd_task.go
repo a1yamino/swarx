@@ -30,7 +30,7 @@ func (a *App) cmdCreate(ctx context.Context, g *globalOpts, args []string) int {
 		goal            string
 		leadAgent       string
 		leadProfile     string
-		approvalModeStr = string(protocol.ApprovalManual)
+		approvalModeStr string
 		allowLeadMerge  bool
 		worktreeStr     = string(protocol.WorktreeAuto)
 		reworkLimit     int
@@ -44,8 +44,8 @@ func (a *App) cmdCreate(ctx context.Context, g *globalOpts, args []string) int {
 	fs.StringVar(&goal, "goal", "", "Task goal and acceptance criteria (required)")
 	fs.StringVar(&leadAgent, "lead-agent", "", "Foreground client identifier (required for new tasks, e.g. codex or agy)")
 	fs.StringVar(&leadProfile, "lead-profile", "", "Optional foreground lead profile ID")
-	fs.StringVar(&approvalModeStr, "approval-mode", approvalModeStr, "Approval mode: manual | lead_delegated | always_allow")
-	fs.BoolVar(&allowLeadMerge, "allow-lead-merge", false, "Authorize foreground lead to merge verified worktree branches")
+	fs.StringVar(&approvalModeStr, "approval-mode", "", "Approval mode override: manual | lead_delegated | always_allow (defaults to policy.yaml)")
+	fs.BoolVar(&allowLeadMerge, "allow-lead-merge", false, "Authorize foreground lead to merge verified worktree branches (defaults to policy.yaml)")
 	fs.StringVar(&worktreeStr, "worktree", worktreeStr, "Worktree mode: auto | on | off")
 	fs.IntVar(&reworkLimit, "rework-limit", 0, "Max verification rework rounds before escalation (default 3)")
 	fs.StringVar(&reuseTaskID, "reuse-task", reuseTaskID, "Upgrade an open task with no members in place (defaults to $SWARX_TASK_ID; conflicts do not create a task)")
@@ -69,34 +69,48 @@ func (a *App) cmdCreate(ctx context.Context, g *globalOpts, args []string) int {
 	if strings.TrimSpace(reuseTaskID) == "" && strings.TrimSpace(leadAgent) == "" {
 		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--lead-agent is required for a new task; pass the foreground client identifier (e.g. codex or agy)"))
 	}
-	approvalMode := protocol.ApprovalMode(approvalModeStr)
-	if !approvalMode.Valid() {
-		return a.fail(*g, protocol.Errorf(protocol.ErrInvalidArgument, "invalid --approval-mode %q", approvalModeStr))
+	var approvalMode protocol.ApprovalMode
+	if explicit["approval-mode"] {
+		approvalMode = protocol.ApprovalMode(approvalModeStr)
+		if !approvalMode.Valid() {
+			return a.fail(*g, protocol.Errorf(protocol.ErrInvalidArgument, "invalid --approval-mode %q", approvalModeStr))
+		}
 	}
 	worktreeMode := protocol.WorktreeMode(worktreeStr)
 	if !worktreeMode.Valid() {
 		return a.fail(*g, protocol.Errorf(protocol.ErrInvalidArgument, "invalid --worktree %q", worktreeStr))
 	}
 
+	var allowMergeOverride *bool
+	if explicit["allow-lead-merge"] {
+		v := allowLeadMerge
+		allowMergeOverride = &v
+	}
+
 	req := protocol.CreateTaskRequest{
-		WorkspacePath:    a.defaultWorkspace(workspace),
-		Title:            title,
-		Goal:             goal,
-		Conventions:      conventions,
-		AllowedProfiles:  allowedProfiles,
-		LeadAgent:        leadAgent,
-		LeadProfile:      leadProfile,
-		LeadApprovalMode: approvalMode,
-		AllowLeadMerge:   allowLeadMerge,
-		WorktreeMode:     worktreeMode,
-		ReworkLimit:      reworkLimit,
-		ReuseTaskID:      strings.TrimSpace(reuseTaskID),
+		WorkspacePath:          a.defaultWorkspace(workspace),
+		Title:                  title,
+		Goal:                   goal,
+		Conventions:            conventions,
+		AllowedProfiles:        allowedProfiles,
+		LeadAgent:              leadAgent,
+		LeadProfile:            leadProfile,
+		LeadApprovalMode:       approvalMode,
+		AllowLeadMerge:         explicit["allow-lead-merge"] && allowLeadMerge,
+		AllowLeadMergeOverride: allowMergeOverride,
+		WorktreeMode:           worktreeMode,
+		ReworkLimit:            reworkLimit,
+		ReuseTaskID:            strings.TrimSpace(reuseTaskID),
 	}
 	// When auto-upgrading a hosted session ($SWARX_TASK_ID), avoid overwriting
 	// the session's existing policy settings unless explicitly passed.
 	if req.ReuseTaskID != "" {
 		if !explicit["approval-mode"] {
 			req.LeadApprovalMode = ""
+		}
+		if !explicit["allow-lead-merge"] {
+			req.AllowLeadMerge = false
+			req.AllowLeadMergeOverride = nil
 		}
 		if !explicit["worktree"] {
 			req.WorktreeMode = ""

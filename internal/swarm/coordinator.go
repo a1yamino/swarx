@@ -755,7 +755,11 @@ func (c *Coordinator) CreateTask(ctx context.Context, req protocol.CreateTaskReq
 		if req.LeadApprovalMode != "" {
 			existing.LeadApprovalMode = req.LeadApprovalMode
 		}
-		existing.AllowLeadMerge = existing.AllowLeadMerge || req.AllowLeadMerge
+		if req.AllowLeadMerge {
+			existing.AllowLeadMerge = true
+		} else if req.AllowLeadMergeOverride != nil {
+			existing.AllowLeadMerge = *req.AllowLeadMergeOverride
+		}
 		if req.WorktreeMode != "" {
 			existing.ActiveWorktreeMode = req.WorktreeMode
 		}
@@ -775,6 +779,22 @@ func (c *Coordinator) CreateTask(ctx context.Context, req protocol.CreateTaskReq
 		return protocol.CreateTaskResponse{Task: existing}, nil
 	}
 
+	eng, err := c.policyForRepo(ws.RootPath)
+	if err != nil {
+		return protocol.CreateTaskResponse{}, err
+	}
+	defaults := eng.EffectiveDefaults()
+	approvalMode := req.LeadApprovalMode
+	if approvalMode == "" {
+		approvalMode = defaults.ApprovalMode
+	}
+	allowLeadMerge := defaults.AllowLeadMerge
+	if req.AllowLeadMerge {
+		allowLeadMerge = true
+	} else if req.AllowLeadMergeOverride != nil {
+		allowLeadMerge = *req.AllowLeadMergeOverride
+	}
+
 	task, err := c.store.CreateTask(ctx, protocol.Task{
 		WorkspaceID:        ws.ID,
 		LeadOwner:          req.LeadSource,
@@ -784,8 +804,8 @@ func (c *Coordinator) CreateTask(ctx context.Context, req protocol.CreateTaskReq
 		AllowedProfiles:    allowedProfiles,
 		LeadAgent:          leadAgent,
 		LeadProfile:        strings.TrimSpace(req.LeadProfile),
-		LeadApprovalMode:   req.LeadApprovalMode,
-		AllowLeadMerge:     req.AllowLeadMerge,
+		LeadApprovalMode:   approvalMode,
+		AllowLeadMerge:     allowLeadMerge,
 		Status:             protocol.TaskActive,
 		ActiveWorktreeMode: req.WorktreeMode,
 		ReworkLimit:        req.ReworkLimit,

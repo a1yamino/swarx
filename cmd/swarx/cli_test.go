@@ -315,7 +315,23 @@ func TestProfilesAndTaskSubcommandsJSONAndHuman(t *testing.T) {
 
 	// Both `create` and `create-task` (from SKILL.md) work.
 	runJSON("--json", "create", "--title", "Fix CSV", "--goal", "Fix export", "--lead-agent", "codex", "--approval-mode", "lead_delegated", "--allow-lead-merge")
+	_, _, _, explicitCreateBody := md.last()
+	if explicitCreateBody["lead_approval_mode"] != "lead_delegated" || explicitCreateBody["allow_lead_merge"] != true || explicitCreateBody["allow_lead_merge_override"] != true {
+		t.Fatalf("expected explicit flags forwarded in create body, got %+v", explicitCreateBody)
+	}
+	runJSON("--json", "create", "--title", "Fix CSV", "--goal", "Fix export", "--lead-agent", "codex", "--allow-lead-merge=false")
+	_, _, _, explicitFalseBody := md.last()
+	if explicitFalseBody["allow_lead_merge_override"] != false {
+		t.Fatalf("expected explicit --allow-lead-merge=false override in create body, got %+v", explicitFalseBody)
+	}
 	runJSON("--json", "create-task", "--title", "Fix CSV", "--goal", "Fix export", "--lead-agent", "codex")
+	_, _, _, omittedCreateBody := md.last()
+	if _, hasMode := omittedCreateBody["lead_approval_mode"]; hasMode {
+		t.Fatalf("expected omitted --approval-mode to stay unset so policy.yaml governs, got %+v", omittedCreateBody)
+	}
+	if _, hasOverride := omittedCreateBody["allow_lead_merge_override"]; hasOverride {
+		t.Fatalf("expected omitted --allow-lead-merge to stay unset, got %+v", omittedCreateBody)
+	}
 
 	runJSON("--json", "spawn", "--task", "t-1", "--name", "fixer", "--role", "fixer", "--profile", "self", "--verifier", "verifier-1", "--brief", "fix exporter.go")
 	_, _, _, spawnBody := md.last()
@@ -888,5 +904,43 @@ func TestCLIBoardSeqsAndStatusWorkerStates(t *testing.T) {
 		if !strings.Contains(stText, want) {
 			t.Fatalf("expected status output to contain %q, got:\n%s", want, stText)
 		}
+	}
+}
+
+func TestPolicyShowSubcommand(t *testing.T) {
+	var seenWorkspace string
+	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		if r.Method == http.MethodGet && r.URL.Path == protocol.PathPolicyDefaults {
+			seenWorkspace = r.URL.Query().Get("workspace_path")
+			writeJSONResp(w, http.StatusOK, protocol.PolicyDefaultsResponse{
+				WorkspacePath:        seenWorkspace,
+				ApprovalMode:         protocol.ApprovalLeadDelegated,
+				ApprovalModeSource:   "repo",
+				AllowLeadMerge:       true,
+				AllowLeadMergeSource: "global",
+			})
+			return
+		}
+		writeJSONResp(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, r.URL.Path)})
+	})
+
+	app, stdout, stderr := newTestApp(md.sock, nil)
+	if code := app.Run(context.Background(), []string{"--json", "policy", "show", "--workspace", "/tmp/ws-x"}); code != 0 {
+		t.Fatalf("policy show --json failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if seenWorkspace != "/tmp/ws-x" {
+		t.Fatalf("expected workspace_path=/tmp/ws-x, got %q", seenWorkspace)
+	}
+	env := decodeCLIEnvelope(t, stdout.Bytes())
+	if !env.OK {
+		t.Fatalf("unexpected envelope: %+v", env)
+	}
+
+	appH, outH, errH := newTestApp(md.sock, nil)
+	if code := appH.Run(context.Background(), []string{"policy", "show"}); code != 0 {
+		t.Fatalf("policy show human failed: code=%d stderr=%s", code, errH.String())
+	}
+	if !strings.Contains(outH.String(), "lead_delegated (source=repo)") || !strings.Contains(outH.String(), "true (source=global)") {
+		t.Fatalf("unexpected policy show human output:\n%s", outH.String())
 	}
 }

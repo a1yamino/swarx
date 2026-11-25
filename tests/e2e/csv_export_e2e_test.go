@@ -842,19 +842,35 @@ func FormatAmount(cents int64) string {
 	}
 
 	// 2) Create task with worktree_mode=on and allow_lead_merge=false (explicit user auth required to merge).
-	var createResp protocol.CreateTaskResponse
-	lead.callTool("swarm_create_task", map[string]any{
+	// Verify foreground MCP cannot escalate lead_approval_mode directly.
+	escResp := lead.callRaw("swarm_create_task", map[string]any{
 		"workspace_path":     rig.repoDir,
-		"title":              "Fix CSV Export",
-		"goal":               "Fix empty-orders trailing newline and RFC 4180 CSV escaping",
-		"conventions":        []string{"Keep CGO_ENABLED=0", "Do not spawn private subagents"},
+		"title":              "Escalated",
+		"goal":               "Must be rejected",
 		"lead_agent":         "agy",
 		"lead_approval_mode": "lead_delegated",
-		"allow_lead_merge":   false,
-		"worktree_mode":      "on",
-		"rework_limit":       3,
+	})
+	escResult, _ := escResp["result"].(map[string]any)
+	if isErr, _ := escResult["isError"].(bool); !isErr {
+		t.Fatalf("expected tool error when foreground sets lead_approval_mode, got %+v", escResp)
+	}
+	var createResp protocol.CreateTaskResponse
+	lead.callTool("swarm_create_task", map[string]any{
+		"workspace_path": rig.repoDir,
+		"title":          "Fix CSV Export",
+		"goal":           "Fix empty-orders trailing newline and RFC 4180 CSV escaping",
+		"conventions":    []string{"Keep CGO_ENABLED=0", "Do not spawn private subagents"},
+		"lead_agent":     "agy",
+		"worktree_mode":  "on",
+		"rework_limit":   3,
 	}, &createResp)
 	taskID := createResp.Task.ID
+	if _, err := rig.cli.SetApprovalMode(ctx, taskID, protocol.SetApprovalModeRequest{
+		Mode:      protocol.ApprovalLeadDelegated,
+		UpdatedBy: protocol.MemberUser,
+	}); err != nil {
+		t.Fatalf("user SetApprovalMode(lead_delegated): %v", err)
+	}
 
 	// Spawn verifier and fixer (isolated worktree).
 	var verifierSpawn protocol.SpawnWorkerResponse
@@ -1233,14 +1249,19 @@ func TestE2ECircuitBreakerClarificationPermissionsSwitchMonitorAndPTY(t *testing
 
 		var createResp protocol.CreateTaskResponse
 		lead.callTool("swarm_create_task", map[string]any{
-			"workspace_path":     rig.repoDir,
-			"title":              "Permissions E2E",
-			"goal":               "Exercise allow, ask, lead_delegated, always_allow toggle, and hard deny",
-			"lead_agent":         "agy",
-			"lead_approval_mode": "lead_delegated",
-			"worktree_mode":      "off",
+			"workspace_path": rig.repoDir,
+			"title":          "Permissions E2E",
+			"goal":           "Exercise allow, ask, lead_delegated, always_allow toggle, and hard deny",
+			"lead_agent":     "agy",
+			"worktree_mode":  "off",
 		}, &createResp)
 		taskID := createResp.Task.ID
+		if _, err := rig.cli.SetApprovalMode(ctx, taskID, protocol.SetApprovalModeRequest{
+			Mode:      protocol.ApprovalLeadDelegated,
+			UpdatedBy: protocol.MemberUser,
+		}); err != nil {
+			t.Fatalf("user SetApprovalMode(lead_delegated): %v", err)
+		}
 
 		lead.callTool("swarm_spawn", map[string]any{
 			"task_id": taskID, "name": "perm-worker", "role": "fixer", "profile_id": "self", "brief": "run perm steps",

@@ -2463,3 +2463,82 @@ func TestRehydrateHonorsLeadAckCursorLastProcessedSeq(t *testing.T) {
 		t.Fatalf("Wait(0) after consuming unacked post must return heartbeat, got %+v (%v)", evZero, err)
 	}
 }
+
+func TestCreateTaskInheritsPolicyDefaultsAndExplicitOverrides(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	globalPolicy := filepath.Join(tmp, "global-policy.yaml")
+	if err := os.WriteFile(globalPolicy, []byte("default_approval_mode: lead_delegated\ndefault_allow_lead_merge: true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	coord, err := New(Config{
+		Store:            st,
+		GlobalPolicyPath: globalPolicy,
+		MonitorInterval:  -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer coord.Close()
+
+	repoA := filepath.Join(tmp, "repo-a")
+	if err := os.MkdirAll(filepath.Join(repoA, ".swarx"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// repo-a inherits global lead_delegated + allow_lead_merge=true when omitted.
+	tA, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: repoA, Title: "Repo A", Goal: "Test global defaults", LeadAgent: protocol.AgentCodex,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask repoA: %v", err)
+	}
+	if tA.Task.LeadApprovalMode != protocol.ApprovalLeadDelegated || !tA.Task.AllowLeadMerge {
+		t.Fatalf("expected global defaults (lead_delegated, true), got %+v", tA.Task)
+	}
+
+	// Explicit AllowLeadMergeOverride=false overrides global true on creation.
+	denyMerge := false
+	tAOverride, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: repoA, Title: "Repo A Override", Goal: "Explicit false", LeadAgent: protocol.AgentCodex,
+		LeadApprovalMode: protocol.ApprovalManual, AllowLeadMergeOverride: &denyMerge,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask override: %v", err)
+	}
+	if tAOverride.Task.LeadApprovalMode != protocol.ApprovalManual || tAOverride.Task.AllowLeadMerge {
+		t.Fatalf("expected explicit override (manual, false), got %+v", tAOverride.Task)
+	}
+
+	// repo-b overrides global in .swarx/policy.yaml.
+	repoB := filepath.Join(tmp, "repo-b")
+	if err := os.MkdirAll(filepath.Join(repoB, ".swarx"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoB, ".swarx", "policy.yaml"), []byte("default_approval_mode: manual\ndefault_allow_lead_merge: false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	defsB, err := coord.GetPolicyDefaults(ctx, repoB)
+	if err != nil {
+		t.Fatalf("GetPolicyDefaults repoB: %v", err)
+	}
+	if defsB.ApprovalMode != protocol.ApprovalManual || defsB.ApprovalModeSource != "repo" ||
+		defsB.AllowLeadMerge || defsB.AllowLeadMergeSource != "repo" {
+		t.Fatalf("unexpected GetPolicyDefaults repoB: %+v", defsB)
+	}
+	tB, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: repoB, Title: "Repo B", Goal: "Test repo override", LeadAgent: protocol.AgentCodex,
+	})
+	if err != nil {
+		t.Fatalf("CreateTask repoB: %v", err)
+	}
+	if tB.Task.LeadApprovalMode != protocol.ApprovalManual || tB.Task.AllowLeadMerge {
+		t.Fatalf("expected repo override (manual, false), got %+v", tB.Task)
+	}
+}

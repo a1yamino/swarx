@@ -448,10 +448,9 @@ func (w *Workbench) launchNativeHistoryEntry(entry nativeSessionEntry) {
 		title = formatAgentName(entry.Source)
 	}
 	req := protocol.CreateTaskRequest{
-		WorkspacePath:    ws,
-		Title:            title,
-		LeadAgent:        entry.Command,
-		LeadApprovalMode: protocol.ApprovalLeadDelegated,
+		WorkspacePath: ws,
+		Title:         title,
+		LeadAgent:     entry.Command,
 	}
 	w.runAction(func(ctx context.Context) {
 		created, err := w.client.CreateTask(ctx, req)

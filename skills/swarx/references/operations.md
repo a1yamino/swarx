@@ -34,9 +34,11 @@ swarx --json board --task TASK_ID --seqs 16
 
 ## 审批和合入
 
-- 普通派工使用 `manual` 审批，`allow_lead_merge` 默认为 `false`。收到 `permission_requested` 时核对 daemon 记录的命令、路径和规则。在 `manual` 模式下由用户审批；仅在用户授权 `lead_delegated` 后才可代为审批。`always_allow` 需要用户明确开启，硬性拒绝规则始终有效。
+- 默认审批模式与自动合入开关由用户在 `~/.config/swarx/policy.yaml` 或 `<repo>/.swarx/policy.yaml` 的 `default_approval_mode`、`default_allow_lead_merge` 配置（优先级：项目 > 全局 > 基线 `manual` / `false`；可用 `swarx policy show` 查看）。前台 LLM 不得通过 MCP 传入审批提权参数，也不得自行切换审批模式；在未配置全局/项目默认委托时保持 `manual` 兜底。
+- 在用户启用 `lead_delegated` 后，常规测试、构建、局部实现细节、文件归属微调与测试策略取舍由 Lead 直接通过 `swarm_approve` / `swarm_reply` 拍板，并在阶段汇报或结单摘要向用户透明同步；仅当涉及不可逆外部动作、核心需求存在明显歧义或缺失关键用户偏好时，才暂停询问用户。
+- 硬性拒绝规则与不可委托红线（如 `~/.ssh` / `~/.aws` / `~/.gnupg`、`git push`、越界写入、大范围破坏性删除）在 `lead_delegated` 与 `always_allow` 下始终由 `swarxd` 确定性拦截（返回 `non_delegable_permission`），任何情况下都不交由 LLM 代批，必须交由用户本人确认。
 - 多人改动有冲突风险时，可用 `worktree=auto` 或 `on`。独立 worktree 的改动送验时用成员分支的提交 SHA 标识版本，遵守项目的提交授权。合入前核对送验 SHA、验证结论和用户的合入授权。缺少授权、版本变化或发生冲突时，保留分支和现场供用户处理。
-- 用 `swarm_approve`、`swarm_merge` 处理审批与合入（CLI 对应 `approve`、`merge`）。审批模式只能由用户通过桌面端或 `swarx approve-mode` CLI 切换，前台 LLM 不得自行切换审批模式。使用消息板或 API 沟通，勿向 PTY 注入输入或抓取终端画面。
+- 用 `swarm_approve`、`swarm_merge` 处理审批与合入（CLI 对应 `approve`、`merge`）。审批模式只能由用户配置或通过桌面端 / 托盘浮窗 / `swarx approve-mode` CLI 切换。使用消息板或 API 沟通，勿向 PTY 注入输入或抓取终端画面。
 
 前台 CLI 连接本地 Swarx socket 时也要遵守宿主的沙箱权限。若出现连接权限错误，按宿主的正常授权流程处理。
 

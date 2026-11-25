@@ -30,6 +30,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc(protocol.PathProfilesSet, s.handleProfilesSet)
 	mux.HandleFunc(protocol.PathProfilesAllow, s.handleProfilesAllow)
 	mux.HandleFunc(protocol.PathProfilesValidate, s.handleProfilesValidate)
+	mux.HandleFunc(protocol.PathPolicyDefaults, s.handlePolicyDefaults)
 	mux.HandleFunc(protocol.PathTasks, s.handleTasksRoot)
 	mux.HandleFunc(protocol.PathTasks+"/", s.handleTasksSubroutes)
 	mux.HandleFunc(protocol.PathWorkspaces+"/", s.handleWorkspaceDeletion)
@@ -146,6 +147,24 @@ func (s *Server) handleProfilesValidate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	resp, err := s.coord.ValidateProfiles(r.Context(), req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handlePolicyDefaults(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeMethodNotAllowed(w, http.MethodGet)
+		return
+	}
+	if err := s.rejectIfWorkerRequest(r); err != nil {
+		writeError(w, err)
+		return
+	}
+	wsPath := strings.TrimSpace(r.URL.Query().Get("workspace_path"))
+	resp, err := s.coord.GetPolicyDefaults(r.Context(), wsPath)
 	if err != nil {
 		writeError(w, err)
 		return

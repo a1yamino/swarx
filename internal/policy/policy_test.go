@@ -614,3 +614,108 @@ rules:
 		t.Fatalf("expected multi-path evaluation to preserve escaping path leak.txt, got %+v", evMultiPath)
 	}
 }
+
+func TestPolicyDefaultsPrecedenceAndValidation(t *testing.T) {
+	tmp := t.TempDir()
+	fakeHome := filepath.Join(tmp, "home")
+	ws := filepath.Join(tmp, "repo")
+	globalPath := filepath.Join(tmp, "global", "policy.yaml")
+	repoPath := RepoConfigPath(ws)
+	_ = os.MkdirAll(filepath.Dir(globalPath), 0o755)
+	_ = os.MkdirAll(filepath.Dir(repoPath), 0o755)
+
+	// 1. Missing configs -> baseline manual / false.
+	engBase, err := Load(LoadOptions{GlobalPath: globalPath, RepoRoot: ws, HomeDir: fakeHome})
+	if err != nil {
+		t.Fatalf("Load baseline: %v", err)
+	}
+	defs := engBase.EffectiveDefaults()
+	if defs.ApprovalMode != protocol.ApprovalManual || defs.ApprovalModeSource != "baseline" ||
+		defs.AllowLeadMerge || defs.AllowLeadMergeSource != "baseline" {
+		t.Fatalf("unexpected baseline defaults: %+v", defs)
+	}
+
+	// 2. Global sets lead_delegated + true; repo overrides approval mode back to manual
+	// while inheriting global default_allow_lead_merge.
+	if err := os.WriteFile(globalPath, []byte("default_approval_mode: lead_delegated\ndefault_allow_lead_merge: true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(repoPath, []byte("default_approval_mode: manual\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	engMerged, err := Load(LoadOptions{GlobalPath: globalPath, RepoRoot: ws, HomeDir: fakeHome})
+	if err != nil {
+		t.Fatalf("Load merged: %v", err)
+	}
+	defs = engMerged.EffectiveDefaults()
+	if defs.ApprovalMode != protocol.ApprovalManual || defs.ApprovalModeSource != "repo" {
+		t.Fatalf("expected repo manual override, got %+v", defs)
+	}
+	if !defs.AllowLeadMerge || defs.AllowLeadMergeSource != "global" {
+		t.Fatalf("expected global allow_lead_merge=true inherited, got %+v", defs)
+	}
+
+	// 3. Repo explicit false overrides global true (L1/L3).
+	if err := os.WriteFile(repoPath, []byte("default_approval_mode: lead_delegated\ndefault_allow_lead_merge: false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	engRepoFalse, err := Load(LoadOptions{GlobalPath: globalPath, RepoRoot: ws, HomeDir: fakeHome})
+	if err != nil {
+		t.Fatalf("Load repo false: %v", err)
+	}
+	defs = engRepoFalse.EffectiveDefaults()
+	if defs.ApprovalMode != protocol.ApprovalLeadDelegated || defs.ApprovalModeSource != "repo" ||
+		defs.AllowLeadMerge || defs.AllowLeadMergeSource != "repo" {
+		t.Fatalf("expected repo explicit false override, got %+v", defs)
+	}
+
+	// 4. Hard redlines (`git push --force` and explicit non_delegable rules) remain blocked even under default always_allow/lead_delegated.
+	if err := os.WriteFile(repoPath, []byte(`default_approval_mode: always_allow
+default_allow_lead_merge: false
+rules:
+  - id: ask-make-deploy
+    action: command
+    command_prefix: "make deploy"
+    verdict: ask
+    non_delegable: true
+    reason: "deploy requires human confirmation"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	engRedline, err := Load(LoadOptions{GlobalPath: globalPath, RepoRoot: ws, HomeDir: fakeHome})
+	if err != nil {
+		t.Fatalf("Load redline: %v", err)
+	}
+	defs = engRedline.EffectiveDefaults()
+	evForcePush := engRedline.EvaluateWithMode(Request{
+		ToolName:      "shell",
+		Action:        ActionCommand,
+		Command:       "git push --force origin main",
+		Cwd:           ws,
+		WorkspaceRoot: ws,
+	}, defs.ApprovalMode)
+	if evForcePush.Verdict != protocol.VerdictDeny || evForcePush.Decision != protocol.DecisionDeny || !evForcePush.NonDelegable {
+		t.Fatalf("expected git push --force to be hard-denied even under %s, got %+v", defs.ApprovalMode, evForcePush)
+	}
+	evDeploy := engRedline.EvaluateWithMode(Request{
+		ToolName:      "shell",
+		Action:        ActionCommand,
+		Command:       "make deploy prod",
+		Cwd:           ws,
+		WorkspaceRoot: ws,
+	}, defs.ApprovalMode)
+	if evDeploy.Verdict != protocol.VerdictAsk || evDeploy.Decision != protocol.DecisionPending || !evDeploy.NonDelegable {
+		t.Fatalf("expected non_delegable ask rule to stay pending under %s, got %+v", defs.ApprovalMode, evDeploy)
+	}
+	if _, err := CanResolvePending("lead", defs.ApprovalMode, evDeploy.NonDelegable); !protocol.IsCode(err, protocol.ErrNonDelegablePermission) {
+		t.Fatalf("expected ErrNonDelegablePermission for lead resolving non_delegable ask, got %v", err)
+	}
+
+	// 5. Invalid default_approval_mode must fail fast (L1).
+	if err := os.WriteFile(repoPath, []byte("default_approval_mode: auto_godmode\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(LoadOptions{GlobalPath: globalPath, RepoRoot: ws, HomeDir: fakeHome}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
+		t.Fatalf("expected ErrInvalidArgument for invalid default_approval_mode, got %v", err)
+	}
+}

@@ -105,7 +105,7 @@ func TestWorkbenchConversationAndDispatchForms(t *testing.T) {
 		t.Fatal(err)
 	}
 	if snap.Workspace.RootPath != project || snap.Task.Goal != "" || len(snap.Workers) != 0 ||
-		snap.Task.LeadAgent != "shell" || snap.Task.LeadApprovalMode != protocol.ApprovalLeadDelegated || snap.Task.AllowLeadMerge {
+		snap.Task.LeadAgent != "shell" || snap.Task.LeadApprovalMode != protocol.ApprovalManual || snap.Task.AllowLeadMerge {
 		t.Fatalf("unexpected conversation defaults: %+v", snap)
 	}
 
@@ -153,6 +153,14 @@ func TestWorkbenchConversationAndDispatchForms(t *testing.T) {
 	if err != nil || len(board.Posts) != 1 || board.Posts[0].Kind != protocol.PostBrief || board.Posts[0].Body != brief {
 		t.Fatalf("expected the assignment on the task board, got %+v (%v)", board.Posts, err)
 	}
+	// Write repo policy default_approval_mode: lead_delegated and verify the next GUI-created
+	// conversation inherits it without any hardcoded GUI override.
+	if err := os.MkdirAll(filepath.Join(project, ".swarx"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(project, ".swarx", "policy.yaml"), []byte("default_approval_mode: lead_delegated\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	tester.Key(ui.Cmd, ui.KeyN)
 	if wb.page != pageNewTask || wb.taskComposer.workspace != project {
 		t.Fatalf("new conversation did not prefill active project: %+v", wb.taskComposer)
@@ -161,6 +169,9 @@ func TestWorkbenchConversationAndDispatchForms(t *testing.T) {
 	waitUI(t, tester, "second shell conversation distinguished in the same project", func() bool {
 		return wb.page == pageWorkbench && wb.uiSnap != nil && wb.uiSnap.Task.Title == "Shell 2"
 	})
+	if wb.uiSnap.Task.LeadApprovalMode != protocol.ApprovalLeadDelegated {
+		t.Fatalf("expected GUI conversation to inherit repo policy lead_delegated, got %q", wb.uiSnap.Task.LeadApprovalMode)
+	}
 	// Optional startup command works without preset dropdowns.
 	tester.Key(ui.Cmd, ui.KeyN)
 	click("自定义启动命令")

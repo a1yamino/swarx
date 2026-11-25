@@ -223,11 +223,10 @@ func (w *Workbench) submitConversationComposer() {
 	}
 	agent, profile := w.resolveConversationAgent()
 	req := protocol.CreateTaskRequest{
-		WorkspacePath:    project,
-		Title:            w.conversationTitle(project, agent, profile),
-		LeadAgent:        agent,
-		LeadProfile:      profile,
-		LeadApprovalMode: protocol.ApprovalLeadDelegated,
+		WorkspacePath: project,
+		Title:         w.conversationTitle(project, agent, profile),
+		LeadAgent:     agent,
+		LeadProfile:   profile,
 	}
 	draft.busy = true
 	draft.issue = ""

@@ -365,14 +365,46 @@ func TestLeadModeAllThirteenTools(t *testing.T) {
 		t.Fatalf("swarm_list_profiles request mismatch: %+v", last)
 	}
 
-	// 2. swarm_create_task
-	call(2, "swarm_create_task", map[string]any{
-		"title":              "Fix CSV",
-		"goal":               "Fix quoting",
-		"lead_approval_mode": "lead_delegated",
-		"allow_lead_merge":   true,
+	// 2. swarm_create_task (foreground lead cannot set lead_approval_mode or allow_lead_merge)
+	h.send(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      201,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "swarm_create_task",
+			"arguments": map[string]any{
+				"title":              "Escalation attempt",
+				"goal":               "Should be rejected",
+				"lead_approval_mode": "always_allow",
+			},
+		},
 	})
-	if last := md.last(); last.Path != protocol.PathTasks || last.Body["lead_agent"] != "agy" || last.Body["allow_lead_merge"] != true {
+	if res := decodeToolResult(t, h.recv()); !res.IsError || !strings.Contains(res.Content[0].Text, `"forbidden"`) {
+		t.Fatalf("expected forbidden tool error when foreground passes lead_approval_mode, got %+v", res)
+	}
+	h.send(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      202,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "swarm_create_task",
+			"arguments": map[string]any{
+				"title":            "Merge escalation attempt",
+				"goal":             "Should be rejected",
+				"allow_lead_merge": true,
+			},
+		},
+	})
+	if res := decodeToolResult(t, h.recv()); !res.IsError || !strings.Contains(res.Content[0].Text, `"forbidden"`) {
+		t.Fatalf("expected forbidden tool error when foreground passes allow_lead_merge=true, got %+v", res)
+	}
+
+	call(2, "swarm_create_task", map[string]any{
+		"title": "Fix CSV",
+		"goal":  "Fix quoting",
+	})
+	if last := md.last(); last.Path != protocol.PathTasks || last.Body["lead_agent"] != "agy" ||
+		last.Body["lead_approval_mode"] != nil || last.Body["allow_lead_merge"] != nil {
 		t.Fatalf("swarm_create_task request mismatch: %+v", last)
 	}
 
