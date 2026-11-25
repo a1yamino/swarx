@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"flag"
 	"fmt"
+	"image/color"
+	"image/png"
 	"log"
 	"os"
 	"os/exec"
@@ -36,10 +39,13 @@ type guiShell struct {
 	wb             *Workbench
 	win            *mygo.Window
 	tray           *mygo.Tray
+	trayPanel      *mygo.Window
 	cancel         context.CancelFunc
 	ready          bool
 	pendingTaskID  string
 	pendingNotifID string
+	lastAttnCount  int
+	lastTopItems   []AttentionItem
 }
 
 func parseTaskFlagFromArgs(args []string) string {
@@ -62,6 +68,7 @@ func main() {
 	workspaceFlag := flag.String("workspace", "", "default workspace directory when starting a new foreground PTY session")
 	cmdFlag := flag.String("cmd", "", "override the command for a new ordinary terminal (uses the task agent for automatic continuation and the bound command for resume)")
 	taskFlag := flag.String("task", "", "focus the given task ID on startup")
+	trayFlag := flag.Bool("tray", false, "start in silent menu bar companion mode without opening the main workbench window")
 	verifyStartup := flag.Bool("verify-startup", false, "verify libghostty-vt loading and notification capability inside App.WhenReady, then exit")
 	bundleOut := flag.String("bundle-app", "", "build a minimal macOS .app bundle at the target path (with CFBundleIdentifier, AppIcon.icns, and libghostty-vt.dylib) and exit")
 	bundleID := flag.String("bundle-id", defaultBundleID, "CFBundleIdentifier used with --bundle-app")
@@ -201,9 +208,13 @@ func main() {
 			func() {
 				shell.mu.Lock()
 				win := shell.win
+				panel := shell.trayPanel
 				shell.mu.Unlock()
 				if win != nil {
 					win.Invalidate()
+				}
+				if panel != nil {
+					panel.Invalidate()
 				}
 			},
 			func(id, title, subtitle, body string) {
@@ -225,34 +236,64 @@ func main() {
 			mygo.Shell.OpenExternal,
 			mygo.Clipboard.WriteText,
 		)
+		wb.SetTrayHooks(
+			func() { shell.closeTrayFlyout() },
+			func() {
+				shell.closeTrayFlyout()
+				shell.ensureWindow(ctx)
+			},
+		)
 		wb.SetOSChrome(func(attnCount int, topTitle string, topItems []AttentionItem) {
 			mygo.App.SetBadgeCount(attnCount)
 			shell.mu.Lock()
 			win := shell.win
 			tray := shell.tray
+			shell.lastAttnCount = attnCount
+			shell.lastTopItems = slices.Clone(topItems)
 			shell.mu.Unlock()
 			if win != nil && topTitle != "" {
 				win.SetTitle(topTitle)
 			}
 			if tray != nil {
-				trayTitle := "Swarx"
 				if attnCount > 0 {
-					trayTitle = fmt.Sprintf("Swarx (%d)", attnCount)
+					tray.SetTitle(fmt.Sprintf(" %d", attnCount))
+				} else {
+					tray.SetTitle("")
 				}
-				tray.SetTitle(trayTitle)
-				tray.SetMenu(shell.buildTrayMenu(ctx, attnCount, topItems))
+				if runtime.GOOS == "linux" {
+					tray.SetMenu(shell.buildTrayMenu(ctx, attnCount, topItems))
+				}
 			}
 		})
 
-		if tray, err := mygo.NewTray(mygo.TrayOptions{
-			ID:      "io.swarx.workbench.tray",
-			Title:   "Swarx",
-			ToolTip: "Swarx Desktop Workbench",
-			Menu:    shell.buildTrayMenu(ctx, 0, nil),
-		}); err == nil {
+		trayOpts := mygo.TrayOptions{
+			ID:              "io.swarx.workbench.tray",
+			Icon:            renderTrayTemplatePNG(),
+			IconIsTemplate:  true,
+			MonospacedTitle: true,
+			ToolTip:         "Swarx Desktop Workbench",
+		}
+		if runtime.GOOS == "linux" {
+			trayOpts.Menu = shell.buildTrayMenu(ctx, 0, nil)
+		}
+		if tray, err := mygo.NewTray(trayOpts); err == nil {
 			shell.mu.Lock()
 			shell.tray = tray
 			shell.mu.Unlock()
+			if runtime.GOOS != "linux" {
+				tray.OnClick(func() { shell.toggleTrayFlyout(ctx) })
+				tray.OnRightClick(func() {
+					shell.closeTrayFlyout()
+					shell.mu.Lock()
+					attn := shell.lastAttnCount
+					items := slices.Clone(shell.lastTopItems)
+					shell.mu.Unlock()
+					tray.SetMenu(shell.buildTrayMenu(ctx, attn, items))
+					defer tray.SetMenu(nil)
+					tray.PopUpMenu()
+				})
+			}
+			mygo.App.OnWillQuit(func(*mygo.QuitEvent) { tray.Destroy() })
 		}
 
 		shell.mu.Lock()
@@ -263,11 +304,15 @@ func main() {
 		shell.pendingNotifID = ""
 		shell.mu.Unlock()
 
-		shell.ensureWindow(ctx)
-		if pendingNotif != "" {
-			wb.HandleNotificationClick(pendingNotif)
-		} else if pendingTask != "" {
-			wb.SelectTaskByID(pendingTask)
+		if *trayFlag && pendingTask == "" && pendingNotif == "" {
+			mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
+		} else {
+			shell.ensureWindow(ctx)
+			if pendingNotif != "" {
+				wb.HandleNotificationClick(pendingNotif)
+			} else if pendingTask != "" {
+				wb.SelectTaskByID(pendingTask)
+			}
 		}
 
 		go func() {
@@ -334,7 +379,15 @@ func (s *guiShell) buildTrayMenu(ctx context.Context, attnCount int, topItems []
 	return mygo.NewMenu(items)
 }
 
+func renderTrayTemplatePNG() []byte {
+	img := iconSwarxConstellation.Image(32, 32, color.Black)
+	var b bytes.Buffer
+	_ = png.Encode(&b, img)
+	return b.Bytes()
+}
+
 func (s *guiShell) ensureWindow(ctx context.Context) {
+	mygo.App.SetActivationPolicy(mygo.ActivationPolicyRegular)
 	s.mu.Lock()
 	if s.win != nil {
 		win := s.win
@@ -352,7 +405,8 @@ func (s *guiShell) ensureWindow(ctx context.Context) {
 		MinWidth:             980,
 		MinHeight:            620,
 		TitleBarStyle:        mygo.TitleBarHiddenInset,
-		TrafficLightPosition: &mygo.Point{X: 16, Y: 14},
+		TitleBarHeight:       swarxHeaderHeight,
+		TrafficLightPosition: &mygo.Point{X: 14, Y: 8},
 		Vibrancy:             mygo.VibrancySidebar,
 		StateKey:             "swarx-main-window",
 		Content: ui.View(func(c *ui.Context) {
@@ -385,7 +439,63 @@ func (s *guiShell) ensureWindow(ctx context.Context) {
 	}()
 }
 
+func (s *guiShell) closeTrayFlyout() {
+	s.mu.Lock()
+	panel := s.trayPanel
+	s.trayPanel = nil
+	s.mu.Unlock()
+	if panel != nil {
+		panel.Close()
+	}
+}
+
+func (s *guiShell) toggleTrayFlyout(ctx context.Context) {
+	s.mu.Lock()
+	existing := s.trayPanel
+	tray := s.tray
+	s.mu.Unlock()
+	if existing != nil {
+		s.closeTrayFlyout()
+		return
+	}
+	if tray == nil {
+		s.ensureWindow(ctx)
+		return
+	}
+	go func() {
+		rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
+		defer rcancel()
+		_ = s.wb.RefreshAll(rctx)
+	}()
+	panel := mygo.NewFlyout(mygo.FlyoutOptions{
+		Tray:       tray,
+		Placement:  mygo.PlacementBottom,
+		Gap:        4,
+		Width:      328,
+		FitContent: true,
+		MinHeight:  160,
+		MaxHeight:  460,
+		Focusable:  true,
+		Shadow:     true,
+		Popover:    true,
+		Content: ui.View(func(c *ui.Context) {
+			s.wb.TrayView(c)
+		}),
+	})
+	panel.OnClosed(func() {
+		s.mu.Lock()
+		if s.trayPanel == panel {
+			s.trayPanel = nil
+		}
+		s.mu.Unlock()
+	})
+	s.mu.Lock()
+	s.trayPanel = panel
+	s.mu.Unlock()
+}
+
 func (s *guiShell) shutdown() {
+	s.closeTrayFlyout()
 	s.cancel()
 	s.wb.DetachPTY()
 }

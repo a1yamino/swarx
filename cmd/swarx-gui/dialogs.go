@@ -181,10 +181,11 @@ func (w *Workbench) renderRenameDialog(c *ui.Context) {
 		return
 	}
 	t := c.Theme()
-	ui.Modal(c.Key("rename-modal"), &w.renameDialog.open, func() {
+	p := swarxPaletteOf(c)
+	swarxGlassModal(c.Key("rename-modal"), p, &w.renameDialog.open, 420, func() {
 		d := &w.renameDialog
-		ui.Column(c.Key("rename-body")).MaxWidth(440).MinWidth(360).Padding(18, 20).Gap(12).Children(func() {
-			ui.Text(c, "重命名对话").FontSize(15).FontWeight(600)
+		ui.Column(c.Key("rename-body")).FillWidth().Padding(16, 18).Gap(10).Children(func() {
+			ui.Text(c, "重命名对话").FontSize(13).FontWeight(600)
 			ui.Column(c).Gap(6).FillWidth().Children(func() {
 				swarxSectionLabel(c, "对话名称")
 				in := ui.TextInput(c.Key("rename-input"), &d.draft).
@@ -197,17 +198,17 @@ func (w *Workbench) renderRenameDialog(c *ui.Context) {
 					d.needFocus = false
 				}
 				if d.err != "" {
-					ui.Text(c, d.err).FontSize(12).TextColor(t.Danger).Wrap()
+					ui.Text(c, d.err).FontSize(11.5).TextColor(t.Danger).Wrap()
 				}
-				ui.Row(c).Gap(8).Justify(ui.End).FillWidth().Padding(6, 0, 0, 0).Children(func() {
-					if ui.Button(c.Key("rename-cancel"), "取消").Disabled(d.busy).Clicked() {
+				ui.Row(c).Gap(8).Justify(ui.End).FillWidth().Padding(4, 0, 0, 0).Children(func() {
+					if swarxSecondaryButton(c.Key("rename-cancel"), p, "取消").Disabled(d.busy).Clicked() {
 						w.renameDialog.open = false
 					}
 					saveLabel := "保存名称"
 					if d.busy {
 						saveLabel = "正在保存…"
 					}
-					if ui.PrimaryButton(c.Key("rename-save"), saveLabel).Disabled(d.busy).Clicked() || in.Submitted() {
+					if swarxPrimaryButton(c.Key("rename-save"), p, saveLabel).Disabled(d.busy).Clicked() || in.Submitted() {
 						w.submitRenameDialog()
 					}
 				})
@@ -227,16 +228,18 @@ func (w *Workbench) renderPolicyControl(c *ui.Context, snap *protocol.TaskSnapsh
 	pillLabel := fmt.Sprintf("策略: %s · %s", approvalModeLabel(task.LeadApprovalMode), mergeText)
 	anchor := ui.ButtonBase(c.Key("policy-pill")).
 		Label("审批与合入策略").
-		Padding(4, 10).
-		Radius(999)
+		Tooltip(pillLabel).
+		Padding(2, 7).
+		Radius(999).
+		Shrink(0)
 	bg := p.SurfaceSubtle
 	fg := t.TextMuted
 	border := p.Hairline
 	switch {
 	case w.policyPopoverOpen:
 		bg = p.SelectionBg
-		fg = t.Accent
-		border = t.Accent
+		fg = t.Text
+		border = p.BorderStrong
 	case anchor.Pressed():
 		bg = t.SurfacePressed
 		fg = t.Text
@@ -246,9 +249,16 @@ func (w *Workbench) renderPolicyControl(c *ui.Context, snap *protocol.TaskSnapsh
 	}
 	anchor.Background(bg).Border(1, border).TextColor(fg)
 	anchor.Children(func() {
-		ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
-			ui.Icon(c, iconSliders).FontSize(12).TextColor(fg)
-			ui.Text(c, pillLabel).FontSize(11).FontWeight(500).SingleLine().TextColor(fg)
+		ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+			ui.Icon(c, iconShieldCheck).FontSize(11).TextColor(fg)
+			led := ledHollow
+			if task.LeadApprovalMode == protocol.ApprovalAlwaysAllow || task.AllowLeadMerge {
+				led = ledRunning
+			} else if task.LeadApprovalMode == protocol.ApprovalLeadDelegated {
+				led = ledAttention
+			}
+			swarxLED(c, p, led)
+			ui.Text(c, pillLabel).FontSize(10.5).FontWeight(500).SingleLine().TextColor(fg)
 		})
 	})
 	if anchor.Clicked() {

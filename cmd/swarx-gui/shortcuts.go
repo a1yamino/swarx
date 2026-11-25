@@ -106,6 +106,9 @@ type paletteEntry struct {
 	group    string
 	badge    string
 	shortcut string
+	age      string
+	icon     *ui.SVG
+	led      *swarxLEDState
 	title    string
 	subtitle string
 	danger   bool
@@ -125,6 +128,7 @@ func (w *Workbench) toggleCommandPalette() {
 			selected:  0,
 			needFocus: true,
 		}
+		w.ensureNativeHistoryLoaded()
 	}
 	w.requestRedraw()
 }
@@ -152,6 +156,19 @@ func (w *Workbench) toggleInspector() {
 	w.requestRedraw()
 }
 
+func (w *Workbench) toggleGraphTab() {
+	if w.uiTaskID == "" {
+		return
+	}
+	w.inspectorOverride[w.uiTaskID] = true
+	if w.sideTab == sideTabGraph {
+		w.sideTab = sideTabBoard
+	} else {
+		w.sideTab = sideTabGraph
+	}
+	w.requestRedraw()
+}
+
 func (w *Workbench) toggleDiffTab() {
 	if w.uiTaskID == "" {
 		return
@@ -163,6 +180,21 @@ func (w *Workbench) toggleDiffTab() {
 		w.sideTab = sideTabDiff
 	}
 	w.requestRedraw()
+}
+
+func (w *Workbench) quickConfirmOnActiveTab() bool {
+	if w.page != pageWorkbench || w.cmdPalette.open || w.confirmDialog.open || w.renameDialog.open || w.uiSnap == nil || w.uiTaskID == "" {
+		return false
+	}
+	if w.sideTab == sideTabDiff && len(w.uiInbox.WaitingMerge) > 0 {
+		w.mergeBranch(w.uiTaskID, w.uiInbox.WaitingMerge[0], false)
+		return true
+	}
+	if perms := w.pendingPermissions(); len(perms) > 0 {
+		w.approvePermissionOnce(w.uiTaskID, perms[0])
+		return true
+	}
+	return false
 }
 
 func (w *Workbench) toggleTerminalFind() {
@@ -212,6 +244,8 @@ func (w *Workbench) registerWindowEscape(c *ui.Context) {
 	switch {
 	case w.policyPopoverOpen:
 		dismiss = func() { w.policyPopoverOpen = false }
+	case w.graphFullscreen:
+		dismiss = func() { w.graphFullscreen = false }
 	case w.termFindOpen:
 		dismiss = func() {
 			w.termFindOpen = false
@@ -258,7 +292,7 @@ func (w *Workbench) handleAppShortcut(mods ui.Modifiers, key ui.Key) bool {
 	case key == ui.KeyJ && !hasShift:
 		w.jumpToNextAttention()
 		return true
-	case key == ui.KeyBackslash && !hasShift:
+	case (key == ui.KeyBackslash || key == ui.KeyPeriod) && !hasShift:
 		w.toggleInspector()
 		return true
 	case key == ui.KeyN && !hasShift:
@@ -267,6 +301,11 @@ func (w *Workbench) handleAppShortcut(mods ui.Modifiers, key ui.Key) bool {
 	case key == ui.KeyD && hasShift:
 		w.toggleDiffTab()
 		return true
+	case key == ui.KeyG && hasShift:
+		w.toggleGraphTab()
+		return true
+	case key == ui.KeyEnter && !hasShift:
+		return w.quickConfirmOnActiveTab()
 	case key == ui.KeyF && !hasShift:
 		w.toggleTerminalFind()
 		return true
@@ -289,8 +328,11 @@ func (w *Workbench) registerWindowShortcuts(c *ui.Context) {
 	c.OnWindowShortcut(ui.Cmd, ui.KeyK, func() { w.handleAppShortcut(ui.Cmd, ui.KeyK) })
 	c.OnWindowShortcut(ui.Cmd, ui.KeyJ, func() { w.handleAppShortcut(ui.Cmd, ui.KeyJ) })
 	c.OnWindowShortcut(ui.Cmd, ui.KeyBackslash, func() { w.handleAppShortcut(ui.Cmd, ui.KeyBackslash) })
+	c.OnWindowShortcut(ui.Cmd, ui.KeyPeriod, func() { w.handleAppShortcut(ui.Cmd, ui.KeyPeriod) })
 	c.OnWindowShortcut(ui.Cmd, ui.KeyN, func() { w.handleAppShortcut(ui.Cmd, ui.KeyN) })
 	c.OnWindowShortcut(ui.Cmd|ui.Shift, ui.KeyD, func() { w.handleAppShortcut(ui.Cmd|ui.Shift, ui.KeyD) })
+	c.OnWindowShortcut(ui.Cmd|ui.Shift, ui.KeyG, func() { w.handleAppShortcut(ui.Cmd|ui.Shift, ui.KeyG) })
+	c.OnWindowShortcut(ui.Cmd, ui.KeyEnter, func() { w.handleAppShortcut(ui.Cmd, ui.KeyEnter) })
 	c.OnWindowShortcut(ui.Cmd, ui.KeyF, func() { w.handleAppShortcut(ui.Cmd, ui.KeyF) })
 	c.OnWindowShortcut(ui.Cmd, ui.KeyComma, func() { w.handleAppShortcut(ui.Cmd, ui.KeyComma) })
 	c.OnWindowShortcut(ui.Cmd, ui.KeyR, func() { w.handleAppShortcut(ui.Cmd, ui.KeyR) })
@@ -320,10 +362,15 @@ func (w *Workbench) buildCommandPaletteEntries(query string) []paletteEntry {
 	for _, item := range w.uiAttentionQueue {
 		it := item
 		if matches(it.TaskTitle, it.Badge, it.Summary, it.WorkerName, it.ActionLabel) {
+			led := ledAttention
+			if it.Severity == SeverityDanger {
+				led = ledRedline
+			}
 			entries = append(entries, paletteEntry{
 				id:       "attn-" + it.TaskID + "-" + string(it.Kind),
 				group:    "待处理",
 				badge:    it.Badge,
+				led:      &led,
 				title:    fmt.Sprintf("%s · %s", it.TaskTitle, it.ActionLabel),
 				subtitle: it.Summary,
 				danger:   it.Severity == SeverityDanger,
@@ -345,10 +392,13 @@ func (w *Workbench) buildCommandPaletteEntries(query string) []paletteEntry {
 			if v.Branch != "" {
 				sub += " · " + v.Branch
 			}
+			led, agentIcon := w.conversationLEDAndIcon(v)
 			entries = append(entries, paletteEntry{
 				id:       "task-" + v.Task.ID,
 				group:    group,
 				badge:    taskStatusLabel(v.Task.Status),
+				icon:     agentIcon,
+				led:      &led,
 				title:    v.Task.Title,
 				subtitle: sub,
 				run: func() {
@@ -360,7 +410,31 @@ func (w *Workbench) buildCommandPaletteEntries(query string) []paletteEntry {
 		}
 	}
 
-	// 3. Built-in workbench commands.
+	// 3. Cross-agent native history (Codex / Antigravity / Claude Code).
+	now := time.Now()
+	for _, nh := range w.nativeHistory {
+		h := nh
+		sourceLabel := formatAgentName(h.Source)
+		wsShort := shortenHomePath(h.WorkspacePath)
+		if matches(h.Title, sourceLabel, h.Source, h.SessionID, wsShort) {
+			sub := sourceLabel
+			if wsShort != "" {
+				sub += " · " + wsShort
+			}
+			entries = append(entries, paletteEntry{
+				id:       "hist-" + h.Source + "-" + h.SessionID,
+				group:    "原生历史",
+				badge:    sourceLabel,
+				age:      formatRelativeAge(h.UpdatedAt, now),
+				icon:     agentIconFor(h.Source),
+				title:    h.Title,
+				subtitle: sub,
+				run:      func() { w.launchNativeHistoryEntry(h) },
+			})
+		}
+	}
+
+	// 4. Built-in workbench commands.
 	cmds := []paletteEntry{
 		{
 			id:       "cmd-new-conversation",
@@ -394,8 +468,16 @@ func (w *Workbench) buildCommandPaletteEntries(query string) []paletteEntry {
 			badge:    "命令",
 			shortcut: `⌘\`,
 			title:    "展开 / 收起侧栏",
-			subtitle: "在专注终端与协作审阅视图间切换",
+			subtitle: "在专注终端与协作审阅视图间切换（也支持 ⌘.）",
 			run:      func() { w.toggleInspector() },
+		},
+		{
+			id:       "cmd-toggle-graph",
+			group:    "命令",
+			badge:    "命令",
+			shortcut: "⌘⇧G",
+			title:    "查看协作拓扑图",
+			run:      func() { w.toggleGraphTab() },
 		},
 		{
 			id:       "cmd-toggle-diff",
@@ -451,7 +533,7 @@ func (w *Workbench) renderCommandPalette(c *ui.Context) {
 	}
 	t := c.Theme()
 	p := swarxPaletteOf(c)
-	ui.Modal(c.Key("cmd-palette-modal"), &w.cmdPalette.open, func() {
+	swarxGlassModal(c.Key("cmd-palette-modal"), p, &w.cmdPalette.open, 540, func() {
 		entries := w.buildCommandPaletteEntries(w.cmdPalette.query)
 		if len(entries) == 0 {
 			w.cmdPalette.selected = 0
@@ -485,18 +567,21 @@ func (w *Workbench) renderCommandPalette(c *ui.Context) {
 			}
 		})
 
-		ui.Column(c.Key("cmd-palette-box")).Width(560).Gap(0).Children(func() {
+		ui.Column(c.Key("cmd-palette-box")).Width(540).Gap(0).Children(func() {
 			ui.Row(c).Padding(10, 14, 4, 14).AlignItems(ui.Center).FillWidth().Children(func() {
-				swarxSectionLabel(c, "快速跳转与命令")
+				swarxSectionLabel(c, "快速跳转与命令").Grow(1)
+				if w.nativeHistLoading {
+					ui.Text(c, "扫描原生历史…").FontSize(10.5).TextColor(t.TextMuted)
+				}
 			})
 			ui.Column(c).Padding(4, 14, 10, 14).FillWidth().
 				BorderWidth(0, 0, 1, 0).BorderColor(p.Hairline).Children(func() {
 				ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().
-					Padding(8, 12).Radius(8).Background(p.SurfaceSubtle).Border(1, p.Hairline).Children(func() {
-					ui.Icon(c, iconSearch).FontSize(15).TextColor(t.TextMuted).Shrink(0)
+					Padding(7, 12).Radius(8).Background(p.SurfaceSubtle).Border(1, p.Hairline).Children(func() {
+					ui.Icon(c, iconSearch).FontSize(14).TextColor(t.TextMuted).Shrink(0)
 					in := ui.TextInputBase(c.Key("cmd-palette-input"), &w.cmdPalette.query).
 						Label("搜索对话或命令").
-						Placeholder("搜索对话、项目或命令…").
+						Placeholder("搜索对话、原生历史、项目或命令…").
 						FontSize(13).
 						Grow(1)
 					if w.cmdPalette.needFocus {
@@ -513,10 +598,10 @@ func (w *Workbench) renderCommandPalette(c *ui.Context) {
 				})
 			})
 
-			ui.Scroll(c.Key("cmd-palette-list")).MaxHeight(420).FillWidth().Padding(8, 10).Children(func() {
+			ui.Scroll(c.Key("cmd-palette-list")).MaxHeight(400).FillWidth().Padding(6, 10).Children(func() {
 				ui.Column(c).Gap(2).FillWidth().Children(func() {
 					if len(entries) == 0 {
-						ui.Text(c, "没有匹配的对话或命令。").FontSize(12).TextColor(t.TextMuted).Padding(14)
+						ui.Text(c, "没有匹配的对话、历史或命令。").FontSize(12).TextColor(t.TextMuted).Padding(14)
 						return
 					}
 					lastGroup := ""
@@ -531,23 +616,30 @@ func (w *Workbench) renderCommandPalette(c *ui.Context) {
 						isSel := i == w.cmdPalette.selected
 						row := ui.ButtonBase(c.Key("pal-"+e.id)).
 							Label("执行 "+e.title).
-							Padding(7, 10).Radius(8).FillWidth()
+							Padding(6, 10).Radius(8).FillWidth()
 						if isSel {
 							row.Background(p.SelectionBg)
 						} else if row.Hovered() {
 							row.Background(p.SurfaceSubtle)
 						}
 						row.Children(func() {
-							ui.Row(c).Gap(10).AlignItems(ui.Center).FillWidth().Children(func() {
-								switch {
-								case e.danger:
-									swarxPill(c, e.badge, t.Danger, p.DangerTint)
-								case e.group == "待处理":
-									swarxPill(c, e.badge, t.Warning, p.WarningTint)
-								case isSel:
-									swarxPill(c, e.badge, t.Accent, p.AccentTint)
-								default:
-									swarxPill(c, e.badge, t.TextMuted, p.SurfaceSubtle)
+							ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
+								if e.icon != nil {
+									ui.Icon(c, e.icon).FontSize(13).TextColor(t.TextMuted).Shrink(0)
+									if e.led != nil {
+										swarxLED(c, p, *e.led)
+									}
+								} else {
+									switch {
+									case e.danger:
+										swarxPill(c, e.badge, t.Danger, p.DangerTint)
+									case e.group == "待处理":
+										swarxPill(c, e.badge, t.Warning, p.WarningTint)
+									case isSel:
+										swarxPill(c, e.badge, t.Accent, p.AccentTint)
+									default:
+										swarxPill(c, e.badge, t.TextMuted, p.SurfaceSubtle)
+									}
 								}
 								ui.Column(c).Gap(1).Grow(1).Children(func() {
 									titleColor := t.Text
@@ -556,13 +648,14 @@ func (w *Workbench) renderCommandPalette(c *ui.Context) {
 									}
 									ui.Text(c, e.title).FontSize(12).FontWeight(600).TextColor(titleColor).SingleLine().TruncateMiddle()
 									if e.subtitle != "" {
-										ui.Text(c, e.subtitle).FontSize(11).TextColor(t.TextMuted).SingleLine().TruncateMiddle()
+										ui.Text(c, e.subtitle).FontSize(10.5).TextColor(t.TextMuted).SingleLine().TruncateMiddle()
 									}
 								})
+								if e.age != "" {
+									ui.Text(c, e.age).Font("monospace").FontSize(10.5).TextColor(t.TextMuted).SingleLine().Shrink(0)
+								}
 								if e.shortcut != "" {
-									ui.Row(c).Padding(2, 6).Radius(5).Background(p.SurfaceSubtle).Border(1, p.Hairline).Shrink(0).Children(func() {
-										ui.Text(c, e.shortcut).Font("monospace").FontSize(11).TextColor(t.TextMuted).SingleLine()
-									})
+									swarxKeycap(c, p, e.shortcut)
 								}
 							})
 						})
@@ -646,6 +739,11 @@ func buildAppMenu(wb *Workbench, onOpenWindow func(), onQuit func()) *mygo.Menu 
 					Label:       "展开 / 收起侧栏",
 					Accelerator: "CmdOrCtrl+\\",
 					Click:       func(*mygo.MenuItem, *mygo.Window) { dispatch(ui.Cmd, ui.KeyBackslash) },
+				},
+				{
+					Label:       "查看协作拓扑图",
+					Accelerator: "CmdOrCtrl+Shift+G",
+					Click:       func(*mygo.MenuItem, *mygo.Window) { dispatch(ui.Cmd|ui.Shift, ui.KeyG) },
 				},
 				{
 					Label:       "查看代码差异",

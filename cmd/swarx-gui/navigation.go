@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -140,24 +141,52 @@ func (w *Workbench) renderWelcome(c *ui.Context) {
 	p := swarxPaletteOf(c)
 	bar := c.TitleBar()
 	ui.Column(c).Fill().Children(func() {
-		ui.Box(c).Height(max(bar.Height, 36)).FillWidth().DragWindow()
+		ui.Box(c).Height(max(bar.Height, swarxHeaderHeight)).FillWidth().DragWindow()
 		ui.Column(c).Grow(1).FillWidth().Padding(32).AlignItems(ui.Center).Justify(ui.Center).Gap(16).Children(func() {
-			if bm := loadWelcomeIconBitmap(); bm != nil {
-				ui.Image(c, bm).Size(76, 76)
-			} else {
-				ui.Box(c).Size(64, 64).Radius(16).Background(p.AccentTint).Border(1, p.Hairline).
-					AlignItems(ui.Center).Justify(ui.Center).Children(func() {
-					ui.Icon(c, iconSpark).FontSize(28).TextColor(t.Accent)
-				})
-			}
-			ui.Column(c).AlignItems(ui.Center).Gap(6).Children(func() {
+			squircle := ui.Box(c).Size(68, 68).Radius(18).
+				AlignItems(ui.Center).Justify(ui.Center)
+			swarxGlassSurface(c, squircle, p, 18)
+			squircle.Children(func() {
+				ui.Icon(c, iconSwarxConstellation).FontSize(30).TextColor(t.Text)
+			})
+			ui.Column(c).AlignItems(ui.Center).Gap(5).Children(func() {
 				ui.Text(c, "Swarx").FontSize(24).FontWeight(700).TextColor(t.Text)
 				ui.Text(c, "本地多智能体协同工作台").FontSize(13).TextColor(t.TextMuted)
 			})
-			if ui.PrimaryButton(c.Key("start"), "新对话").Padding(8, 24).FontSize(13).Clicked() {
+			if len(w.uiRecentWorkspaces) > 0 {
+				ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+					limit := min(len(w.uiRecentWorkspaces), 4)
+					for i := 0; i < limit; i++ {
+						dir := w.uiRecentWorkspaces[i]
+						chip := ui.ButtonBase(c.Key(fmt.Sprintf("welcome-ws-%d", i))).
+							Label("打开目录 " + dir).
+							Padding(4, 10).Gap(5).Radius(999).
+							Background(p.SurfaceSubtle).Border(1, p.Hairline)
+						if chip.Hovered() {
+							chip.Background(t.SurfaceHover)
+						}
+						chip.Children(func() {
+							ui.Icon(c, iconFolder).FontSize(11).TextColor(t.TextMuted)
+							ui.Text(c, filepath.Base(dir)).FontSize(11).SingleLine().TextColor(t.Text)
+						})
+						if chip.Clicked() {
+							w.openConversationComposer(dir)
+						}
+					}
+				})
+			}
+			btn := swarxPrimaryButton(c.Key("start"), p, "新对话").Padding(8, 24).Radius(9)
+			if btn.Clicked() {
 				w.openConversationComposer("")
 			}
-			ui.Text(c, "⌘N 新对话 · ⌘K 命令面板 · ⌘, 设置").FontSize(11).TextColor(t.TextMuted)
+			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+				swarxKeycap(c, p, "⌘N")
+				ui.Text(c, "新对话").FontSize(11).TextColor(t.TextMuted)
+				swarxKeycap(c, p, "⌘K")
+				ui.Text(c, "命令面板").FontSize(11).TextColor(t.TextMuted)
+				swarxKeycap(c, p, "⌘,")
+				ui.Text(c, "设置").FontSize(11).TextColor(t.TextMuted)
+			})
 		})
 	})
 }

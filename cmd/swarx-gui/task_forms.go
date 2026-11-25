@@ -50,10 +50,11 @@ func (w *Workbench) renderConversationComposer(c *ui.Context) {
 	t := c.Theme()
 	p := swarxPaletteOf(c)
 	c = c.Key("new-conversation")
-	renderComposer(c, w.hasWorkspaceView(), "新对话", "选择项目目录并可选指定启动命令", func() {
+	renderComposer(c, w.hasWorkspaceView(), "新对话", "选择项目目录并可选快速启动智能体", func() {
 		ui.Column(c).Gap(6).FillWidth().Children(func() {
 			swarxSectionLabel(c, "项目目录")
 			ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
+				ui.Icon(c, iconFolder).FontSize(13).TextColor(t.TextMuted).Shrink(0)
 				pathInput := ui.TextInput(c.Key("workspace"), &draft.workspace).Label("项目目录路径").
 					Placeholder("输入绝对路径或选择目录").Disabled(draft.busy).Grow(1)
 				if pathInput.Changed() {
@@ -62,7 +63,7 @@ func (w *Workbench) renderConversationComposer(c *ui.Context) {
 				if pathInput.Submitted() {
 					w.submitConversationComposer()
 				}
-				if ui.Button(c.Key("choose"), "选择目录").Disabled(draft.busy).Clicked() {
+				if swarxSecondaryButton(c.Key("choose"), p, "选择目录").Disabled(draft.busy).Clicked() {
 					path, err := w.pickProjectDir(draft.workspace)
 					if err != nil {
 						draft.issue = fmt.Sprintf("选择项目目录失败：%v", err)
@@ -94,6 +95,58 @@ func (w *Workbench) renderConversationComposer(c *ui.Context) {
 					}
 				})
 			}
+		})
+
+		ui.Column(c).Gap(6).FillWidth().Children(func() {
+			swarxSectionLabel(c, "快速启动（默认 Shell）")
+			trimmedCmd := strings.ToLower(strings.TrimSpace(draft.startupCommand))
+			type quickTile struct {
+				key   string
+				label string
+				sub   string
+				cmd   string
+				icon  *ui.SVG
+				isCur bool
+			}
+			tiles := []quickTile{
+				{key: "shell", label: "Shell", sub: "默认终端", cmd: "", icon: iconAgentShell, isCur: trimmedCmd == ""},
+				{key: "agy", label: "AGY", sub: "Antigravity", cmd: "agy", icon: iconAgentAGY, isCur: trimmedCmd == "agy"},
+				{key: "codex", label: "Codex", sub: "Codex CLI", cmd: "codex", icon: iconAgentCodex, isCur: trimmedCmd == "codex"},
+				{key: "claude", label: "Claude", sub: "Claude Code", cmd: "claude", icon: iconAgentClaude, isCur: trimmedCmd == "claude"},
+				{key: "custom", label: "自定义", sub: "手动命令", cmd: draft.startupCommand, icon: iconSliders, isCur: trimmedCmd != "" && trimmedCmd != "agy" && trimmedCmd != "codex" && trimmedCmd != "claude"},
+			}
+			ui.Row(c.Key("quick-launch-tiles")).Gap(6).FillWidth().Children(func() {
+				for _, tile := range tiles {
+					qt := tile
+					btn := ui.ButtonBase(c.Key("ql-"+qt.key)).
+						Label("启动 " + qt.label).
+						Grow(1).Padding(8, 8).Radius(9).
+						Disabled(draft.busy)
+					bg := p.SurfaceSubtle
+					border := p.Hairline
+					if qt.isCur {
+						bg = p.SelectionBg
+						border = t.Accent
+					} else if btn.Hovered() && !draft.busy {
+						bg = t.SurfaceHover
+					}
+					bg = swarxAnimateColor(c, btn, "ql-bg", bg)
+					btn.Background(bg).Border(1, border)
+					btn.Children(func() {
+						ui.Column(c).Gap(3).FillWidth().AlignItems(ui.Center).Children(func() {
+							ui.Icon(c, qt.icon).FontSize(14).TextColor(t.Text)
+							ui.Text(c, qt.label).FontSize(11.5).FontWeight(600).TextColor(t.Text).SingleLine()
+							ui.Text(c, qt.sub).FontSize(10).TextColor(t.TextMuted).SingleLine()
+						})
+					})
+					if btn.Clicked() {
+						if qt.key != "custom" {
+							draft.startupCommand = qt.cmd
+						}
+						draft.issue = ""
+					}
+				}
+			})
 		})
 
 		ui.Column(c).Gap(6).FillWidth().Children(func() {
@@ -451,6 +504,7 @@ func renderComposer(c *ui.Context, inModal bool, title, subtitle string, form fu
 
 func (w *Workbench) renderComposerActions(c *ui.Context, label, busyLabel string, blocked bool, submit func()) {
 	draft := &w.taskComposer
+	p := swarxPaletteOf(c)
 	if draft.issue != "" {
 		ui.Text(c, draft.issue).FontSize(12).TextColor(c.Theme().Danger).Wrap()
 	}
@@ -458,10 +512,10 @@ func (w *Workbench) renderComposerActions(c *ui.Context, label, busyLabel string
 		label = busyLabel
 	}
 	ui.Row(c).Gap(10).Justify(ui.End).FillWidth().Padding(6, 0, 0, 0).Children(func() {
-		if ui.Button(c.Key("cancel"), "返回").Disabled(draft.busy).Clicked() {
+		if swarxSecondaryButton(c.Key("cancel"), p, "返回").Disabled(draft.busy).Clicked() {
 			w.closePage()
 		}
-		if ui.PrimaryButton(c.Key("submit"), label).Disabled(draft.busy || blocked).Clicked() {
+		if swarxPrimaryButton(c.Key("submit"), p, label).Disabled(draft.busy || blocked).Clicked() {
 			submit()
 		}
 	})

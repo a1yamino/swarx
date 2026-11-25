@@ -21,11 +21,12 @@ import (
 
 const (
 	sideTabBoard = iota
+	sideTabGraph
 	sideTabMembers
 	sideTabDiff
 
-	defaultRailWidth  = 264
-	defaultSplitWidth = 520
+	defaultRailWidth  = 244
+	defaultSplitWidth = 480
 
 	maxActivityEntries = 200
 )
@@ -99,10 +100,12 @@ type Workbench struct {
 	invalidate   func()
 	notifyFn     NotifyFunc
 	osChromeFn   func(attnCount int, topTitle string, topItems []AttentionItem)
-	openPathFn   func(string) error
-	revealPathFn func(string)
-	openURLFn    func(string) error
-	copyTextFn   func(string)
+	openPathFn          func(string) error
+	revealPathFn        func(string)
+	openURLFn           func(string) error
+	copyTextFn          func(string)
+	trayDismissFn       func()
+	trayOpenWorkbenchFn func()
 
 	// UI-thread-only state (accessed exclusively inside View).
 	page                 workbenchPage
@@ -118,6 +121,20 @@ type Workbench struct {
 	sideTab              int
 	alwaysAllow          bool
 	focusedWorkerID      string
+
+	graphStep         int
+	graphHoverNode    string
+	graphFullscreen   bool
+	graphGridCanvas   *ui.Canvas
+	graphGridDark     bool
+	graphGridW        int
+	graphGridH        int
+	nativeHistory     []nativeSessionEntry
+	nativeHistLoaded  bool
+	nativeHistLoading bool
+	nativeHistAt      time.Time
+	nativeHistHome    string
+	trayReplyDrafts   map[string]string
 
 	boardScroll         ui.ScrollState
 	highlightedBoardSeq int64
@@ -217,6 +234,7 @@ func NewWorkbench(cli *client.Client, workspaceDir, defaultCmd string) *Workbenc
 		diffCache:            make(map[string]cachedParsedDiff),
 		diffFileOpen:         make(map[string]*bool),
 		workerDetailsOpen:    make(map[string]*bool),
+		trayReplyDrafts:      make(map[string]string),
 		review: reviewActions{
 			repliesPending:       make(map[string]bool),
 			mergeAuthPending:     make(map[string]bool),
@@ -277,6 +295,13 @@ func (w *Workbench) SetShellHooks(openPath func(string) error, revealPath func(s
 	w.revealPathFn = revealPath
 	w.openURLFn = openURL
 	w.copyTextFn = copyText
+	w.mu.Unlock()
+}
+
+func (w *Workbench) SetTrayHooks(dismiss, openWorkbench func()) {
+	w.mu.Lock()
+	w.trayDismissFn = dismiss
+	w.trayOpenWorkbenchFn = openWorkbench
 	w.mu.Unlock()
 }
 
@@ -1023,6 +1048,9 @@ func (w *Workbench) resetTaskView() {
 	w.boardScroll.Y = 0
 	w.highlightedBoardSeq = 0
 	w.jumpBoardSeq = 0
+	w.graphStep = 0
+	w.graphHoverNode = ""
+	w.graphFullscreen = false
 	w.diffRejectDraft = ""
 	w.diffRawPatch = ""
 	w.termFindOpen = false
@@ -1212,19 +1240,26 @@ func (w *Workbench) View(c *ui.Context) {
 						w.renderTerminalPane(c)
 					}
 				}
-				if w.shouldShowInspector() {
-					ui.Split(c, &w.splitW, renderCenter, func() {
-						w.renderSidePanel(c)
-					}).SplitReset(defaultSplitWidth).Fill().Background(t.Background)
-				} else {
+				renderCenterOpaque := func() {
 					ui.Column(c).Fill().Background(t.Background).Children(renderCenter)
+				}
+				if w.shouldShowInspector() {
+					ui.Split(c, &w.splitW, renderCenterOpaque, func() {
+						w.renderSidePanel(c)
+					}).SplitReset(defaultSplitWidth).Fill()
+				} else {
+					renderCenterOpaque()
 				}
 			}).SplitReset(defaultRailWidth).Grow(1).FillWidth()
 
 			if w.page != pageWorkbench {
 				pageOpen := true
-				ui.Modal(c.Key("page-modal"), &pageOpen, func() {
-					ui.Column(c.Key(fmt.Sprintf("page-modal-box-%d", w.page))).MaxWidth(680).MinWidth(460).MaxHeight(720).Children(func() {
+				modalW := float32(620)
+				if w.page == pageProfiles {
+					modalW = 660
+				}
+				swarxGlassModal(c.Key("page-modal"), p, &pageOpen, modalW, func() {
+					ui.Column(c.Key(fmt.Sprintf("page-modal-box-%d", w.page))).FillWidth().MaxHeight(680).Children(func() {
 						switch w.page {
 						case pageNewTask:
 							w.renderConversationComposer(c.Key("page-new-task"))
@@ -1241,6 +1276,7 @@ func (w *Workbench) View(c *ui.Context) {
 			}
 		}
 
+		w.renderGraphFullscreenModal(c)
 		w.renderCommandPalette(c)
 		w.renderRenameDialog(c)
 		w.renderCompletionDialog(c)
@@ -1377,37 +1413,82 @@ func groupRailTasks(tasks []railTaskVM, workspaces []protocol.Workspace) []railW
 	return groups
 }
 
+func (w *Workbench) conversationLEDAndIcon(vm railTaskVM) (swarxLEDState, *ui.SVG) {
+	agent := vm.Task.LeadAgent
+	w.mu.Lock()
+	snap, hasSnap := w.store.snapshots[vm.Task.ID]
+	w.mu.Unlock()
+	if hasSnap && snap.SessionBinding != nil && strings.TrimSpace(snap.SessionBinding.Provider) != "" {
+		if strings.TrimSpace(agent) == "" || strings.EqualFold(strings.TrimSpace(agent), "shell") {
+			agent = snap.SessionBinding.Provider
+		}
+	}
+	icon := agentIconFor(agent)
+
+	if vm.Attention != nil {
+		if vm.Attention.Severity == SeverityDanger {
+			return ledRedline, icon
+		}
+		return ledAttention, icon
+	}
+	if vm.Task.Status.Terminal() {
+		return ledHollow, icon
+	}
+	for _, s := range w.uiSessions {
+		if s.TaskID == vm.Task.ID && s.Status == protocol.PTYRunning {
+			return ledRunning, icon
+		}
+	}
+	if hasSnap {
+		for _, wk := range snap.Workers {
+			if wk.Status == protocol.WorkerRunning || wk.Status == protocol.WorkerStarting {
+				return ledRunning, icon
+			}
+		}
+	}
+	return ledHollow, icon
+}
+
 func (w *Workbench) renderLeftRail(c *ui.Context) {
 	t := c.Theme()
 	p := swarxPaletteOf(c)
-	ui.Column(c).Fill().Background(p.RailBg).BorderWidth(0, 1, 0, 0).BorderColor(p.Hairline).Children(func() {
+	ui.Column(c).Fill().Background(p.RailBg).Children(func() {
 		hdr := swarxHeaderBar(c, p, func() {
-			ui.Text(c, "项目").FontSize(12).FontWeight(600).TextColor(t.TextMuted).SingleLine().Grow(1)
-			if swarxIconButton(c.Key("palette"), p, iconSearch, 28, "打开命令面板", w.cmdPalette.open).Clicked() {
+			ui.Spacer(c)
+			if swarxIconButton(c.Key("palette"), p, iconSearch, 22, "打开命令面板", w.cmdPalette.open).Clicked() {
 				w.toggleCommandPalette()
 			}
-			if swarxIconButton(c.Key("new"), p, iconPlus, 28, "新对话", false).Clicked() {
+			if swarxIconButton(c.Key("new"), p, iconPlus, 22, "新对话", false).Clicked() {
 				w.openConversationComposer(w.activeWorkspacePath())
 			}
 		})
-		if bar := c.TitleBar(); bar.Left > 12 {
-			hdr.Padding(0, 12, 0, bar.Left)
+		if bar := c.TitleBar(); bar.Left > 10 {
+			hdr.Padding(0, 10, 0, bar.Left)
 		}
 
 		if len(w.uiAttentionQueue) > 0 {
-			ui.Column(c.Key("global-jump-wrap")).Padding(8, 10, 2, 10).FillWidth().Children(func() {
+			topItem := w.uiAttentionQueue[0]
+			led := ledAttention
+			tint := p.WarningTint
+			keyFg := t.Warning
+			if topItem.Severity == SeverityDanger {
+				led = ledRedline
+				tint = p.DangerTint
+				keyFg = t.Danger
+			}
+			ui.Column(c.Key("global-jump-wrap")).Padding(4, 8, 2, 8).FillWidth().Children(func() {
 				jump := ui.ButtonBase(c.Key("global-jump")).
 					Label("跳至下一个阻塞项").
-					Padding(7, 10).
-					Radius(8).
-					Background(p.WarningTint).
+					Padding(5, 8).
+					Radius(7).
+					Background(tint).
 					FillWidth()
 				jump.Children(func() {
-					ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
-						swarxStatusDot(c, t.Warning)
-						ui.Text(c, fmt.Sprintf("%d 个对话待处理", len(w.uiAttentionQueue))).
-							FontSize(12).FontWeight(500).TextColor(t.Text).SingleLine().Grow(1)
-						ui.Text(c, "⌘J").FontSize(11).TextColor(t.Warning).SingleLine().Shrink(0)
+					ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
+						swarxLED(c, p, led)
+						ui.Text(c, fmt.Sprintf("%d 个待处理", len(w.uiAttentionQueue))).
+							FontSize(11).FontWeight(500).TextColor(t.Text).SingleLine().Grow(1)
+						ui.Text(c, "⌘J").Font("monospace").FontSize(10.5).TextColor(keyFg).SingleLine().Shrink(0)
 					})
 				})
 				if jump.Clicked() {
@@ -1416,13 +1497,13 @@ func (w *Workbench) renderLeftRail(c *ui.Context) {
 			})
 		}
 
-		ui.Scroll(c).Grow(1).FillWidth().Padding(8, 8).Children(func() {
-			ui.Column(c).FillWidth().Gap(8).Children(func() {
+		ui.Scroll(c).Grow(1).FillWidth().Padding(4, 6).Children(func() {
+			ui.Column(c).FillWidth().Gap(6).Children(func() {
 				for _, g := range groupRailTasks(w.uiRailTasks, w.uiWorkspaces) {
 					path := g.WorkspacePath
 					collapsed := w.collapsedProjects[g.Key]
-					ui.Column(c.Key("project-" + g.Key)).FillWidth().Gap(2).Children(func() {
-						ui.Row(c.Key("header")).FillWidth().Gap(4).AlignItems(ui.Center).Margin(6, 0, 2, 0).Children(func() {
+					ui.Column(c.Key("project-" + g.Key)).FillWidth().Gap(1).Children(func() {
+						ui.Row(c.Key("header")).FillWidth().Gap(2).AlignItems(ui.Center).Margin(4, 0, 1, 0).Children(func() {
 							chevron := iconChevronDown
 							action := "折叠项目 "
 							if collapsed {
@@ -1433,8 +1514,8 @@ func (w *Workbench) renderLeftRail(c *ui.Context) {
 								Grow(1).
 								Justify(ui.Start).
 								AlignItems(ui.Center).
-								Gap(5).
-								Padding(4, 6).
+								Gap(4).
+								Padding(3, 6).
 								Radius(6).
 								Label(action + g.locationLabel()).
 								Expanded(!collapsed)
@@ -1444,14 +1525,15 @@ func (w *Workbench) renderLeftRail(c *ui.Context) {
 								folder.Background(t.SurfaceHover)
 							}
 							folder.Children(func() {
-								ui.Icon(c, chevron).FontSize(12).TextColor(t.TextMuted).Shrink(0)
-								ui.Text(c, g.Label).SingleLine().FontWeight(600).FontSize(12).TextColor(t.TextMuted).Grow(1)
+								ui.Icon(c, chevron).FontSize(10.5).TextColor(t.TextMuted).Shrink(0)
+								ui.Icon(c, iconFolder).FontSize(11.5).TextColor(t.TextMuted).Shrink(0)
+								ui.Text(c, g.Label).SingleLine().FontWeight(600).FontSize(11).TextColor(t.TextMuted).Grow(1)
 							})
 							if folder.Clicked() {
 								w.collapsedProjects[g.Key] = !collapsed
 							}
 							if path != "" {
-								if swarxIconButton(c.Key("add"), p, iconPlus, 24, "在项目新建对话 "+path, false).Clicked() {
+								if swarxIconButton(c.Key("add"), p, iconPlus, 20, "在项目新建对话 "+path, false).Clicked() {
 									w.openConversationComposer(path)
 								}
 							}
@@ -1477,7 +1559,7 @@ func (w *Workbench) renderLeftRail(c *ui.Context) {
 		})
 
 		ui.Row(c.Key("rail-footer")).
-			Height(34).
+			Height(28).
 			Padding(0, 10).
 			Gap(6).
 			AlignItems(ui.Center).
@@ -1485,19 +1567,22 @@ func (w *Workbench) renderLeftRail(c *ui.Context) {
 			BorderWidth(1, 0, 0, 0).
 			BorderColor(p.Hairline).
 			Children(func() {
-				dotCol := t.Success
+				connLED := ledRunning
 				connLabel := "已连接"
 				connTextCol := t.TextMuted
 				if !w.uiConnected {
-					dotCol = t.Danger
+					connLED = ledRedline
 					connLabel = "未连接"
 					connTextCol = t.Danger
 				}
 				ui.Row(c.Key("rail-status")).Gap(6).AlignItems(ui.Center).Grow(1).Children(func() {
-					swarxStatusDot(c, dotCol)
-					ui.Text(c, connLabel).FontSize(11).TextColor(connTextCol).SingleLine()
+					swarxLED(c, p, connLED)
+					ui.Text(c, connLabel).FontSize(10.5).TextColor(connTextCol).SingleLine()
+					if len(w.uiAttentionQueue) > 0 {
+						ui.Text(c, fmt.Sprintf("%d", len(w.uiAttentionQueue))).Font("monospace").FontSize(10.5).TextColor(p.LEDAttention).SingleLine()
+					}
 				})
-				if swarxIconButton(c.Key("rail-settings"), p, iconSettings, 24, "设置", false).Clicked() {
+				if swarxIconButton(c.Key("rail-settings"), p, iconSettings, 22, "设置", false).Clicked() {
 					w.openWorkspaceProfiles()
 				}
 			})
@@ -1552,31 +1637,41 @@ func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm rail
 	t := c.Theme()
 	id := vm.Task.ID
 	selected := id == w.uiTaskID
+	ledState, agentIcon := w.conversationLEDAndIcon(vm)
 	ui.Row(c.Key("conversation-" + id)).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
 		row := ui.ButtonBase(c.Key("select")).
 			Grow(1).
 			Justify(ui.Start).
 			AlignItems(ui.Center).
-			Padding(6, 10).
+			Padding(5, 8).
+			Gap(6).
 			Radius(6).
 			Label(vm.Task.Title)
 		fg := t.Text
 		fw := 400
+		bg := ui.Transparent
 		switch {
 		case selected:
-			row.Background(p.SelectionBg)
+			bg = p.SelectionBg
 			fw = 600
 		case row.Pressed():
-			row.Background(t.SurfacePressed)
+			bg = t.SurfacePressed
 		case row.Hovered():
-			row.Background(t.SurfaceHover)
+			bg = t.SurfaceHover
 		default:
-			row.Background(ui.Transparent)
+			fg = t.TextMuted
 		}
+		row.Background(bg)
 		row.Children(func() {
-			ui.Text(c, vm.Task.Title).SingleLine().FontSize(12).FontWeight(fw).TextColor(fg).Grow(1)
+			iconCol := t.TextMuted
+			if selected {
+				iconCol = t.Text
+			}
+			ui.Icon(c, agentIcon).FontSize(12.5).TextColor(iconCol).Shrink(0)
+			swarxLED(c, p, ledState)
+			ui.Text(c, vm.Task.Title).SingleLine().FontSize(11).FontWeight(fw).TextColor(fg).Grow(1)
 			if vm.Task.Status.Terminal() {
-				ui.Text(c.Key("task-status"), taskStatusLabel(vm.Task.Status)).SingleLine().FontSize(11).TextColor(t.TextMuted).Shrink(0)
+				ui.Text(c.Key("task-status"), taskStatusLabel(vm.Task.Status)).SingleLine().FontSize(10.5).TextColor(t.TextMuted).Shrink(0)
 			}
 		})
 		if row.Clicked() {
@@ -1616,12 +1711,12 @@ func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm rail
 			}
 			attnBtn := ui.ButtonBase(c.Key("attention")).
 				Label("跳转处理 "+id).
-				Padding(2, 8).
+				Padding(2, 7).
 				Radius(999).
 				Background(attnBg).
 				Shrink(0)
 			attnBtn.Children(func() {
-				ui.Text(c, a.ActionLabel).FontSize(11).FontWeight(500).SingleLine().TextColor(attnFg)
+				ui.Text(c, a.ActionLabel).FontSize(10.5).FontWeight(500).SingleLine().TextColor(attnFg)
 			})
 			if attnBtn.Clicked() {
 				w.jumpToAttention(*a)
@@ -1637,23 +1732,51 @@ func (w *Workbench) renderInspectorToggleButton(c *ui.Context, p swarxPalette, k
 	if shown {
 		toggleLabel = "收起侧栏"
 	}
-	hasAttn := !shown && w.collectTriageData(nil).total > 0
-	btn := swarxGhostButton(c.Key(key), p, "", shown).Label(toggleLabel)
-	fg := t.TextMuted
+	triageTotal := w.collectTriageData(nil).total
+	hasAttn := !shown && triageTotal > 0
 	if shown {
-		fg = t.Accent
-	} else if btn.Hovered() || btn.Pressed() {
+		btn := swarxIconButton(c.Key(key), p, iconPanelRight, 22, toggleLabel, true)
+		if btn.Clicked() {
+			w.inspectorOverride[taskID] = false
+			w.requestRedraw()
+		}
+		return
+	}
+	btn := ui.ButtonBase(c.Key(key)).
+		Label(toggleLabel).
+		Tooltip("展开 Swarm 侧栏 (⌘\\ / ⌘.)").
+		Padding(3, 8).
+		Gap(5).
+		Radius(999).
+		Border(1, p.Hairline).
+		Shrink(0)
+	fg := t.TextMuted
+	bg := p.SurfaceSubtle
+	if btn.Pressed() {
+		bg = t.SurfacePressed
+		fg = t.Text
+	} else if btn.Hovered() {
+		bg = t.SurfaceHover
 		fg = t.Text
 	}
+	btn.Background(bg).TextColor(fg)
+	swarxApplyPressScale(c, btn)
 	btn.Children(func() {
-		ui.Icon(c, iconPanelRight).FontSize(14).TextColor(fg)
-		ui.Text(c, "Swarm").FontSize(12).FontWeight(500).SingleLine().TextColor(fg)
+		ui.Icon(c, iconPanelRight).FontSize(12.5).TextColor(fg)
 		if hasAttn {
-			ui.Box(c).Size(6, 6).Radius(999).Background(t.Warning).Shrink(0)
+			swarxLED(c, p, ledAttention)
+		} else if w.uiSnap != nil && len(w.uiSnap.Workers) > 0 {
+			swarxLED(c, p, ledRunning)
+		}
+		ui.Text(c, "Swarm").FontSize(10.5).FontWeight(500).SingleLine().TextColor(fg)
+		if hasAttn {
+			ui.Text(c, fmt.Sprintf("%d", triageTotal)).Font("monospace").FontSize(10.5).FontWeight(600).SingleLine().TextColor(p.LEDAttention)
+		} else if w.uiSnap != nil && len(w.uiSnap.Workers) > 0 {
+			ui.Text(c, fmt.Sprintf("%d", len(w.uiSnap.Workers))).Font("monospace").FontSize(10.5).SingleLine().TextColor(t.TextMuted)
 		}
 	})
 	if btn.Clicked() {
-		w.inspectorOverride[taskID] = !shown
+		w.inspectorOverride[taskID] = true
 		w.requestRedraw()
 	}
 }
@@ -1684,14 +1807,27 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 		swarxHeaderBar(c, p, func() {
 			title := "终端"
 			agentLabel := ""
+			wsName := ""
+			leadIcon := iconAgentShell
 			if w.uiSnap != nil {
 				title = strings.TrimSpace(w.uiSnap.Task.Title)
-				agentLabel = formatAgentName(w.uiSnap.Task.LeadAgent)
+				agentID := w.uiSnap.Task.LeadAgent
+				agentLabel = formatAgentName(agentID)
 				if b := w.uiSnap.SessionBinding; b != nil && strings.TrimSpace(b.Provider) != "" {
+					if strings.TrimSpace(agentID) == "" || strings.EqualFold(strings.TrimSpace(agentID), "shell") {
+						leadIcon = agentIconFor(b.Provider)
+					} else {
+						leadIcon = agentIconFor(agentID)
+					}
 					providerLabel := formatAgentName(b.Provider)
 					if !strings.EqualFold(agentLabel, providerLabel) {
 						agentLabel = agentLabel + " · " + providerLabel
 					}
+				} else {
+					leadIcon = agentIconFor(agentID)
+				}
+				if root := strings.TrimSpace(w.uiSnap.Workspace.RootPath); root != "" {
+					wsName = filepath.Base(root)
 				}
 				if title == "" {
 					title = agentLabel
@@ -1700,16 +1836,21 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 					agentLabel = ""
 				}
 			}
-			ui.Row(c.Key("term-hdr-title")).Gap(8).AlignItems(ui.Center).Grow(1).Children(func() {
-				ui.Text(c, title).FontSize(13).FontWeight(600).TextColor(t.Text).SingleLine()
+			ui.Row(c.Key("term-hdr-title")).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
+				ui.Icon(c, leadIcon).FontSize(12.5).TextColor(t.TextMuted).Shrink(0)
+				if wsName != "" {
+					ui.Text(c, wsName+" /").FontSize(11).TextColor(t.TextMuted).SingleLine()
+				}
+				ui.Text(c, title).FontSize(11).FontWeight(600).TextColor(t.Text).SingleLine()
 				if agentLabel != "" {
 					swarxPill(c.Key("term-hdr-agent"), agentLabel, t.TextMuted, p.SurfaceSubtle)
 				}
 			})
+			ui.Spacer(c)
 			if w.uiSnap != nil {
 				w.renderInspectorToggleButton(c, p, "toggle-inspector", taskID)
 			}
-			moreBtn := swarxIconButton(c.Key("terminal-tools"), p, iconMore, 28, "终端操作", false)
+			moreBtn := swarxIconButton(c.Key("terminal-tools"), p, iconMore, 22, "终端操作", false)
 			moreBtn.PopoverMenuButton(func(m *ui.Menu) {
 				if detail, warn := w.terminalRecoveryNotice(); detail != "" && !warn {
 					m.Item(detail).Disabled(true)
@@ -1783,7 +1924,7 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 			}
 
 			termTheme := swarxTerminalTheme(t, p)
-			ui.Column(c.Key("term-view-wrap")).Grow(1).FillWidth().Background(termTheme.Background).Padding(4, 8).Children(func() {
+			ui.Column(c.Key("term-view-wrap")).Grow(1).FillWidth().Background(termTheme.Background).Padding(4, 6).Children(func() {
 				view := terminal.View(c, w.uiTerm).Grow(1).FillWidth().AutoFocus()
 				if w.focusTerminal {
 					view.Focus()
@@ -1848,33 +1989,37 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 	})
 }
 
+func workerLEDState(status protocol.WorkerStatus) swarxLEDState {
+	switch status {
+	case protocol.WorkerRunning, protocol.WorkerStarting:
+		return ledRunning
+	case protocol.WorkerWaitingPermission, protocol.WorkerWaitingClarification:
+		return ledAttention
+	case protocol.WorkerFailed, protocol.WorkerQuotaExhausted:
+		return ledRedline
+	default:
+		return ledHollow
+	}
+}
+
 func (w *Workbench) renderWorkerConsolePane(c *ui.Context, wk protocol.Worker) {
 	t := c.Theme()
 	p := swarxPaletteOf(c)
 	taskID := w.uiSnap.Task.ID
 	stats := WorkerDiffStats(wk, w.uiDiffs)
-	stFg, stBg := t.TextMuted, p.SurfaceSubtle
-	switch wk.Status {
-	case protocol.WorkerRunning, protocol.WorkerStarting:
-		stFg, stBg = t.Accent, p.AccentTint
-	case protocol.WorkerWaitingPermission, protocol.WorkerWaitingClarification:
-		stFg, stBg = t.Warning, p.WarningTint
-	case protocol.WorkerFailed, protocol.WorkerQuotaExhausted:
-		stFg, stBg = t.Danger, p.DangerTint
-	case protocol.WorkerIdle:
-		stFg, stBg = t.Success, p.SuccessTint
-	}
+	stFg, stBg := memberStatusPillColors(t, p, wk.Status)
+	driverIcon := agentIconFor(wk.Driver)
 
 	ui.Column(c.Key("worker-console-" + wk.ID)).Fill().Children(func() {
 		swarxHeaderBar(c.Key("console-hdr"), p, func() {
-			backBtn := swarxGhostButton(c.Key("console-back"), p, "", false).Label("回到主终端")
+			backBtn := swarxGhostButton(c.Key("console-back"), p, "", false).Label("回到主终端").Padding(3, 6)
 			backFg := t.TextMuted
 			if backBtn.Pressed() || backBtn.Hovered() {
 				backFg = t.Text
 			}
 			backBtn.Children(func() {
-				ui.Icon(c, iconArrowLeft).FontSize(14).TextColor(backFg)
-				ui.Text(c, "回到主终端").FontSize(12).FontWeight(500).SingleLine().TextColor(backFg)
+				ui.Icon(c, iconArrowLeft).FontSize(13).TextColor(backFg)
+				ui.Text(c, "回到主终端").FontSize(11).FontWeight(500).SingleLine().TextColor(backFg)
 			})
 			if backBtn.Clicked() {
 				w.focusedWorkerID = ""
@@ -1883,53 +2028,68 @@ func (w *Workbench) renderWorkerConsolePane(c *ui.Context, wk protocol.Worker) {
 				w.requestRedraw()
 			}
 
-			ui.Row(c.Key("console-title-wrap")).Gap(8).AlignItems(ui.Center).Grow(1).Children(func() {
-				ui.Text(c.Key("console-title"), "@"+wk.Name).FontSize(13).FontWeight(600).TextColor(t.Text).SingleLine()
+			ui.Row(c.Key("console-title-wrap")).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+				ui.Icon(c, driverIcon).FontSize(13).TextColor(t.Text).Shrink(0)
+				ui.Text(c.Key("console-title"), "@"+wk.Name).FontSize(11.5).FontWeight(600).TextColor(t.Text).SingleLine()
+				swarxLED(c, p, workerLEDState(wk.Status))
 				swarxPill(c.Key("console-role"), workerRoleLabel(wk.Role), t.TextMuted, p.SurfaceSubtle)
 				if selection := wk.SelectionLabel(); selection != "" {
-					ui.Text(c.Key("console-profile"), selection).FontSize(11).TextColor(t.TextMuted).SingleLine()
+					ui.Text(c.Key("console-profile"), selection).FontSize(10.5).TextColor(t.TextMuted).SingleLine()
 				}
 			})
 
+			ui.Spacer(c)
+
 			if wk.Status == protocol.WorkerRunning || wk.Status == protocol.WorkerStarting {
-				ui.Spinner(c.Key("console-spin")).FontSize(11).Label("成员运行中")
+				ui.Spinner(c.Key("console-spin")).FontSize(10.5).Label("成员运行中")
 			}
 			swarxPill(c.Key("console-status"), workerStatusLabel(wk.Status), stFg, stBg)
 			if !stats.Empty() {
-				ui.Row(c.Key("console-diffstat")).AlignItems(ui.Center).Padding(2, 8).Radius(999).
+				ui.Row(c.Key("console-diffstat")).AlignItems(ui.Center).Padding(2, 7).Radius(999).
 					Background(p.SurfaceSubtle).Gap(4).Shrink(0).Children(func() {
-					ui.Text(c, fmt.Sprintf("+%d", stats.Added)).FontSize(11).FontWeight(500).SingleLine().TextColor(p.AddedColor)
-					ui.Text(c, "/").FontSize(11).SingleLine().TextColor(t.TextMuted)
-					ui.Text(c, fmt.Sprintf("-%d", stats.Deleted)).FontSize(11).FontWeight(500).SingleLine().TextColor(p.DeletedColor)
+					ui.Text(c, fmt.Sprintf("+%d", stats.Added)).Font("monospace").FontSize(10.5).FontWeight(500).SingleLine().TextColor(p.AddedColor)
+					ui.Text(c, fmt.Sprintf("-%d", stats.Deleted)).Font("monospace").FontSize(10.5).FontWeight(500).SingleLine().TextColor(p.DeletedColor)
 				})
 			}
 			w.renderInspectorToggleButton(c, p, "console-toggle-insp", taskID)
 		})
 
 		// Full chronological execution transcript for this worker.
-		ui.Scroll(c.Key("console-scroll")).Grow(1).FillWidth().Padding(14, 16).Children(func() {
-			ui.Column(c.Key("console-body")).Gap(12).FillWidth().Children(func() {
+		ui.Scroll(c.Key("console-scroll")).Grow(1).FillWidth().Padding(10, 14).Children(func() {
+			ui.Column(c.Key("console-body")).Gap(10).FillWidth().Children(func() {
 				rtState := w.workerRuntimeState(wk)
 
-				// Compact status & collapsible diagnostic metadata card.
-				swarxCard(c.Key("console-meta"), p).Children(func() {
+				// Compact metadata capsule + collapsible runtime diagnostics.
+				ui.Column(c.Key("console-meta")).Padding(8, 10).Radius(8).Gap(6).FillWidth().
+					Background(p.SurfaceSubtle).Border(1, p.Hairline).Children(func() {
 					ui.Row(c.Key("console-meta-summary")).Gap(8).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
-						ui.Row(c.Key("console-state-dot")).Gap(6).AlignItems(ui.Center).Children(func() {
-							swarxStatusDot(c, stFg)
-							ui.Text(c, workerStatusLabel(wk.Status)).FontSize(12).FontWeight(500).TextColor(t.Text).SingleLine()
+						ui.Row(c.Key("console-state-dot")).Gap(5).AlignItems(ui.Center).Children(func() {
+							swarxLED(c, p, workerLEDState(wk.Status))
+							ui.Text(c, workerStatusLabel(wk.Status)).FontSize(11).FontWeight(500).TextColor(t.Text).SingleLine()
 						})
+						if wk.BranchName != "" {
+							ui.Text(c.Key("console-wt-short"), wk.BranchName).Font("monospace").FontSize(10.5).TextColor(t.TextMuted).SingleLine()
+						} else {
+							ui.Text(c.Key("console-shared-short"), "shared").Font("monospace").FontSize(10.5).TextColor(t.TextMuted).SingleLine()
+						}
+						if wk.HeadSHA != "" {
+							ui.Text(c.Key("console-sha-short"), "sha "+shortSHA(wk.HeadSHA)).Font("monospace").FontSize(10.5).TextColor(t.TextMuted).SingleLine()
+						}
+						if rtState != nil {
+							ui.Text(c.Key("console-cursor-short"), fmt.Sprintf("cursor %d/%d", rtState.Cursor.LastReadSeq, rtState.Cursor.LastProcessedSeq)).Font("monospace").FontSize(10.5).TextColor(t.TextMuted).SingleLine()
+						}
 						if rtState != nil && rtState.WaitingOn != "" {
 							swarxPill(c.Key("console-waiting"), "等待 @"+rtState.WaitingOn, t.Warning, p.WarningTint)
 						}
 						if rtState != nil && rtState.UnverifiedSubmitSeq > 0 {
 							subBtn := ui.ButtonBase(c.Key("console-unverified-submit")).
-								Padding(2, 8).
+								Padding(2, 7).
 								Radius(999).
 								Background(p.AccentTint).
 								Shrink(0)
 							subBtn.Children(func() {
 								ui.Text(c, fmt.Sprintf("待验收送验 #%d", rtState.UnverifiedSubmitSeq)).
-									FontSize(11).FontWeight(500).SingleLine().TextColor(t.Accent)
+									FontSize(10.5).FontWeight(500).SingleLine().TextColor(t.Accent)
 							})
 							if subBtn.Clicked() {
 								w.jumpToBoardPost(rtState.UnverifiedSubmitSeq)
@@ -1937,41 +2097,41 @@ func (w *Workbench) renderWorkerConsolePane(c *ui.Context, wk protocol.Worker) {
 						}
 					})
 					if wk.LastError != "" {
-						ui.Row(c.Key("console-err-box")).Padding(8, 10).Radius(6).Background(p.DangerTint).FillWidth().Children(func() {
-							ui.Text(c.Key("console-err"), "最近错误: "+wk.LastError).FontSize(12).TextColor(t.Danger).Wrap()
+						ui.Row(c.Key("console-err-box")).Padding(6, 9).Radius(6).Background(p.DangerTint).FillWidth().Children(func() {
+							ui.Text(c.Key("console-err"), "最近错误: "+wk.LastError).FontSize(11).TextColor(t.Danger).Wrap()
 						})
 					}
 					openPtr := w.workerDetailsOpenPtr(wk)
 					ui.Collapsible(c.Key("console-details-"+wk.ID), "运行详情", openPtr, func() {
-						ui.Column(c.Key("console-details-body")).Gap(6).Padding(4, 0, 0, 0).FillWidth().Children(func() {
+						ui.Column(c.Key("console-details-body")).Gap(5).Padding(4, 0, 0, 0).FillWidth().Children(func() {
 							ui.Row(c.Key("console-meta-row")).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-								swarxPill(c.Key("console-driver"), "驱动: "+wk.Driver, t.TextMuted, p.SurfaceSubtle)
+								swarxPill(c.Key("console-driver"), "驱动: "+wk.Driver, t.TextMuted, p.CardBg)
 								if wk.BranchName != "" {
-									swarxPill(c.Key("console-branch"), "分支: "+wk.BranchName, t.TextMuted, p.SurfaceSubtle)
+									swarxPill(c.Key("console-branch"), "分支: "+wk.BranchName, t.TextMuted, p.CardBg)
 								} else {
-									swarxPill(c.Key("console-shared"), "共享工作区", t.TextMuted, p.SurfaceSubtle)
+									swarxPill(c.Key("console-shared"), "共享工作区", t.TextMuted, p.CardBg)
 								}
 								if wk.HeadSHA != "" {
-									swarxPill(c.Key("console-sha"), "SHA "+shortSHA(wk.HeadSHA), t.TextMuted, p.SurfaceSubtle)
+									swarxPill(c.Key("console-sha"), "SHA "+shortSHA(wk.HeadSHA), t.TextMuted, p.CardBg)
 								}
 								if rtState != nil {
-									swarxPill(c.Key("console-cursor"), fmt.Sprintf("游标 %d/%d", rtState.Cursor.LastReadSeq, rtState.Cursor.LastProcessedSeq), t.TextMuted, p.SurfaceSubtle)
+									swarxPill(c.Key("console-cursor"), fmt.Sprintf("游标 %d/%d", rtState.Cursor.LastReadSeq, rtState.Cursor.LastProcessedSeq), t.TextMuted, p.CardBg)
 									if rtState.AssignedVerifierName != "" {
-										swarxPill(c.Key("console-verifier"), "验证: @"+rtState.AssignedVerifierName, t.TextMuted, p.SurfaceSubtle)
+										swarxPill(c.Key("console-verifier"), "验证: @"+rtState.AssignedVerifierName, t.TextMuted, p.CardBg)
 									}
 								}
 							})
 							if rtState != nil && rtState.LastActivityAt != nil && !rtState.LastActivityAt.IsZero() {
-								ui.Text(c.Key("console-last-act"), "最近活动: "+rtState.LastActivityAt.Local().Format("15:04:05")).FontSize(11).TextColor(t.TextMuted)
+								ui.Text(c.Key("console-last-act"), "最近活动: "+rtState.LastActivityAt.Local().Format("15:04:05")).FontSize(10.5).TextColor(t.TextMuted)
 							}
 							if wk.WorktreePath != "" {
-								ui.Text(c.Key("console-wt"), "工作目录: "+shortenHomePath(wk.WorktreePath)).FontSize(11).TextColor(t.TextMuted).Wrap()
+								ui.Text(c.Key("console-wt"), "工作目录: "+shortenHomePath(wk.WorktreePath)).Font("monospace").FontSize(10.5).TextColor(t.TextMuted).Wrap()
 							}
 						})
 					})
 				})
 
-				// Section 1: Chronological board messages involving this worker (including brief & verifications).
+				// Section 1: Chronological board messages involving this worker (borderless timeline).
 				var posts []protocol.BoardPost
 				for _, bp := range w.uiBoard {
 					if boardPostMatchesWorker(bp, wk) {
@@ -1980,28 +2140,32 @@ func (w *Workbench) renderWorkerConsolePane(c *ui.Context, wk protocol.Worker) {
 				}
 				swarxSectionLabel(c.Key("console-board-hdr"), fmt.Sprintf("派工与消息板往来（%d 条）", len(posts)))
 				if len(posts) == 0 {
-					ui.Text(c.Key("console-board-empty"), "暂无涉及此成员的消息板记录。").FontSize(12).TextColor(t.TextMuted)
+					ui.Text(c.Key("console-board-empty"), "暂无涉及此成员的消息板记录。").FontSize(11).TextColor(t.TextMuted)
 				} else {
-					for _, post := range posts {
-						pc := c.Key(fmt.Sprintf("console-post-%d-%s", post.Seq, post.ID))
-						swarxCard(pc, p).Children(func() {
-							ui.Row(pc.Key("row")).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-								ui.Text(pc.Key("seq"), fmt.Sprintf("#%d", post.Seq)).FontWeight(600).FontSize(11).TextColor(t.TextMuted)
-								swarxPill(pc.Key("kind"), boardPostKindLabel(post.Kind), t.TextMuted, p.SurfaceSubtle)
-								ui.Text(pc.Key("author"), "@"+post.AuthorID).FontWeight(600).FontSize(12).TextColor(t.Text)
-								if len(post.Recipients) > 0 {
-									ui.Text(pc.Key("to"), "→ @"+strings.Join(post.Recipients, ", @")).FontSize(11).TextColor(t.TextMuted)
-								}
-								if post.RefSHA != "" {
-									swarxPill(pc.Key("sha"), "SHA "+shortSHA(post.RefSHA), t.TextMuted, p.SurfaceSubtle)
-								}
+					ui.Column(c.Key("console-board-thread")).Padding(0, 0, 0, 10).Gap(8).FillWidth().
+						BorderWidth(0, 0, 0, 1).BorderColor(p.Hairline).Children(func() {
+						for _, post := range posts {
+							pc := c.Key(fmt.Sprintf("console-post-%d-%s", post.Seq, post.ID))
+							ui.Column(pc).Gap(4).FillWidth().Children(func() {
+								ui.Row(pc.Key("row")).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+									ui.Text(pc.Key("seq"), fmt.Sprintf("#%d", post.Seq)).Font("monospace").FontWeight(600).FontSize(10.5).TextColor(t.TextMuted)
+									fg, bg := boardPostKindStyle(t, p, post.Kind)
+									swarxPill(pc.Key("kind"), boardPostKindLabel(post.Kind), fg, bg)
+									ui.Text(pc.Key("author"), "@"+post.AuthorID).FontWeight(600).FontSize(11).TextColor(t.Text)
+									if len(post.Recipients) > 0 {
+										ui.Text(pc.Key("to"), "→ @"+strings.Join(post.Recipients, ", @")).FontSize(10.5).TextColor(t.TextMuted)
+									}
+									if post.RefSHA != "" {
+										swarxPill(pc.Key("sha"), "SHA "+shortSHA(post.RefSHA), t.TextMuted, p.SurfaceSubtle)
+									}
+								})
+								markdown.View(pc.Key("md"), post.Body, &w.boardMDOpts)
 							})
-							markdown.View(pc.Key("md"), post.Body, &w.boardMDOpts)
-						})
-					}
+						}
+					})
 				}
 
-				// Section 2: Complete untruncated ACP execution & tool stream for this worker.
+				// Section 2: Borderless structured ACP execution & tool stream.
 				var acts []protocol.WorkerActivityEvent
 				for _, act := range w.uiActivities {
 					if (act.WorkerID != "" && act.WorkerID == wk.ID) ||
@@ -2011,40 +2175,56 @@ func (w *Workbench) renderWorkerConsolePane(c *ui.Context, wk protocol.Worker) {
 				}
 				swarxSectionLabel(c.Key("console-act-hdr"), fmt.Sprintf("完整执行流与工具调用（%d 条）", len(acts)))
 				if len(acts) == 0 {
-					ui.Text(c.Key("console-act-empty"), "等待此成员输出工具调用或执行事件…").FontSize(12).TextColor(t.TextMuted)
+					ui.Text(c.Key("console-act-empty"), "等待此成员输出工具调用或执行事件…").FontSize(11).TextColor(t.TextMuted)
 				} else {
-					for i, act := range acts {
-						ac := c.Key(fmt.Sprintf("console-act-%d-%s", i, act.Timestamp.Format("150405.000")))
-						ui.Column(ac).Padding(10).Radius(8).Background(p.SurfaceSubtle).Border(1, p.Hairline).Gap(4).FillWidth().Children(func() {
-							hdr := fmt.Sprintf("[%s] %s", act.Timestamp.Format("15:04:05"), act.Kind)
-							if act.ToolName != "" {
-								hdr += " · " + act.ToolName
-							}
-							ui.Text(ac.Key("hdr"), hdr).FontSize(11).TextColor(t.TextMuted)
-							if act.Text != "" {
-								ui.Text(ac.Key("txt"), act.Text).FontSize(12).TextColor(t.Text).Wrap()
-							}
-						})
-					}
+					ui.Column(c.Key("console-act-stream")).Padding(0, 0, 0, 10).Gap(6).FillWidth().
+						BorderWidth(0, 0, 0, 1).BorderColor(p.Hairline).Children(func() {
+						for i, act := range acts {
+							ac := c.Key(fmt.Sprintf("console-act-%d-%s", i, act.Timestamp.Format("150405.000")))
+							ui.Column(ac).Gap(2).FillWidth().Children(func() {
+								ui.Row(ac.Key("hdr")).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
+									ui.Text(ac.Key("ts"), "["+act.Timestamp.Format("15:04:05")+"]").
+										Font("monospace").FontSize(10.5).TextColor(t.TextMuted).Shrink(0)
+									toolLabel := act.Kind
+									if act.ToolName != "" {
+										toolLabel = act.ToolName
+									}
+									ui.Text(ac.Key("tool"), toolLabel).
+										Font("monospace").FontSize(11).FontWeight(500).TextColor(p.GraphActive).SingleLine()
+									if act.ToolName != "" && act.Kind != "" && act.Kind != "tool_call" {
+										ui.Text(ac.Key("kind"), act.Kind).FontSize(10.5).TextColor(t.TextMuted).SingleLine()
+									}
+								})
+								if act.Text != "" {
+									ui.Row(ac.Key("out")).Padding(0, 0, 0, 12).Gap(5).FillWidth().Children(func() {
+										ui.Text(ac.Key("arrow"), "↳").Font("monospace").FontSize(10.5).TextColor(t.TextMuted).Shrink(0)
+										ui.Text(ac.Key("txt"), act.Text).FontSize(11).TextColor(t.Text).Wrap().Grow(1)
+									})
+								}
+							})
+						}
+					})
 				}
 			})
 		})
 
 		// Bottom direct command bar for this worker.
 		if !w.uiSnap.Task.Status.Terminal() {
-			ui.Row(c.Key("console-compose")).Padding(10, 12).Gap(8).AlignItems(ui.Center).
+			ui.Row(c.Key("console-compose")).Padding(8, 12).Gap(8).AlignItems(ui.Center).
 				BorderWidth(1, 0, 0, 0).BorderColor(p.Hairline).FillWidth().Children(func() {
+				ui.Icon(c, iconTerminal).FontSize(13).TextColor(t.TextMuted).Shrink(0)
 				draft := w.workerConsoleDraft[wk.ID]
 				in := ui.TextInput(c.Key("console-input"), &draft).
 					Placeholder("直接对 @" + wk.Name + " 下达指令（回车发送并唤醒）").
 					Label("向成员发指令 " + wk.Name).
+					Radius(8).
 					Disabled(w.boardSending).
 					Grow(1)
 				w.workerConsoleDraft[wk.ID] = draft
-				if ui.PrimaryButton(c.Key("console-send"), "发送").
-					Label("发送控制台指令 "+wk.Name).
-					Disabled(w.boardSending || strings.TrimSpace(draft) == "").
-					Clicked() || in.Submitted() {
+				sendBtn := swarxPrimaryButton(c.Key("console-send"), p, "发送").
+					Label("发送控制台指令 " + wk.Name).
+					Disabled(w.boardSending || strings.TrimSpace(draft) == "")
+				if sendBtn.Clicked() || in.Submitted() {
 					w.sendBoardInstruction(taskID, wk.Name, draft, func() { delete(w.workerConsoleDraft, wk.ID) })
 				}
 			})

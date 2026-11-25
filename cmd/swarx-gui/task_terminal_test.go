@@ -17,7 +17,16 @@ import (
 	"github.com/a1yamino/swarx/internal/daemon"
 	"github.com/a1yamino/swarx/internal/protocol"
 	"github.com/a1yamino/swarx/internal/sessionhook"
+	"github.com/a1yamino/swarx/internal/swarm"
 )
+
+// disabledWorkerRuntime prevents background ACP catalog warm-up probes from
+// executing test PATH binaries (such as fake `agy`) during foreground PTY tests.
+type disabledWorkerRuntime struct{}
+
+func (disabledWorkerRuntime) OpenSession(_ context.Context, cfg swarm.SessionConfig) (swarm.WorkerSession, error) {
+	return nil, protocol.Errorf(protocol.ErrDriverUnavailable, "worker runtime disabled in terminal test (%s)", cfg.Profile.Agent)
+}
 
 func startLeadTestDaemon(t *testing.T) *client.Client {
 	t.Helper()
@@ -28,7 +37,7 @@ func startLeadTestDaemon(t *testing.T) *client.Client {
 	t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
 	sock := filepath.Join(stateDir, "d.sock")
 	srv, err := daemon.NewServer(daemon.Config{
-		SocketPath: sock, StateDir: stateDir, DisableGlobalConfig: true, MonitorInterval: -1,
+		SocketPath: sock, StateDir: stateDir, Runtime: disabledWorkerRuntime{}, DisableGlobalConfig: true, MonitorInterval: -1,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -461,6 +470,7 @@ func TestShellSessionBindingResumeAndClearUI(t *testing.T) {
 	srv, err := daemon.NewServer(daemon.Config{
 		SocketPath:          sock,
 		StateDir:            stateDir,
+		Runtime:             disabledWorkerRuntime{},
 		DisableGlobalConfig: true,
 		MonitorInterval:     -1,
 	})
@@ -697,7 +707,7 @@ exec /bin/cat
 	t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
 	sock := filepath.Join(stateDir, "d.sock")
 	srv, err := daemon.NewServer(daemon.Config{
-		SocketPath: sock, StateDir: stateDir, DisableGlobalConfig: true, MonitorInterval: -1,
+		SocketPath: sock, StateDir: stateDir, Runtime: disabledWorkerRuntime{}, DisableGlobalConfig: true, MonitorInterval: -1,
 	})
 	if err != nil {
 		t.Fatal(err)
