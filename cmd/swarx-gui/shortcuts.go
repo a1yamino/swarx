@@ -189,29 +189,38 @@ func (w *Workbench) selectRailTaskByIndex(idx int) {
 	w.requestRedraw()
 }
 
-func (w *Workbench) handleWindowEscape() {
+// Register Escape only when the workbench has an action for it. A registered
+// window shortcut consumes the key before Ghostty can deliver it to the PTY.
+func (w *Workbench) registerWindowEscape(c *ui.Context) {
+	var dismiss func()
 	switch {
 	case w.policyPopoverOpen:
-		w.policyPopoverOpen = false
+		dismiss = func() { w.policyPopoverOpen = false }
 	case w.termFindOpen:
-		w.termFindOpen = false
-		if w.uiTerm != nil {
-			w.uiTerm.EndSearch()
+		dismiss = func() {
+			w.termFindOpen = false
+			if w.uiTerm != nil {
+				w.uiTerm.EndSearch()
+			}
+			w.termLastQuery = ""
+			w.focusTerminal = true
 		}
-		w.termLastQuery = ""
-		w.focusTerminal = true
 	case w.page != pageWorkbench:
-		if !w.taskComposer.busy && !w.profileEditor.busy {
-			w.closePage()
+		dismiss = func() {
+			if !w.taskComposer.busy && !w.profileEditor.busy {
+				w.closePage()
+			}
 		}
 	case w.focusedWorkerID != "":
-		w.focusedWorkerID = ""
-		w.boardRecipient = ""
-		w.focusTerminal = true
+		dismiss = func() {
+			w.focusedWorkerID = ""
+			w.boardRecipient = ""
+			w.focusTerminal = true
+		}
 	default:
 		return
 	}
-	w.requestRedraw()
+	c.OnWindowShortcut(0, ui.KeyEscape, func() { dismiss(); w.requestRedraw() })
 }
 
 // handleAppShortcut dispatches Cmd+* shortcuts identically whether triggered by
@@ -273,7 +282,7 @@ func (w *Workbench) registerWindowShortcuts(c *ui.Context) {
 		k := ui.Key1 + ui.Key(i)
 		c.OnWindowShortcut(ui.Cmd, k, func() { w.handleAppShortcut(ui.Cmd, k) })
 	}
-	c.OnWindowShortcut(0, ui.KeyEscape, func() { w.handleWindowEscape() })
+	w.registerWindowEscape(c)
 }
 
 func (w *Workbench) buildCommandPaletteEntries(query string) []paletteEntry {
