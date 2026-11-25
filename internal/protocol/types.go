@@ -116,15 +116,22 @@ type PermissionRequest struct {
 // PTYSession records a foreground interactive CLI session hosted by swarxd
 // and shared between the MyGo desktop GUI and `swarx attach`.
 type PTYSession struct {
-	ID          string    `json:"id"`
-	WorkspaceID string    `json:"workspace_id"`
-	TaskID      string    `json:"task_id,omitempty"`
-	Command     string    `json:"command"`
-	Cwd         string    `json:"cwd"`
-	Cols        int       `json:"cols,omitempty"`
-	Rows        int       `json:"rows,omitempty"`
-	Status      PTYStatus `json:"status"`
-	CreatedAt   time.Time `json:"created_at"`
+	ID          string       `json:"id"`
+	WorkspaceID string       `json:"workspace_id"`
+	TaskID      string       `json:"task_id,omitempty"`
+	Command     string       `json:"command"`
+	Cwd         string       `json:"cwd"`
+	Cols        int          `json:"cols,omitempty"`
+	Rows        int          `json:"rows,omitempty"`
+	Status      PTYStatus    `json:"status"`
+	CreatedAt   time.Time    `json:"created_at"`
+	Recovery    *PTYRecovery `json:"recovery,omitempty"`
+}
+
+// PTYRecovery records what AGY reported rendering during this PTY's resume.
+type PTYRecovery struct {
+	State string `json:"state"`
+	Items int    `json:"items,omitempty"`
 }
 
 // SessionBinding records an external interactive CLI session reported inside a

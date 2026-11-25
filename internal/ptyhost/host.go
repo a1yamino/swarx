@@ -136,15 +136,19 @@ func WithSessionCallback(fn func(protocol.PTYSession)) ManagerOption {
 // Manager owns the lifecycle of all foreground PTY sessions hosted by
 // swarxd.
 type Manager struct {
-	mu        sync.RWMutex
-	sessions  map[string]*Session
-	onSession func(protocol.PTYSession)
+	mu         sync.RWMutex
+	sessions   map[string]*Session
+	onSession  func(protocol.PTYSession)
+	agyDataDir string
 }
 
 // NewManager creates an empty PTY session manager.
 func NewManager(opts ...ManagerOption) *Manager {
 	m := &Manager{
 		sessions: make(map[string]*Session),
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		m.agyDataDir = filepath.Join(home, ".gemini", "antigravity-cli")
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -203,6 +207,10 @@ func (m *Manager) Start(opts StartOptions) (*Session, error) {
 		X:    uint16(opts.Cols * opts.CellW),
 		Y:    uint16(opts.Rows * opts.CellH),
 	}
+	recovery, err := m.prepareAGYResume(argv, cwd, opts.Env)
+	if err != nil {
+		return nil, err
+	}
 	ptmx, err := pty.StartWithSize(cmd, ws)
 	if err != nil {
 		return nil, protocol.WrapError(protocol.ErrInternal, "start PTY process failed", err)
@@ -229,6 +237,13 @@ func (m *Manager) Start(opts StartOptions) (*Session, error) {
 		onChange:    m.onSession,
 	}
 
+	if recovery != nil {
+		s.recovery = &protocol.PTYRecovery{State: "unconfirmed"}
+		if recovery.observation != nil {
+			s.recovery.State = "checking"
+		}
+	}
+
 	if !opts.DisableMirror {
 		if err := s.initHeadlessTerminal(opts.Cols, opts.Rows, opts.CellW, opts.CellH); err != nil {
 			_ = ptmx.Close()
@@ -253,6 +268,9 @@ func (m *Manager) Start(opts StartOptions) (*Session, error) {
 	go s.readLoop()
 
 	m.notify(s.Metadata())
+	if recovery != nil && recovery.observation != nil {
+		go s.observeAGYResume(recovery)
+	}
 	return s, nil
 }
 
@@ -421,6 +439,7 @@ type Session struct {
 
 	mu         sync.Mutex // guards lifecycle status & client registry
 	status     protocol.PTYStatus
+	recovery   *protocol.PTYRecovery
 	exited     bool
 	exitCode   int
 	closed     bool
@@ -462,9 +481,15 @@ func (s *Session) Metadata() protocol.PTYSession {
 
 	s.mu.Lock()
 	status := s.status
+	var recovery *protocol.PTYRecovery
+	if s.recovery != nil {
+		snapshot := *s.recovery
+		recovery = &snapshot
+	}
 	s.mu.Unlock()
 
 	return protocol.PTYSession{
+		Recovery:    recovery,
 		ID:          s.id,
 		WorkspaceID: s.workspaceID,
 		TaskID:      s.taskID,
@@ -713,6 +738,9 @@ func (s *Session) waitLoop() {
 	s.exited = true
 	s.exitCode = code
 	s.status = protocol.PTYExited
+	if s.recovery != nil && s.recovery.State == "checking" {
+		s.recovery = &protocol.PTYRecovery{State: "unconfirmed"}
+	}
 	s.mu.Unlock()
 }
 

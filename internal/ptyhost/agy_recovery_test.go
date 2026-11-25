@@ -1,0 +1,90 @@
+package ptyhost
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/a1yamino/swarx/internal/protocol"
+)
+
+// Exercise the same Start entry used by POST /v1/pty/sessions. The fake CLI
+// records whether it ran and emits the two native log headers observed in 1.5.16.
+func TestAGYResumeChecksHistoryBeforeAndAfterPTYStart(t *testing.T) {
+	const id = "fa20be41-315f-43dc-9ed7-9d16bdca53f0"
+	root := t.TempDir()
+	data := filepath.Join(root, "user-data")
+	stores := filepath.Join(data, "conversations")
+	source := filepath.Join(data, "brain", id, ".system_generated", "logs")
+	for _, dir := range []string{stores, source, filepath.Join(data, "log")} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	database := filepath.Join(stores, id+".db")
+	db, err := sql.Open("sqlite", database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY)"); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for path, content := range map[string]string{
+		filepath.Join(stores, id+".pb"):           "opaque archive",
+		filepath.Join(source, "transcript.jsonl"): `{"source":"USER_EXPLICIT","type":"USER_INPUT","step_index":0,"content":"fixture"}`,
+		filepath.Join(root, "agy"): `#!/bin/sh
+set -eu
+touch launched
+printf 'I1125 11:26:35.101185      35 server.go:2723] Starting language server process with pid %d\n' "$$" > "$NATIVE_LOG"
+printf 'I1125 11:26:35.186083     406 manager.go:1190] Full redraw completed (RerenderAll) for conversation %s (epoch 0, items 35) in 2ms\n' "$2" >> "$NATIVE_LOG"
+exec sleep 30
+`,
+	} {
+		if err := os.WriteFile(path, []byte(content), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	events := make(chan protocol.PTYSession, 8)
+	mgr := NewManager(WithSessionCallback(func(meta protocol.PTYSession) { events <- meta }))
+	mgr.agyDataDir = data
+	opts := StartOptions{TaskID: "task", Command: filepath.Join(root, "agy"), Args: []string{"--conversation", id}, Cwd: root, DisableMirror: true, Env: map[string]string{"NATIVE_LOG": filepath.Join(data, "log", "cli-20261125_112635.log")}}
+	_, err = mgr.Start(opts)
+	var failure *protocol.Error
+	if !errors.As(err, &failure) || failure.Code != protocol.ErrConflict || failure.Details["reason"] != "agy_history_shadowed" {
+		t.Fatalf("unexpected preflight error: %v", err)
+	}
+	if len(mgr.List()) != 0 {
+		t.Fatal("registered an empty resume")
+	}
+	if _, err := os.Stat(filepath.Join(root, "launched")); !os.IsNotExist(err) {
+		t.Fatalf("process launched before refusal: %v", err)
+	}
+	if err := os.Rename(database, database+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	session, err := mgr.Start(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if first := <-events; first.Recovery == nil || first.Recovery.State != "checking" {
+		t.Fatalf("initial metadata %+v", first)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	select {
+	case event := <-events:
+		if event.ID != session.Metadata().ID || event.Recovery == nil || event.Recovery.State != "rendered" || event.Recovery.Items != 35 {
+			t.Fatalf("unexpected event: %+v", event)
+		}
+	case <-ctx.Done():
+		t.Fatal("missing observed redraw update")
+	}
+}

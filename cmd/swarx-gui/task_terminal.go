@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -26,6 +27,19 @@ type cachedTerminal struct {
 	term      *terminal.Terminal
 	conn      *remotePTYConn
 	lastUsed  time.Time
+}
+
+type terminalResumeIssue struct {
+	binding *protocol.SessionBinding
+	message string
+}
+
+func agyHistoryConflict(err error) *protocol.Error {
+	var problem *protocol.Error
+	if errors.As(err, &problem) && problem.Code == protocol.ErrConflict && problem.Details["reason"] == "agy_history_shadowed" {
+		return problem
+	}
+	return nil
 }
 
 type terminalAction int
@@ -116,13 +130,9 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 		return nil
 	}
 
-	sessionsResp, err := w.client.ListPTYSessions(ctx, client.ListPTYFilter{})
+	sessions, err := w.refreshPTYSessionsLocked(ctx)
 	if err != nil {
 		return err
-	}
-	var sessions []protocol.PTYSession
-	if sessionsResp != nil {
-		sessions = sessionsResp.Sessions
 	}
 	target := ""
 	for _, session := range sessions {
@@ -147,6 +157,10 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 		// closing unrelated tasks' cached terminal views.
 		var stale *cachedTerminal
 		w.mu.Lock()
+		if w.store.activeTaskID != taskID || w.store.windowClosed {
+			w.mu.Unlock()
+			return nil
+		}
 		if w.store.attachedTaskID != "" {
 			w.store.attachedTerm, w.store.attachedConn = nil, nil
 			w.store.attachedTaskID, w.store.attachedSessionID = "", ""
@@ -175,7 +189,21 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 			return err
 		}
 		created, err := w.client.CreatePTYSession(ctx, req)
+		w.mu.Lock()
+		if action == resumeTerminal {
+			if problem := agyHistoryConflict(err); problem != nil && snap.SessionBinding != nil {
+				w.store.resumeIssues[taskID] = terminalResumeIssue{binding: snap.SessionBinding, message: problem.Message}
+			} else {
+				delete(w.store.resumeIssues, taskID)
+			}
+		}
+		if created != nil {
+			w.store.ptySessions = append(w.store.ptySessions, created.Session)
+			w.store.bump()
+		}
+		w.mu.Unlock()
 		if err != nil {
+			w.requestRedraw()
 			return err
 		}
 		target = created.Session.ID
@@ -252,6 +280,43 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 	}
 	w.requestRedraw()
 	return nil
+}
+
+// Serialize list refreshes with creation and attachment. Stream events invalidate
+// the list, so replayed events cannot overwrite a newer daemon snapshot.
+func (w *Workbench) refreshPTYSessionsLocked(ctx context.Context) ([]protocol.PTYSession, error) {
+	resp, err := w.client.ListPTYSessions(ctx, client.ListPTYFilter{})
+	if err != nil {
+		return nil, err
+	}
+	w.mu.Lock()
+	w.store.ptySessions = resp.Sessions
+	w.store.bump()
+	w.mu.Unlock()
+	w.requestRedraw()
+	return resp.Sessions, nil
+}
+
+func (w *Workbench) terminalRecoveryNotice() (message string, warn bool) {
+	if w.uiSessionID == "" {
+		return w.uiResumeIssue, w.uiResumeIssue != ""
+	}
+	for _, session := range w.uiSessions {
+		if session.ID != w.uiSessionID || session.TaskID != w.uiTaskID || session.Recovery == nil {
+			continue
+		}
+		switch session.Recovery.State {
+		case "checking":
+			return "正在核对 AGY 会话历史…", false
+		case "rendered":
+			return fmt.Sprintf("AGY 报告已渲染 %d 项会话内容。", session.Recovery.Items), false
+		case "empty":
+			return fmt.Sprintf("已发现旧会话历史。AGY 在核对期间仅报告渲染 %d 项，当前终端可能是空对话。", session.Recovery.Items), true
+		case "unconfirmed":
+			return "暂时无法确认 AGY 是否已显示会话历史。", true
+		}
+	}
+	return "", false
 }
 
 var reLineColSuffix = regexp.MustCompile(`:\d+(?::\d+)?$`)

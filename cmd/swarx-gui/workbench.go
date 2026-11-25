@@ -65,6 +65,7 @@ type workbenchStore struct {
 	ptySessions  []protocol.PTYSession
 	prevMode     map[string]protocol.ApprovalMode
 	termPool     map[string]*cachedTerminal
+	resumeIssues map[string]terminalResumeIssue
 
 	attachedSessionID string
 	attachedTaskID    string
@@ -185,6 +186,7 @@ type Workbench struct {
 	styledTerm         *terminal.Terminal
 	uiConn             *remotePTYConn
 	uiSessionID        string
+	uiResumeIssue      string
 	uiNotice           string
 	uiPendingToasts    []ui.Toast
 }
@@ -217,15 +219,16 @@ func NewWorkbench(cli *client.Client, workspaceDir, defaultCmd string) *Workbenc
 			workerOpsPending:     make(map[string]bool),
 		},
 		store: workbenchStore{
-			snapshots:   make(map[string]protocol.TaskSnapshot),
-			boards:      make(map[string][]protocol.BoardPost),
-			inboxes:     make(map[string]protocol.InboxResponse),
-			diffs:       make(map[string][]protocol.BranchDiff),
-			profiles:    make(map[string]taskProfileList),
-			activities:  make(map[string][]protocol.WorkerActivityEvent),
-			escalations: make(map[string]int64),
-			prevMode:    make(map[string]protocol.ApprovalMode),
-			termPool:    make(map[string]*cachedTerminal),
+			snapshots:    make(map[string]protocol.TaskSnapshot),
+			boards:       make(map[string][]protocol.BoardPost),
+			inboxes:      make(map[string]protocol.InboxResponse),
+			diffs:        make(map[string][]protocol.BranchDiff),
+			profiles:     make(map[string]taskProfileList),
+			activities:   make(map[string][]protocol.WorkerActivityEvent),
+			escalations:  make(map[string]int64),
+			prevMode:     make(map[string]protocol.ApprovalMode),
+			termPool:     make(map[string]*cachedTerminal),
+			resumeIssues: make(map[string]terminalResumeIssue),
 		},
 	}
 	w.boardMDOpts = markdown.Options{
@@ -387,12 +390,6 @@ func (w *Workbench) RefreshAll(ctx context.Context) error {
 	if tasksResp != nil {
 		tasks = tasksResp.Tasks
 	}
-	sessionsResp, _ := w.client.ListPTYSessions(ctx, client.ListPTYFilter{})
-	var sessions []protocol.PTYSession
-	if sessionsResp != nil {
-		sessions = sessionsResp.Sessions
-	}
-
 	w.mu.Lock()
 	w.store.connected = true
 	w.store.connError = ""
@@ -400,7 +397,6 @@ func (w *Workbench) RefreshAll(ctx context.Context) error {
 		w.store.daemonInfo = *health
 	}
 	w.store.tasks = tasks
-	w.store.ptySessions = sessions
 	activeID := w.store.activeTaskID
 	if activeID == "" && len(tasks) > 0 {
 		activeID = tasks[0].ID
@@ -647,6 +643,14 @@ func (w *Workbench) HandleStreamEvent(ctx context.Context, ev protocol.StreamEve
 	switch ev.Type {
 	case protocol.StreamKeepalive:
 		return
+	case protocol.StreamPTYUpdated:
+		go func() {
+			rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			w.ptyMu.Lock()
+			defer w.ptyMu.Unlock()
+			_, _ = w.refreshPTYSessionsLocked(rctx)
+		}()
 	case protocol.StreamWorkerActivity:
 		var act protocol.WorkerActivityEvent
 		if json.Unmarshal(ev.Payload, &act) == nil {
@@ -817,6 +821,14 @@ func (w *Workbench) syncUIState() {
 		w.uiTerm = w.store.attachedTerm
 		w.uiConn = w.store.attachedConn
 		w.uiSessionID = w.store.attachedSessionID
+	}
+	w.uiResumeIssue = ""
+	if issue, ok := w.store.resumeIssues[activeID]; ok {
+		if binding := w.store.snapshots[activeID].SessionBinding; binding != nil &&
+			binding.Provider == issue.binding.Provider && binding.ExternalSessionID == issue.binding.ExternalSessionID &&
+			binding.UpdatedAt.Equal(issue.binding.UpdatedAt) {
+			w.uiResumeIssue = issue.message
+		}
 	}
 
 	railDirty := !w.uiRailCacheReady || w.uiRailCacheVer != ver
@@ -1620,6 +1632,16 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 			})
 		})
 
+		if notice, warn := w.terminalRecoveryNotice(); notice != "" {
+			background := p.SurfaceSubtle
+			if warn {
+				background = p.WarningTint
+			}
+			ui.Column(c.Key("term-recovery-notice")).FillWidth().Padding(8, 12).Background(background).Children(func() {
+				ui.Text(c, notice).FontSize(12).TextColor(t.Text).FillWidth().Wrap().Selectable()
+			})
+		}
+
 		if w.uiTerm != nil {
 			prevOpen := w.termFindOpen
 			prevQuery := w.termFindQuery
@@ -1655,19 +1677,19 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 		} else if w.uiSnap != nil {
 			subtitle := shortenHomePath(w.uiSnap.Workspace.RootPath)
 			var hint string
-			var hasResume bool
 			var providerLabel string
-			if !w.uiSnap.Task.Status.Terminal() {
-				if b := w.uiSnap.SessionBinding; b != nil && len(b.ResumeArgv) > 0 {
-					hasResume = true
-					providerLabel = formatAgentName(b.Provider)
-					hint = fmt.Sprintf("已记录 %s 会话", providerLabel)
-					if sid := strings.TrimSpace(b.ExternalSessionID); sid != "" {
-						if len(sid) > 12 {
-							sid = sid[:12] + "…"
-						}
-						hint += " (" + sid + ")"
+			status := w.uiSnap.Task.Status
+			canStart := !status.Terminal()
+			binding := w.uiSnap.SessionBinding
+			canResume := binding != nil && len(binding.ResumeArgv) > 0 && (canStart || status == protocol.TaskCompleted)
+			if canResume {
+				providerLabel = formatAgentName(binding.Provider)
+				hint = fmt.Sprintf("已记录 %s 会话", providerLabel)
+				if sid := strings.TrimSpace(binding.ExternalSessionID); sid != "" {
+					if len(sid) > 12 {
+						sid = sid[:12] + "…"
 					}
+					hint += " (" + sid + ")"
 				}
 			}
 			if hint != "" {
@@ -1678,18 +1700,22 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 				}
 			}
 			var actions func()
-			if !w.uiSnap.Task.Status.Terminal() {
+			if canResume || canStart {
 				actions = func() {
-					if hasResume {
-						if ui.PrimaryButton(c.Key("center-resume-bound"), fmt.Sprintf("恢复 %s 会话", providerLabel)).Padding(6, 16).Clicked() {
-							w.resumeBoundSession(w.uiSnap.Task.ID)
+					if canResume {
+						label := fmt.Sprintf("恢复 %s 会话", providerLabel)
+						if w.uiResumeIssue != "" {
+							label = "重试恢复"
 						}
-						if ui.Button(c.Key("center-open-shell"), "打开空 Shell").Padding(6, 14).Clicked() {
-							w.openShell(w.uiSnap.Task.ID)
+						if ui.PrimaryButton(c.Key("center-resume-bound"), label).Padding(6, 16).Clicked() {
+							w.resumeBoundSession(taskID)
+						}
+						if canStart && ui.Button(c.Key("center-open-shell"), "打开空 Shell").Padding(6, 14).Clicked() {
+							w.openShell(taskID)
 						}
 					} else {
 						if ui.PrimaryButton(c.Key("center-open-lead"), "打开终端").Padding(6, 16).Clicked() {
-							w.openLead(w.uiSnap.Task.ID)
+							w.openLead(taskID)
 						}
 					}
 				}

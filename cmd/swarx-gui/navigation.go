@@ -182,7 +182,7 @@ func (w *Workbench) resumeBoundSession(taskID string) {
 		return
 	}
 	w.runAction(func(ctx context.Context) {
-		if err := w.ResumeAndAttachPTY(ctx, taskID); err != nil {
+		if err := w.ResumeAndAttachPTY(ctx, taskID); err != nil && agyHistoryConflict(err) == nil {
 			w.setNotice(fmt.Sprintf("恢复会话失败：%v", err))
 		}
 	})

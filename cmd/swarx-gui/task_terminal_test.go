@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"strings"
@@ -348,6 +349,171 @@ func TestShellSessionBindingResumeAndClearUI(t *testing.T) {
 	waitUI(t, tt, "clearing session binding restores plain 打开终端", func() bool {
 		return wb.uiSnap != nil && wb.uiSnap.SessionBinding == nil && !tt.HasText("恢复 myagent 会话") && tt.HasText("打开终端")
 	})
+}
+
+func TestAGYRecoveryUIOnCompletedTask(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir+":/bin:/usr/bin")
+	const conversationID = "abcde123-1234-4234-9234-123456789abc"
+	agyDir := filepath.Join(home, ".gemini", "antigravity-cli")
+	conversations := filepath.Join(agyDir, "conversations")
+	transcriptDir := filepath.Join(agyDir, "brain", conversationID, ".system_generated", "logs")
+	for _, dir := range []string{conversations, transcriptDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(conversations, conversationID+".pb"), []byte("legacy fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	transcript := []byte("{\"step_index\":0,\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\"}\n")
+	if err := os.WriteFile(filepath.Join(transcriptDir, "transcript.jsonl"), transcript, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	shadowDB := filepath.Join(conversations, conversationID+".db")
+	db, err := sql.Open("sqlite", shadowDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, execErr := db.Exec("CREATE TABLE steps (id INTEGER PRIMARY KEY)")
+	closeErr := db.Close()
+	if execErr != nil || closeErr != nil {
+		t.Fatalf("create empty AGY database: %v, close: %v", execErr, closeErr)
+	}
+
+	// The foreground stand-in blocks until checking becomes visible, then logs
+	// a redraw with the actual PTY process PID and requested conversation ID.
+	const agentScript = `#!/bin/sh
+[ "$1" = "--conversation" ] && [ "$3" = "--log-file" ] || exit 0
+printf 'I1125 10:00:00.000001 123 launcher.go:42] Starting language server process with pid %s\n' "$$" > "$4"
+printf 'hosted AGY fixture ready\n'
+while [ ! -f release-redraw ]; do /bin/sleep 0.025; done
+printf 'I1125 10:00:00.000002 123 redraw.go:42] Full redraw completed (RerenderAll) for conversation %s (epoch 1, items 17) in 2ms\n' "$2" >> "$4"
+exec /bin/cat
+`
+	if err := os.WriteFile(filepath.Join(binDir, "agy"), []byte(agentScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stateDir, err := os.MkdirTemp("/tmp", "swarx-gui-recovery-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
+	sock := filepath.Join(stateDir, "d.sock")
+	srv, err := daemon.NewServer(daemon.Config{
+		SocketPath: sock, StateDir: stateDir, DisableGlobalConfig: true, MonitorInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+	cli := newDaemonClient(sock)
+	wsDir := t.TempDir()
+	bound, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: wsDir, Title: "已完成的恢复测试", LeadAgent: "shell",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(wsDir, "agy-resume.log")
+	if _, err := cli.BindTaskSession(ctx, bound.Task.ID, protocol.BindSessionRequest{
+		Provider: protocol.AgentAntigravity, Cwd: wsDir, ExternalSessionID: conversationID,
+		ResumeArgv: []string{"agy", "--conversation", conversationID, "--log-file", logPath},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cli.CompleteTask(ctx, bound.Task.ID, protocol.CompleteTaskRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	other, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: wsDir, Title: "另一个普通会话", LeadAgent: "shell",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SHELL", "/bin/sh")
+	wb := NewWorkbench(cli, wsDir, "")
+	defer wb.DetachPTY()
+	if err := wb.RefreshAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	go wb.RunEventLoop(ctx)
+	tt := ui.NewTester(wb.View, 1380, 800)
+	tt.Frame()
+	click := func(label string) {
+		t.Helper()
+		if err := tt.Click(label); err != nil {
+			t.Fatalf("click %s: %v", label, err)
+		}
+	}
+	if wb.uiTaskID != bound.Task.ID {
+		click(bound.Task.Title)
+	}
+	const resumeButton = "恢复 Antigravity 会话"
+	waitUI(t, tt, "completed task can resume its bound session", func() bool {
+		return wb.uiSnap != nil && wb.uiSnap.Task.Status == protocol.TaskCompleted && tt.HasText(resumeButton) && !tt.HasText("打开空 Shell")
+	})
+	click(resumeButton)
+	const conflict = "请先备份该会话文件"
+	waitUI(t, tt, "actionable shadow conflict and retry in the terminal pane", func() bool {
+		return tt.HasText(conflict) && tt.HasText("重试恢复")
+	})
+	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+		t.Fatalf("shadowed recovery must not spawn AGY, log stat: %v", err)
+	}
+	click(other.Task.Title)
+	waitUI(t, tt, "ordinary task does not show the other task's conflict", func() bool {
+		return wb.uiTaskID == other.Task.ID && tt.HasText("打开终端") && !tt.HasText(conflict) && !tt.HasText("重试恢复")
+	})
+	click("打开终端")
+	waitUI(t, tt, "ordinary PTY opened", func() bool { return wb.uiTerm != nil && wb.uiSessionID != "" })
+	click(bound.Task.Title)
+	waitUI(t, tt, "shadow conflict remains visible on return", func() bool {
+		return wb.uiTaskID == bound.Task.ID && tt.HasText(conflict) && tt.HasText("重试恢复")
+	})
+
+	if err := os.Rename(shadowDB, shadowDB+".fixture-backup"); err != nil {
+		t.Fatal(err)
+	}
+	click("重试恢复")
+	const checking = "正在核对 AGY 会话历史"
+	waitUI(t, tt, "real resumed PTY is attached and the checking state is visible", func() bool {
+		return wb.uiTerm != nil && strings.Contains(wb.uiTerm.Text(), "hosted AGY fixture ready") && tt.HasText(checking) && !tt.HasText(conflict)
+	})
+	restoredID := wb.uiSessionID
+	if err := os.WriteFile(filepath.Join(wsDir, "release-redraw"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const rendered = "AGY 报告已渲染 17 项会话内容。"
+	waitUI(t, tt, "AGY redraw evidence reaches the open terminal via SSE", func() bool {
+		return wb.uiSessionID == restoredID && tt.HasText(rendered) && !tt.HasText(checking)
+	})
+	click(other.Task.Title)
+	waitUI(t, tt, "ordinary PTY has no AGY recovery notice", func() bool {
+		return wb.uiTaskID == other.Task.ID && wb.uiTerm != nil && wb.uiSessionID != restoredID && !tt.HasText(rendered) && !tt.HasText(checking)
+	})
+	click(bound.Task.Title)
+	waitUI(t, tt, "return shows the bound PTY and its own recovery state", func() bool {
+		return wb.uiSessionID == restoredID && tt.HasText(rendered)
+	})
+	oldView := wb.uiTerm
+	click("终端操作")
+	click("重连终端")
+	waitUI(t, tt, "reattaching the same PTY retains current metadata", func() bool {
+		return wb.uiTerm != nil && wb.uiTerm != oldView && wb.uiSessionID == restoredID && tt.HasText(rendered)
+	})
+	snap, err := cli.GetTask(ctx, bound.Task.ID)
+	if err != nil || snap.Task.Status != protocol.TaskCompleted {
+		t.Fatalf("resuming a terminal must keep the task completed: %+v, %v", snap, err)
+	}
 }
 
 func TestWorkbenchAutoSessionHooksRegisterOnceOnFirstShellOpen(t *testing.T) {
