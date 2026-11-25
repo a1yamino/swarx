@@ -1,6 +1,6 @@
 # Swarx 设计方案
 
-Swarx 是一个本地多智能体协作运行时与工作台。核心采用 **Skill-first + 本地守护进程（`swarxd`）** 架构。用户可以直接在顺手的 Agent 客户端里安装 Skill 来启动后台协作，也可以启用独立的 **MyGo 原生桌面工作台**（内嵌 Ghostty 终端、实时活动流、审批卡片与系统通知）管理多项任务。分工与返工机制参考 Google Antigravity 的做法。[Swarm 工作原理](docs/google-swarm.md) · [实施计划](docs/implementation-plan.md)
+Swarx 是一个本地多智能体协作运行时与工作台。核心采用 **Skill-first + 本地守护进程（`swarxd`）** 架构。用户可以直接在顺手的 Agent 客户端里安装 Skill 来启动后台协作，也可以启用独立的 **MyGo 原生桌面工作台**（内嵌 Ghostty 终端、实时活动流、审批卡片与系统通知）管理多项任务。分工与返工机制参考 Google Antigravity 的做法。[Swarm 工作原理](docs/google-swarm.md) · [实施计划](docs/implementation-plan.md) · [交互演进需求](docs/interaction-evolution.md)
 
 ## 使用形态（渐进式分层）
 
