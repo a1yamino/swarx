@@ -136,5 +136,11 @@ func (s *Server) createHostedPTY(w http.ResponseWriter, r *http.Request) {
 	}
 	s.registerPTYSession(session.Metadata(), workspaceID)
 	s.syncPTYSessionToStore(session.Metadata())
+	if tabID := strings.TrimSpace(req.TabID); tabID != "" && s.store != nil {
+		pid := session.Metadata().ID
+		if updated, uerr := s.store.UpdateAgentTab(r.Context(), tabID, protocol.UpdateAgentTabRequest{PTYSessionID: &pid}); uerr == nil {
+			s.coord.Events().PublishStream(protocol.StreamTabUpdated, updated.ActiveTaskID, updated)
+		}
+	}
 	writeJSON(w, http.StatusCreated, protocol.CreatePTYResponse{Session: session.Metadata()})
 }

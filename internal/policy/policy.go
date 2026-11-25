@@ -98,6 +98,7 @@ func defaultPolicyDefaults() PolicyDefaults {
 type PolicyFile struct {
 	DefaultApprovalMode   *protocol.ApprovalMode `yaml:"default_approval_mode,omitempty" json:"default_approval_mode,omitempty"`
 	DefaultAllowLeadMerge *bool                  `yaml:"default_allow_lead_merge,omitempty" json:"default_allow_lead_merge,omitempty"`
+	HistoryExcludePaths   []string               `yaml:"history_exclude_paths,omitempty" json:"history_exclude_paths,omitempty"`
 	Rules                 []Rule                 `yaml:"rules,omitempty" json:"rules,omitempty"`
 }
 
@@ -113,10 +114,11 @@ type LoadOptions struct {
 // Engine evaluates permission requests deterministically against repo rules,
 // global rules, and the Option A default baseline.
 type Engine struct {
-	repoRules   []Rule
-	globalRules []Rule
-	homeDir     string
-	defaults    PolicyDefaults
+	repoRules           []Rule
+	globalRules         []Rule
+	homeDir             string
+	defaults            PolicyDefaults
+	historyExcludePaths []string
 }
 
 // DefaultGlobalPath returns `~/.config/swarx/policy.yaml` (honoring
@@ -147,6 +149,7 @@ func Load(opts LoadOptions) (*Engine, error) {
 	}
 
 	defaults := defaultPolicyDefaults()
+	var historyExcludes []string
 
 	var globalRules []Rule
 	if !opts.DisableGlobal {
@@ -163,6 +166,7 @@ func Load(opts LoadOptions) (*Engine, error) {
 			return nil, fmt.Errorf("load global policy %q: %w", gp, err)
 		}
 		globalRules = pf.Rules
+		historyExcludes = append(historyExcludes, pf.HistoryExcludePaths...)
 		if pf.DefaultApprovalMode != nil {
 			defaults.ApprovalMode = *pf.DefaultApprovalMode
 			defaults.ApprovalModeSource = "global"
@@ -184,6 +188,7 @@ func Load(opts LoadOptions) (*Engine, error) {
 			return nil, fmt.Errorf("load repo policy %q: %w", rp, err)
 		}
 		repoRules = pf.Rules
+		historyExcludes = append(historyExcludes, pf.HistoryExcludePaths...)
 		if pf.DefaultApprovalMode != nil {
 			defaults.ApprovalMode = *pf.DefaultApprovalMode
 			defaults.ApprovalModeSource = "repo"
@@ -195,10 +200,11 @@ func Load(opts LoadOptions) (*Engine, error) {
 	}
 
 	return &Engine{
-		repoRules:   repoRules,
-		globalRules: globalRules,
-		homeDir:     homeDir,
-		defaults:    defaults,
+		repoRules:           repoRules,
+		globalRules:         globalRules,
+		homeDir:             homeDir,
+		defaults:            defaults,
+		historyExcludePaths: historyExcludes,
 	}, nil
 }
 
@@ -217,6 +223,21 @@ func (e *Engine) EffectiveDefaults() PolicyDefaults {
 		return defaultPolicyDefaults()
 	}
 	return e.defaults
+}
+
+// HistoryExcludePaths returns configured path exclusions for local native
+// history indexing.
+func (e *Engine) HistoryExcludePaths() []string {
+	if e == nil || len(e.historyExcludePaths) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(e.historyExcludePaths))
+	for _, p := range e.historyExcludePaths {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 // LoadFile parses and compiles a single policy.yaml file. Missing files return

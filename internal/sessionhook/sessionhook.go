@@ -149,14 +149,34 @@ func resolveBinary(o Options) (string, error) {
 	return abs, nil
 }
 
-// BuildCommand returns the self-guarding shell command registered in external
-// CLI hook files. Outside a Swarx-managed terminal it drains stdin and exits 0
-// without execing swarx.
+// BuildCommand returns the self-guarding shell command registered for
+// SessionStart in external CLI hook files.
 func BuildCommand(binaryPath, provider string) string {
+	return BuildCommandForEvent(binaryPath, provider, "SessionStart")
+}
+
+var lifecycleHookEvents = []string{
+	"SessionStart",
+	"UserPromptSubmit",
+	"PreToolUse",
+	"Notification",
+	"PermissionRequest",
+	"Stop",
+	"SessionEnd",
+}
+
+// BuildCommandForEvent returns the self-guarding shell command for eventName
+// registered in external CLI hook files. Outside a Swarx-managed terminal it
+// drains stdin and exits 0 without execing swarx.
+func BuildCommandForEvent(binaryPath, provider, eventName string) string {
 	quoted := shellQuote(binaryPath)
+	eventFlag := ""
+	if trimmed := strings.TrimSpace(eventName); trimmed != "" && !strings.EqualFold(trimmed, "SessionStart") {
+		eventFlag = " --event " + shellQuote(trimmed)
+	}
 	return fmt.Sprintf(
-		`%s if [ -n "${SWARX_TASK_ID-}" ] && [ -n "${SWARX_SOCKET-}" ] && [ -x %s ]; then %s session hook %s || :; else { command -p cat 2>/dev/null || cat; } >/dev/null 2>&1 || :; fi`,
-		Marker, quoted, quoted, shellQuote(provider),
+		`%s if [ -n "${SWARX_TASK_ID-}${SWARX_TAB_ID-}${SWARX_PTY_SESSION_ID-}" ] && [ -n "${SWARX_SOCKET-}" ] && [ -x %s ]; then %s session hook%s %s || :; else { command -p cat 2>/dev/null || cat; } >/dev/null 2>&1 || :; fi`,
+		Marker, quoted, quoted, eventFlag, shellQuote(provider),
 	)
 }
 
@@ -229,9 +249,15 @@ func Install(opts Options, provider string) ([]Result, error) {
 	results := make([]Result, 0, len(list))
 	for _, a := range list {
 		cfgPath := filepath.Join(a.ConfigDir(home, getenv), a.ConfigFile)
-		action, err := upsertHookFile(cfgPath, a.HookEventKey, BuildCommand(binPath, a.Provider), a.TimeoutSec)
-		if err != nil {
-			return results, err
+		action := "unchanged"
+		for _, eventKey := range lifecycleHookEvents {
+			evAction, err := upsertHookFile(cfgPath, eventKey, BuildCommandForEvent(binPath, a.Provider, eventKey), a.TimeoutSec)
+			if err != nil {
+				return results, err
+			}
+			if eventKey == a.HookEventKey || (action == "unchanged" && evAction != "unchanged") {
+				action = evAction
+			}
 		}
 		results = append(results, Result{
 			Provider:   a.Provider,
@@ -268,9 +294,15 @@ func Uninstall(opts Options, provider string) ([]Result, error) {
 	results := make([]Result, 0, len(list))
 	for _, a := range list {
 		cfgPath := filepath.Join(a.ConfigDir(home, getenv), a.ConfigFile)
-		action, err := removeHookFile(cfgPath, a.HookEventKey)
-		if err != nil {
-			return results, err
+		action := "not_installed"
+		for _, eventKey := range lifecycleHookEvents {
+			evAction, err := removeHookFile(cfgPath, eventKey)
+			if err != nil {
+				return results, err
+			}
+			if eventKey == a.HookEventKey || (action == "not_installed" && evAction == "removed") {
+				action = evAction
+			}
 		}
 		results = append(results, Result{
 			Provider:   a.Provider,
@@ -307,12 +339,18 @@ func EnsureDetectedOnce(opts Options) ([]Result, error) {
 			continue
 		}
 		cfgPath := filepath.Join(dir, a.ConfigFile)
-		action, err := upsertHookFile(cfgPath, a.HookEventKey, BuildCommand(binPath, a.Provider), a.TimeoutSec)
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
+		action := "unchanged"
+		for _, eventKey := range lifecycleHookEvents {
+			evAction, err := upsertHookFile(cfgPath, eventKey, BuildCommandForEvent(binPath, a.Provider, eventKey), a.TimeoutSec)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
 			}
-			continue
+			if eventKey == a.HookEventKey || (action == "unchanged" && evAction != "unchanged") {
+				action = evAction
+			}
 		}
 		results = append(results, Result{
 			Provider:   a.Provider,

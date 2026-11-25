@@ -272,6 +272,9 @@ const (
 	StreamPermissionUpdated StreamEventType = "permission_updated"
 	StreamWaitEvent         StreamEventType = "wait_event"
 	StreamPTYUpdated        StreamEventType = "pty_updated"
+	StreamPTYActivity       StreamEventType = "pty_activity"
+	StreamTabUpdated        StreamEventType = "tab_updated"
+	StreamTabDeleted        StreamEventType = "tab_deleted"
 	StreamKeepalive         StreamEventType = "keepalive"
 )
 
@@ -285,10 +288,33 @@ var StreamEventTypes = []StreamEventType{
 	StreamPermissionUpdated,
 	StreamWaitEvent,
 	StreamPTYUpdated,
+	StreamPTYActivity,
+	StreamTabUpdated,
+	StreamTabDeleted,
 	StreamKeepalive,
 }
 
 func (t StreamEventType) Valid() bool { return contains(StreamEventTypes, t) }
+
+// AgentTabStatus represents the 4-state indicator light model for an Agent tab.
+type AgentTabStatus string
+
+const (
+	AgentTabIdle    AgentTabStatus = "idle"
+	AgentTabWorking AgentTabStatus = "working"
+	AgentTabWaiting AgentTabStatus = "waiting"
+	AgentTabError   AgentTabStatus = "error"
+)
+
+// AgentTabStatuses lists all valid AgentTabStatus values.
+var AgentTabStatuses = []AgentTabStatus{
+	AgentTabIdle,
+	AgentTabWorking,
+	AgentTabWaiting,
+	AgentTabError,
+}
+
+func (s AgentTabStatus) Valid() bool { return contains(AgentTabStatuses, s) }
 
 // PTYStatus represents the lifecycle state of a daemon-hosted foreground PTY.
 type PTYStatus string

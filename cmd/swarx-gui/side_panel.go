@@ -229,7 +229,13 @@ func (w *Workbench) renderSidePanel(c *ui.Context) {
 			}
 		})
 
+		w.renderWorkspaceSwarmSwitcher(c, p)
+
 		ui.Column(c).Grow(1).FillWidth().Children(func() {
+			if w.uiSnap == nil {
+				w.renderDetachedInspectorEmpty(c, p)
+				return
+			}
 			switch w.sideTab {
 			case sideTabGraph:
 				w.renderGraphTab(c)
@@ -242,6 +248,74 @@ func (w *Workbench) renderSidePanel(c *ui.Context) {
 			}
 		})
 	})
+}
+
+func (w *Workbench) renderWorkspaceSwarmSwitcher(c *ui.Context, p swarxPalette) {
+	tab := w.activeAgentTab()
+	if tab == nil {
+		return
+	}
+	var wsTasks []protocol.Task
+	for _, tk := range w.uiTasks {
+		if tk.WorkspaceID == tab.WorkspaceID && !tk.Archived {
+			wsTasks = append(wsTasks, tk)
+		}
+	}
+	if len(wsTasks) == 0 || (tab.ActiveTaskID != "" && len(wsTasks) <= 1) {
+		return
+	}
+	t := c.Theme()
+	ui.Column(c.Key("swarm-switcher")).
+		FillWidth().
+		Padding(6, 10).
+		Gap(4).
+		Background(p.SurfaceSubtle).
+		BorderWidth(0, 0, 1, 0).
+		BorderColor(p.Hairline).
+		Children(func() {
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+				swarxSectionLabel(c, "项目协作切换")
+				if tab.ActiveTaskID != "" {
+					swarxPill(c.Key("bound-tag"), "当前绑定", p.TabWorking, p.SuccessTint)
+				}
+			})
+			ui.Row(c.Key("swarm-switcher-pills")).Gap(4).Wrap().FillWidth().Children(func() {
+				for _, tk := range wsTasks {
+					task := tk
+					active := w.uiTaskID == task.ID
+					btn := ui.ButtonBase(c.Key("inspect-task-" + task.ID)).
+						Label("查看协作 " + task.Title).
+						Padding(2, 8).
+						Radius(999).
+						Shrink(0)
+					bg := p.CardBg
+					fg := t.TextMuted
+					border := p.Hairline
+					if active {
+						bg = p.SelectionBg
+						fg = t.Text
+						border = t.Accent
+					}
+					btn.Background(bg).Border(1, border).Children(func() {
+						ui.Text(c, firstLineClipped(task.Title, 24)).FontSize(10.5).FontWeight(500).SingleLine().TextColor(fg)
+					})
+					if btn.Clicked() {
+						w.inspectTaskChoice[tab.WorkspaceID] = task.ID
+						w.mu.Lock()
+						w.store.bump()
+						w.mu.Unlock()
+						w.runAction(func(ctx context.Context) {
+							_ = w.RefreshTask(ctx, task.ID)
+						})
+						w.requestRedraw()
+					}
+				}
+			})
+		})
+}
+
+func (w *Workbench) renderDetachedInspectorEmpty(c *ui.Context, p swarxPalette) {
+	swarxEmptyState(c, p, iconTabBoard, "当前标签尚未绑定协作", "在终端中执行 /swarx 发起多人协作，或从上方切换本项目已有的 Swarm 协作记录。", nil)
 }
 
 func (w *Workbench) openBoardTriage() {

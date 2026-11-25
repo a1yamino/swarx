@@ -1021,3 +1021,67 @@ func TestMigrationV10PreservesForeignKeysAndAllowsSameNameAcrossRounds(t *testin
 		t.Fatalf("expected GetWorkerByName to resolve latest-round worker %s, got %+v (%v)", w2.ID, byName, err)
 	}
 }
+
+func TestMigrationV11BackfillsAgentTabsAndPreservesFKs(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-v10.db")
+
+	rawDB, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)")
+	if err != nil {
+		t.Fatalf("sql.Open raw: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)`); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	now := formatTime(time.Now().UTC())
+	for _, m := range migrations {
+		if m.version >= 11 {
+			continue
+		}
+		if _, err := rawDB.ExecContext(ctx, m.sql); err != nil {
+			t.Fatalf("apply legacy migration %d (%s): %v", m.version, m.name, err)
+		}
+		if _, err := rawDB.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)`, m.version, m.name, now); err != nil {
+			t.Fatalf("record legacy migration %d: %v", m.version, err)
+		}
+	}
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO workspaces(id, root_path, created_at) VALUES ('ws_1', '/tmp/ws1', ?)`, now); err != nil {
+		t.Fatalf("insert ws: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO tasks(id, workspace_id, title, goal, conventions_json, allowed_profiles_json, lead_agent, lead_profile, lead_approval_mode, allow_lead_merge, status, active_worktree_mode, rework_limit, round, created_at, updated_at) VALUES ('task_live', 'ws_1', 'Live Session', 'goal 1', '[]', '[]', 'codex', 'self', 'manual', 0, 'active', 'auto', 3, 1, ?, ?)`, now, now); err != nil {
+		t.Fatalf("insert task_live: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO tasks(id, workspace_id, title, goal, conventions_json, allowed_profiles_json, lead_agent, lead_profile, lead_approval_mode, allow_lead_merge, status, active_worktree_mode, rework_limit, round, archived, created_at, updated_at) VALUES ('task_arch', 'ws_1', 'Archived Session', '', '[]', '[]', 'codex', 'self', 'manual', 0, 'completed', 'auto', 3, 1, 1, ?, ?)`, now, now); err != nil {
+		t.Fatalf("insert task_arch: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO task_session_bindings(task_id, pty_session_id, provider, external_session_id, cwd, resume_argv_json, updated_at) VALUES ('task_live', 'pty_1', 'codex', 'ext-42', '/tmp/ws1', '["codex","resume","ext-42"]', ?)`, now); err != nil {
+		t.Fatalf("insert binding live: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO task_session_bindings(task_id, pty_session_id, provider, external_session_id, cwd, resume_argv_json, updated_at) VALUES ('task_arch', 'pty_old', 'codex', 'ext-old', '/tmp/ws1', '["codex","resume","ext-old"]', ?)`, now); err != nil {
+		t.Fatalf("insert binding arch: %v", err)
+	}
+	_ = rawDB.Close()
+
+	s, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open (v10->v11 migration): %v", err)
+	}
+	defer s.Close()
+
+	if fkRows, err := s.db.QueryContext(ctx, "PRAGMA foreign_key_check;"); err != nil {
+		t.Fatalf("foreign_key_check: %v", err)
+	} else {
+		defer fkRows.Close()
+		if fkRows.Next() {
+			t.Fatal("expected zero foreign_key_check violations after v11 migration")
+		}
+	}
+
+	tabs, err := s.ListAgentTabs(ctx, "ws_1", false)
+	if err != nil {
+		t.Fatalf("ListAgentTabs: %v", err)
+	}
+	if len(tabs) != 1 || tabs[0].ActiveTaskID != "task_live" || tabs[0].Provider != "codex" || tabs[0].ExternalSessionID != "ext-42" {
+		t.Fatalf("expected non-archived bound task backfilled as AgentTab, got %+v", tabs)
+	}
+}

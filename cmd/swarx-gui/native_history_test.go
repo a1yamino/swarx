@@ -11,6 +11,8 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	_ "modernc.org/sqlite"
+
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 func TestWelcomeQuickLaunchTilesDefaultShellAndExplicitSelect(t *testing.T) {
@@ -168,6 +170,101 @@ func TestCmdPaletteCrossAgentNativeHistoryReadOnly(t *testing.T) {
 		}
 		if string(after) != string(origBytes[p]) {
 			t.Fatalf("read-only violation: bytes changed for %s", p)
+		}
+	}
+
+	// Verify AGY resume command uses `--conversation <id>`.
+	var agyFound bool
+	for _, e := range entries {
+		if e.Source == "agy" && e.SessionID == "conv-agy-99" {
+			agyFound = true
+			if e.Command != "agy --conversation conv-agy-99" ||
+				len(e.ResumeArgv) != 3 ||
+				e.ResumeArgv[0] != "agy" ||
+				e.ResumeArgv[1] != "--conversation" ||
+				e.ResumeArgv[2] != "conv-agy-99" {
+				t.Fatalf("unexpected AGY resume command/argv: %+v", e)
+			}
+		}
+	}
+	if !agyFound {
+		t.Fatalf("expected AGY entry in scanned results: %+v", entries)
+	}
+
+	// Verify launching a native history entry creates an AgentTab + PTY without creating a fake Task.
+	daemon.mu.Lock()
+	daemon.tasks = nil
+	daemon.snapshots = make(map[string]protocol.TaskSnapshot)
+	daemon.mu.Unlock()
+	if err := wb.RefreshAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	histDir := t.TempDir()
+	wb.launchNativeHistoryEntry(nativeSessionEntry{
+		Source:        "codex",
+		SessionID:     "resume-no-task-1",
+		Title:         "Resumed From History",
+		WorkspacePath: histDir,
+		UpdatedAt:     time.Now(),
+		Command:       "/bin/sh -c 'sleep 1'",
+		ResumeArgv:    []string{"/bin/sh", "-c", "printf 'HIST_TAB_READY\\n'; sleep 1"},
+	})
+	waitUI(t, tt, "history resume creates AgentTab and attaches PTY with 0 Tasks", func() bool {
+		daemon.mu.Lock()
+		nTasks := len(daemon.tasks)
+		nTabs := len(daemon.agentTabs)
+		daemon.mu.Unlock()
+		return nTasks == 0 && nTabs == 1 && wb.uiActiveTabID != "" && wb.uiTerm != nil
+	})
+}
+
+func TestNativeHistoryScanWindowCapAndCredentialExclusions(t *testing.T) {
+	home := t.TempDir()
+	now := time.Now().UTC()
+
+	// Seed Codex SQLite with 55 recent valid sessions, 1 stale (>30d), and 3 excluded paths.
+	codexDir := filepath.Join(home, ".codex")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	uri := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(codexDir, "state_5.sqlite"))}
+	db, err := sql.Open("sqlite", uri.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, title TEXT, updated_at INTEGER);`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 55; i++ {
+		if _, err := db.Exec(`INSERT INTO threads (id, cwd, title, updated_at) VALUES (?, ?, ?, ?)`,
+			filepath.Join("valid", string(rune('a'+i%26)))+now.Add(-time.Duration(i)*time.Minute).Format("150405")+string(rune('0'+i/10))+string(rune('0'+i%10)),
+			home, "Valid thread", now.Add(-time.Duration(i+1)*time.Minute).Unix()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO threads (id, cwd, title, updated_at) VALUES ('stale-31d', ?, 'Stale Thread', ?)`,
+		home, now.Add(-31*24*time.Hour).Unix()); err != nil {
+		t.Fatal(err)
+	}
+	for idx, exPath := range []string{
+		filepath.Join(home, ".ssh"),
+		filepath.Join(home, ".aws", "creds"),
+		filepath.Join(home, "private-secret"),
+	} {
+		if _, err := db.Exec(`INSERT INTO threads (id, cwd, title, updated_at) VALUES (?, ?, ?, ?)`,
+			"excluded-"+string(rune('0'+idx)), exPath, "Excluded Secret", now.Unix()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = db.Close()
+
+	entries := scanNativeSessionHistoryWithOptions(home, now, []string{"~/private-secret"})
+	if len(entries) != maxNativeHistoryPerSource {
+		t.Fatalf("expected bounded %d Codex entries, got %d", maxNativeHistoryPerSource, len(entries))
+	}
+	for _, e := range entries {
+		if e.SessionID == "stale-31d" || e.Title == "Excluded Secret" {
+			t.Fatalf("unexpected stale or excluded history entry leaked: %+v", e)
 		}
 	}
 }

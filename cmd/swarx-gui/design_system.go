@@ -10,6 +10,8 @@ import (
 	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
+
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 const swarxHeaderHeight = 30
@@ -55,6 +57,10 @@ type swarxPalette struct {
 	LEDRunning      ui.Color
 	LEDAttention    ui.Color
 	LEDRedline      ui.Color
+	TabIdle         ui.Color
+	TabWorking      ui.Color
+	TabWaiting      ui.Color
+	TabError        ui.Color
 }
 
 var (
@@ -180,6 +186,10 @@ func buildSwarxPalette(dark, vibrant bool) swarxPalette {
 			LEDRunning:      success,
 			LEDAttention:    warning,
 			LEDRedline:      danger,
+			TabIdle:         ui.Hex("#60A5FA"),
+			TabWorking:      ui.Hex("#34D399"),
+			TabWaiting:      ui.Hex("#FBBF24"),
+			TabError:        ui.Hex("#F87171"),
 		}
 	}
 
@@ -230,6 +240,10 @@ func buildSwarxPalette(dark, vibrant bool) swarxPalette {
 		LEDRunning:      success,
 		LEDAttention:    warning,
 		LEDRedline:      danger,
+		TabIdle:         ui.Hex("#2563EB"),
+		TabWorking:      ui.Hex("#16A34A"),
+		TabWaiting:      ui.Hex("#D97706"),
+		TabError:        ui.Hex("#DC2626"),
 	}
 }
 
@@ -478,6 +492,45 @@ func swarxLED(c *ui.Context, p swarxPalette, state swarxLEDState) ui.Element {
 		col = p.LEDRedline
 	}
 	col = swarxAnimateColor(c, dot, "led-col", col)
+	return dot.Background(col)
+}
+
+func agentTabStatusColor(p swarxPalette, status protocol.AgentTabStatus) ui.Color {
+	switch status {
+	case protocol.AgentTabWorking:
+		return p.TabWorking
+	case protocol.AgentTabWaiting:
+		return p.TabWaiting
+	case protocol.AgentTabError:
+		return p.TabError
+	default:
+		return p.TabIdle
+	}
+}
+
+func agentTabStatusTooltip(status protocol.AgentTabStatus, offline bool) string {
+	switch status {
+	case protocol.AgentTabWorking:
+		return "执行中"
+	case protocol.AgentTabWaiting:
+		return "待确认"
+	case protocol.AgentTabError:
+		return "异常"
+	default:
+		if offline {
+			return "离线"
+		}
+		return "空闲"
+	}
+}
+
+func swarxTabLED(c *ui.Context, p swarxPalette, status protocol.AgentTabStatus, offline bool) ui.Element {
+	tip := agentTabStatusTooltip(status, offline)
+	dot := ui.Box(c).Size(6, 6).Radius(999).Shrink(0).Label("状态:" + tip).Tooltip(tip)
+	if status == protocol.AgentTabIdle && offline {
+		return dot.Border(1.25, p.TabIdle.Alpha(0.55))
+	}
+	col := swarxAnimateColor(c, dot, "tab-led-col", agentTabStatusColor(p, status))
 	return dot.Background(col)
 }
 

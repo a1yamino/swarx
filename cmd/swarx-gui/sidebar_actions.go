@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/protocol"
@@ -41,6 +42,74 @@ func (w *Workbench) changeTaskArchive(vm railTaskVM, archived bool) {
 	}
 	w.runSidebarAction(action, func(ctx context.Context) error {
 		return w.client.SetTaskArchived(ctx, vm.Task.ID, archived)
+	})
+}
+
+func (w *Workbench) requestDeleteAgentTab(tab protocol.AgentTab) {
+	message := fmt.Sprintf("将关闭「%s」Agent 标签并移除其侧栏记录，原有 Swarm 协作历史保留。此操作无法撤销。", tab.Title)
+	w.openConfirmDialog("关闭标签？", message, "取消", "关闭标签", func() {
+		w.runAction(func(ctx context.Context) {
+			if err := w.client.DeleteAgentTab(ctx, tab.ID); err != nil {
+				w.setNotice(fmt.Sprintf("关闭标签失败：%v", err))
+				return
+			}
+			w.mu.Lock()
+			w.store.removeAgentTab(tab.ID)
+			if w.store.activeTabID == tab.ID {
+				w.store.activeTabID = ""
+				if len(w.store.agentTabs) > 0 {
+					w.store.activeTabID = w.store.agentTabs[0].ID
+					w.store.activeTaskID = w.store.agentTabs[0].ActiveTaskID
+				}
+			}
+			w.store.bump()
+			w.mu.Unlock()
+			_ = w.RefreshAll(ctx)
+			w.setNotice("已关闭标签 " + tab.Title)
+		})
+	})
+}
+
+func (w *Workbench) createQuickAgentTab(wsPath, provider string) {
+	wsPath = strings.TrimSpace(wsPath)
+	if wsPath == "" {
+		wsPath = w.activeWorkspacePath()
+	}
+	if wsPath == "" {
+		w.openConversationComposer("")
+		return
+	}
+	if provider == "" {
+		provider = "shell"
+	}
+	title := formatAgentName(provider)
+	count := 1
+	w.mu.Lock()
+	for _, tab := range w.store.agentTabs {
+		if strings.EqualFold(tab.Provider, provider) && tab.Cwd == wsPath {
+			count++
+		}
+	}
+	w.mu.Unlock()
+	if count > 1 {
+		title = fmt.Sprintf("%s %d", title, count)
+	}
+	w.runAction(func(ctx context.Context) {
+		tab, err := w.client.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{
+			WorkspacePath: wsPath,
+			Title:         title,
+			Provider:      provider,
+			Cwd:           wsPath,
+		})
+		if err != nil || tab == nil {
+			w.setNotice(fmt.Sprintf("创建标签失败：%v", err))
+			return
+		}
+		if err := w.startTabPTY(ctx, *tab, nil); err != nil {
+			w.setNotice(fmt.Sprintf("已创建标签 %s，终端打开失败：%v", tab.Title, err))
+			return
+		}
+		w.setNotice("已打开标签：" + tab.Title)
 	})
 }
 

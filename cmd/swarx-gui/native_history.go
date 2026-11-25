@@ -17,7 +17,13 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"github.com/a1yamino/swarx/internal/policy"
 	"github.com/a1yamino/swarx/internal/protocol"
+)
+
+const (
+	maxNativeHistoryPerSource = 50
+	nativeHistoryMaxAge       = 30 * 24 * time.Hour
 )
 
 type nativeSessionEntry struct {
@@ -27,6 +33,7 @@ type nativeSessionEntry struct {
 	WorkspacePath string
 	UpdatedAt     time.Time
 	Command       string
+	ResumeArgv    []string
 }
 
 func (w *Workbench) ensureNativeHistoryLoaded() {
@@ -50,8 +57,17 @@ func (w *Workbench) ensureNativeHistoryLoaded() {
 }
 
 // scanNativeSessionHistory scans local Antigravity, Codex, and Claude Code
-// session metadata in strict read-only mode (bounded to the 25 newest sessions).
+// session metadata in strict read-only mode (30-day window, max 50 per source,
+// excluding credential directories and policy history_exclude_paths).
 func scanNativeSessionHistory(homeOverride string) []nativeSessionEntry {
+	var extra []string
+	if strings.TrimSpace(homeOverride) == "" {
+		extra = loadConfiguredHistoryExcludes()
+	}
+	return scanNativeSessionHistoryWithOptions(homeOverride, time.Now(), extra)
+}
+
+func scanNativeSessionHistoryWithOptions(homeOverride string, now time.Time, extraExcludes []string) []nativeSessionEntry {
 	home := strings.TrimSpace(homeOverride)
 	if home == "" {
 		var err error
@@ -60,16 +76,17 @@ func scanNativeSessionHistory(homeOverride string) []nativeSessionEntry {
 			return nil
 		}
 	}
+	cutoff := now.Add(-nativeHistoryMaxAge)
 	var out []nativeSessionEntry
-	out = append(out, scanCodexNativeHistory(filepath.Join(home, ".codex"))...)
-	out = append(out, scanAGYNativeHistory(filepath.Join(home, ".gemini", "antigravity", "brain"))...)
-	out = append(out, scanClaudeNativeHistory(filepath.Join(home, ".claude", "projects"))...)
+	out = append(out, scanCodexNativeHistory(filepath.Join(home, ".codex"), home, cutoff, extraExcludes)...)
+	out = append(out, scanAGYNativeHistory(filepath.Join(home, ".gemini", "antigravity", "brain"), cutoff)...)
+	out = append(out, scanClaudeNativeHistory(filepath.Join(home, ".claude", "projects"), home, cutoff, extraExcludes)...)
 
 	sort.SliceStable(out, func(i, j int) bool {
 		return out[i].UpdatedAt.After(out[j].UpdatedAt)
 	})
 	seen := make(map[string]bool, len(out))
-	deduped := make([]nativeSessionEntry, 0, min(len(out), 25))
+	deduped := make([]nativeSessionEntry, 0, min(len(out), maxNativeHistoryPerSource*3))
 	for _, item := range out {
 		key := item.Source + ":" + item.SessionID
 		if seen[key] {
@@ -77,14 +94,62 @@ func scanNativeSessionHistory(homeOverride string) []nativeSessionEntry {
 		}
 		seen[key] = true
 		deduped = append(deduped, item)
-		if len(deduped) >= 25 {
-			break
-		}
 	}
 	return deduped
 }
 
-func scanCodexNativeHistory(codexHome string) []nativeSessionEntry {
+func loadConfiguredHistoryExcludes() []string {
+	eng, err := policy.Load(policy.LoadOptions{})
+	if err != nil || eng == nil {
+		return nil
+	}
+	return eng.HistoryExcludePaths()
+}
+
+func isExcludedHistoryPath(rawPath, home string, extraExcludes []string) bool {
+	p := strings.TrimSpace(rawPath)
+	if p == "" {
+		return false
+	}
+	if home != "" {
+		if p == "~" {
+			p = home
+		} else if rest, ok := strings.CutPrefix(p, "~/"); ok {
+			p = filepath.Join(home, rest)
+		}
+	}
+	p = filepath.Clean(p)
+	blocked := make([]string, 0, 3+len(extraExcludes))
+	if home != "" {
+		blocked = append(blocked,
+			filepath.Join(home, ".ssh"),
+			filepath.Join(home, ".aws"),
+			filepath.Join(home, ".gnupg"),
+		)
+	}
+	for _, ex := range extraExcludes {
+		ex = strings.TrimSpace(ex)
+		if ex == "" {
+			continue
+		}
+		if home != "" {
+			if ex == "~" {
+				ex = home
+			} else if rest, ok := strings.CutPrefix(ex, "~/"); ok {
+				ex = filepath.Join(home, rest)
+			}
+		}
+		blocked = append(blocked, filepath.Clean(ex))
+	}
+	for _, dir := range blocked {
+		if p == dir || strings.HasPrefix(p, dir+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+func scanCodexNativeHistory(codexHome, home string, cutoff time.Time, extraExcludes []string) []nativeSessionEntry {
 	var items []nativeSessionEntry
 	dbPath := filepath.Join(codexHome, "state_5.sqlite")
 	if info, err := os.Stat(dbPath); err == nil && !info.IsDir() {
@@ -99,7 +164,7 @@ func scanCodexNativeHistory(codexHome string) []nativeSessionEntry {
 					defer db.Close()
 					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 					defer cancel()
-					rows, qErr := db.QueryContext(ctx, `SELECT id, COALESCE(cwd, ''), COALESCE(title, ''), COALESCE(updated_at, 0) FROM threads ORDER BY updated_at DESC LIMIT 12`)
+					rows, qErr := db.QueryContext(ctx, `SELECT id, COALESCE(cwd, ''), COALESCE(title, ''), COALESCE(updated_at, 0) FROM threads ORDER BY updated_at DESC LIMIT ?`, maxNativeHistoryPerSource*2)
 					if qErr != nil {
 						return
 					}
@@ -110,10 +175,13 @@ func scanCodexNativeHistory(codexHome string) []nativeSessionEntry {
 						if err := rows.Scan(&id, &cwd, &title, &updatedRaw); err != nil {
 							continue
 						}
-						if id == "" {
+						if id == "" || isExcludedHistoryPath(cwd, home, extraExcludes) {
 							continue
 						}
 						updatedAt := unixTimestampToTime(updatedRaw)
+						if !updatedAt.IsZero() && updatedAt.Before(cutoff) {
+							continue
+						}
 						if title = strings.TrimSpace(title); title == "" {
 							title = shortSessionTitle("Codex", id, cwd)
 						}
@@ -124,7 +192,11 @@ func scanCodexNativeHistory(codexHome string) []nativeSessionEntry {
 							WorkspacePath: cwd,
 							UpdatedAt:     updatedAt,
 							Command:       "codex resume " + id,
+							ResumeArgv:    []string{"codex", "resume", id},
 						})
+						if len(items) >= maxNativeHistoryPerSource {
+							break
+						}
 					}
 				}()
 			}
@@ -148,7 +220,7 @@ func scanCodexNativeHistory(codexHome string) []nativeSessionEntry {
 		}
 		if strings.HasSuffix(d.Name(), ".jsonl") {
 			files = append(files, path)
-			if len(files) >= 32 {
+			if len(files) >= maxNativeHistoryPerSource*2 {
 				return io.EOF
 			}
 		}
@@ -156,11 +228,11 @@ func scanCodexNativeHistory(codexHome string) []nativeSessionEntry {
 	})
 	for _, path := range files {
 		info, err := os.Stat(path)
-		if err != nil {
+		if err != nil || info.ModTime().Before(cutoff) {
 			continue
 		}
 		id, cwd, title := readCodexJSONLHeader(path)
-		if id == "" {
+		if id == "" || isExcludedHistoryPath(cwd, home, extraExcludes) {
 			continue
 		}
 		if title == "" {
@@ -173,7 +245,11 @@ func scanCodexNativeHistory(codexHome string) []nativeSessionEntry {
 			WorkspacePath: cwd,
 			UpdatedAt:     info.ModTime(),
 			Command:       "codex resume " + id,
+			ResumeArgv:    []string{"codex", "resume", id},
 		})
+		if len(items) >= maxNativeHistoryPerSource {
+			break
+		}
 	}
 	return items
 }
@@ -210,7 +286,7 @@ func readCodexJSONLHeader(path string) (id, cwd, title string) {
 	return id, cwd, strings.TrimSpace(title)
 }
 
-func scanAGYNativeHistory(brainRoot string) []nativeSessionEntry {
+func scanAGYNativeHistory(brainRoot string, cutoff time.Time) []nativeSessionEntry {
 	entries, err := os.ReadDir(brainRoot)
 	if err != nil {
 		return nil
@@ -225,14 +301,14 @@ func scanAGYNativeHistory(brainRoot string) []nativeSessionEntry {
 			continue
 		}
 		info, err := ent.Info()
-		if err != nil {
+		if err != nil || info.ModTime().Before(cutoff) {
 			continue
 		}
 		dirs = append(dirs, dirItem{name: ent.Name(), mod: info.ModTime()})
 	}
 	sort.Slice(dirs, func(i, j int) bool { return dirs[i].mod.After(dirs[j].mod) })
-	if len(dirs) > 12 {
-		dirs = dirs[:12]
+	if len(dirs) > maxNativeHistoryPerSource {
+		dirs = dirs[:maxNativeHistoryPerSource]
 	}
 
 	out := make([]nativeSessionEntry, 0, len(dirs))
@@ -243,12 +319,12 @@ func scanAGYNativeHistory(brainRoot string) []nativeSessionEntry {
 			title = shortSessionTitle("Antigravity", d.name, "")
 		}
 		out = append(out, nativeSessionEntry{
-			Source:        "agy",
-			SessionID:     d.name,
-			Title:         firstLineClipped(title, 64),
-			WorkspacePath: "",
-			UpdatedAt:     d.mod,
-			Command:       "agy",
+			Source:     "agy",
+			SessionID:  d.name,
+			Title:      firstLineClipped(title, 64),
+			UpdatedAt:  d.mod,
+			Command:    "agy --conversation " + d.name,
+			ResumeArgv: []string{"agy", "--conversation", d.name},
 		})
 	}
 	return out
@@ -274,7 +350,7 @@ func readAGYTitle(convDir string) string {
 	return ""
 }
 
-func scanClaudeNativeHistory(projectsRoot string) []nativeSessionEntry {
+func scanClaudeNativeHistory(projectsRoot, home string, cutoff time.Time, extraExcludes []string) []nativeSessionEntry {
 	projDirs, err := os.ReadDir(projectsRoot)
 	if err != nil {
 		return nil
@@ -297,7 +373,7 @@ func scanClaudeNativeHistory(projectsRoot string) []nativeSessionEntry {
 				continue
 			}
 			info, err := f.Info()
-			if err != nil {
+			if err != nil || info.ModTime().Before(cutoff) {
 				continue
 			}
 			candidates = append(candidates, fileCandidate{
@@ -307,13 +383,13 @@ func scanClaudeNativeHistory(projectsRoot string) []nativeSessionEntry {
 		}
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].mod.After(candidates[j].mod) })
-	if len(candidates) > 12 {
-		candidates = candidates[:12]
-	}
 
-	out := make([]nativeSessionEntry, 0, len(candidates))
+	out := make([]nativeSessionEntry, 0, min(len(candidates), maxNativeHistoryPerSource))
 	for _, cand := range candidates {
 		id, cwd, title := readClaudeJSONLHeader(cand.path)
+		if isExcludedHistoryPath(cwd, home, extraExcludes) {
+			continue
+		}
 		if id == "" {
 			id = strings.TrimSuffix(filepath.Base(cand.path), ".jsonl")
 		}
@@ -327,7 +403,11 @@ func scanClaudeNativeHistory(projectsRoot string) []nativeSessionEntry {
 			WorkspacePath: cwd,
 			UpdatedAt:     cand.mod,
 			Command:       "claude --resume " + id,
+			ResumeArgv:    []string{"claude", "--resume", id},
 		})
+		if len(out) >= maxNativeHistoryPerSource {
+			break
+		}
 	}
 	return out
 }
@@ -447,28 +527,33 @@ func (w *Workbench) launchNativeHistoryEntry(entry nativeSessionEntry) {
 	if title == "" {
 		title = formatAgentName(entry.Source)
 	}
-	req := protocol.CreateTaskRequest{
-		WorkspacePath: ws,
-		Title:         title,
-		LeadAgent:     entry.Command,
+	argv := slices.Clone(entry.ResumeArgv)
+	if len(argv) == 0 && strings.TrimSpace(entry.Command) != "" {
+		argv = strings.Fields(entry.Command)
+	}
+	req := protocol.CreateAgentTabRequest{
+		WorkspacePath:     ws,
+		Title:             title,
+		Provider:          entry.Source,
+		Cwd:               ws,
+		ExternalSessionID: entry.SessionID,
+		ResumeArgv:        argv,
 	}
 	w.runAction(func(ctx context.Context) {
-		created, err := w.client.CreateTask(ctx, req)
-		if err != nil {
+		tab, err := w.client.CreateAgentTab(ctx, req)
+		if err != nil || tab == nil {
 			w.postUI(func() {
-				w.openConversationComposer(ws)
-				w.taskComposer.startupCommand = entry.Command
-				w.taskComposer.issue = fmt.Sprintf("恢复原生历史会话失败：%v", err)
+				w.setNotice(fmt.Sprintf("恢复原生历史会话失败：%v", err))
 			})
 			return
 		}
-		launchErr := w.openCreatedTask(ctx, created.Task)
+		launchErr := w.startTabPTY(ctx, *tab, argv)
 		w.postUI(func() {
 			w.selectedWorkspace = ws
 			w.focusedWorkerID = ""
 			w.closePage()
 			if launchErr != nil {
-				w.setNotice(fmt.Sprintf("已载入历史会话，终端打开失败：%v", launchErr))
+				w.setNotice(fmt.Sprintf("已创建标签，终端打开失败：%v", launchErr))
 			} else {
 				w.setNotice("已从原生历史载入：" + title)
 			}

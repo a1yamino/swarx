@@ -235,6 +235,7 @@ type testDaemonServer struct {
 
 	mu              sync.Mutex
 	tasks           []protocol.Task
+	agentTabs       []protocol.AgentTab
 	snapshots       map[string]protocol.TaskSnapshot
 	boards          map[string][]protocol.BoardPost
 	inboxes         map[string]protocol.InboxResponse
@@ -577,11 +578,93 @@ func (d *testDaemonServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		tasks := append([]protocol.Task(nil), d.tasks...)
 		d.mu.Unlock()
 		writeTestJSON(w, http.StatusOK, protocol.ListTasksResponse{Tasks: tasks})
+	case path == protocol.PathAgentTabs || strings.HasPrefix(path, protocol.PathAgentTabs+"/"):
+		d.serveAgentTabs(w, r)
 	case strings.HasPrefix(path, protocol.PathTasks+"/"):
 		d.serveTaskSubroute(w, r, strings.TrimPrefix(path, protocol.PathTasks+"/"))
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (d *testDaemonServer) serveAgentTabs(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == protocol.PathAgentTabs {
+		switch r.Method {
+		case http.MethodGet:
+			d.mu.Lock()
+			tabs := append([]protocol.AgentTab(nil), d.agentTabs...)
+			d.mu.Unlock()
+			writeTestJSON(w, http.StatusOK, protocol.ListAgentTabsResponse{Tabs: tabs})
+		case http.MethodPost:
+			var req protocol.CreateAgentTabRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			now := time.Now().UTC()
+			d.mu.Lock()
+			tab := protocol.AgentTab{
+				ID:                fmt.Sprintf("tab_created_%d", len(d.agentTabs)+1),
+				WorkspaceID:       "ws_1",
+				Title:             req.Title,
+				Provider:          req.Provider,
+				Cwd:               req.Cwd,
+				ExternalSessionID: req.ExternalSessionID,
+				ResumeArgv:        req.ResumeArgv,
+				ActiveTaskID:      req.ActiveTaskID,
+				CreatedAt:         now,
+				UpdatedAt:         now,
+			}
+			d.agentTabs = append([]protocol.AgentTab{tab}, d.agentTabs...)
+			d.mu.Unlock()
+			writeTestJSON(w, http.StatusCreated, tab)
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+		return
+	}
+	sub := strings.TrimPrefix(r.URL.Path, protocol.PathAgentTabs+"/")
+	id, rest, hasSlash := strings.Cut(sub, "/")
+	if hasSlash && rest == "session" && r.Method == http.MethodPost {
+		var req protocol.BindTabSessionRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		d.mu.Lock()
+		for i := range d.agentTabs {
+			if d.agentTabs[i].ID == id {
+				if req.ExternalSessionID != "" && d.agentTabs[i].ExternalSessionID != "" && req.ExternalSessionID != d.agentTabs[i].ExternalSessionID {
+					d.agentTabs[i].ActiveTaskID = ""
+				}
+				if req.Provider != "" {
+					d.agentTabs[i].Provider = req.Provider
+				}
+				if req.ExternalSessionID != "" {
+					d.agentTabs[i].ExternalSessionID = req.ExternalSessionID
+				}
+				tab := d.agentTabs[i]
+				d.mu.Unlock()
+				writeTestJSON(w, http.StatusOK, tab)
+				return
+			}
+		}
+		d.mu.Unlock()
+		http.NotFound(w, r)
+		return
+	}
+	if !hasSlash && r.Method == http.MethodDelete {
+		d.mu.Lock()
+		for i := range d.agentTabs {
+			if d.agentTabs[i].ID == id {
+				d.agentTabs = append(d.agentTabs[:i], d.agentTabs[i+1:]...)
+				d.mu.Unlock()
+				writeTestJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+				return
+			}
+		}
+		d.mu.Unlock()
+		http.NotFound(w, r)
+		return
+	}
+	http.NotFound(w, r)
 }
 
 func (d *testDaemonServer) serveSSE(w http.ResponseWriter, r *http.Request) {

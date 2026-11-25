@@ -157,7 +157,9 @@ func (a *App) cmdSessionClear(ctx context.Context, g *globalOpts, args []string)
 func (a *App) cmdSessionHook(ctx context.Context, g *globalOpts, args []string) int {
 	var (
 		provider string
+		event    string
 		taskID   string
+		tabID    string
 		ptyID    string
 	)
 	parseArgs := args
@@ -168,7 +170,9 @@ func (a *App) cmdSessionHook(ctx context.Context, g *globalOpts, args []string) 
 
 	fs := a.newFlagSet("session hook", g)
 	fs.StringVar(&provider, "provider", provider, "External CLI/provider identifier (e.g. codex, claude, or custom name)")
+	fs.StringVar(&event, "event", "", "Hook event name (e.g. SessionStart, UserPromptSubmit, PreToolUse, Notification, PermissionRequest, Stop, SessionEnd)")
 	fs.StringVar(&taskID, "task", "", "Target task ID (default $SWARX_TASK_ID)")
+	fs.StringVar(&tabID, "tab", "", "Target Agent tab ID (default $SWARX_TAB_ID)")
 	fs.StringVar(&ptyID, "pty", "", "Hosted PTY session ID (default $SWARX_PTY_SESSION_ID)")
 	if code, ok := a.parseFlags(fs, parseArgs, g); !ok {
 		return code
@@ -179,29 +183,23 @@ func (a *App) cmdSessionHook(ctx context.Context, g *globalOpts, args []string) 
 	}
 
 	taskID = resolveTaskIDFlag(taskID)
-	socketPath := strings.TrimSpace(firstNonEmpty(g.socketPath, os.Getenv(client.EnvSocketPath)))
-	if taskID == "" || socketPath == "" {
-		// Outside a Swarx-managed terminal: no-op immediately without blocking stdin or network.
-		return 0
+	if strings.TrimSpace(tabID) == "" {
+		tabID = strings.TrimSpace(os.Getenv("SWARX_TAB_ID"))
+	} else {
+		tabID = strings.TrimSpace(tabID)
 	}
+	socketPath := strings.TrimSpace(firstNonEmpty(g.socketPath, os.Getenv(client.EnvSocketPath)))
 	if ptyID == "" {
 		ptyID = strings.TrimSpace(os.Getenv("SWARX_PTY_SESSION_ID"))
 	}
-
-	raw, err := io.ReadAll(io.LimitReader(a.Stdin, maxHookPayloadBytes))
-	if err != nil || len(strings.TrimSpace(string(raw))) == 0 {
+	if (taskID == "" && tabID == "" && ptyID == "") || socketPath == "" {
+		// Outside a Swarx-managed terminal: no-op immediately without blocking stdin or network.
 		return 0
 	}
 
-	ev, ok := parseGenericHookPayload(raw)
-	if !ok {
-		return 0
-	}
-	templateArgv := cleanArgv(fs.Args())
-	resumeArgv := buildHookResumeArgv(provider, ev.SessionID, ev.Cwd, templateArgv)
-	if ev.SessionID == "" && len(resumeArgv) == 0 {
-		return 0
-	}
+	raw, _ := io.ReadAll(io.LimitReader(a.Stdin, maxHookPayloadBytes))
+	ev, hasPayload := parseGenericHookPayload(raw)
+	eventName := firstNonEmpty(event, ev.EventName, "SessionStart")
 
 	reportCtx, cancel := context.WithTimeout(ctx, hookReportTimeout)
 	defer cancel()
@@ -213,25 +211,73 @@ func (a *App) cmdSessionHook(ctx context.Context, g *globalOpts, args []string) 
 		opts.DisableAutoStart = true
 		opts.RequestTimeout = hookReportTimeout
 	})
-	// Best-effort non-blocking report so daemon downtime never disrupts the user's CLI.
-	_, _ = cli.BindTaskSession(reportCtx, taskID, protocol.BindSessionRequest{
-		Provider:            provider,
-		ExternalSessionID:   ev.SessionID,
-		PTYSessionID:        ptyID,
-		Cwd:                 ev.Cwd,
-		ResumeArgv:          resumeArgv,
-		InferAGYPermissions: len(templateArgv) == 0 && isAGYProvider(provider),
-	})
+
+	if state, ok := hookEventActivityState(eventName); ok {
+		if ptyID != "" {
+			_, _ = cli.ReportPTYActivity(reportCtx, ptyID, protocol.ReportPTYActivityRequest{
+				State:  state,
+				Source: provider + ":" + eventName,
+			})
+		}
+		return 0
+	}
+
+	if !hasPayload {
+		return 0
+	}
+	templateArgv := cleanArgv(fs.Args())
+	resumeArgv := buildHookResumeArgv(provider, ev.SessionID, ev.Cwd, templateArgv)
+	if ev.SessionID == "" && len(resumeArgv) == 0 {
+		return 0
+	}
+
+	if tabID != "" {
+		_, _ = cli.BindAgentTabSession(reportCtx, tabID, protocol.BindTabSessionRequest{
+			Provider:          provider,
+			PTYSessionID:      ptyID,
+			ExternalSessionID: ev.SessionID,
+			Cwd:               ev.Cwd,
+			ResumeArgv:        resumeArgv,
+		})
+	}
+	if taskID != "" {
+		// Best-effort non-blocking report so daemon downtime never disrupts the user's CLI.
+		_, _ = cli.BindTaskSession(reportCtx, taskID, protocol.BindSessionRequest{
+			Provider:            provider,
+			ExternalSessionID:   ev.SessionID,
+			PTYSessionID:        ptyID,
+			Cwd:                 ev.Cwd,
+			ResumeArgv:          resumeArgv,
+			InferAGYPermissions: len(templateArgv) == 0 && isAGYProvider(provider),
+		})
+	}
 	return 0
+}
+
+func hookEventActivityState(eventName string) (protocol.AgentTabStatus, bool) {
+	switch strings.ToLower(strings.TrimSpace(eventName)) {
+	case "userpromptsubmit", "pretooluse":
+		return protocol.AgentTabWorking, true
+	case "notification", "permissionrequest":
+		return protocol.AgentTabWaiting, true
+	case "stop", "sessionend":
+		return protocol.AgentTabIdle, true
+	default:
+		return "", false
+	}
 }
 
 type genericHookPayload struct {
 	SessionID string
 	Cwd       string
+	EventName string
 }
 
 func parseGenericHookPayload(raw []byte) (genericHookPayload, bool) {
 	var fields map[string]any
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return genericHookPayload{}, false
+	}
 	if err := json.Unmarshal(raw, &fields); err != nil || len(fields) == 0 {
 		return genericHookPayload{}, false
 	}
@@ -250,6 +296,7 @@ func parseGenericHookPayload(raw []byte) (genericHookPayload, bool) {
 	return genericHookPayload{
 		SessionID: strField("session_id", "sessionId", "thread_id", "threadId"),
 		Cwd:       strField("cwd", "working_directory", "workingDirectory"),
+		EventName: strField("hook_event_name", "hookEventName", "event"),
 	}, true
 }
 

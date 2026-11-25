@@ -13,6 +13,7 @@ const (
 	PathProfilesValidate = "/v1/profiles/validate"
 	PathPolicyDefaults   = "/v1/policy/defaults"
 	PathTasks            = "/v1/tasks"
+	PathAgentTabs        = "/v1/tabs"
 	PathWorkspaces       = "/v1/workspaces"
 	PathEvents           = "/v1/events"
 	PathPTYSessions      = "/v1/pty/sessions"
@@ -127,6 +128,7 @@ type CreateTaskRequest struct {
 	WorktreeMode           WorktreeMode `json:"worktree_mode,omitempty"`
 	ReworkLimit            int          `json:"rework_limit,omitempty"`
 	ReuseTaskID            string       `json:"reuse_task_id,omitempty"`
+	TabID                  string       `json:"tab_id,omitempty"`
 }
 
 // PolicyDefaultsResponse reports resolved default approval and merge settings
@@ -477,6 +479,7 @@ type CreatePTYRequest struct {
 	ExpectedLeadOwner *string           `json:"expected_lead_owner,omitempty"` // Compare and transfer ownership before running a lead.
 	WorkspacePath     string            `json:"workspace_path"`
 	TaskID            string            `json:"task_id,omitempty"`
+	TabID             string            `json:"tab_id,omitempty"`
 	Command           string            `json:"command"`
 	Args              []string          `json:"args,omitempty"`
 	Cwd               string            `json:"cwd,omitempty"`
@@ -501,4 +504,47 @@ type ResizePTYRequest struct {
 	Rows  int `json:"rows"`
 	CellW int `json:"cell_w,omitempty"`
 	CellH int `json:"cell_h,omitempty"`
+}
+
+// ReportPTYActivityRequest reports CLI lifecycle hook activity for a hosted PTY.
+type ReportPTYActivityRequest struct {
+	State  AgentTabStatus `json:"state"`
+	Source string         `json:"source,omitempty"`
+}
+
+// CreateAgentTabRequest creates a new foreground Agent tab in a workspace.
+type CreateAgentTabRequest struct {
+	WorkspacePath     string   `json:"workspace_path"`
+	Title             string   `json:"title,omitempty"`
+	Provider          string   `json:"provider"`
+	Cwd               string   `json:"cwd,omitempty"`
+	PTYSessionID      string   `json:"pty_session_id,omitempty"`
+	ExternalSessionID string   `json:"external_session_id,omitempty"`
+	ResumeArgv        []string `json:"resume_argv,omitempty"`
+	ActiveTaskID      string   `json:"active_task_id,omitempty"`
+	Pinned            bool     `json:"pinned,omitempty"`
+}
+
+// UpdateAgentTabRequest updates editable or binding metadata on an Agent tab.
+type UpdateAgentTabRequest struct {
+	Title        *string `json:"title,omitempty"`
+	PTYSessionID *string `json:"pty_session_id,omitempty"`
+	ActiveTaskID *string `json:"active_task_id,omitempty"`
+	Pinned       *bool   `json:"pinned,omitempty"`
+	Archived     *bool   `json:"archived,omitempty"`
+}
+
+// BindTabSessionRequest records or rotates the CLI session bound to an Agent tab.
+// When ExternalSessionID changes (e.g. /new), ActiveTaskID is automatically cleared.
+type BindTabSessionRequest struct {
+	Provider          string   `json:"provider,omitempty"`
+	PTYSessionID      string   `json:"pty_session_id,omitempty"`
+	ExternalSessionID string   `json:"external_session_id,omitempty"`
+	Cwd               string   `json:"cwd,omitempty"`
+	ResumeArgv        []string `json:"resume_argv,omitempty"`
+}
+
+// ListAgentTabsResponse returns Agent tabs across workspaces.
+type ListAgentTabsResponse struct {
+	Tabs []AgentTab `json:"tabs"`
 }

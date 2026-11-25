@@ -690,3 +690,105 @@ func TestSessionInjectsSwarxPTYAndTaskEnv(t *testing.T) {
 		t.Fatalf("PTY child env = %q, want %q", got, want)
 	}
 }
+
+func TestSessionActivityTwoLayerStateMachine(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		events []protocol.PTYActivity
+	)
+	mgr := NewManager(
+		WithSilenceDuration(120*time.Millisecond),
+		WithActivityCallback(func(act protocol.PTYActivity) {
+			mu.Lock()
+			events = append(events, act)
+			mu.Unlock()
+		}),
+	)
+	defer mgr.Shutdown()
+
+	sess, err := mgr.Start(StartOptions{
+		TabID:         "tab_act_1",
+		WorkspaceID:   "ws_1",
+		Command:       "/bin/sh",
+		Env:           map[string]string{"PS1": "ACT$ ", "ENV": ""},
+		Cols:          80,
+		Rows:          24,
+		DisableMirror: true,
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	id := sess.ID()
+
+	// Layer-2 output burst transitions idle -> working, then silence reverts to idle.
+	if _, err := sess.WriteInput([]byte("echo BURST_ACTIVITY_1\n")); err != nil {
+		t.Fatalf("WriteInput: %v", err)
+	}
+	waitUntil(t, 3*time.Second, "layer-2 burst working and silence idle", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		var sawWork, sawIdleAfter bool
+		for _, ev := range events {
+			if ev.SessionID != id {
+				continue
+			}
+			if ev.State == protocol.AgentTabWorking && !ev.HookDriven {
+				sawWork = true
+			} else if sawWork && ev.State == protocol.AgentTabIdle && !ev.HookDriven {
+				sawIdleAfter = true
+			}
+		}
+		return sawWork && sawIdleAfter
+	})
+
+	// Layer-1 hook transitions take precedence: silence timer must not revert HookDriven=true working.
+	if _, err := mgr.ReportActivity(id, protocol.AgentTabWorking, "UserPromptSubmit"); err != nil {
+		t.Fatalf("ReportActivity UserPromptSubmit: %v", err)
+	}
+	time.Sleep(220 * time.Millisecond)
+	snap := sess.Metadata()
+	if snap.Activity == nil || snap.Activity.State != protocol.AgentTabWorking || !snap.Activity.HookDriven {
+		t.Fatalf("expected hook-driven working to resist silence timer, got %+v", snap.Activity)
+	}
+
+	// Hook PermissionRequest -> waiting; Hook Stop -> idle.
+	if _, err := mgr.ReportActivity(id, protocol.AgentTabWaiting, "PermissionRequest"); err != nil {
+		t.Fatalf("ReportActivity PermissionRequest: %v", err)
+	}
+	if snap = sess.Metadata(); snap.Activity == nil || snap.Activity.State != protocol.AgentTabWaiting {
+		t.Fatalf("expected waiting state, got %+v", snap.Activity)
+	}
+	if _, err := mgr.ReportActivity(id, protocol.AgentTabIdle, "Stop"); err != nil {
+		t.Fatalf("ReportActivity Stop: %v", err)
+	}
+	if snap = sess.Metadata(); snap.Activity == nil || snap.Activity.State != protocol.AgentTabIdle {
+		t.Fatalf("expected idle state after Stop hook, got %+v", snap.Activity)
+	}
+
+	// Clean exit 0 -> idle with ExitCode == 0.
+	if _, err := sess.WriteInput([]byte("exit 0\n")); err != nil {
+		t.Fatalf("WriteInput exit 0: %v", err)
+	}
+	waitUntil(t, 3*time.Second, "exit 0 -> idle", func() bool {
+		s := sess.Metadata()
+		return s.Status == protocol.PTYExited && s.Activity != nil && s.Activity.State == protocol.AgentTabIdle &&
+			s.Activity.ExitCode != nil && *s.Activity.ExitCode == 0
+	})
+
+	// Non-zero exit 1 -> error with ExitCode == 1.
+	sessErr, err := mgr.Start(StartOptions{
+		TabID:         "tab_act_err",
+		WorkspaceID:   "ws_1",
+		Command:       "/bin/sh",
+		Args:          []string{"-c", "exit 1"},
+		DisableMirror: true,
+	})
+	if err != nil {
+		t.Fatalf("Start failing pty: %v", err)
+	}
+	waitUntil(t, 3*time.Second, "exit 1 -> error", func() bool {
+		s := sessErr.Metadata()
+		return s.Status == protocol.PTYExited && s.Activity != nil && s.Activity.State == protocol.AgentTabError &&
+			s.Activity.ExitCode != nil && *s.Activity.ExitCode == 1
+	})
+}

@@ -212,6 +212,21 @@ func TestReopenCompletedTaskIsolatesRoundsAndSameNameMembersAcrossRestart(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Wait for the async @verifier wake triggered by SubmitVerify (with Verifier:"verifier")
+	// to complete so @verifier does not enter a turn concurrently with CompleteTask.
+	select {
+	case msg := <-woke:
+		if !strings.HasPrefix(msg, v1.Worker.ID+":") {
+			// Drain any initial turn if buffered, then wait for v1 submit notification.
+			select {
+			case <-woke:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for verifier wake after SubmitVerify")
+			}
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for verifier wake after SubmitVerify")
+	}
 	if _, err := coord.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
 		VerifierID: v1.Worker.ID, TargetID: f1.Worker.ID, RefSHA: sub1.RefSHA,
 		SubmitPostSeq: sub1.Post.Seq, Result: protocol.VerifyPass, Summary: "round 1 verified",

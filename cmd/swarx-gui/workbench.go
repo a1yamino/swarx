@@ -36,10 +36,47 @@ const (
 type NotifyFunc func(id, title, subtitle, body string)
 
 type railTaskVM struct {
+	Tab           *protocol.AgentTab
 	Task          protocol.Task
 	WorkspacePath string
 	Branch        string
 	Attention     *AttentionItem
+	Visual        AgentTabVisualState
+}
+
+func (vm railTaskVM) railID() string {
+	if vm.Tab != nil && vm.Tab.ID != "" {
+		return "tab-" + vm.Tab.ID
+	}
+	return "task-" + vm.Task.ID
+}
+
+func (vm railTaskVM) displayTitle() string {
+	if vm.Tab != nil && strings.TrimSpace(vm.Tab.Title) != "" {
+		return vm.Tab.Title
+	}
+	return vm.Task.Title
+}
+
+func (vm railTaskVM) workspaceID() string {
+	if vm.Tab != nil && strings.TrimSpace(vm.Tab.WorkspaceID) != "" {
+		return vm.Tab.WorkspaceID
+	}
+	return vm.Task.WorkspaceID
+}
+
+func (vm railTaskVM) isArchived() bool {
+	if vm.Tab != nil {
+		return vm.Tab.Archived
+	}
+	return vm.Task.Archived
+}
+
+func (vm railTaskVM) isSelected(w *Workbench) bool {
+	if vm.Tab != nil && vm.Tab.ID != "" && w.uiActiveTabID != "" {
+		return vm.Tab.ID == w.uiActiveTabID
+	}
+	return vm.Tab == nil && w.uiActiveTabID == "" && vm.Task.ID != "" && vm.Task.ID == w.uiTaskID
 }
 
 type taskProfileList struct {
@@ -55,6 +92,8 @@ type workbenchStore struct {
 	daemonInfo     protocol.HealthResponse
 	workspaces     []protocol.Workspace
 	tasks          []protocol.Task
+	agentTabs      []protocol.AgentTab
+	activeTabID    string
 	activeTaskID   string
 	snapshots      map[string]protocol.TaskSnapshot
 	boards         map[string][]protocol.BoardPost
@@ -64,6 +103,7 @@ type workbenchStore struct {
 	baseProfiles   []protocol.ProfileView
 	candidates     []protocol.DetectedCLI
 	activities     map[string][]protocol.WorkerActivityEvent
+	ptyActivities  map[string]protocol.PTYActivity
 	escalations    map[string]int64 // taskID -> board seq of live SSE escalation (0 if seq unknown)
 	ptySessions    []protocol.PTYSession
 	prevMode       map[string]protocol.ApprovalMode
@@ -71,6 +111,7 @@ type workbenchStore struct {
 	resumeAttempts map[string]terminalResumeAttempt
 
 	attachedSessionID string
+	attachedTabID     string
 	attachedTaskID    string
 	windowClosed      bool
 	attachedTerm      *terminal.Terminal
@@ -78,6 +119,26 @@ type workbenchStore struct {
 
 	lastNotice    string
 	pendingToasts []ui.Toast
+}
+
+func (s *workbenchStore) upsertAgentTab(tab protocol.AgentTab) {
+	if tab.ID == "" {
+		return
+	}
+	for i, existing := range s.agentTabs {
+		if existing.ID == tab.ID {
+			s.agentTabs[i] = tab
+			return
+		}
+	}
+	s.agentTabs = append([]protocol.AgentTab{tab}, s.agentTabs...)
+}
+
+func (s *workbenchStore) removeAgentTab(tabID string) {
+	if tabID == "" {
+		return
+	}
+	s.agentTabs = slices.DeleteFunc(s.agentTabs, func(t protocol.AgentTab) bool { return t.ID == tabID })
 }
 
 func (s *workbenchStore) bump() {
@@ -198,10 +259,13 @@ type Workbench struct {
 	uiConnError        string
 	uiWorkspaces       []protocol.Workspace
 	uiTasks            []protocol.Task
+	uiAgentTabs        []protocol.AgentTab
 	uiRailTasks        []railTaskVM
 	uiAttentionQueue   []AttentionItem
 	uiRecentWorkspaces []string
+	uiActiveTabID      string
 	uiTaskID           string
+	inspectTaskChoice  map[string]string
 	uiSnap             *protocol.TaskSnapshot
 	uiBoard            []protocol.BoardPost
 	uiInbox            protocol.InboxResponse
@@ -231,6 +295,7 @@ func NewWorkbench(cli *client.Client, workspaceDir, defaultCmd string) *Workbenc
 		splitW:               defaultSplitWidth,
 		mdOpts:               markdown.Options{WrapCode: true},
 		inspectorOverride:    make(map[string]bool),
+		inspectTaskChoice:    make(map[string]string),
 		collapsedProjects:    make(map[string]bool),
 		openArchivedProjects: make(map[string]bool),
 		workerConsoleDraft:   make(map[string]string),
@@ -258,6 +323,7 @@ func NewWorkbench(cli *client.Client, workspaceDir, defaultCmd string) *Workbenc
 			diffs:          make(map[string][]protocol.BranchDiff),
 			profiles:       make(map[string]taskProfileList),
 			activities:     make(map[string][]protocol.WorkerActivityEvent),
+			ptyActivities:  make(map[string]protocol.PTYActivity),
 			escalations:    make(map[string]int64),
 			prevMode:       make(map[string]protocol.ApprovalMode),
 			termPool:       make(map[string]*cachedTerminal),
@@ -452,11 +518,66 @@ func (w *Workbench) RefreshAll(ctx context.Context) error {
 		w.setNotice(fmt.Sprintf("读取对话列表失败: %v", err))
 		return err
 	}
+
+	var agentTabs []protocol.AgentTab
+	var activeTabID string
+	if tabsResp, tabsErr := w.client.ListAgentTabs(ctx, "", false); tabsErr == nil && tabsResp != nil {
+		agentTabs = tabsResp.Tabs
+	} else if tabsErr != nil && !protocol.IsCode(tabsErr, protocol.ErrNotFound) {
+		w.setNotice(fmt.Sprintf("读取 Agent 标签失败: %v", tabsErr))
+	}
+
+	var ptySessions []protocol.PTYSession
+	var ptyLoaded bool
+	if ptyResp, pErr := w.client.ListPTYSessions(ctx, client.ListPTYFilter{}); pErr == nil && ptyResp != nil {
+		ptySessions = ptyResp.Sessions
+		ptyLoaded = true
+	}
+
 	w.mu.Lock()
 	w.store.connected = true
 	w.store.connError = ""
 	if health != nil {
 		w.store.daemonInfo = *health
+	}
+	w.store.agentTabs = slices.Clone(agentTabs)
+	if w.store.activeTabID != "" {
+		foundTab := false
+		for _, tab := range w.store.agentTabs {
+			if tab.ID == w.store.activeTabID {
+				foundTab = true
+				if tab.ActiveTaskID != "" {
+					activeID = tab.ActiveTaskID
+					w.store.activeTaskID = tab.ActiveTaskID
+				}
+				break
+			}
+		}
+		if !foundTab {
+			w.store.activeTabID = ""
+		}
+	}
+	if w.store.activeTabID == "" && activeID == "" && len(w.store.agentTabs) > 0 {
+		for _, tab := range w.store.agentTabs {
+			if !tab.Archived {
+				w.store.activeTabID = tab.ID
+				w.store.activeTaskID = tab.ActiveTaskID
+				activeID = tab.ActiveTaskID
+				break
+			}
+		}
+	}
+	activeTabID = w.store.activeTabID
+	if ptyLoaded {
+		w.store.ptySessions = ptySessions
+		if w.store.ptyActivities == nil {
+			w.store.ptyActivities = make(map[string]protocol.PTYActivity)
+		}
+		for _, s := range ptySessions {
+			if s.Activity != nil {
+				w.store.ptyActivities[s.ID] = *s.Activity
+			}
+		}
 	}
 	w.store.bump()
 	w.mu.Unlock()
@@ -494,7 +615,11 @@ func (w *Workbench) RefreshAll(ctx context.Context) error {
 			w.mu.Unlock()
 		}
 	}
-	_ = w.EnsurePTYAttached(ctx, activeID)
+	if activeID != "" {
+		_ = w.EnsurePTYAttached(ctx, activeID)
+	} else if activeTabID != "" {
+		_ = w.EnsureTabPTYAttached(ctx, activeTabID)
+	}
 	w.requestRedraw()
 	return nil
 }
@@ -717,6 +842,61 @@ func (w *Workbench) HandleStreamEvent(ctx context.Context, ev protocol.StreamEve
 			defer w.ptyMu.Unlock()
 			_, _ = w.refreshPTYSessionsLocked(rctx)
 		}()
+	case protocol.StreamPTYActivity:
+		var act protocol.PTYActivity
+		if json.Unmarshal(ev.Payload, &act) == nil && act.SessionID != "" {
+			w.mu.Lock()
+			if w.store.ptyActivities == nil {
+				w.store.ptyActivities = make(map[string]protocol.PTYActivity)
+			}
+			w.store.ptyActivities[act.SessionID] = act
+			for i := range w.store.ptySessions {
+				if w.store.ptySessions[i].ID == act.SessionID {
+					actCopy := act
+					w.store.ptySessions[i].Activity = &actCopy
+				}
+			}
+			w.store.bump()
+			w.mu.Unlock()
+			w.requestRedraw()
+		}
+	case protocol.StreamTabUpdated:
+		var tab protocol.AgentTab
+		if json.Unmarshal(ev.Payload, &tab) == nil && tab.ID != "" {
+			w.mu.Lock()
+			w.store.upsertAgentTab(tab)
+			if w.store.activeTabID == tab.ID && tab.ActiveTaskID != "" {
+				w.store.activeTaskID = tab.ActiveTaskID
+			}
+			w.store.bump()
+			w.mu.Unlock()
+			if tab.ActiveTaskID != "" {
+				go func(taskID string) {
+					rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+					defer cancel()
+					_ = w.RefreshTask(rctx, taskID)
+				}(tab.ActiveTaskID)
+			}
+			w.requestRedraw()
+		}
+	case protocol.StreamTabDeleted:
+		var payload struct {
+			TabID string `json:"tab_id"`
+		}
+		if json.Unmarshal(ev.Payload, &payload) == nil && payload.TabID != "" {
+			w.mu.Lock()
+			w.store.removeAgentTab(payload.TabID)
+			if w.store.activeTabID == payload.TabID {
+				w.store.activeTabID = ""
+				if len(w.store.agentTabs) > 0 {
+					w.store.activeTabID = w.store.agentTabs[0].ID
+					w.store.activeTaskID = w.store.agentTabs[0].ActiveTaskID
+				}
+			}
+			w.store.bump()
+			w.mu.Unlock()
+			w.requestRedraw()
+		}
 	case protocol.StreamWorkerActivity:
 		var act protocol.WorkerActivityEvent
 		if json.Unmarshal(ev.Payload, &act) == nil {
@@ -884,19 +1064,45 @@ func (w *Workbench) syncUIState() {
 	w.uiNotice = w.store.lastNotice
 
 	ver := w.store.version
+	activeTabID := w.store.activeTabID
 	activeID := w.store.activeTaskID
+	var activeTab *protocol.AgentTab
+	if activeTabID != "" {
+		for _, tab := range w.store.agentTabs {
+			if tab.ID == activeTabID {
+				tabCopy := tab
+				activeTab = &tabCopy
+				if tab.ActiveTaskID != "" {
+					activeID = tab.ActiveTaskID
+				} else if choice := w.inspectTaskChoice[tab.WorkspaceID]; choice != "" &&
+					slices.ContainsFunc(w.store.tasks, func(t protocol.Task) bool { return t.ID == choice }) {
+					activeID = choice
+				} else {
+					activeID = ""
+				}
+				break
+			}
+		}
+		if activeTab == nil {
+			activeTabID = ""
+		}
+	}
+
 	w.uiTerm, w.uiConn, w.uiSessionID = nil, nil, ""
-	if w.store.attachedTaskID == activeID {
+	if (activeTabID != "" && w.store.attachedTabID == activeTabID) ||
+		(activeID != "" && w.store.attachedTaskID == activeID) {
 		w.uiTerm = w.store.attachedTerm
 		w.uiConn = w.store.attachedConn
 		w.uiSessionID = w.store.attachedSessionID
 	}
 	w.uiResumeIssue = ""
 	w.uiResumeAttempted = false
-	if issue, ok := w.store.resumeAttempts[activeID]; ok {
-		if sameResumeBinding(w.store.snapshots[activeID].SessionBinding, issue.binding) {
-			w.uiResumeIssue = issue.message
-			w.uiResumeAttempted = true
+	if activeID != "" {
+		if issue, ok := w.store.resumeAttempts[activeID]; ok {
+			if sameResumeBinding(w.store.snapshots[activeID].SessionBinding, issue.binding) {
+				w.uiResumeIssue = issue.message
+				w.uiResumeAttempted = true
+			}
 		}
 	}
 
@@ -908,52 +1114,163 @@ func (w *Workbench) syncUIState() {
 		}
 		w.uiWorkspaces = slices.Clone(w.store.workspaces)
 		w.uiTasks = slices.Clone(w.store.tasks)
+		w.uiAgentTabs = slices.Clone(w.store.agentTabs)
 		w.uiCandidates = slices.Clone(w.store.candidates)
 		w.uiSessions = slices.Clone(w.store.ptySessions)
-
-		rail := make([]railTaskVM, 0, len(w.uiTasks))
-		var attnQueue []AttentionItem
-		recentDirs := make([]string, 0, 3)
-		seenDirs := make(map[string]struct{})
 
 		workspacePaths := make(map[string]string, len(w.uiWorkspaces))
 		for _, ws := range w.uiWorkspaces {
 			workspacePaths[ws.ID] = ws.RootPath
 		}
+		tasksByID := make(map[string]protocol.Task, len(w.uiTasks))
 		for _, task := range w.uiTasks {
-			var snapPtr *protocol.TaskSnapshot
+			tasksByID[task.ID] = task
+		}
+		ptyBySessionID := make(map[string]protocol.PTYSession, len(w.uiSessions))
+		ptyByTabID := make(map[string]protocol.PTYSession, len(w.uiSessions))
+		ptyByTaskID := make(map[string]protocol.PTYSession, len(w.uiSessions))
+		for _, s := range w.uiSessions {
+			ptyBySessionID[s.ID] = s
+			if s.TabID != "" {
+				if prev, ok := ptyByTabID[s.TabID]; !ok || (prev.Status != protocol.PTYRunning && s.Status == protocol.PTYRunning) {
+					ptyByTabID[s.TabID] = s
+				}
+			}
+			if s.TaskID != "" {
+				if prev, ok := ptyByTaskID[s.TaskID]; !ok || (prev.Status != protocol.PTYRunning && s.Status == protocol.PTYRunning) {
+					ptyByTaskID[s.TaskID] = s
+				}
+			}
+		}
+
+		var attnQueue []AttentionItem
+		seenTaskAttn := make(map[string]bool, len(w.uiTasks))
+		recentDirs := make([]string, 0, 3)
+		seenDirs := make(map[string]struct{})
+		recordRecentDir := func(dir string) {
+			root := strings.TrimSpace(dir)
+			if root == "" || len(recentDirs) >= 3 {
+				return
+			}
+			if _, ok := seenDirs[root]; !ok {
+				seenDirs[root] = struct{}{}
+				recentDirs = append(recentDirs, root)
+			}
+		}
+
+		buildTaskMeta := func(task protocol.Task) (snapPtr *protocol.TaskSnapshot, inbox protocol.InboxResponse, branch string, attn *AttentionItem, wsPath string) {
 			if s, ok := w.store.snapshots[task.ID]; ok {
 				sCopy := s
 				sCopy.Workers = slices.Clone(s.Workers)
 				sCopy.PendingPermissions = slices.Clone(s.PendingPermissions)
 				snapPtr = &sCopy
-				if root := strings.TrimSpace(s.Workspace.RootPath); root != "" && len(recentDirs) < 3 {
-					if _, ok := seenDirs[root]; !ok {
-						seenDirs[root] = struct{}{}
-						recentDirs = append(recentDirs, root)
-					}
-				}
+				recordRecentDir(s.Workspace.RootPath)
 			}
-			inbox := w.store.inboxes[task.ID]
+			inbox = w.store.inboxes[task.ID]
 			board := w.store.boards[task.ID]
 			diffs := w.store.diffs[task.ID]
-			_, branch := TaskWorkspaceEnv(task, snapPtr, diffs)
+			_, branch = TaskWorkspaceEnv(task, snapPtr, diffs)
 			escSeq, escFlagged := w.store.escalations[task.ID]
-			taskAttn := EvaluateTaskAttention(task, snapPtr, inbox, board, escFlagged, escSeq)
-			if taskAttn != nil {
-				attnQueue = append(attnQueue, *taskAttn)
+			attn = EvaluateTaskAttention(task, snapPtr, inbox, board, escFlagged, escSeq)
+			if attn != nil && !seenTaskAttn[task.ID] {
+				seenTaskAttn[task.ID] = true
+				attnQueue = append(attnQueue, *attn)
 			}
-
-			wsPath := workspacePaths[task.WorkspaceID]
+			wsPath = workspacePaths[task.WorkspaceID]
 			if wsPath == "" && snapPtr != nil {
 				wsPath = strings.TrimSpace(snapPtr.Workspace.RootPath)
 			}
+			return snapPtr, inbox, branch, attn, wsPath
+		}
 
+		resolvePTYAndActivity := func(tab *protocol.AgentTab, taskID string) (*protocol.PTYSession, *protocol.PTYActivity) {
+			var ptyPtr *protocol.PTYSession
+			if tab != nil {
+				if tab.PTYSessionID != "" {
+					if s, ok := ptyBySessionID[tab.PTYSessionID]; ok {
+						sCopy := s
+						ptyPtr = &sCopy
+					}
+				}
+				if ptyPtr == nil {
+					if s, ok := ptyByTabID[tab.ID]; ok {
+						sCopy := s
+						ptyPtr = &sCopy
+					}
+				}
+			}
+			if ptyPtr == nil && taskID != "" {
+				if s, ok := ptyByTaskID[taskID]; ok {
+					sCopy := s
+					ptyPtr = &sCopy
+				}
+			}
+			if ptyPtr == nil {
+				return nil, nil
+			}
+			var actPtr *protocol.PTYActivity
+			if act, ok := w.store.ptyActivities[ptyPtr.ID]; ok {
+				actCopy := act
+				actPtr = &actCopy
+			} else if ptyPtr.Activity != nil {
+				actCopy := *ptyPtr.Activity
+				actPtr = &actCopy
+			}
+			return ptyPtr, actPtr
+		}
+
+		rail := make([]railTaskVM, 0, len(w.uiAgentTabs)+len(w.uiTasks))
+		tabRepresentedTasks := make(map[string]bool, len(w.uiAgentTabs))
+		for _, tab := range w.uiAgentTabs {
+			tabCopy := tab
+			var task protocol.Task
+			var snapPtr *protocol.TaskSnapshot
+			var inbox protocol.InboxResponse
+			var inboxPtr *protocol.InboxResponse
+			var branch string
+			var taskAttn *AttentionItem
+			wsPath := workspacePaths[tab.WorkspaceID]
+			if wsPath == "" {
+				wsPath = strings.TrimSpace(tab.Cwd)
+			}
+			recordRecentDir(wsPath)
+			if tab.ActiveTaskID != "" {
+				if t, ok := tasksByID[tab.ActiveTaskID]; ok {
+					task = t
+					tabRepresentedTasks[t.ID] = true
+					var taskWS string
+					snapPtr, inbox, branch, taskAttn, taskWS = buildTaskMeta(t)
+					inboxPtr = &inbox
+					if wsPath == "" {
+						wsPath = taskWS
+					}
+				}
+			}
+			ptyPtr, actPtr := resolvePTYAndActivity(&tabCopy, task.ID)
+			vis := EvaluateAgentTabStatus(&tabCopy, ptyPtr, actPtr, snapPtr, inboxPtr)
+			rail = append(rail, railTaskVM{
+				Tab:           &tabCopy,
+				Task:          task,
+				WorkspacePath: wsPath,
+				Branch:        branch,
+				Attention:     taskAttn,
+				Visual:        vis,
+			})
+		}
+
+		for _, task := range w.uiTasks {
+			if tabRepresentedTasks[task.ID] {
+				continue
+			}
+			snapPtr, inbox, branch, taskAttn, wsPath := buildTaskMeta(task)
+			ptyPtr, actPtr := resolvePTYAndActivity(nil, task.ID)
+			vis := EvaluateAgentTabStatus(nil, ptyPtr, actPtr, snapPtr, &inbox)
 			rail = append(rail, railTaskVM{
 				Task:          task,
 				WorkspacePath: wsPath,
 				Branch:        branch,
 				Attention:     taskAttn,
+				Visual:        vis,
 			})
 		}
 
@@ -974,25 +1291,28 @@ func (w *Workbench) syncUIState() {
 		w.railBuildCount++
 	}
 
-	if w.uiTaskID != activeID {
-		if w.uiTaskID != "" && !slices.ContainsFunc(w.uiTasks, func(t protocol.Task) bool { return t.ID == w.uiTaskID && !t.Archived }) {
+	if w.uiTaskID != activeID || w.uiActiveTabID != activeTabID {
+		if w.uiTaskID != "" && w.uiTaskID != activeID &&
+			!slices.ContainsFunc(w.uiTasks, func(t protocol.Task) bool { return t.ID == w.uiTaskID && !t.Archived }) {
 			w.resetTaskView()
 		}
 		for _, row := range w.uiRailTasks {
-			if row.Task.ID == activeID {
-				key := row.Task.WorkspaceID
+			if (activeTabID != "" && row.Tab != nil && row.Tab.ID == activeTabID) ||
+				(activeID != "" && row.Task.ID == activeID) {
+				key := row.workspaceID()
 				if key == "" {
 					key = row.WorkspacePath
 				}
 				delete(w.collapsedProjects, key)
-				if row.Task.Archived {
+				if row.isArchived() {
 					w.openArchivedProjects[key] = true
 				}
 				break
 			}
 		}
 	}
-	if railDirty || w.uiSyncedVer != ver || w.uiTaskID != activeID {
+	if railDirty || w.uiSyncedVer != ver || w.uiTaskID != activeID || w.uiActiveTabID != activeTabID {
+		w.uiActiveTabID = activeTabID
 		w.uiTaskID = activeID
 		profiles, loaded := w.store.profiles[w.uiTaskID]
 		if loaded {
@@ -1002,27 +1322,35 @@ func (w *Workbench) syncUIState() {
 		}
 		w.uiProfilesLoaded, w.uiProfilesError = loaded, profiles.err
 
-		if snap, ok := w.store.snapshots[w.uiTaskID]; ok {
-			snapCopy := snap
-			snapCopy.Workers = slices.Clone(snap.Workers)
-			snapCopy.MemberCursors = slices.Clone(snap.MemberCursors)
-			snapCopy.WorkerStates = slices.Clone(snap.WorkerStates)
-			snapCopy.PendingPermissions = slices.Clone(snap.PendingPermissions)
-			w.uiSnap = &snapCopy
-			w.alwaysAllow = snapCopy.Task.LeadApprovalMode == protocol.ApprovalAlwaysAllow
+		if w.uiTaskID != "" {
+			if snap, ok := w.store.snapshots[w.uiTaskID]; ok {
+				snapCopy := snap
+				snapCopy.Workers = slices.Clone(snap.Workers)
+				snapCopy.MemberCursors = slices.Clone(snap.MemberCursors)
+				snapCopy.WorkerStates = slices.Clone(snap.WorkerStates)
+				snapCopy.PendingPermissions = slices.Clone(snap.PendingPermissions)
+				w.uiSnap = &snapCopy
+				w.alwaysAllow = snapCopy.Task.LeadApprovalMode == protocol.ApprovalAlwaysAllow
+			} else {
+				w.uiSnap = nil
+				w.alwaysAllow = false
+			}
+			w.uiBoard = slices.Clone(w.store.boards[w.uiTaskID])
+			inbox := w.store.inboxes[w.uiTaskID]
+			inbox.UnreadPosts = slices.Clone(inbox.UnreadPosts)
+			inbox.PendingPermissions = slices.Clone(inbox.PendingPermissions)
+			inbox.WaitingMerge = slices.Clone(inbox.WaitingMerge)
+			w.uiInbox = inbox
+			w.uiDiffs = slices.Clone(w.store.diffs[w.uiTaskID])
+			w.uiActivities = slices.Clone(w.store.activities[w.uiTaskID])
 		} else {
 			w.uiSnap = nil
 			w.alwaysAllow = false
+			w.uiBoard = nil
+			w.uiInbox = protocol.InboxResponse{}
+			w.uiDiffs = nil
+			w.uiActivities = nil
 		}
-
-		w.uiBoard = slices.Clone(w.store.boards[w.uiTaskID])
-		inbox := w.store.inboxes[w.uiTaskID]
-		inbox.UnreadPosts = slices.Clone(inbox.UnreadPosts)
-		inbox.PendingPermissions = slices.Clone(inbox.PendingPermissions)
-		inbox.WaitingMerge = slices.Clone(inbox.WaitingMerge)
-		w.uiInbox = inbox
-		w.uiDiffs = slices.Clone(w.store.diffs[w.uiTaskID])
-		w.uiActivities = slices.Clone(w.store.activities[w.uiTaskID])
 		w.uiSyncedVer = ver
 	}
 }
@@ -1062,17 +1390,72 @@ func (w *Workbench) runAction(fn func(ctx context.Context)) {
 	}()
 }
 
+func (w *Workbench) selectRailEntry(vm railTaskVM) {
+	w.focusedWorkerID = ""
+	w.boardRecipient = ""
+	if vm.Tab != nil && vm.Tab.ID != "" {
+		w.selectTab(vm.Tab.ID)
+		return
+	}
+	w.selectTask(vm.Task.ID)
+}
+
+// selectTab focuses an AgentTab, clears or updates the active Swarm task binding,
+// and attaches its hosted PTY if running.
+func (w *Workbench) selectTab(tabID string) {
+	if tabID == "" {
+		return
+	}
+	w.mu.Lock()
+	var found *protocol.AgentTab
+	for _, t := range w.store.agentTabs {
+		if t.ID == tabID {
+			tCopy := t
+			found = &tCopy
+			break
+		}
+	}
+	changed := w.store.activeTabID != tabID
+	w.store.activeTabID = tabID
+	nextTaskID := ""
+	if found != nil {
+		nextTaskID = found.ActiveTaskID
+	}
+	w.store.activeTaskID = nextTaskID
+	w.store.bump()
+	w.mu.Unlock()
+	if changed {
+		w.resetTaskView()
+	}
+	w.requestRedraw()
+	w.runAction(func(ctx context.Context) {
+		if nextTaskID != "" {
+			_ = w.RefreshTask(ctx, nextTaskID)
+		}
+		_ = w.EnsureTabPTYAttached(ctx, tabID)
+	})
+}
+
 // selectTask switches the active task and triggers async refresh + PTY attach.
 func (w *Workbench) selectTask(taskID string) {
 	if taskID == "" {
 		return
 	}
 	w.mu.Lock()
-	changed := w.store.activeTaskID != taskID
+	matchedTabID := ""
+	for _, tab := range w.store.agentTabs {
+		if tab.ActiveTaskID == taskID {
+			matchedTabID = tab.ID
+			break
+		}
+	}
+	changed := w.store.activeTaskID != taskID || w.store.activeTabID != matchedTabID
 	if changed && w.store.resumeAttempts[taskID].message == "" {
 		delete(w.store.resumeAttempts, taskID)
 	}
+	w.store.activeTabID = matchedTabID
 	w.store.activeTaskID = taskID
+	w.store.bump()
 	w.mu.Unlock()
 	if changed {
 		w.resetTaskView()
@@ -1138,7 +1521,7 @@ func (w *Workbench) jumpToBoardPost(seq int64) {
 }
 
 func (w *Workbench) hasWorkspaceView() bool {
-	return len(w.uiTasks) > 0 || len(w.uiWorkspaces) > 0 || w.uiTerm != nil
+	return len(w.uiAgentTabs) > 0 || len(w.uiTasks) > 0 || len(w.uiWorkspaces) > 0 || w.uiTerm != nil
 }
 
 func (w *Workbench) pushOSChrome() {
@@ -1196,7 +1579,35 @@ func (w *Workbench) activeWorkspacePath() string {
 	return ""
 }
 
+func (w *Workbench) activeAgentTab() *protocol.AgentTab {
+	if w.uiActiveTabID == "" {
+		return nil
+	}
+	for i := range w.uiAgentTabs {
+		if w.uiAgentTabs[i].ID == w.uiActiveTabID {
+			t := w.uiAgentTabs[i]
+			return &t
+		}
+	}
+	return nil
+}
+
+func (w *Workbench) inspectorKey() string {
+	if w.uiTaskID != "" {
+		return w.uiTaskID
+	}
+	if w.uiActiveTabID != "" {
+		return "tab:" + w.uiActiveTabID
+	}
+	return ""
+}
+
 func (w *Workbench) shouldShowInspector() bool {
+	if tabKey := w.uiActiveTabID; tabKey != "" {
+		if ov, ok := w.inspectorOverride["tab:"+tabKey]; ok {
+			return ov
+		}
+	}
 	if w.uiTaskID != "" {
 		if ov, ok := w.inspectorOverride[w.uiTaskID]; ok {
 			return ov
@@ -1280,7 +1691,7 @@ func (w *Workbench) View(c *ui.Context) {
 				w.renderLeftRail(c)
 			}, func() {
 				renderCenter := func() {
-					if w.uiTaskID == "" {
+					if w.uiTaskID == "" && w.uiActiveTabID == "" {
 						w.renderWelcome(c)
 					} else if focused := w.focusedWorker(); focused != nil && w.page == pageWorkbench {
 						w.renderWorkerConsolePane(c, *focused)
@@ -1448,8 +1859,8 @@ func groupRailTasks(tasks []railTaskVM, workspaces []protocol.Workspace) []railW
 		return group
 	}
 	for _, vm := range tasks {
-		group := groupFor(vm.Task.WorkspaceID, vm.WorkspacePath)
-		if vm.Task.Archived {
+		group := groupFor(vm.workspaceID(), vm.WorkspacePath)
+		if vm.isArchived() {
 			group.Archived = append(group.Archived, vm)
 		} else {
 			group.Tasks = append(group.Tasks, vm)
@@ -1461,7 +1872,12 @@ func groupRailTasks(tasks []railTaskVM, workspaces []protocol.Workspace) []railW
 	return groups
 }
 
-func (w *Workbench) conversationLEDAndIcon(vm railTaskVM) (swarxLEDState, *ui.SVG) {
+func (w *Workbench) railEntryIcon(vm railTaskVM) *ui.SVG {
+	if vm.Tab != nil {
+		if p := strings.TrimSpace(vm.Tab.Provider); p != "" {
+			return agentIconFor(p)
+		}
+	}
 	agent := vm.Task.LeadAgent
 	w.mu.Lock()
 	snap, hasSnap := w.store.snapshots[vm.Task.ID]
@@ -1471,30 +1887,50 @@ func (w *Workbench) conversationLEDAndIcon(vm railTaskVM) (swarxLEDState, *ui.SV
 			agent = snap.SessionBinding.Provider
 		}
 	}
-	icon := agentIconFor(agent)
+	return agentIconFor(agent)
+}
 
-	if vm.Attention != nil {
-		if vm.Attention.Severity == SeverityDanger {
-			return ledRedline, icon
-		}
-		return ledAttention, icon
+func (w *Workbench) railEntryVisual(vm railTaskVM) AgentTabVisualState {
+	if vm.Visual.Status != "" {
+		return vm.Visual
 	}
-	if vm.Task.Status.Closed() {
-		return ledHollow, icon
-	}
-	for _, s := range w.uiSessions {
-		if s.TaskID == vm.Task.ID && s.Status == protocol.PTYRunning {
-			return ledRunning, icon
-		}
-	}
-	if hasSnap {
-		for _, wk := range snap.Workers {
-			if wk.Status == protocol.WorkerRunning || wk.Status == protocol.WorkerStarting {
-				return ledRunning, icon
+	var ptyPtr *protocol.PTYSession
+	var actPtr *protocol.PTYActivity
+	for i := range w.uiSessions {
+		s := w.uiSessions[i]
+		match := (vm.Tab != nil && (s.ID == vm.Tab.PTYSessionID || s.TabID == vm.Tab.ID)) ||
+			(vm.Task.ID != "" && s.TaskID == vm.Task.ID)
+		if match {
+			if ptyPtr == nil || (ptyPtr.Status != protocol.PTYRunning && s.Status == protocol.PTYRunning) {
+				sCopy := s
+				ptyPtr = &sCopy
 			}
 		}
 	}
-	return ledHollow, icon
+	var snapPtr *protocol.TaskSnapshot
+	var inboxPtr *protocol.InboxResponse
+	if vm.Task.ID != "" {
+		w.mu.Lock()
+		if s, ok := w.store.snapshots[vm.Task.ID]; ok {
+			sCopy := s
+			snapPtr = &sCopy
+		}
+		if inb, ok := w.store.inboxes[vm.Task.ID]; ok {
+			inbCopy := inb
+			inboxPtr = &inbCopy
+		}
+		if ptyPtr != nil {
+			if act, ok := w.store.ptyActivities[ptyPtr.ID]; ok {
+				actCopy := act
+				actPtr = &actCopy
+			} else if ptyPtr.Activity != nil {
+				actCopy := *ptyPtr.Activity
+				actPtr = &actCopy
+			}
+		}
+		w.mu.Unlock()
+	}
+	return EvaluateAgentTabStatus(vm.Tab, ptyPtr, actPtr, snapPtr, inboxPtr)
 }
 
 func (w *Workbench) renderLeftRail(c *ui.Context) {
@@ -1581,6 +2017,9 @@ func (w *Workbench) renderLeftRail(c *ui.Context) {
 								w.collapsedProjects[g.Key] = !collapsed
 							}
 							if path != "" {
+								if swarxIconButton(c.Key("add-tab"), p, iconTerminal, 20, "在项目新建标签 "+path, false).Clicked() {
+									w.createQuickAgentTab(path, "shell")
+								}
 								if swarxIconButton(c.Key("add"), p, iconPlus, 20, "在项目新建对话 "+path, false).Clicked() {
 									w.openConversationComposer(path)
 								}
@@ -1683,10 +2122,14 @@ func (w *Workbench) renderArchivedConversations(c *ui.Context, p swarxPalette, g
 
 func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm railTaskVM) {
 	t := c.Theme()
-	id := vm.Task.ID
-	selected := id == w.uiTaskID
-	ledState, agentIcon := w.conversationLEDAndIcon(vm)
-	ui.Row(c.Key("conversation-" + id)).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+	rowKey := vm.railID()
+	title := vm.displayTitle()
+	selected := vm.isSelected(w)
+	agentIcon := w.railEntryIcon(vm)
+	vis := w.railEntryVisual(vm)
+	offlineIdle := vis.Status == protocol.AgentTabIdle && vis.Offline
+
+	ui.Row(c.Key("conversation-" + rowKey)).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
 		row := ui.ButtonBase(c.Key("select")).
 			Grow(1).
 			Justify(ui.Start).
@@ -1694,7 +2137,7 @@ func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm rail
 			Padding(5, 8).
 			Gap(6).
 			Radius(6).
-			Label(vm.Task.Title)
+			Label(title)
 		fg := t.Text
 		fw := 400
 		bg := ui.Transparent
@@ -1706,6 +2149,8 @@ func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm rail
 			bg = t.SurfacePressed
 		case row.Hovered():
 			bg = t.SurfaceHover
+		case offlineIdle:
+			fg = t.TextMuted.Alpha(0.70)
 		default:
 			fg = t.TextMuted
 		}
@@ -1714,40 +2159,57 @@ func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm rail
 			iconCol := t.TextMuted
 			if selected {
 				iconCol = t.Text
+			} else if offlineIdle {
+				iconCol = t.TextMuted.Alpha(0.60)
 			}
 			ui.Icon(c, agentIcon).FontSize(12.5).TextColor(iconCol).Shrink(0)
-			swarxLED(c, p, ledState)
-			ui.Text(c, vm.Task.Title).SingleLine().FontSize(11).FontWeight(fw).TextColor(fg).Grow(1)
-			if vm.Task.Status.Closed() {
+			swarxTabLED(c, p, vis.Status, vis.Offline)
+			ui.Text(c, title).SingleLine().FontSize(11).FontWeight(fw).TextColor(fg).Grow(1)
+			if vm.Task.ID != "" && vm.Task.Status.Closed() {
 				ui.Text(c.Key("task-status"), taskStatusLabel(vm.Task.Status)).SingleLine().FontSize(10.5).TextColor(t.TextMuted).Shrink(0)
+			} else if vm.Tab != nil && vm.Tab.ActiveTaskID != "" {
+				swarxPill(c.Key("tab-swarm-pill"), "Swarm", p.TabWorking, p.SurfaceSubtle)
 			}
 		})
 		if row.Clicked() {
-			w.focusedWorkerID = ""
-			w.boardRecipient = ""
-			w.selectTask(id)
+			w.selectRailEntry(vm)
 			w.focusTerminal = true
 		}
 		row.ContextMenu(func(m *ui.Menu) {
-			if m.Item("重命名对话").Chosen() {
-				w.openRenameDialog(id, vm.Task.Title)
+			if vm.Task.ID != "" {
+				if m.Item("重命名对话").Chosen() {
+					w.openRenameDialog(vm.Task.ID, vm.Task.Title)
+				}
 			}
 			if m.Item("在 Finder 中打开目录").Disabled(vm.WorkspacePath == "").Chosen() {
 				w.revealLocalPath(vm.WorkspacePath)
 			}
-			if m.Item("复制终端连接命令").Chosen() {
-				w.copyText("swarx attach --task "+id, "连接命令")
+			if vm.Tab != nil && vm.Tab.PTYSessionID != "" {
+				if m.Item("复制终端连接命令").Chosen() {
+					w.copyText("swarx attach --pty "+vm.Tab.PTYSessionID, "连接命令")
+				}
+			} else if vm.Task.ID != "" {
+				if m.Item("复制终端连接命令").Chosen() {
+					w.copyText("swarx attach --task "+vm.Task.ID, "连接命令")
+				}
 			}
-			m.Separator()
-			archiveLabel := "归档对话"
-			if vm.Task.Archived {
-				archiveLabel = "恢复对话"
-			}
-			if m.Item(archiveLabel).Chosen() {
-				w.changeTaskArchive(vm, !vm.Task.Archived)
-			}
-			if m.Item("删除对话").Chosen() {
-				w.requestDeleteTask(vm)
+			if vm.Task.ID != "" {
+				m.Separator()
+				archiveLabel := "归档对话"
+				if vm.Task.Archived {
+					archiveLabel = "恢复对话"
+				}
+				if m.Item(archiveLabel).Chosen() {
+					w.changeTaskArchive(vm, !vm.Task.Archived)
+				}
+				if m.Item("删除对话").Chosen() {
+					w.requestDeleteTask(vm)
+				}
+			} else if vm.Tab != nil {
+				m.Separator()
+				if m.Item("关闭标签").Chosen() {
+					w.requestDeleteAgentTab(*vm.Tab)
+				}
 			}
 		})
 		if a := vm.Attention; a != nil {
@@ -1758,7 +2220,7 @@ func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm rail
 				attnBg = p.DangerTint
 			}
 			attnBtn := ui.ButtonBase(c.Key("attention")).
-				Label("跳转处理 "+id).
+				Label("跳转处理 "+vm.Task.ID).
 				Padding(2, 7).
 				Radius(999).
 				Background(attnBg).
@@ -1773,7 +2235,7 @@ func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm rail
 	})
 }
 
-func (w *Workbench) renderInspectorToggleButton(c *ui.Context, p swarxPalette, key, taskID string) {
+func (w *Workbench) renderInspectorToggleButton(c *ui.Context, p swarxPalette, key, inspectKey string) {
 	t := c.Theme()
 	shown := w.shouldShowInspector()
 	toggleLabel := "展开侧栏"
@@ -1784,8 +2246,8 @@ func (w *Workbench) renderInspectorToggleButton(c *ui.Context, p swarxPalette, k
 	hasAttn := !shown && triageTotal > 0
 	if shown {
 		btn := swarxIconButton(c.Key(key), p, iconPanelRight, 22, toggleLabel, true)
-		if btn.Clicked() {
-			w.inspectorOverride[taskID] = false
+		if btn.Clicked() && inspectKey != "" {
+			w.inspectorOverride[inspectKey] = false
 			w.requestRedraw()
 		}
 		return
@@ -1823,8 +2285,21 @@ func (w *Workbench) renderInspectorToggleButton(c *ui.Context, p swarxPalette, k
 			ui.Text(c, fmt.Sprintf("%d", len(w.uiSnap.Workers))).Font("monospace").FontSize(10.5).SingleLine().TextColor(t.TextMuted)
 		}
 	})
-	if btn.Clicked() {
-		w.inspectorOverride[taskID] = true
+	if btn.Clicked() && inspectKey != "" {
+		w.inspectorOverride[inspectKey] = true
+		if w.uiTaskID == "" {
+			if tab := w.activeAgentTab(); tab != nil {
+				for _, task := range w.uiTasks {
+					if !task.Archived && task.WorkspaceID == tab.WorkspaceID {
+						w.inspectTaskChoice[tab.WorkspaceID] = task.ID
+						w.mu.Lock()
+						w.store.bump()
+						w.mu.Unlock()
+						break
+					}
+				}
+			}
+		}
 		w.requestRedraw()
 	}
 }
@@ -1845,9 +2320,11 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 	t := c.Theme()
 	p := swarxPaletteOf(c)
 	taskID := w.uiTaskID
+	activeTab := w.activeAgentTab()
+	inspectKey := w.inspectorKey()
 	leadAction, leadLabel := w.leadLaunchAction()
 	var launchLead func()
-	if leadLabel != "" {
+	if w.uiSnap != nil && leadLabel != "" {
 		owner := w.uiSnap.Task.LeadOwner
 		launchLead = func() { w.requestLeadLaunch(taskID, owner, leadAction, leadLabel) }
 	}
@@ -1857,7 +2334,26 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 			agentLabel := ""
 			wsName := ""
 			leadIcon := iconAgentShell
-			if w.uiSnap != nil {
+			if activeTab != nil {
+				title = strings.TrimSpace(activeTab.Title)
+				agentLabel = formatAgentName(activeTab.Provider)
+				leadIcon = agentIconFor(activeTab.Provider)
+				for _, ws := range w.uiWorkspaces {
+					if ws.ID == activeTab.WorkspaceID && strings.TrimSpace(ws.RootPath) != "" {
+						wsName = filepath.Base(ws.RootPath)
+						break
+					}
+				}
+				if wsName == "" && strings.TrimSpace(activeTab.Cwd) != "" {
+					wsName = filepath.Base(activeTab.Cwd)
+				}
+				if title == "" {
+					title = agentLabel
+					agentLabel = ""
+				} else if strings.EqualFold(title, agentLabel) {
+					agentLabel = ""
+				}
+			} else if w.uiSnap != nil {
 				title = strings.TrimSpace(w.uiSnap.Task.Title)
 				agentID := w.uiSnap.Task.LeadAgent
 				agentLabel = formatAgentName(agentID)
@@ -1895,8 +2391,8 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 				}
 			})
 			ui.Spacer(c)
-			if w.uiSnap != nil {
-				w.renderInspectorToggleButton(c, p, "toggle-inspector", taskID)
+			if inspectKey != "" {
+				w.renderInspectorToggleButton(c, p, "toggle-inspector", inspectKey)
 			}
 			moreBtn := swarxIconButton(c.Key("terminal-tools"), p, iconMore, 22, "终端操作", false)
 			moreBtn.PopoverMenuButton(func(m *ui.Menu) {
@@ -1916,7 +2412,13 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 				}
 				if m.Item("重连终端").Disabled(w.uiSessionID == "").Chosen() {
 					w.runAction(func(ctx context.Context) {
-						if err := w.connectTaskTerminal(ctx, taskID, reconnectTerminal, nil); err != nil {
+						var err error
+						if taskID != "" {
+							err = w.connectTaskTerminal(ctx, taskID, reconnectTerminal, nil)
+						} else if activeTab != nil {
+							err = w.attachResolvedSessionLockedForTab(ctx, *activeTab, w.uiSessionID)
+						}
+						if err != nil {
 							w.setNotice(fmt.Sprintf("重连终端失败：%v", err))
 						}
 					})
@@ -1928,7 +2430,7 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 					w.clearSessionBinding(taskID)
 				}
 				if m.Item("查看 Diff").Disabled(taskID == "").Chosen() {
-					w.inspectorOverride[taskID] = true
+					w.inspectorOverride[inspectKey] = true
 					w.sideTab = sideTabDiff
 					w.requestRedraw()
 				}
@@ -2031,10 +2533,40 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 				}
 			}
 			swarxEmptyState(c, p, iconTerminal, title, subtitle, actions)
+		} else if activeTab != nil {
+			tabCopy := *activeTab
+			subtitle := shortenHomePath(tabCopy.Cwd)
+			if tabCopy.ExternalSessionID != "" {
+				hint := fmt.Sprintf("原生会话 %s (%s)", formatAgentName(tabCopy.Provider), firstLineClipped(tabCopy.ExternalSessionID, 12))
+				if subtitle != "" {
+					subtitle += "\n" + hint
+				} else {
+					subtitle = hint
+				}
+			}
+			swarxEmptyState(c, p, iconTerminal, "标签未启动终端", subtitle, func() {
+				label := "打开终端"
+				if len(tabCopy.ResumeArgv) > 0 {
+					label = "恢复会话"
+				}
+				if ui.PrimaryButton(c.Key("center-start-tab-pty"), label).Padding(6, 16).Clicked() {
+					w.runAction(func(ctx context.Context) {
+						if err := w.startTabPTY(ctx, tabCopy, nil); err != nil {
+							w.setNotice(fmt.Sprintf("启动终端失败：%v", err))
+						}
+					})
+				}
+			})
 		} else {
 			ui.Box(c).Grow(1).FillWidth()
 		}
 	})
+}
+
+func (w *Workbench) attachResolvedSessionLockedForTab(ctx context.Context, tab protocol.AgentTab, sessionID string) error {
+	w.ptyMu.Lock()
+	defer w.ptyMu.Unlock()
+	return w.attachResolvedSessionLocked(ctx, tab.ID, tab.ActiveTaskID, sessionID, true)
 }
 
 func workerLEDState(status protocol.WorkerStatus) swarxLEDState {

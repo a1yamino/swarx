@@ -33,6 +33,8 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc(protocol.PathPolicyDefaults, s.handlePolicyDefaults)
 	mux.HandleFunc(protocol.PathTasks, s.handleTasksRoot)
 	mux.HandleFunc(protocol.PathTasks+"/", s.handleTasksSubroutes)
+	mux.HandleFunc(protocol.PathAgentTabs, s.handleAgentTabs)
+	mux.HandleFunc(protocol.PathAgentTabs+"/", s.handleAgentTabs)
 	mux.HandleFunc(protocol.PathWorkspaces+"/", s.handleWorkspaceDeletion)
 	mux.HandleFunc(protocol.PathEvents, s.handleEventsSSE)
 	mux.HandleFunc(protocol.PathPTYSessions, s.handlePTY)
@@ -226,6 +228,7 @@ func (s *Server) handleTasksRoot(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.maybeBindManagedSession(r, resp.Task.ID)
+		s.bindTaskToCallerTab(r.Context(), r, req.TabID, resp.Task.ID)
 		writeJSON(w, http.StatusCreated, resp)
 	default:
 		writeMethodNotAllowed(w, http.MethodGet, http.MethodPost)

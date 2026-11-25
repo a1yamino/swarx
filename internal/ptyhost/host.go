@@ -48,8 +48,9 @@ const (
 	defaultRows          = 24
 	defaultCellW         = 8
 	defaultCellH         = 16
-	mirrorDueRetryDelay  = 20 * time.Millisecond
-	clientSendQueueDepth = 256
+	mirrorDueRetryDelay    = 20 * time.Millisecond
+	clientSendQueueDepth   = 256
+	defaultActivitySilence = 3 * time.Second
 )
 
 // StartOptions configures a new daemon-hosted PTY session.
@@ -57,6 +58,7 @@ type StartOptions struct {
 	ID              string
 	WorkspaceID     string
 	TaskID          string
+	TabID           string
 	Command         string
 	Args            []string
 	Cwd             string
@@ -67,6 +69,7 @@ type StartOptions struct {
 	CellH           int
 	RingBufferBytes int
 	DisableMirror   bool
+	SilenceTimeout  time.Duration
 }
 
 // ColorRGB is a wire-safe sRGB color tuple used to sync window themes to the
@@ -133,19 +136,40 @@ func WithSessionCallback(fn func(protocol.PTYSession)) ManagerOption {
 	}
 }
 
+// WithActivityCallback installs a hook invoked whenever a PTY session's
+// 4-state activity transitions (hook event, output burst, silence, or exit).
+func WithActivityCallback(fn func(protocol.PTYActivity)) ManagerOption {
+	return func(m *Manager) {
+		m.onActivity = fn
+	}
+}
+
+// WithSilenceDuration overrides the inactivity window before a hookless PTY
+// falls back from working to idle (defaults to 3s).
+func WithSilenceDuration(d time.Duration) ManagerOption {
+	return func(m *Manager) {
+		if d > 0 {
+			m.silenceDuration = d
+		}
+	}
+}
+
 // Manager owns the lifecycle of all foreground PTY sessions hosted by
 // swarxd.
 type Manager struct {
-	mu         sync.RWMutex
-	sessions   map[string]*Session
-	onSession  func(protocol.PTYSession)
-	agyDataDir string
+	mu              sync.RWMutex
+	sessions        map[string]*Session
+	onSession       func(protocol.PTYSession)
+	onActivity      func(protocol.PTYActivity)
+	silenceDuration time.Duration
+	agyDataDir      string
 }
 
 // NewManager creates an empty PTY session manager.
 func NewManager(opts ...ManagerOption) *Manager {
 	m := &Manager{
-		sessions: make(map[string]*Session),
+		sessions:        make(map[string]*Session),
+		silenceDuration: defaultActivitySilence,
 	}
 	if home, err := os.UserHomeDir(); err == nil {
 		m.agyDataDir = filepath.Join(home, ".gemini", "antigravity-cli")
@@ -186,7 +210,7 @@ func (m *Manager) Start(opts StartOptions) (*Session, error) {
 		cwd, _ = os.Getwd()
 	}
 
-	ptyEnv := make(map[string]string, len(opts.Env)+2)
+	ptyEnv := make(map[string]string, len(opts.Env)+3)
 	for k, v := range opts.Env {
 		ptyEnv[k] = v
 	}
@@ -194,6 +218,11 @@ func (m *Manager) Start(opts StartOptions) (*Session, error) {
 	if strings.TrimSpace(opts.TaskID) != "" {
 		if _, exists := ptyEnv["SWARX_TASK_ID"]; !exists {
 			ptyEnv["SWARX_TASK_ID"] = opts.TaskID
+		}
+	}
+	if strings.TrimSpace(opts.TabID) != "" {
+		if _, exists := ptyEnv["SWARX_TAB_ID"]; !exists {
+			ptyEnv["SWARX_TAB_ID"] = opts.TabID
 		}
 	}
 
@@ -216,25 +245,39 @@ func (m *Manager) Start(opts StartOptions) (*Session, error) {
 		return nil, protocol.WrapError(protocol.ErrInternal, "start PTY process failed", err)
 	}
 
+	silenceDur := opts.SilenceTimeout
+	if silenceDur <= 0 {
+		silenceDur = m.silenceDuration
+	}
+	if silenceDur <= 0 {
+		silenceDur = defaultActivitySilence
+	}
+	now := time.Now().UTC()
+
 	s := &Session{
-		id:          opts.ID,
-		workspaceID: opts.WorkspaceID,
-		taskID:      opts.TaskID,
-		command:     cmdDisplay,
-		cwd:         cwd,
-		createdAt:   time.Now().UTC(),
-		cmd:         cmd,
-		ptmx:        ptmx,
-		ring:        newRingBuffer(opts.RingBufferBytes),
-		cols:        opts.Cols,
-		rows:        opts.Rows,
-		cellW:       opts.CellW,
-		cellH:       opts.CellH,
-		status:      protocol.PTYRunning,
-		clients:     make(map[uint64]*Client),
-		waitDone:    make(chan struct{}),
-		readDone:    make(chan struct{}),
-		onChange:    m.onSession,
+		id:              opts.ID,
+		workspaceID:     opts.WorkspaceID,
+		taskID:          opts.TaskID,
+		tabID:           opts.TabID,
+		command:         cmdDisplay,
+		cwd:             cwd,
+		createdAt:       now,
+		cmd:             cmd,
+		ptmx:            ptmx,
+		ring:            newRingBuffer(opts.RingBufferBytes),
+		cols:            opts.Cols,
+		rows:            opts.Rows,
+		cellW:           opts.CellW,
+		cellH:           opts.CellH,
+		status:          protocol.PTYRunning,
+		activityState:   protocol.AgentTabIdle,
+		activityAt:      now,
+		silenceDuration: silenceDur,
+		clients:         make(map[uint64]*Client),
+		waitDone:        make(chan struct{}),
+		readDone:        make(chan struct{}),
+		onChange:        m.onSession,
+		onActivity:      m.onActivity,
 	}
 
 	if recovery != nil {
@@ -371,6 +414,19 @@ func (m *Manager) Shutdown() {
 	wg.Wait()
 }
 
+// ReportActivity applies an explicit Layer-1 CLI lifecycle hook transition to a
+// session, overriding fallback PTY output silence heuristics.
+func (m *Manager) ReportActivity(id string, state protocol.AgentTabStatus, source string) (protocol.PTYActivity, error) {
+	if !state.Valid() {
+		return protocol.PTYActivity{}, protocol.Errorf(protocol.ErrInvalidArgument, "invalid pty activity state %q", state)
+	}
+	s, ok := m.Get(id)
+	if !ok {
+		return protocol.PTYActivity{}, protocol.Errorf(protocol.ErrNotFound, "PTY session %q not found", id)
+	}
+	return s.ReportHookActivity(state, source), nil
+}
+
 func (m *Manager) notify(meta protocol.PTYSession) {
 	if m.onSession != nil {
 		m.onSession(meta)
@@ -419,6 +475,7 @@ type Session struct {
 	id          string
 	workspaceID string
 	taskID      string
+	tabID       string
 	command     string
 	cwd         string
 	createdAt   time.Time
@@ -440,18 +497,26 @@ type Session struct {
 
 	ring *ringBuffer
 
-	mu         sync.Mutex // guards lifecycle status & client registry
-	status     protocol.PTYStatus
-	recovery   *protocol.PTYRecovery
-	exited     bool
-	exitCode   int
-	closed     bool
-	nextClient uint64
-	clients    map[uint64]*Client
+	mu              sync.Mutex // guards lifecycle status, activity & client registry
+	status          protocol.PTYStatus
+	recovery        *protocol.PTYRecovery
+	exited          bool
+	exitCode        int
+	closed          bool
+	activityState   protocol.AgentTabStatus
+	hookDriven      bool
+	activitySource  string
+	activityAt      time.Time
+	activityGen     uint64
+	silenceDuration time.Duration
+	silenceTimer    *time.Timer
+	nextClient      uint64
+	clients         map[uint64]*Client
 
-	waitDone chan struct{}
-	readDone chan struct{}
-	onChange func(protocol.PTYSession)
+	waitDone   chan struct{}
+	readDone   chan struct{}
+	onChange   func(protocol.PTYSession)
+	onActivity func(protocol.PTYActivity)
 }
 
 func (s *Session) initHeadlessTerminal(cols, rows, cellW, cellH int) error {
@@ -476,6 +541,22 @@ func (s *Session) initHeadlessTerminal(cols, rows, cellW, cellH int) error {
 // ID returns the unique session identifier.
 func (s *Session) ID() string { return s.id }
 
+func (s *Session) activitySnapshotLocked() protocol.PTYActivity {
+	act := protocol.PTYActivity{
+		SessionID:  s.id,
+		TabID:      s.tabID,
+		State:      s.activityState,
+		HookDriven: s.hookDriven,
+		Source:     s.activitySource,
+		UpdatedAt:  s.activityAt,
+	}
+	if s.exited {
+		code := s.exitCode
+		act.ExitCode = &code
+	}
+	return act
+}
+
 // Metadata returns the current wire-safe protocol.PTYSession snapshot.
 func (s *Session) Metadata() protocol.PTYSession {
 	s.vtMu.Lock()
@@ -489,6 +570,7 @@ func (s *Session) Metadata() protocol.PTYSession {
 		snapshot := *s.recovery
 		recovery = &snapshot
 	}
+	act := s.activitySnapshotLocked()
 	s.mu.Unlock()
 
 	return protocol.PTYSession{
@@ -496,12 +578,140 @@ func (s *Session) Metadata() protocol.PTYSession {
 		ID:          s.id,
 		WorkspaceID: s.workspaceID,
 		TaskID:      s.taskID,
+		TabID:       s.tabID,
 		Command:     s.command,
 		Cwd:         s.cwd,
 		Cols:        cols,
 		Rows:        rows,
 		Status:      status,
 		CreatedAt:   s.createdAt,
+		Activity:    &act,
+	}
+}
+
+// ReportHookActivity transitions the session into hookDriven mode and applies
+// an authoritative Layer-1 CLI lifecycle state.
+func (s *Session) ReportHookActivity(state protocol.AgentTabStatus, source string) protocol.PTYActivity {
+	if !state.Valid() {
+		state = protocol.AgentTabIdle
+	}
+	s.mu.Lock()
+	if s.exited {
+		act := s.activitySnapshotLocked()
+		s.mu.Unlock()
+		return act
+	}
+	if s.silenceTimer != nil {
+		s.silenceTimer.Stop()
+		s.silenceTimer = nil
+	}
+	s.activityGen++
+	s.hookDriven = true
+	changed := s.activityState != state || s.activitySource != source
+	s.activityState = state
+	s.activitySource = strings.TrimSpace(source)
+	s.activityAt = time.Now().UTC()
+	act := s.activitySnapshotLocked()
+	cb := s.onActivity
+	s.mu.Unlock()
+	if changed && cb != nil {
+		cb(act)
+	}
+	return act
+}
+
+func (s *Session) noteOutputActivity() {
+	s.mu.Lock()
+	if s.exited || s.closed || s.hookDriven {
+		s.mu.Unlock()
+		return
+	}
+	s.activityGen++
+	gen := s.activityGen
+	changed := s.activityState != protocol.AgentTabWorking
+	s.activityState = protocol.AgentTabWorking
+	s.activitySource = "pty_output"
+	s.activityAt = time.Now().UTC()
+	if s.silenceTimer != nil {
+		s.silenceTimer.Stop()
+	}
+	dur := s.silenceDuration
+	if dur <= 0 {
+		dur = defaultActivitySilence
+	}
+	s.silenceTimer = time.AfterFunc(dur, func() {
+		s.handleSilenceTimeout(gen)
+	})
+	act := s.activitySnapshotLocked()
+	cb := s.onActivity
+	s.mu.Unlock()
+	if changed && cb != nil {
+		cb(act)
+	}
+}
+
+func (s *Session) handleSilenceTimeout(gen uint64) {
+	s.mu.Lock()
+	if s.exited || s.closed || s.hookDriven || s.activityGen != gen {
+		s.mu.Unlock()
+		return
+	}
+	var shellPID int
+	var ptyFd int
+	if s.cmd != nil && s.cmd.Process != nil {
+		shellPID = s.cmd.Process.Pid
+	}
+	if s.ptmx != nil {
+		ptyFd = int(s.ptmx.Fd())
+	}
+	isPlainShell := isShellCommand(s.command)
+	dur := s.silenceDuration
+	if dur <= 0 {
+		dur = defaultActivitySilence
+	}
+	s.mu.Unlock()
+
+	if isPlainShell && shellPID > 0 && ptyFd > 0 {
+		if fg := foregroundPgrpPID(ptyFd); fg > 0 && fg != shellPID {
+			s.mu.Lock()
+			if !s.exited && !s.closed && !s.hookDriven && s.activityGen == gen {
+				s.silenceTimer = time.AfterFunc(dur, func() {
+					s.handleSilenceTimeout(gen)
+				})
+			}
+			s.mu.Unlock()
+			return
+		}
+	}
+
+	s.mu.Lock()
+	if s.exited || s.closed || s.hookDriven || s.activityGen != gen {
+		s.mu.Unlock()
+		return
+	}
+	s.silenceTimer = nil
+	changed := s.activityState != protocol.AgentTabIdle
+	s.activityState = protocol.AgentTabIdle
+	s.activitySource = "pty_silence"
+	s.activityAt = time.Now().UTC()
+	act := s.activitySnapshotLocked()
+	cb := s.onActivity
+	s.mu.Unlock()
+	if changed && cb != nil {
+		cb(act)
+	}
+}
+
+func isShellCommand(cmd string) bool {
+	base := strings.ToLower(strings.TrimSpace(cmd))
+	if fields := strings.Fields(base); len(fields) > 0 {
+		base = filepath.Base(fields[0])
+	}
+	switch base {
+	case "sh", "zsh", "bash", "fish", "dash":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -693,6 +903,7 @@ func (s *Session) readLoop() {
 			s.vtMu.Unlock()
 
 			s.notifyMirrorClients()
+			s.noteOutputActivity()
 			s.broadcastRawFrame(protocol.PTYFrame{
 				Type:      protocol.PTYFrameOutput,
 				SessionID: s.id,
@@ -738,13 +949,30 @@ func (s *Session) waitLoop() {
 		}
 	}
 	s.mu.Lock()
+	if s.silenceTimer != nil {
+		s.silenceTimer.Stop()
+		s.silenceTimer = nil
+	}
+	s.activityGen++
 	s.exited = true
 	s.exitCode = code
 	s.status = protocol.PTYExited
+	if code == 0 {
+		s.activityState = protocol.AgentTabIdle
+	} else {
+		s.activityState = protocol.AgentTabError
+	}
+	s.activitySource = "process_exit"
+	s.activityAt = time.Now().UTC()
 	if s.recovery != nil && s.recovery.State == "checking" {
 		s.recovery = &protocol.PTYRecovery{State: "unconfirmed"}
 	}
+	act := s.activitySnapshotLocked()
+	cb := s.onActivity
 	s.mu.Unlock()
+	if cb != nil {
+		cb(act)
+	}
 }
 
 // Close terminates the underlying PTY process, detaches all clients, and frees
@@ -756,6 +984,11 @@ func (s *Session) Close() error {
 		return nil
 	}
 	s.closed = true
+	if s.silenceTimer != nil {
+		s.silenceTimer.Stop()
+		s.silenceTimer = nil
+	}
+	s.activityGen++
 	clients := make([]*Client, 0, len(s.clients))
 	for _, c := range s.clients {
 		clients = append(clients, c)

@@ -354,6 +354,22 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	case "activity":
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		var req protocol.ReportPTYActivityRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSONError(w, protocol.WrapError(protocol.ErrInvalidArgument, "invalid activity body", err))
+			return
+		}
+		act, err := m.ReportActivity(id, req.State, req.Source)
+		if err != nil {
+			writeJSONError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, act)
 	default:
 		http.NotFound(w, r)
 	}
@@ -380,6 +396,7 @@ func (m *Manager) StartRequest(req protocol.CreatePTYRequest, id string) (*Sessi
 		ID:          id,
 		WorkspaceID: req.WorkspacePath,
 		TaskID:      req.TaskID,
+		TabID:       req.TabID,
 		Command:     req.Command,
 		Args:        req.Args,
 		Cwd:         cwd,

@@ -12,6 +12,8 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
+
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 type guiPrefs struct {
@@ -142,25 +144,27 @@ func (w *Workbench) jumpToNextAttention() {
 }
 
 func (w *Workbench) toggleInspector() {
-	if w.uiTaskID == "" {
+	key := w.inspectorKey()
+	if key == "" {
 		return
 	}
 	if w.shouldShowInspector() {
 		if w.page != pageWorkbench {
 			w.closePage()
 		}
-		w.inspectorOverride[w.uiTaskID] = false
+		w.inspectorOverride[key] = false
 	} else {
-		w.inspectorOverride[w.uiTaskID] = true
+		w.inspectorOverride[key] = true
 	}
 	w.requestRedraw()
 }
 
 func (w *Workbench) toggleGraphTab() {
-	if w.uiTaskID == "" {
+	key := w.inspectorKey()
+	if key == "" {
 		return
 	}
-	w.inspectorOverride[w.uiTaskID] = true
+	w.inspectorOverride[key] = true
 	if w.sideTab == sideTabGraph {
 		w.sideTab = sideTabBoard
 	} else {
@@ -170,10 +174,11 @@ func (w *Workbench) toggleGraphTab() {
 }
 
 func (w *Workbench) toggleDiffTab() {
-	if w.uiTaskID == "" {
+	key := w.inspectorKey()
+	if key == "" {
 		return
 	}
-	w.inspectorOverride[w.uiTaskID] = true
+	w.inspectorOverride[key] = true
 	if w.sideTab == sideTabDiff {
 		w.sideTab = sideTabBoard
 	} else {
@@ -228,8 +233,7 @@ func (w *Workbench) selectRailTaskByIndex(idx int) {
 				idx -= len(rows)
 				continue
 			}
-			w.focusedWorkerID = ""
-			w.selectTask(rows[idx].Task.ID)
+			w.selectRailEntry(rows[idx])
 			w.focusTerminal = true
 			w.requestRedraw()
 			return
@@ -379,31 +383,50 @@ func (w *Workbench) buildCommandPaletteEntries(query string) []paletteEntry {
 		}
 	}
 
-	// 2. Tasks (switch active session).
+	// 2. Active Agent tabs & Swarm conversations (switch active session).
 	for _, vm := range w.uiRailTasks {
 		v := vm
+		title := v.displayTitle()
 		group := "对话"
-		if v.Task.Archived {
+		badge := ""
+		agent := v.Task.LeadAgent
+		if v.Tab != nil {
+			group = "标签"
+			agent = v.Tab.Provider
+			badge = formatAgentName(agent)
+		} else {
+			badge = taskStatusLabel(v.Task.Status)
+		}
+		if v.isArchived() {
 			group = "已归档对话"
 		}
 		wsBase := filepath.Base(v.WorkspacePath)
-		if matches(v.Task.Title, v.Task.LeadAgent, v.Branch, wsBase, taskStatusLabel(v.Task.Status)) {
-			sub := fmt.Sprintf("%s · %s", formatAgentName(v.Task.LeadAgent), wsBase)
+		if matches(title, agent, v.Branch, wsBase, badge) {
+			sub := fmt.Sprintf("%s · %s", formatAgentName(agent), wsBase)
 			if v.Branch != "" {
 				sub += " · " + v.Branch
 			}
-			led, agentIcon := w.conversationLEDAndIcon(v)
+			agentIcon := w.railEntryIcon(v)
+			vis := w.railEntryVisual(v)
+			led := ledHollow
+			switch vis.Status {
+			case protocol.AgentTabError:
+				led = ledRedline
+			case protocol.AgentTabWaiting:
+				led = ledAttention
+			case protocol.AgentTabWorking:
+				led = ledRunning
+			}
 			entries = append(entries, paletteEntry{
-				id:       "task-" + v.Task.ID,
+				id:       v.railID(),
 				group:    group,
-				badge:    taskStatusLabel(v.Task.Status),
+				badge:    badge,
 				icon:     agentIcon,
 				led:      &led,
-				title:    v.Task.Title,
+				title:    title,
 				subtitle: sub,
 				run: func() {
-					w.focusedWorkerID = ""
-					w.selectTask(v.Task.ID)
+					w.selectRailEntry(v)
 					w.focusTerminal = true
 				},
 			})

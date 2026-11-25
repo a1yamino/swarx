@@ -117,12 +117,42 @@ type PermissionRequest struct {
 	ResolvedAt    *time.Time      `json:"resolved_at,omitempty"`
 }
 
+// PTYActivity captures the real-time activity state of a foreground PTY.
+type PTYActivity struct {
+	SessionID  string         `json:"session_id"`
+	TabID      string         `json:"tab_id,omitempty"`
+	State      AgentTabStatus `json:"state"`
+	HookDriven bool           `json:"hook_driven,omitempty"`
+	ExitCode   *int           `json:"exit_code,omitempty"`
+	Source     string         `json:"source,omitempty"`
+	UpdatedAt  time.Time      `json:"updated_at"`
+}
+
+// AgentTab represents an independent interactive terminal or CLI agent tab inside
+// a workspace, decoupled from Swarm collaboration tasks until dynamically bound.
+type AgentTab struct {
+	ID                string    `json:"id"`
+	WorkspaceID       string    `json:"workspace_id"`
+	Title             string    `json:"title"`
+	Provider          string    `json:"provider"`
+	Cwd               string    `json:"cwd,omitempty"`
+	PTYSessionID      string    `json:"pty_session_id,omitempty"`
+	ExternalSessionID string    `json:"external_session_id,omitempty"`
+	ResumeArgv        []string  `json:"resume_argv,omitempty"`
+	ActiveTaskID      string    `json:"active_task_id,omitempty"`
+	Pinned            bool      `json:"pinned,omitempty"`
+	Archived          bool      `json:"archived,omitempty"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
 // PTYSession records a foreground interactive CLI session hosted by swarxd
 // and shared between the MyGo desktop GUI and `swarx attach`.
 type PTYSession struct {
 	ID          string       `json:"id"`
 	WorkspaceID string       `json:"workspace_id"`
 	TaskID      string       `json:"task_id,omitempty"`
+	TabID       string       `json:"tab_id,omitempty"`
 	Command     string       `json:"command"`
 	Cwd         string       `json:"cwd"`
 	Cols        int          `json:"cols,omitempty"`
@@ -130,6 +160,7 @@ type PTYSession struct {
 	Status      PTYStatus    `json:"status"`
 	CreatedAt   time.Time    `json:"created_at"`
 	Recovery    *PTYRecovery `json:"recovery,omitempty"`
+	Activity    *PTYActivity `json:"activity,omitempty"`
 }
 
 // PTYRecovery records what AGY reported rendering during this PTY's resume.

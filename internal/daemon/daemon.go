@@ -265,10 +265,15 @@ func NewServer(cfg Config) (*Server, error) {
 	s.ptyHandler = cfg.PTYHandler
 	if s.ptyHandler == nil {
 		if s.ptyMgr == nil {
-			s.ptyMgr = ptyhost.NewManager(ptyhost.WithSessionCallback(func(meta protocol.PTYSession) {
-				s.syncPTYSessionToStore(meta)
-				s.coord.Events().PublishStream(protocol.StreamPTYUpdated, meta.TaskID, meta)
-			}))
+			s.ptyMgr = ptyhost.NewManager(
+				ptyhost.WithSessionCallback(func(meta protocol.PTYSession) {
+					s.syncPTYSessionToStore(meta)
+					s.coord.Events().PublishStream(protocol.StreamPTYUpdated, meta.TaskID, meta)
+				}),
+				ptyhost.WithActivityCallback(func(act protocol.PTYActivity) {
+					s.coord.Events().PublishStream(protocol.StreamPTYActivity, act.SessionID, act)
+				}),
+			)
 			s.ownsPTY = true
 		}
 		s.ptyHandler = s.ptyMgr

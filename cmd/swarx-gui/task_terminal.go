@@ -81,6 +81,76 @@ func (w *Workbench) EnsurePTYAttached(ctx context.Context, taskID string) error 
 	return w.connectTaskTerminal(ctx, taskID, findTerminal, nil)
 }
 
+func (w *Workbench) EnsureTabPTYAttached(ctx context.Context, tabID string) error {
+	if strings.TrimSpace(tabID) == "" {
+		return nil
+	}
+	w.ptyMu.Lock()
+	defer w.ptyMu.Unlock()
+
+	w.mu.Lock()
+	active := w.store.activeTabID == tabID && !w.store.windowClosed
+	var tab protocol.AgentTab
+	var hasTab bool
+	for _, t := range w.store.agentTabs {
+		if t.ID == tabID {
+			tab = t
+			hasTab = true
+			break
+		}
+	}
+	w.mu.Unlock()
+	if !active || !hasTab {
+		return nil
+	}
+	sessions, err := w.refreshPTYSessionsLocked(ctx)
+	if err != nil {
+		return err
+	}
+	target := ""
+	for _, s := range sessions {
+		if s.Status != protocol.PTYRunning {
+			continue
+		}
+		if s.TabID == tabID || (tab.PTYSessionID != "" && s.ID == tab.PTYSessionID) || (tab.ActiveTaskID != "" && s.TaskID == tab.ActiveTaskID) {
+			target = s.ID
+			break
+		}
+	}
+	if target == "" {
+		w.requestRedraw()
+		return nil
+	}
+	return w.attachResolvedSessionLocked(ctx, tabID, tab.ActiveTaskID, target, false)
+}
+
+func (w *Workbench) startTabPTY(ctx context.Context, tab protocol.AgentTab, customArgv []string) error {
+	w.ptyMu.Lock()
+	defer w.ptyMu.Unlock()
+
+	w.ensureAutoSessionHooksOnce()
+	req, err := w.buildTabPTYRequest(tab, customArgv)
+	if err != nil {
+		return err
+	}
+	created, err := w.client.CreatePTYSession(ctx, req)
+	if err != nil {
+		return err
+	}
+	w.mu.Lock()
+	tab.PTYSessionID = created.Session.ID
+	w.store.upsertAgentTab(tab)
+	w.store.activeTabID = tab.ID
+	w.store.activeTaskID = tab.ActiveTaskID
+	w.store.ptySessions = append(w.store.ptySessions, created.Session)
+	w.store.bump()
+	w.mu.Unlock()
+	if tab.ActiveTaskID != "" {
+		_ = w.RefreshTask(ctx, tab.ActiveTaskID)
+	}
+	return w.attachResolvedSessionLocked(ctx, tab.ID, tab.ActiveTaskID, created.Session.ID, false)
+}
+
 func (w *Workbench) StartAndAttachPTY(ctx context.Context, taskID string) error {
 	return w.connectTaskTerminal(ctx, taskID, startTerminal, nil)
 }
@@ -139,15 +209,27 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 	defer w.ptyMu.Unlock()
 
 	w.mu.Lock()
-	active := w.store.activeTaskID == taskID && !w.store.windowClosed
+	tabID := ""
+	for _, t := range w.store.agentTabs {
+		if t.ActiveTaskID == taskID {
+			tabID = t.ID
+			break
+		}
+	}
+	active := (w.store.activeTaskID == taskID || (tabID != "" && w.store.activeTabID == tabID)) && !w.store.windowClosed
 	snap, hasTask := w.store.snapshots[taskID]
 	current := ""
 	if w.store.attachedTaskID == taskID {
 		current = w.store.attachedSessionID
 	}
+	poolKey := terminalPoolKey(tabID, taskID)
 	var cachedEntry *cachedTerminal
 	if w.store.termPool != nil {
-		cachedEntry = w.store.termPool[taskID]
+		if entry, ok := w.store.termPool[poolKey]; ok {
+			cachedEntry = entry
+		} else if tabID != "" {
+			cachedEntry = w.store.termPool[taskID]
+		}
 	}
 	w.mu.Unlock()
 	if !active {
@@ -250,6 +332,13 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 		if err != nil {
 			return err
 		}
+		if tabID != "" {
+			req.TabID = tabID
+			if req.Env == nil {
+				req.Env = make(map[string]string)
+			}
+			req.Env["SWARX_TAB_ID"] = tabID
+		}
 		req.ExpectedLeadOwner = expectedLeadOwner
 		created, err := w.client.CreatePTYSession(ctx, req)
 		if err != nil {
@@ -263,26 +352,48 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 		w.store.bump()
 		w.mu.Unlock()
 		target = created.Session.ID
-	} else if action != reconnectTerminal && cachedEntry != nil && cachedEntry.sessionID == target {
-		// Fast 0ms LRU cache hit!
-		w.mu.Lock()
-		if w.store.activeTaskID != taskID || w.store.windowClosed {
-			w.mu.Unlock()
-			return nil
+	}
+	return w.attachResolvedSessionLocked(ctx, tabID, taskID, target, action == reconnectTerminal)
+}
+
+func terminalPoolKey(tabID, taskID string) string {
+	if strings.TrimSpace(tabID) != "" {
+		return "tab:" + strings.TrimSpace(tabID)
+	}
+	return strings.TrimSpace(taskID)
+}
+
+func (w *Workbench) attachResolvedSessionLocked(ctx context.Context, tabID, taskID, sessionID string, forceReconnect bool) error {
+	poolKey := terminalPoolKey(tabID, taskID)
+	w.mu.Lock()
+	active := !w.store.windowClosed && ((tabID != "" && w.store.activeTabID == tabID) || (taskID != "" && w.store.activeTaskID == taskID))
+	current := w.store.attachedSessionID
+	var cachedEntry *cachedTerminal
+	if w.store.termPool != nil {
+		cachedEntry = w.store.termPool[poolKey]
+		if cachedEntry == nil && taskID != "" {
+			cachedEntry = w.store.termPool[taskID]
 		}
+	}
+	if active && !forceReconnect && cachedEntry != nil && cachedEntry.sessionID == sessionID {
 		cachedEntry.lastUsed = time.Now()
 		w.store.attachedTerm = cachedEntry.term
 		w.store.attachedConn = cachedEntry.conn
+		w.store.attachedTabID = tabID
 		w.store.attachedTaskID = taskID
 		w.store.attachedSessionID = cachedEntry.sessionID
 		w.mu.Unlock()
 		w.requestRedraw()
 		return nil
-	} else if target == current && action != reconnectTerminal {
+	}
+	w.mu.Unlock()
+	if !active {
+		return nil
+	}
+	if !forceReconnect && sessionID == current {
 		return nil
 	}
 
-	sessionID := target
 	term, conn, err := attachRemoteTerminal(ctx, w.client, sessionID, w.terminalHooks(taskID, sessionID))
 	if err != nil {
 		return err
@@ -291,7 +402,8 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 
 	var toClose []*cachedTerminal
 	w.mu.Lock()
-	if w.store.activeTaskID != taskID || w.store.windowClosed {
+	stillActive := !w.store.windowClosed && ((tabID != "" && w.store.activeTabID == tabID) || (taskID != "" && w.store.activeTaskID == taskID))
+	if !stillActive {
 		w.mu.Unlock()
 		closeTerminalView(term, conn)
 		return nil
@@ -299,11 +411,10 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 	if w.store.termPool == nil {
 		w.store.termPool = make(map[string]*cachedTerminal)
 	}
-	if prev, ok := w.store.termPool[taskID]; ok {
+	if prev, ok := w.store.termPool[poolKey]; ok {
 		toClose = append(toClose, prev)
-		delete(w.store.termPool, taskID)
+		delete(w.store.termPool, poolKey)
 	}
-	// Evict least-recently-used cached terminal view if pool exceeds cap.
 	for len(w.store.termPool) >= maxCachedTerminals {
 		var oldestKey string
 		var oldestTime time.Time
@@ -326,9 +437,9 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 		conn:      conn,
 		lastUsed:  time.Now(),
 	}
-	w.store.termPool[taskID] = entry
+	w.store.termPool[poolKey] = entry
 	w.store.attachedTerm, w.store.attachedConn = term, conn
-	w.store.attachedTaskID, w.store.attachedSessionID = taskID, sessionID
+	w.store.attachedTabID, w.store.attachedTaskID, w.store.attachedSessionID = tabID, taskID, sessionID
 	w.mu.Unlock()
 
 	for _, stale := range toClose {
@@ -336,6 +447,74 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 	}
 	w.requestRedraw()
 	return nil
+}
+
+func (w *Workbench) buildTabPTYRequest(tab protocol.AgentTab, customArgv []string) (protocol.CreatePTYRequest, error) {
+	wsPath := strings.TrimSpace(tab.Cwd)
+	if wsPath == "" {
+		w.mu.Lock()
+		for _, ws := range w.store.workspaces {
+			if ws.ID == tab.WorkspaceID && strings.TrimSpace(ws.RootPath) != "" {
+				wsPath = ws.RootPath
+				break
+			}
+		}
+		w.mu.Unlock()
+	}
+	cwd := pickExistingDir(tab.Cwd, wsPath, w.workspaceDir)
+	req := protocol.CreatePTYRequest{
+		TabID:         tab.ID,
+		TaskID:        tab.ActiveTaskID,
+		WorkspacePath: wsPath,
+		Cwd:           cwd,
+		Cols:          100,
+		Rows:          30,
+		Env: map[string]string{
+			"SWARX_SOCKET": w.client.SocketPath(),
+			"SWARX_TAB_ID": tab.ID,
+			"PATH":         os.Getenv("PATH"),
+		},
+	}
+	if tab.ActiveTaskID != "" {
+		req.Env["SWARX_TASK_ID"] = tab.ActiveTaskID
+	}
+	argv := slices.Clone(customArgv)
+	if len(argv) == 0 {
+		argv = slices.Clone(tab.ResumeArgv)
+	}
+	if len(argv) > 0 {
+		bin, err := resolveExecutable(argv[0])
+		if err != nil {
+			return req, err
+		}
+		req.Command = bin
+		req.Args = argv[1:]
+		return req, nil
+	}
+	if strings.TrimSpace(w.defaultCmd) != "" {
+		req.Command = w.defaultCmd
+		return req, nil
+	}
+	provider := strings.TrimSpace(tab.Provider)
+	if provider == "" || strings.EqualFold(provider, "shell") {
+		return w.loginShellRequest(req, cwd)
+	}
+	parts := strings.Fields(provider)
+	bin, err := resolveExecutable(parts[0])
+	if err != nil {
+		return req, err
+	}
+	req.Command = bin
+	req.Args = parts[1:]
+	return req, nil
+}
+
+func resolveExecutable(cmd string) (string, error) {
+	bin, err := exec.LookPath(cmd)
+	if err != nil {
+		return "", fmt.Errorf("未找到终端程序 %s，请安装后重试", cmd)
+	}
+	return filepath.Abs(bin)
 }
 
 // Serialize list refreshes with creation and attachment. Stream events invalidate
@@ -347,6 +526,14 @@ func (w *Workbench) refreshPTYSessionsLocked(ctx context.Context) ([]protocol.PT
 	}
 	w.mu.Lock()
 	w.store.ptySessions = resp.Sessions
+	if w.store.ptyActivities == nil {
+		w.store.ptyActivities = make(map[string]protocol.PTYActivity)
+	}
+	for _, s := range resp.Sessions {
+		if s.Activity != nil {
+			w.store.ptyActivities[s.ID] = *s.Activity
+		}
+	}
 	w.store.bump()
 	w.mu.Unlock()
 	w.requestRedraw()
@@ -459,13 +646,9 @@ func (w *Workbench) leadTerminalRequest(snap protocol.TaskSnapshot, action termi
 	// without hardcoding any specific agent CLI.
 	if action == resumeTerminal && snap.SessionBinding != nil && len(snap.SessionBinding.ResumeArgv) > 0 {
 		argv := snap.SessionBinding.ResumeArgv
-		bin, err := exec.LookPath(argv[0])
+		absBin, err := resolveExecutable(argv[0])
 		if err != nil {
 			return req, fmt.Errorf("未找到恢复命令程序 %s，请安装后重试", argv[0])
-		}
-		absBin, err := filepath.Abs(bin)
-		if err != nil {
-			return req, err
 		}
 		req.Command = absBin
 		if len(argv) > 1 {
@@ -589,8 +772,30 @@ func (w *Workbench) terminalExited(id string, code int) {
 	matchesActive := w.store.attachedSessionID == id
 	if matchesActive {
 		w.store.attachedTerm, w.store.attachedConn = nil, nil
-		w.store.attachedSessionID, w.store.attachedTaskID = "", ""
+		w.store.attachedTabID, w.store.attachedTaskID, w.store.attachedSessionID = "", "", ""
 	}
+	exitCopy := code
+	if w.store.ptyActivities == nil {
+		w.store.ptyActivities = make(map[string]protocol.PTYActivity)
+	}
+	act := w.store.ptyActivities[id]
+	act.SessionID = id
+	act.ExitCode = &exitCopy
+	if code != 0 {
+		act.State = protocol.AgentTabError
+	} else {
+		act.State = protocol.AgentTabIdle
+	}
+	act.UpdatedAt = time.Now().UTC()
+	w.store.ptyActivities[id] = act
+	for i := range w.store.ptySessions {
+		if w.store.ptySessions[i].ID == id {
+			actCopy := act
+			w.store.ptySessions[i].Status = protocol.PTYExited
+			w.store.ptySessions[i].Activity = &actCopy
+		}
+	}
+	w.store.bump()
 	for k, entry := range w.store.termPool {
 		if entry.sessionID == id {
 			toClose = append(toClose, entry)
@@ -602,8 +807,8 @@ func (w *Workbench) terminalExited(id string, code int) {
 	for _, entry := range toClose {
 		closeTerminalView(entry.term, entry.conn)
 	}
+	w.requestRedraw()
 	if matchesActive {
-		w.requestRedraw()
 		w.setNotice(fmt.Sprintf("终端已退出（退出码 %d）。可重新打开。", code))
 	}
 }
@@ -614,7 +819,7 @@ func (w *Workbench) DetachPTY() {
 	clear(w.store.resumeAttempts)
 	oldTerm, oldConn := w.store.attachedTerm, w.store.attachedConn
 	w.store.attachedTerm, w.store.attachedConn = nil, nil
-	w.store.attachedSessionID, w.store.attachedTaskID = "", ""
+	w.store.attachedTabID, w.store.attachedTaskID, w.store.attachedSessionID = "", "", ""
 	var pooled []*cachedTerminal
 	for k, entry := range w.store.termPool {
 		pooled = append(pooled, entry)

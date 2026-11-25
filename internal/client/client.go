@@ -801,6 +801,81 @@ func (c *Client) ClearPTYSession(ctx context.Context, sessionID string) error {
 	return c.doJSON(ctx, http.MethodPost, ptyPath(sessionID, "clear"), nil, nil, nil)
 }
 
+// ReportPTYActivity posts a CLI lifecycle hook activity transition for a PTY session.
+func (c *Client) ReportPTYActivity(ctx context.Context, sessionID string, req protocol.ReportPTYActivityRequest) (*protocol.PTYActivity, error) {
+	if err := requireID("session_id", sessionID); err != nil {
+		return nil, err
+	}
+	var resp protocol.PTYActivity
+	if err := c.doJSON(ctx, http.MethodPost, ptyPath(sessionID, "activity"), nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// --- Agent Tabs ---
+
+func tabPath(tabID string, parts ...string) string {
+	segs := make([]string, 0, 2+len(parts))
+	segs = append(segs, protocol.PathAgentTabs, url.PathEscape(tabID))
+	for _, p := range parts {
+		segs = append(segs, url.PathEscape(p))
+	}
+	return strings.Join(segs, "/")
+}
+
+func (c *Client) ListAgentTabs(ctx context.Context, workspaceID string, includeArchived bool) (*protocol.ListAgentTabsResponse, error) {
+	q := url.Values{}
+	if strings.TrimSpace(workspaceID) != "" {
+		q.Set("workspace_id", strings.TrimSpace(workspaceID))
+	}
+	if includeArchived {
+		q.Set("include_archived", "true")
+	}
+	var resp protocol.ListAgentTabsResponse
+	if err := c.doJSON(ctx, http.MethodGet, protocol.PathAgentTabs, q, nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *Client) CreateAgentTab(ctx context.Context, req protocol.CreateAgentTabRequest) (*protocol.AgentTab, error) {
+	var resp protocol.AgentTab
+	if err := c.doJSON(ctx, http.MethodPost, protocol.PathAgentTabs, nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *Client) UpdateAgentTab(ctx context.Context, tabID string, req protocol.UpdateAgentTabRequest) (*protocol.AgentTab, error) {
+	if err := requireID("tab_id", tabID); err != nil {
+		return nil, err
+	}
+	var resp protocol.AgentTab
+	if err := c.doJSON(ctx, http.MethodPatch, tabPath(tabID), nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+func (c *Client) DeleteAgentTab(ctx context.Context, tabID string) error {
+	if err := requireID("tab_id", tabID); err != nil {
+		return err
+	}
+	return c.doJSON(ctx, http.MethodDelete, tabPath(tabID), nil, nil, nil)
+}
+
+func (c *Client) BindAgentTabSession(ctx context.Context, tabID string, req protocol.BindTabSessionRequest) (*protocol.AgentTab, error) {
+	if err := requireID("tab_id", tabID); err != nil {
+		return nil, err
+	}
+	var resp protocol.AgentTab
+	if err := c.doJSON(ctx, http.MethodPost, tabPath(tabID, "session"), nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 // DeletePTYSession terminates a daemon-hosted PTY session.
 func (c *Client) DeletePTYSession(ctx context.Context, sessionID string) error {
 	if err := requireID("session_id", sessionID); err != nil {
@@ -917,6 +992,9 @@ func (c *Client) applyAuthHeaders(h http.Header) {
 		} else {
 			h.Set(protocol.HeaderLeadSource, c.leadSource)
 			c.applyManagedSessionHeader(h)
+		}
+		if tabID := strings.TrimSpace(os.Getenv("SWARX_TAB_ID")); tabID != "" {
+			h.Set(protocol.HeaderTabID, tabID)
 		}
 	}
 	if c.workerToken != "" {

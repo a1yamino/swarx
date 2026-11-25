@@ -240,6 +240,49 @@ CREATE INDEX IF NOT EXISTS idx_workers_task_status ON workers(task_id, status);
 CREATE INDEX IF NOT EXISTS idx_workers_task_round ON workers(task_id, round, name);
 `,
 	},
+	{
+		version: 11,
+		name:    "agent_tabs",
+		sql: `
+CREATE TABLE IF NOT EXISTS agent_tabs (
+	id                  TEXT PRIMARY KEY,
+	workspace_id        TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+	title               TEXT NOT NULL,
+	provider            TEXT NOT NULL DEFAULT '',
+	cwd                 TEXT NOT NULL DEFAULT '',
+	pty_session_id      TEXT NOT NULL DEFAULT '',
+	external_session_id TEXT NOT NULL DEFAULT '',
+	resume_argv_json    TEXT NOT NULL DEFAULT '[]',
+	active_task_id      TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+	pinned              INTEGER NOT NULL DEFAULT 0,
+	archived            INTEGER NOT NULL DEFAULT 0,
+	created_at          TEXT NOT NULL,
+	updated_at          TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_tabs_ws ON agent_tabs(workspace_id, archived, updated_at);
+INSERT OR IGNORE INTO agent_tabs(
+	id, workspace_id, title, provider, cwd, pty_session_id,
+	external_session_id, resume_argv_json, active_task_id, pinned, archived, created_at, updated_at
+)
+SELECT
+	'tab_' || lower(hex(randomblob(8))),
+	t.workspace_id,
+	t.title,
+	COALESCE(NULLIF(b.provider, ''), t.lead_agent),
+	COALESCE(b.cwd, ''),
+	COALESCE(b.pty_session_id, ''),
+	COALESCE(b.external_session_id, ''),
+	COALESCE(b.resume_argv_json, '[]'),
+	t.id,
+	0,
+	0,
+	t.created_at,
+	t.updated_at
+FROM tasks t
+JOIN task_session_bindings b ON b.task_id = t.id
+WHERE t.archived = 0;
+`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {
