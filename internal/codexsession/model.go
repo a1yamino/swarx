@@ -93,6 +93,24 @@ func currentModel(sqliteHome, threadID string) (string, error) {
 	return activeModel(reader, turnID)
 }
 
+// HasThread reports whether the Codex home indexes the given native session.
+// An uninitialized home has no indexed threads.
+func HasThread(sqliteHome, threadID string) (bool, error) {
+	const indexName = "state_5.sqlite"
+	if _, err := os.Stat(filepath.Join(sqliteHome, indexName)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	var id string
+	err := readIndex(sqliteHome, indexName, `SELECT id FROM threads WHERE id = ?`, threadID, &id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 func readIndex(home, name, query, threadID string, dest ...any) error {
 	path, err := filepath.Abs(filepath.Join(home, name))
 	if err != nil {

@@ -114,6 +114,8 @@ swarx/
 
 - **默认安全策略**：未配置额外预设时，自动合成与当前前台负责人相等的 `self` 预设（预设保留空值；前台派出合成的 `self` 时，随启动请求传递当前回合选中的模型，并在第一轮工作前核对），**绝不静默动用本机其他已装 CLI 的订阅**。
 - **合并层级**：`全局 ~/.config/swarx/profiles.yaml` → `项目 <repo>/.swarx/profiles.yaml`（可补充角色或通过 `allow_profiles` 收窄白名单）→ `单次任务白名单`。
+
+要为后台 Codex 成员分开保存会话，在 Swarx 配置目录（默认 `~/.config/swarx`）创建 `worker-codex-home`，文件内容为已存在的 Codex 主目录的绝对路径。可复用已配置登录的独立 CLI 目录。配置应用于之后打开的 Codex ACP 会话和模型探测。恢复旧成员时，Swarx 先按会话 ID 查询配置目录中的 Codex 索引，找不到时沿用守护进程原来的 Codex 主目录。保留配置路径即可在 Swarx 重启后继续恢复分离的会话。
 - **校验命令**：`swarx profiles validate` 校验 schema、检查对应驱动二进制/适配可用性（`codex-acp` 优先查 `PATH`，缺失时校验 `npx` 回退可用性），并对不支持 `thinking` 档位的驱动输出明确警告。
 
 ### 3. 确定性权限规则引擎与审批委托

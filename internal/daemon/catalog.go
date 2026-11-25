@@ -14,7 +14,11 @@ func (a *acpRuntimeAdapter) ProbeCatalog(ctx context.Context, cwd, agent string)
 	if err != nil {
 		return protocol.ModelCatalog{}, err
 	}
-	sess, err := driver.Open(ctx, acp.SessionSpec{Cwd: cwd})
+	env, err := a.workerEnv(agent, "", nil)
+	if err != nil {
+		return protocol.ModelCatalog{}, err
+	}
+	sess, err := driver.Open(ctx, acp.SessionSpec{Cwd: cwd, Env: env})
 	if err != nil {
 		return protocol.ModelCatalog{}, err
 	}

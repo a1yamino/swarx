@@ -171,12 +171,16 @@ func NewServer(cfg Config) (*Server, error) {
 
 	globalProfiles := strings.TrimSpace(cfg.GlobalProfilesPath)
 	globalPolicy := strings.TrimSpace(cfg.GlobalPolicyPath)
+	var workerCodexHomeConfig string
 	if cfg.ConfigDir != "" {
 		if globalProfiles == "" {
 			globalProfiles = filepath.Join(cfg.ConfigDir, "profiles.yaml")
 		}
 		if globalPolicy == "" {
 			globalPolicy = filepath.Join(cfg.ConfigDir, "policy.yaml")
+		}
+		if !cfg.DisableGlobalConfig {
+			workerCodexHomeConfig = filepath.Join(cfg.ConfigDir, "worker-codex-home")
 		}
 	}
 
@@ -219,7 +223,7 @@ func NewServer(cfg Config) (*Server, error) {
 				s.ownsPool = true
 			}
 			s.acpPool = pool
-			rt = NewACPRuntime(pool)
+			rt = newACPRuntime(pool, workerCodexHomeConfig)
 		}
 		wt := cfg.Worktree
 		if wt == nil {

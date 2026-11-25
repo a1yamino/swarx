@@ -20,20 +20,29 @@ import (
 // --- ACP Runtime Adapter ---
 
 type acpRuntimeAdapter struct {
-	pool *acp.ClientPool
+	pool                  *acp.ClientPool
+	workerCodexHomeConfig string
 }
 
 // NewACPRuntime wraps an *acp.ClientPool to satisfy swarm.Runtime.
 // If pool is nil, a new ClientPool with the default compliant registry
 // (antigravity + codex only; never pi or claude) is constructed.
 func NewACPRuntime(pool *acp.ClientPool) swarm.Runtime {
+	return newACPRuntime(pool, "")
+}
+
+func newACPRuntime(pool *acp.ClientPool, workerCodexHomeConfig string) *acpRuntimeAdapter {
 	if pool == nil {
 		pool = acp.NewClientPool(nil)
 	}
-	return &acpRuntimeAdapter{pool: pool}
+	return &acpRuntimeAdapter{pool: pool, workerCodexHomeConfig: workerCodexHomeConfig}
 }
 
 func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionConfig) (swarm.WorkerSession, error) {
+	env, err := a.workerEnv(cfg.Profile.Agent, cfg.ResumeSessionID, cfg.Env)
+	if err != nil {
+		return nil, err
+	}
 	mcpServers := make([]acp.MCPServerConfig, 0, len(cfg.MCPServers))
 	for _, m := range cfg.MCPServers {
 		mcpServers = append(mcpServers, acp.MCPServerConfig{
@@ -53,7 +62,7 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 		Thinking:        cfg.Profile.Thinking,
 		ResumeSessionID: cfg.ResumeSessionID,
 		MCPServers:      mcpServers,
-		Env:             cfg.Env,
+		Env:             env,
 		OnEvent: func(ev acp.Event) {
 			if cfg.OnActivity != nil {
 				if act := ev.ToWorkerActivity(cfg.TaskID, cfg.WorkerID, cfg.WorkerName); act != nil {
@@ -102,8 +111,8 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 	// already has a server with the same name. Scope the override to the
 	// worker subprocess and its single Swarx injection.
 	if scopedWorkerMCP {
-		spec.Env = make(map[string]string, len(cfg.Env)+1)
-		maps.Copy(spec.Env, cfg.Env)
+		spec.Env = make(map[string]string, len(env)+1)
+		maps.Copy(spec.Env, env)
 		spec.Env["DISABLE_MCP_CONFIG_FILTERING"] = "true"
 	}
 
