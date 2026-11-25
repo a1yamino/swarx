@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -312,6 +313,13 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 			if err := decodeJSONBody(r, &req, false); err != nil {
 				writeError(w, err)
 				return
+			}
+			if req.InferAGYPermissions && s.ptyMgr != nil && req.ExternalSessionID != "" &&
+				(strings.EqualFold(req.Provider, "agy") || strings.EqualFold(req.Provider, "antigravity")) &&
+				slices.Equal(req.ResumeArgv, []string{"agy", "--conversation", req.ExternalSessionID}) {
+				if session, ok := s.ptyMgr.Get(req.PTYSessionID); ok && session.AGYSkipsPermissions(taskID) {
+					req.ResumeArgv = append(req.ResumeArgv, "--dangerously-skip-permissions")
+				}
 			}
 			resp, err := s.coord.BindTaskSession(r.Context(), taskID, req)
 			if err != nil {

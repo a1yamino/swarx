@@ -214,11 +214,12 @@ func (a *App) cmdSessionHook(ctx context.Context, g *globalOpts, args []string) 
 	})
 	// Best-effort non-blocking report so daemon downtime never disrupts the user's CLI.
 	_, _ = cli.BindTaskSession(reportCtx, taskID, protocol.BindSessionRequest{
-		Provider:          provider,
-		ExternalSessionID: ev.SessionID,
-		PTYSessionID:      ptyID,
-		Cwd:               ev.Cwd,
-		ResumeArgv:        resumeArgv,
+		Provider:            provider,
+		ExternalSessionID:   ev.SessionID,
+		PTYSessionID:        ptyID,
+		Cwd:                 ev.Cwd,
+		ResumeArgv:          resumeArgv,
+		InferAGYPermissions: len(templateArgv) == 0 && isAGYProvider(provider),
 	})
 	return 0
 }
@@ -419,10 +420,15 @@ func (a *App) maybeAutoBindCurrentSession(ctx context.Context, cli *client.Clien
 	bindCtx, cancel := context.WithTimeout(ctx, hookReportTimeout)
 	defer cancel()
 	_, _ = cli.BindTaskSession(bindCtx, taskID, protocol.BindSessionRequest{
-		Provider:          leadAgent,
-		ExternalSessionID: threadID,
-		PTYSessionID:      strings.TrimSpace(os.Getenv("SWARX_PTY_SESSION_ID")),
-		Cwd:               cwd,
-		ResumeArgv:        buildHookResumeArgv(leadAgent, threadID, cwd, nil),
+		Provider:            leadAgent,
+		ExternalSessionID:   threadID,
+		PTYSessionID:        strings.TrimSpace(os.Getenv("SWARX_PTY_SESSION_ID")),
+		Cwd:                 cwd,
+		ResumeArgv:          buildHookResumeArgv(leadAgent, threadID, cwd, nil),
+		InferAGYPermissions: isAGYProvider(leadAgent),
 	})
+}
+
+func isAGYProvider(provider string) bool {
+	return strings.EqualFold(provider, "agy") || strings.EqualFold(provider, "antigravity")
 }

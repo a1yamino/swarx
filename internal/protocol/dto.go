@@ -135,11 +135,12 @@ type UpdateTaskRequest struct {
 // BindSessionRequest binds an external interactive CLI session to a task so
 // clients can surface and resume it generically.
 type BindSessionRequest struct {
-	Provider          string   `json:"provider"`
-	ExternalSessionID string   `json:"external_session_id,omitempty"`
-	PTYSessionID      string   `json:"pty_session_id,omitempty"`
-	Cwd               string   `json:"cwd,omitempty"`
-	ResumeArgv        []string `json:"resume_argv,omitempty"`
+	Provider            string   `json:"provider"`
+	ExternalSessionID   string   `json:"external_session_id,omitempty"`
+	PTYSessionID        string   `json:"pty_session_id,omitempty"`
+	Cwd                 string   `json:"cwd,omitempty"`
+	ResumeArgv          []string `json:"resume_argv,omitempty"`
+	InferAGYPermissions bool     `json:"infer_agy_permissions,omitempty"`
 }
 
 // BindSessionResponse returns the persisted session binding for a task.
