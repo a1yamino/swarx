@@ -122,13 +122,18 @@ type Workbench struct {
 	alwaysAllow          bool
 	focusedWorkerID      string
 
+	graphLayout       graphLayoutCache
 	graphStep         int
 	graphHoverNode    string
+	graphFocusNode    string
+	graphFilterActive bool
+	graphZoom         float32
+	graphFitMode      bool
 	graphFullscreen   bool
+	graphScroll       ui.ScrollState
+	graphModalScroll  ui.ScrollState
 	graphGridCanvas   *ui.Canvas
 	graphGridDark     bool
-	graphGridW        int
-	graphGridH        int
 	nativeHistory     []nativeSessionEntry
 	nativeHistLoaded  bool
 	nativeHistLoading bool
@@ -1050,7 +1055,13 @@ func (w *Workbench) resetTaskView() {
 	w.jumpBoardSeq = 0
 	w.graphStep = 0
 	w.graphHoverNode = ""
+	w.graphFocusNode = ""
+	w.graphFilterActive = false
+	w.graphZoom = 0
+	w.graphFitMode = false
 	w.graphFullscreen = false
+	w.graphScroll = ui.ScrollState{}
+	w.graphModalScroll = ui.ScrollState{}
 	w.diffRejectDraft = ""
 	w.diffRawPatch = ""
 	w.termFindOpen = false

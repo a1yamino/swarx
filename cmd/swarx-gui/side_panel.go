@@ -197,6 +197,9 @@ func (w *Workbench) renderSidePanel(c *ui.Context) {
 			case sideTabGraph:
 				if swarxIconButton(c.Key("graph-fullscreen"), p, iconMaximize, 22, "全屏查看拓扑图", w.graphFullscreen).Clicked() {
 					w.graphFullscreen = !w.graphFullscreen
+					if w.graphFullscreen {
+						w.graphModalScroll = ui.ScrollState{}
+					}
 					w.requestRedraw()
 				}
 			case sideTabMembers:
