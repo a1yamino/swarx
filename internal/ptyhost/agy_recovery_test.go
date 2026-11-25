@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/a1yamino/swarx/internal/agysession"
 	"github.com/a1yamino/swarx/internal/protocol"
 )
 
@@ -86,5 +87,55 @@ exec sleep 30
 		}
 	case <-ctx.Done():
 		t.Fatal("missing observed redraw update")
+	}
+}
+
+// The native TUI can first name its conversation during a much later resize.
+func TestAGYLateRedrawUpdatesRunningSession(t *testing.T) {
+	const id = "fa20be41-315f-43dc-9ed7-9d16bdca53f0"
+	dir := t.TempDir()
+	obs, err := agysession.BeginResumeObservation(dir, id, filepath.Join(dir, "native.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := make(chan protocol.PTYRecovery, 4)
+	mgr := NewManager(WithSessionCallback(func(meta protocol.PTYSession) {
+		if meta.Recovery != nil {
+			select {
+			case events <- *meta.Recovery:
+			default:
+			}
+		}
+	}))
+	// read blocks until the test observes the initial timeout at the consumer.
+	const script = `printf 'I1125 11:42:00.001 35 server.go:2723] Starting language server process with pid %d\n' "$$" > native.log
+printf 'I1125 11:42:00.010 406 manager.go:1190] Full redraw completed (RerenderAll) for conversation  (epoch 0, items 1) in 1ms\n' >> native.log
+read -r ready
+printf 'I1125 11:52:27.001 406 manager.go:1190] Full redraw completed (RerenderAll) for conversation %s (epoch 0, items 45) in 49ms\n' "$1" >> native.log
+exec /bin/cat`
+	session, err := mgr.Start(StartOptions{Command: "/bin/sh", Args: []string{"-c", script, "fixture", id}, Cwd: dir, DisableMirror: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	go session.observeAGYResume(&agyResume{observation: obs, historical: true}, 100*time.Millisecond, 20*time.Millisecond)
+	expect := func(state string, items int) {
+		t.Helper()
+		select {
+		case got := <-events:
+			if got.State != state || got.Items != items {
+				t.Fatalf("expected %s (%d), got %+v", state, items, got)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("missing %s recovery update", state)
+		}
+	}
+	expect("unconfirmed", 0)
+	if _, err := session.WriteInput([]byte("\n")); err != nil {
+		t.Fatal(err)
+	}
+	expect("rendered", 45)
+	if meta := session.Metadata(); meta.Status != protocol.PTYRunning || meta.Recovery.State != "rendered" {
+		t.Fatalf("late evidence missing from running PTY: %+v", meta)
 	}
 }

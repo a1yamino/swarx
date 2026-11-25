@@ -269,7 +269,7 @@ func (m *Manager) Start(opts StartOptions) (*Session, error) {
 
 	m.notify(s.Metadata())
 	if recovery != nil && recovery.observation != nil {
-		go s.observeAGYResume(recovery)
+		go s.observeAGYResume(recovery, 20*time.Second, 3*time.Second)
 	}
 	return s, nil
 }

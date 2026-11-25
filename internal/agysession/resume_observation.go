@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -21,6 +22,11 @@ type ResumeObservation struct {
 	dir            string
 	logFile        string
 	prior          map[string]os.FileInfo
+
+	mu      sync.Mutex
+	pid     int
+	cursors map[string]*nativeLogCursor
+	bound   string
 }
 
 const nativeLogReadLimit = 1 << 20
@@ -29,7 +35,7 @@ const nativeLogHeader = `^I[0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]+ +[0-9]+ [
 
 var (
 	nativeBoot   = regexp.MustCompile(nativeLogHeader + `Starting language server process with pid ([0-9]+)\s*$`)
-	nativeRedraw = regexp.MustCompile(nativeLogHeader + `Full redraw completed \(RerenderAll\) for conversation ([^\s]+) \(epoch [0-9]+, items ([0-9]+)\) in [^\s]+\s*$`)
+	nativeRedraw = regexp.MustCompile(nativeLogHeader + `Full redraw completed \(RerenderAll\) for conversation ([^\s]*) \(epoch [0-9]+, items ([0-9]+)\) in [^\s]+\s*$`)
 )
 
 // BeginResumeObservation takes a metadata-only snapshot before starting the PTY.
@@ -39,7 +45,7 @@ func BeginResumeObservation(dataDir, conversationID, logFile string) (*ResumeObs
 	if conversationID == "" || strings.ContainsAny(conversationID, " \t\r\n/\\") {
 		return nil, errors.New("invalid AGY conversation ID for resume observation")
 	}
-	o := &ResumeObservation{conversationID: conversationID, logFile: logFile}
+	o := &ResumeObservation{conversationID: conversationID, logFile: logFile, cursors: make(map[string]*nativeLogCursor)}
 	if logFile != "" {
 		if !filepath.IsAbs(logFile) {
 			return nil, errors.New("AGY resume log path must be absolute")
@@ -133,37 +139,8 @@ func (o *ResumeObservation) Wait(ctx context.Context, pid int) (items int, obser
 	}
 	ticker := time.NewTicker(150 * time.Millisecond)
 	defer ticker.Stop()
-	cursors := make(map[string]*nativeLogCursor)
 	for {
-		files, err := o.logFiles()
-		if err != nil {
-			return 0, false
-		}
-		items, observed = 0, false
-		for name, fi := range files {
-			// Two AGY processes starting in the same second can share a filename.
-			// Bytes appended to a preexisting nonempty inode cannot be attributed.
-			if old := o.prior[name]; old != nil && old.Size() > 0 && os.SameFile(old, fi) {
-				continue
-			}
-			cur := cursors[name]
-			if cur == nil || !os.SameFile(cur.file, fi) {
-				cur = &nativeLogCursor{file: fi}
-				cursors[name] = cur
-			}
-			if fi.Size() < cur.offset {
-				cur.ambiguous = true
-			}
-			// A second PID marker further into this same snapshot makes the file ambiguous.
-			inspectedSnapshot := fi.Size()-cur.offset <= nativeLogReadLimit
-			if !cur.ambiguous && fi.Size() > cur.offset {
-				cur.read(name, fi.Size(), pid, o.conversationID)
-			}
-			if inspectedSnapshot && !cur.ambiguous && cur.observed {
-				items = max(items, cur.items)
-				observed = true
-			}
-		}
+		items, observed = o.Read(pid)
 		if items > 1 {
 			return items, true
 		}
@@ -175,6 +152,68 @@ func (o *ResumeObservation) Wait(ctx context.Context, pid int) (items int, obser
 		case <-ticker.C:
 		}
 	}
+}
+
+// Read consumes newly written records once without waiting for a redraw. It can
+// be called again after the initial Wait expires. All scans share one PID and
+// cursor so a resize minutes later can supply the first attributable redraw.
+func (o *ResumeObservation) Read(pid int) (int, bool) {
+	if o == nil || pid <= 0 {
+		return 0, false
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.pid != 0 && o.pid != pid {
+		return 0, false
+	}
+	o.pid = pid
+	if o.bound != "" {
+		fi, err := os.Lstat(o.bound)
+		cur := o.cursors[o.bound]
+		if err != nil || !os.SameFile(cur.file, fi) {
+			return 0, false
+		}
+		return cur.inspect(o.bound, fi.Size(), pid, o.conversationID)
+	}
+	files, err := o.logFiles()
+	if err != nil {
+		return 0, false
+	}
+	for name, fi := range files {
+		// A preexisting explicit log may still be written by its original owner.
+		if old := o.prior[name]; old != nil && old.Size() > 0 && os.SameFile(old, fi) {
+			continue
+		}
+		cur := o.cursors[name]
+		if cur == nil || !os.SameFile(cur.file, fi) {
+			cur = &nativeLogCursor{file: fi}
+			o.cursors[name] = cur
+		}
+		items, seen := cur.inspect(name, fi.Size(), pid, o.conversationID)
+		if cur.matchingPID && !cur.ambiguous {
+			o.bound = name
+			return items, seen
+		}
+	}
+	return 0, false
+}
+
+func (c *nativeLogCursor) inspect(name string, size int64, pid int, id string) (int, bool) {
+	if size < c.offset {
+		c.ambiguous = true
+	}
+	if c.ambiguous {
+		return 0, false
+	}
+	// A second PID marker further into this same snapshot makes the file ambiguous.
+	inspectedSnapshot := size-c.offset <= nativeLogReadLimit
+	if size > c.offset {
+		c.read(name, size, pid, id)
+	}
+	if !inspectedSnapshot || c.ambiguous {
+		return 0, false
+	}
+	return c.items, c.observed
 }
 
 func (c *nativeLogCursor) read(name string, size int64, pid int, id string) {
@@ -219,12 +258,17 @@ func (c *nativeLogCursor) read(name string, size int64, pid int, id string) {
 			continue
 		}
 		m := nativeRedraw.FindSubmatch(line)
-		if m == nil || string(m[1]) != id {
+		if m == nil {
+			continue
+		}
+		if string(m[1]) != id {
+			// An anonymous frame or a different live conversation does not confirm the target.
+			c.items, c.observed = 0, false
 			continue
 		}
 		n, err := strconv.Atoi(string(m[2]))
 		if err == nil {
-			c.items = max(c.items, n)
+			c.items = n
 			c.observed = true
 		}
 	}

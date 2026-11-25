@@ -80,9 +80,9 @@ func (m *Manager) prepareAGYResume(argv []string, cwd string, env map[string]str
 	return &agyResume{observation: obs, historical: preflight.Status == agysession.ResumeHistory}, nil
 }
 
-func (s *Session) observeAGYResume(resume *agyResume) {
+func (s *Session) observeAGYResume(resume *agyResume, startupWindow, recheckInterval time.Duration) {
 	// Native startup can redraw an empty frame before loading the history.
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), startupWindow)
 	defer cancel()
 	go func() {
 		select {
@@ -92,10 +92,34 @@ func (s *Session) observeAGYResume(resume *agyResume) {
 		}
 	}()
 	n, observed := resume.observation.Wait(ctx, s.cmd.Process.Pid)
+	s.publishAGYRecovery(resume.historical, n, observed)
+	if !resume.historical || (observed && n > 1) {
+		return
+	}
+
+	// AGY may first name the conversation in a later redraw, e.g. when
+	// resizing the window. Keep the launch cursor until this process exits.
+	ticker := time.NewTicker(recheckInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.waitDone:
+			return
+		case <-ticker.C:
+			n, observed = resume.observation.Read(s.cmd.Process.Pid)
+			s.publishAGYRecovery(true, n, observed)
+			if observed && n > 1 {
+				return
+			}
+		}
+	}
+}
+
+func (s *Session) publishAGYRecovery(historical bool, n int, observed bool) {
 	result := protocol.PTYRecovery{State: "unconfirmed"}
 	if observed {
 		result.Items = n
-		if resume.historical {
+		if historical {
 			if n > 1 {
 				result.State = "rendered"
 			} else {
@@ -104,7 +128,7 @@ func (s *Session) observeAGYResume(resume *agyResume) {
 		}
 	}
 	s.mu.Lock()
-	if s.exited || s.closed {
+	if s.exited || s.closed || (s.recovery != nil && *s.recovery == result) {
 		s.mu.Unlock()
 		return
 	}

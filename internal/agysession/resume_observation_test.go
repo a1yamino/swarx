@@ -120,3 +120,53 @@ func TestResumeObservationWaitsForLaterRedrawOnExplicitLog(t *testing.T) {
 		t.Fatal("missing later redraw")
 	}
 }
+
+func TestResumeObservationFollowsLateNamedRedraw(t *testing.T) {
+	// Native event order from the 11:42 launch. IDs are anonymized. The first
+	// attributed redraw came over ten minutes after a pair of anonymous frames.
+	const id = "target-session"
+	const pid = 97140
+	file := filepath.Join(t.TempDir(), "cli.log")
+	o, err := BeginResumeObservation("", id, file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	appendRecords := func(records string) {
+		t.Helper()
+		if _, err := f.WriteString(records); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expect := func(phase string, pid, want int, observed bool) {
+		t.Helper()
+		n, ok := o.Read(pid)
+		if n != want || ok != observed {
+			t.Fatalf("%s: Read = (%d,%v), want (%d,%v)", phase, n, ok, want, observed)
+		}
+	}
+
+	appendRecords("I1125 11:42:00.546761      35 server.go:2723] Starting language server process with pid 97140\n" +
+		"I1125 11:42:00.763602     108 common.go:496] Resuming conversation target-session\n" +
+		"I1125 11:42:00.764785      53 conversation_manager.go:1282] Streaming conversation target-session\n" +
+		"I1125 11:42:00.851691     788 manager.go:1190] Full redraw completed (RerenderAll) for conversation  (epoch 0, items 1) in 55ms\n" +
+		"I1125 11:42:00.853690     788 manager.go:1190] Full redraw completed (RerenderAll) for conversation  (epoch 0, items 1) in 1ms\n" +
+		"I1125 11:42:00.860155     920 server.go:1287] Starting conversation update stream for target-session\n")
+	window, expired := context.WithCancel(t.Context())
+	expired()
+	if n, ok := o.Wait(window, pid); n != 0 || ok {
+		t.Fatalf("resume intent and anonymous redraws counted as target: (%d,%v)", n, ok)
+	}
+	appendRecords("I1125 11:52:27.915090     788 manager.go:1190] Full redraw completed (RerenderAll) for conversation target-session (epoch 0, items 45) in 49ms\n")
+	expect("wrong process", pid+1, 0, false)
+	expect("late resize", pid, 45, true)
+	appendRecords("I1125 11:53:01.000000     788 manager.go:1190] Full redraw completed (RerenderAll) for conversation other-session (epoch 1, items 28) in 2ms\n")
+	expect("switched conversation", pid, 0, false)
+	appendRecords("I1125 11:54:10.000000      72 server.go:2723] Starting language server process with pid 97222\n" +
+		"I1125 11:54:10.100000     788 manager.go:1190] Full redraw completed (RerenderAll) for conversation target-session (epoch 0, items 48) in 3ms\n")
+	expect("reused log", pid, 0, false)
+}
