@@ -6,12 +6,14 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 
+	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/daemon"
 	"github.com/a1yamino/swarx/internal/protocol"
 	"github.com/a1yamino/swarx/internal/sessionhook"
@@ -283,72 +285,171 @@ func TestShellSessionBindingResumeAndClearUI(t *testing.T) {
 
 	cli := newDaemonClient(sock)
 	wsDir := t.TempDir()
-	created, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
-		WorkspacePath: wsDir,
-		Title:         "Shell",
-		LeadAgent:     "shell",
-	})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
+	create := func(title string) protocol.Task {
+		t.Helper()
+		created, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
+			WorkspacePath: wsDir, Title: title, LeadAgent: "shell",
+		})
+		if err != nil {
+			t.Fatalf("CreateTask: %v", err)
+		}
+		return created.Task
 	}
-	taskID := created.Task.ID
+	bind := func(taskID, externalID string) {
+		t.Helper()
+		if _, err := cli.BindTaskSession(ctx, taskID, protocol.BindSessionRequest{
+			Provider: "myagent", ExternalSessionID: externalID, Cwd: wsDir,
+			ResumeArgv: []string{"myagent", "--resume", externalID},
+		}); err != nil {
+			t.Fatalf("BindTaskSession: %v", err)
+		}
+	}
+	unselected := create("未选中的会话")
+	bind(unselected.ID, "sess-unselected")
+	cancelled := create("已取消的会话")
+	bind(cancelled.ID, "sess-cancelled")
+	if _, err := cli.CancelTask(ctx, cancelled.ID, protocol.CancelTaskRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	task := create("Shell")
+	taskID := task.ID
 
 	wb := NewWorkbench(cli, wsDir, "")
 	defer wb.DetachPTY()
 	if err := wb.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll: %v", err)
 	}
-	go wb.RunEventLoop(ctx)
+	streamCtx, stopStream := context.WithCancel(ctx)
+	defer stopStream()
+	streamDone := make(chan struct{})
+	go func() {
+		defer close(streamDone)
+		wb.RunEventLoop(streamCtx)
+	}()
 
 	tt := ui.NewTester(wb.View, 1380, 800)
-	waitUI(t, tt, "disconnected shell shows 打开终端 without resume button", func() bool {
-		return wb.uiSnap != nil && tt.HasText("打开终端") && !tt.HasText("恢复 myagent 会话")
+	waitUI(t, tt, "unbound task offers a terminal without creating one", func() bool {
+		return wb.uiSnap != nil && wb.uiTerm == nil && tt.HasText("打开终端")
 	})
-
-	// Bind a non-Codex external CLI session on the daemon; SSE must update the live GUI.
-	if _, err := cli.BindTaskSession(ctx, taskID, protocol.BindSessionRequest{
-		Provider:          "myagent",
-		ExternalSessionID: "sess-900",
-		Cwd:               wsDir,
-		ResumeArgv:        []string{"myagent", "--resume", "sess-900"},
-	}); err != nil {
-		t.Fatalf("BindTaskSession: %v", err)
-	}
-	waitUI(t, tt, "live GUI shows bound provider header and resume/shell buttons", func() bool {
-		return tt.HasText("Shell · myagent") && tt.HasText("恢复 myagent 会话") && tt.HasText("打开空 Shell")
-	})
-
-	// Clicking Resume runs the generic ResumeArgv with real PTY env vars.
-	if err := tt.Click("恢复 myagent 会话"); err != nil {
-		t.Fatalf("click 恢复 myagent 会话: %v", err)
-	}
-	deadline := time.Now().Add(3 * time.Second)
-	var raw []byte
-	for time.Now().Before(deadline) {
-		raw, _ = os.ReadFile(outFile)
-		if len(raw) > 0 && bytes.Count(raw, []byte{0}) >= 5 {
-			break
+	assertHostedSessions := func(taskID, wantID string) {
+		t.Helper()
+		resp, err := cli.ListPTYSessions(ctx, client.ListPTYFilter{TaskID: taskID})
+		if err != nil {
+			t.Fatal(err)
 		}
-		time.Sleep(15 * time.Millisecond)
+		if wantID == "" {
+			if len(resp.Sessions) != 0 {
+				t.Fatalf("unexpected hosted sessions: %+v", resp.Sessions)
+			}
+			return
+		}
+		if len(resp.Sessions) != 1 || resp.Sessions[0].ID != wantID || resp.Sessions[0].Status != protocol.PTYRunning {
+			t.Fatalf("expected one running PTY %s, got %+v", wantID, resp.Sessions)
+		}
 	}
-	parts := strings.Split(string(bytes.TrimSuffix(raw, []byte{0})), "\x00")
-	if len(parts) < 5 {
-		t.Fatalf("resumed command did not write expected record: %q", parts)
+	if err := wb.EnsurePTYAttached(ctx, taskID); err != nil {
+		t.Fatal(err)
 	}
-	wantDir, _ := filepath.EvalSymlinks(wsDir)
-	gotDir, _ := filepath.EvalSymlinks(parts[0])
-	if gotDir != wantDir || parts[1] != taskID || !strings.HasPrefix(parts[2], "pty_") || parts[3] != "--resume" || parts[4] != "sess-900" {
-		t.Fatalf("unexpected resumed process context/argv: %q", parts)
+	assertHostedSessions(taskID, "")
+	assertHostedSessions(unselected.ID, "")
+	assertHostedSessions(cancelled.ID, "")
+
+	if err := tt.Click(cancelled.Title); err != nil {
+		t.Fatal(err)
+	}
+	waitUI(t, tt, "cancelled task is selected", func() bool {
+		return wb.uiSnap != nil && wb.uiTaskID == cancelled.ID && wb.uiSnap.Task.Status == protocol.TaskCancelled
+	})
+	if err := wb.EnsurePTYAttached(ctx, cancelled.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertHostedSessions(cancelled.ID, "")
+	if wb.uiTerm != nil || tt.HasText("正在恢复终端") {
+		t.Fatalf("cancelled task should stay detached: %q", tt.Texts())
+	}
+	if err := tt.Click(task.Title); err != nil {
+		t.Fatal(err)
+	}
+	waitUI(t, tt, "unbound task is selected again", func() bool { return wb.uiTaskID == taskID && tt.HasText("打开终端") })
+	assertLaunch := func(window *Workbench, tester *ui.Tester, externalID string) string {
+		t.Helper()
+		var parts []string
+		waitUI(t, tester, "bound provider automatically starts and attaches its native session", func() bool {
+			raw, _ := os.ReadFile(outFile)
+			parts = strings.Split(string(bytes.TrimSuffix(raw, []byte{0})), "\x00")
+			return window.uiTerm != nil && len(parts) == 5 && parts[2] == window.uiSessionID && parts[4] == externalID && tester.HasText("Shell · myagent")
+		})
+		wantDir, _ := filepath.EvalSymlinks(wsDir)
+		gotDir, _ := filepath.EvalSymlinks(parts[0])
+		if gotDir != wantDir || parts[1] != taskID || parts[2] != window.uiSessionID || parts[3] != "--resume" {
+			t.Fatalf("unexpected resumed process context/argv: %q", parts)
+		}
+		assertHostedSessions(taskID, window.uiSessionID)
+		return window.uiSessionID
+	}
+	// A binding published over SSE starts the actual recorded command in the open window.
+	bind(taskID, "sess-900")
+	firstID := assertLaunch(wb, tt, "sess-900")
+	bind(taskID, "sess-901")
+	waitUI(t, tt, "replacement binding is visible while the running PTY is reused", func() bool {
+		return wb.uiSnap.SessionBinding != nil && wb.uiSnap.SessionBinding.ExternalSessionID == "sess-901" && wb.uiSessionID == firstID
+	})
+	if err := wb.EnsurePTYAttached(ctx, taskID); err != nil {
+		t.Fatal(err)
+	}
+	assertHostedSessions(taskID, firstID)
+
+	tt.Key(ui.Ctrl, ui.KeyD)
+	waitUI(t, tt, "the hosted process exit detaches the terminal", func() bool { return wb.uiTerm == nil })
+	exited, err := cli.GetPTYSession(ctx, firstID)
+	if err != nil || exited.Status != protocol.PTYExited {
+		t.Fatalf("expected PTY %s to exit after foreground EOF: %+v, %v", firstID, exited, err)
+	}
+	if err := cli.DeletePTYSession(ctx, firstID); err != nil {
+		t.Fatal(err)
+	}
+	if err := wb.RefreshAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := wb.EnsurePTYAttached(ctx, taskID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertHostedSessions(taskID, "")
+	assertHostedSessions(unselected.ID, "")
+	assertHostedSessions(cancelled.ID, "")
+	stopStream()
+	<-streamDone
+
+	// A fresh workbench resumes the persisted binding even with a different -cmd for new terminals.
+	cold := NewWorkbench(cli, wsDir, "/usr/bin/false")
+	defer cold.DetachPTY()
+	if err := cold.RefreshAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	coldUI := ui.NewTester(cold.View, 1380, 800)
+	secondID := assertLaunch(cold, coldUI, "sess-901")
+	if secondID == firstID {
+		t.Fatalf("new workbench reused stopped PTY %q", secondID)
 	}
 
-	// Clear binding via daemon API and verify live UI removes the resume action after disconnect.
-	wb.DetachPTY()
+	// Clearing the binding preserves the running PTY and removes the next auto-start.
 	if err := cli.ClearTaskSessionBinding(ctx, taskID); err != nil {
 		t.Fatalf("ClearTaskSessionBinding: %v", err)
 	}
-	waitUI(t, tt, "clearing session binding restores plain 打开终端", func() bool {
-		return wb.uiSnap != nil && wb.uiSnap.SessionBinding == nil && !tt.HasText("恢复 myagent 会话") && tt.HasText("打开终端")
+	if err := cold.RefreshAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertHostedSessions(taskID, secondID)
+	coldUI.Key(ui.Ctrl, ui.KeyD)
+	waitUI(t, coldUI, "clearing session binding restores plain 打开终端", func() bool {
+		return cold.uiSnap != nil && cold.uiSnap.SessionBinding == nil && cold.uiTerm == nil && coldUI.HasText("打开终端")
 	})
+	if err := cli.DeletePTYSession(ctx, secondID); err != nil {
+		t.Fatal(err)
+	}
+	assertHostedSessions(taskID, "")
 }
 
 func TestAGYRecoveryUIOnCompletedTask(t *testing.T) {
@@ -386,12 +487,13 @@ func TestAGYRecoveryUIOnCompletedTask(t *testing.T) {
 		t.Fatalf("create empty AGY database: %v, close: %v", execErr, closeErr)
 	}
 
-	// The foreground stand-in blocks until checking becomes visible, then logs
+	// The foreground stand-in waits for the test to observe checking, then logs
 	// a redraw with the actual PTY process PID and requested conversation ID.
 	const agentScript = `#!/bin/sh
 [ "$1" = "--conversation" ] && [ "$3" = "--log-file" ] || exit 0
-printf 'I1125 10:00:00.000001 123 launcher.go:42] Starting language server process with pid %s\n' "$$" > "$4"
 printf 'hosted AGY fixture ready\n'
+[ -d "${4%/*}" ] || exec /bin/cat
+printf 'I1125 10:00:00.000001 123 launcher.go:42] Starting language server process with pid %s\n' "$$" > "$4"
 while [ ! -f release-redraw ]; do /bin/sleep 0.025; done
 printf 'I1125 10:00:00.000002 123 redraw.go:42] Full redraw completed (RerenderAll) for conversation %s (epoch 1, items 17) in 2ms\n' "$2" >> "$4"
 exec /bin/cat
@@ -445,7 +547,13 @@ exec /bin/cat
 	if err := wb.RefreshAll(ctx); err != nil {
 		t.Fatal(err)
 	}
-	go wb.RunEventLoop(ctx)
+	streamCtx, stopStream := context.WithCancel(ctx)
+	defer stopStream()
+	streamDone := make(chan struct{})
+	go func() {
+		defer close(streamDone)
+		wb.RunEventLoop(streamCtx)
+	}()
 	tt := ui.NewTester(wb.View, 1380, 800)
 	tt.Frame()
 	click := func(label string) {
@@ -457,14 +565,9 @@ exec /bin/cat
 	if wb.uiTaskID != bound.Task.ID {
 		click(bound.Task.Title)
 	}
-	const resumeButton = "恢复 Antigravity 会话"
-	waitUI(t, tt, "completed task can resume its bound session", func() bool {
-		return wb.uiSnap != nil && wb.uiSnap.Task.Status == protocol.TaskCompleted && tt.HasText(resumeButton) && !tt.HasText("打开空 Shell")
-	})
-	click(resumeButton)
 	const conflict = "请先备份该会话文件"
-	waitUI(t, tt, "actionable shadow conflict and retry in the terminal pane", func() bool {
-		return tt.HasText(conflict) && tt.HasText("重试恢复")
+	waitUI(t, tt, "selecting a completed task attempts recovery and shows the actionable conflict", func() bool {
+		return wb.uiSnap != nil && wb.uiSnap.Task.Status == protocol.TaskCompleted && tt.HasText(conflict) && tt.HasText("重试恢复")
 	})
 	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
 		t.Fatalf("shadowed recovery must not spawn AGY, log stat: %v", err)
@@ -475,6 +578,7 @@ exec /bin/cat
 	})
 	click("打开终端")
 	waitUI(t, tt, "ordinary PTY opened", func() bool { return wb.uiTerm != nil && wb.uiSessionID != "" })
+	ordinaryID := wb.uiSessionID
 	click(bound.Task.Title)
 	waitUI(t, tt, "shadow conflict remains visible on return", func() bool {
 		return wb.uiTaskID == bound.Task.ID && tt.HasText(conflict) && tt.HasText("重试恢复")
@@ -483,36 +587,108 @@ exec /bin/cat
 	if err := os.Rename(shadowDB, shadowDB+".fixture-backup"); err != nil {
 		t.Fatal(err)
 	}
+	if err := wb.RefreshAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := wb.EnsurePTYAttached(ctx, bound.Task.ID); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText(conflict) || !tt.HasText("重试恢复") || wb.uiTerm != nil {
+		t.Fatalf("refresh must keep the failure visible until explicit retry: %q", tt.Texts())
+	}
+	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+		t.Fatalf("refresh must not spawn AGY before explicit retry, log stat: %v", err)
+	}
+	hasRecovery := func(state string, items int) bool {
+		return slices.ContainsFunc(wb.uiSessions, func(session protocol.PTYSession) bool {
+			return session.ID == wb.uiSessionID && session.Recovery != nil && session.Recovery.State == state && session.Recovery.Items == items
+		})
+	}
+	noStatusBanner := func() bool {
+		return !tt.HasText("正在核对 AGY 会话历史") && !tt.HasText("AGY 报告已渲染") && !tt.HasText("暂时无法确认 AGY")
+	}
 	click("重试恢复")
-	const checking = "正在核对 AGY 会话历史"
-	waitUI(t, tt, "real resumed PTY is attached and the checking state is visible", func() bool {
-		return wb.uiTerm != nil && strings.Contains(wb.uiTerm.Text(), "hosted AGY fixture ready") && tt.HasText(checking) && !tt.HasText(conflict)
+	waitUI(t, tt, "real resumed PTY attaches and checking has no status banner", func() bool {
+		return wb.uiTerm != nil && strings.Contains(wb.uiTerm.Text(), "hosted AGY fixture ready") && hasRecovery("checking", 0) && noStatusBanner() && !tt.HasText(conflict)
 	})
 	restoredID := wb.uiSessionID
 	if err := os.WriteFile(filepath.Join(wsDir, "release-redraw"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	const rendered = "AGY 报告已渲染 17 项会话内容。"
-	waitUI(t, tt, "AGY redraw evidence reaches the open terminal via SSE", func() bool {
-		return wb.uiSessionID == restoredID && tt.HasText(rendered) && !tt.HasText(checking)
+	waitUI(t, tt, "AGY redraw evidence reaches the open terminal via SSE without a banner", func() bool {
+		return wb.uiSessionID == restoredID && hasRecovery("rendered", 17) && noStatusBanner()
 	})
 	click(other.Task.Title)
 	waitUI(t, tt, "ordinary PTY has no AGY recovery notice", func() bool {
-		return wb.uiTaskID == other.Task.ID && wb.uiTerm != nil && wb.uiSessionID != restoredID && !tt.HasText(rendered) && !tt.HasText(checking)
+		return wb.uiTaskID == other.Task.ID && wb.uiTerm != nil && wb.uiSessionID == ordinaryID && noStatusBanner()
 	})
 	click(bound.Task.Title)
 	waitUI(t, tt, "return shows the bound PTY and its own recovery state", func() bool {
-		return wb.uiSessionID == restoredID && tt.HasText(rendered)
+		return wb.uiSessionID == restoredID && hasRecovery("rendered", 17) && noStatusBanner()
 	})
 	oldView := wb.uiTerm
 	click("终端操作")
 	click("重连终端")
 	waitUI(t, tt, "reattaching the same PTY retains current metadata", func() bool {
-		return wb.uiTerm != nil && wb.uiTerm != oldView && wb.uiSessionID == restoredID && tt.HasText(rendered)
+		return wb.uiTerm != nil && wb.uiTerm != oldView && wb.uiSessionID == restoredID && hasRecovery("rendered", 17) && noStatusBanner()
 	})
 	snap, err := cli.GetTask(ctx, bound.Task.ID)
 	if err != nil || snap.Task.Status != protocol.TaskCompleted {
 		t.Fatalf("resuming a terminal must keep the task completed: %+v, %v", snap, err)
+	}
+
+	click(other.Task.Title)
+	waitUI(t, tt, "ordinary task is selected before binding AGY", func() bool { return wb.uiSessionID == ordinaryID })
+	tt.Type("exit")
+	tt.Key(0, ui.KeyEnter)
+	waitUI(t, tt, "ordinary terminal closed", func() bool { return wb.uiTaskID == other.Task.ID && wb.uiTerm == nil })
+	exited, err := cli.GetPTYSession(ctx, ordinaryID)
+	if err != nil || exited.Status != protocol.PTYExited {
+		t.Fatalf("expected shell PTY %s to exit: %+v, %v", ordinaryID, exited, err)
+	}
+	if err := cli.DeletePTYSession(ctx, ordinaryID); err != nil {
+		t.Fatal(err)
+	}
+	// The parent of this configured log is a file, so observation is unavailable
+	// on startup. The foreground session itself can still render its prompt.
+	unavailableLog := filepath.Join(wsDir, "release-redraw", "unavailable.log")
+	const unconfirmedID = "fbcde123-1234-4234-9234-123456789abc"
+	if _, err := cli.BindTaskSession(ctx, other.Task.ID, protocol.BindSessionRequest{
+		Provider: protocol.AgentAntigravity, Cwd: wsDir, ExternalSessionID: unconfirmedID,
+		ResumeArgv: []string{"agy", "--conversation", unconfirmedID, "--log-file", unavailableLog},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitUI(t, tt, "unconfirmed recovery retains its state without blocking the terminal or adding a warning", func() bool {
+		return wb.uiTaskID == other.Task.ID && wb.uiSessionID != ordinaryID && wb.uiTerm != nil &&
+			strings.Contains(wb.uiTerm.Text(), "hosted AGY fixture ready") && hasRecovery("unconfirmed", 0) && noStatusBanner()
+	})
+	click("终端操作")
+	waitUI(t, tt, "unconfirmed recovery is readable on demand", func() bool {
+		return tt.HasText("暂时无法确认 AGY 是否已显示会话历史")
+	})
+	tt.Key(0, ui.KeyEscape)
+	waitUI(t, tt, "terminal menu closes without leaving a warning", noStatusBanner)
+
+	// Exercise the renderer with the empty wire state without waiting for the
+	// native observation timeout. The earlier checks use live daemon updates.
+	stopStream()
+	<-streamDone
+	wb.ptyMu.Lock()
+	wb.mu.Lock()
+	for i := range wb.store.ptySessions {
+		if wb.store.ptySessions[i].ID == wb.uiSessionID {
+			wb.store.ptySessions[i].Recovery = &protocol.PTYRecovery{State: "empty", Items: 1}
+			break
+		}
+	}
+	wb.store.bump()
+	wb.mu.Unlock()
+	wb.ptyMu.Unlock()
+	tt.Frame()
+	if !tt.HasText("已发现旧会话历史") || !tt.HasText("当前终端可能是空对话") || wb.uiTerm == nil {
+		t.Fatalf("empty recovery should warn above the live terminal: %q", tt.Texts())
 	}
 }
 

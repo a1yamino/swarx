@@ -59,7 +59,7 @@ func parseTaskFlagFromArgs(args []string) string {
 func main() {
 	socketFlag := flag.String("socket", client.DefaultSocketPath(), "path to swarxd Unix socket (default: $SWARX_SOCKET or ~/.local/state/swarx/swarxd.sock)")
 	workspaceFlag := flag.String("workspace", "", "default workspace directory when starting a new foreground PTY session")
-	cmdFlag := flag.String("cmd", "", "override the foreground command (defaults to the selected task lead)")
+	cmdFlag := flag.String("cmd", "", "override the command for a new terminal (resuming uses the bound session command)")
 	taskFlag := flag.String("task", "", "focus the given task ID on startup")
 	verifyStartup := flag.Bool("verify-startup", false, "verify libghostty-vt loading and notification capability inside App.WhenReady, then exit")
 	bundleOut := flag.String("bundle-app", "", "build a minimal macOS .app bundle at the target path (with CFBundleIdentifier, AppIcon.icns, and libghostty-vt.dylib) and exit")

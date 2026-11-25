@@ -47,25 +47,25 @@ type taskProfileList struct {
 }
 
 type workbenchStore struct {
-	version      uint64
-	connected    bool
-	connError    string
-	daemonInfo   protocol.HealthResponse
-	tasks        []protocol.Task
-	activeTaskID string
-	snapshots    map[string]protocol.TaskSnapshot
-	boards       map[string][]protocol.BoardPost
-	inboxes      map[string]protocol.InboxResponse
-	diffs        map[string][]protocol.BranchDiff
-	profiles     map[string]taskProfileList
-	baseProfiles []protocol.ProfileView
-	candidates   []protocol.DetectedCLI
-	activities   map[string][]protocol.WorkerActivityEvent
-	escalations  map[string]int64 // taskID -> board seq of live SSE escalation (0 if seq unknown)
-	ptySessions  []protocol.PTYSession
-	prevMode     map[string]protocol.ApprovalMode
-	termPool     map[string]*cachedTerminal
-	resumeIssues map[string]terminalResumeIssue
+	version        uint64
+	connected      bool
+	connError      string
+	daemonInfo     protocol.HealthResponse
+	tasks          []protocol.Task
+	activeTaskID   string
+	snapshots      map[string]protocol.TaskSnapshot
+	boards         map[string][]protocol.BoardPost
+	inboxes        map[string]protocol.InboxResponse
+	diffs          map[string][]protocol.BranchDiff
+	profiles       map[string]taskProfileList
+	baseProfiles   []protocol.ProfileView
+	candidates     []protocol.DetectedCLI
+	activities     map[string][]protocol.WorkerActivityEvent
+	escalations    map[string]int64 // taskID -> board seq of live SSE escalation (0 if seq unknown)
+	ptySessions    []protocol.PTYSession
+	prevMode       map[string]protocol.ApprovalMode
+	termPool       map[string]*cachedTerminal
+	resumeAttempts map[string]terminalResumeAttempt
 
 	attachedSessionID string
 	attachedTaskID    string
@@ -187,6 +187,7 @@ type Workbench struct {
 	uiConn             *remotePTYConn
 	uiSessionID        string
 	uiResumeIssue      string
+	uiResumeAttempted  bool
 	uiNotice           string
 	uiPendingToasts    []ui.Toast
 }
@@ -219,16 +220,16 @@ func NewWorkbench(cli *client.Client, workspaceDir, defaultCmd string) *Workbenc
 			workerOpsPending:     make(map[string]bool),
 		},
 		store: workbenchStore{
-			snapshots:    make(map[string]protocol.TaskSnapshot),
-			boards:       make(map[string][]protocol.BoardPost),
-			inboxes:      make(map[string]protocol.InboxResponse),
-			diffs:        make(map[string][]protocol.BranchDiff),
-			profiles:     make(map[string]taskProfileList),
-			activities:   make(map[string][]protocol.WorkerActivityEvent),
-			escalations:  make(map[string]int64),
-			prevMode:     make(map[string]protocol.ApprovalMode),
-			termPool:     make(map[string]*cachedTerminal),
-			resumeIssues: make(map[string]terminalResumeIssue),
+			snapshots:      make(map[string]protocol.TaskSnapshot),
+			boards:         make(map[string][]protocol.BoardPost),
+			inboxes:        make(map[string]protocol.InboxResponse),
+			diffs:          make(map[string][]protocol.BranchDiff),
+			profiles:       make(map[string]taskProfileList),
+			activities:     make(map[string][]protocol.WorkerActivityEvent),
+			escalations:    make(map[string]int64),
+			prevMode:       make(map[string]protocol.ApprovalMode),
+			termPool:       make(map[string]*cachedTerminal),
+			resumeAttempts: make(map[string]terminalResumeAttempt),
 		},
 	}
 	w.boardMDOpts = markdown.Options{
@@ -512,6 +513,11 @@ func (w *Workbench) refreshTaskDetails(ctx context.Context, taskID string, loadP
 	}
 
 	w.mu.Lock()
+	previous := w.store.snapshots[taskID]
+	bindingChanged := !sameResumeBinding(previous.SessionBinding, snap.SessionBinding)
+	if bindingChanged {
+		delete(w.store.resumeAttempts, taskID)
+	}
 	w.store.snapshots[taskID] = snap
 	w.store.boards[taskID] = boardPosts
 	w.store.inboxes[taskID] = inbox
@@ -554,9 +560,13 @@ func (w *Workbench) refreshTaskDetails(ctx context.Context, taskID string, loadP
 	if snap.Task.LeadApprovalMode != protocol.ApprovalAlwaysAllow && snap.Task.LeadApprovalMode.Valid() {
 		w.store.prevMode[taskID] = snap.Task.LeadApprovalMode
 	}
+	restoreNewBinding := bindingChanged && canResumeTask(snap) && w.store.activeTaskID == taskID && !w.store.windowClosed
 	w.store.bump()
 	w.mu.Unlock()
 	w.requestRedraw()
+	if restoreNewBinding {
+		return w.EnsurePTYAttached(ctx, taskID)
+	}
 	return nil
 }
 
@@ -823,11 +833,11 @@ func (w *Workbench) syncUIState() {
 		w.uiSessionID = w.store.attachedSessionID
 	}
 	w.uiResumeIssue = ""
-	if issue, ok := w.store.resumeIssues[activeID]; ok {
-		if binding := w.store.snapshots[activeID].SessionBinding; binding != nil &&
-			binding.Provider == issue.binding.Provider && binding.ExternalSessionID == issue.binding.ExternalSessionID &&
-			binding.UpdatedAt.Equal(issue.binding.UpdatedAt) {
+	w.uiResumeAttempted = false
+	if issue, ok := w.store.resumeAttempts[activeID]; ok {
+		if sameResumeBinding(w.store.snapshots[activeID].SessionBinding, issue.binding) {
 			w.uiResumeIssue = issue.message
+			w.uiResumeAttempted = true
 		}
 	}
 
@@ -985,6 +995,9 @@ func (w *Workbench) selectTask(taskID string) {
 	}
 	w.mu.Lock()
 	changed := w.store.activeTaskID != taskID
+	if changed && w.store.resumeAttempts[taskID].message == "" {
+		delete(w.store.resumeAttempts, taskID)
+	}
 	w.store.activeTaskID = taskID
 	w.mu.Unlock()
 	if changed {
@@ -1597,6 +1610,9 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 			}
 			moreBtn := swarxIconButton(c.Key("terminal-tools"), p, iconMore, 28, "终端操作", false)
 			moreBtn.PopoverMenuButton(func(m *ui.Menu) {
+				if detail, warn := w.terminalRecoveryNotice(); detail != "" && !warn {
+					m.Item(detail).Disabled(true)
+				}
 				if m.Item("搜索终端").Disabled(w.uiTerm == nil).Chosen() {
 					w.toggleTerminalFind()
 				}
@@ -1632,12 +1648,8 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 			})
 		})
 
-		if notice, warn := w.terminalRecoveryNotice(); notice != "" {
-			background := p.SurfaceSubtle
-			if warn {
-				background = p.WarningTint
-			}
-			ui.Column(c.Key("term-recovery-notice")).FillWidth().Padding(8, 12).Background(background).Children(func() {
+		if notice, warn := w.terminalRecoveryNotice(); warn {
+			ui.Column(c.Key("term-recovery-notice")).FillWidth().Padding(8, 12).Background(p.WarningTint).Children(func() {
 				ui.Text(c, notice).FontSize(12).TextColor(t.Text).FillWidth().Wrap().Selectable()
 			})
 		}
@@ -1681,7 +1693,7 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 			status := w.uiSnap.Task.Status
 			canStart := !status.Terminal()
 			binding := w.uiSnap.SessionBinding
-			canResume := binding != nil && len(binding.ResumeArgv) > 0 && (canStart || status == protocol.TaskCompleted)
+			canResume := canResumeTask(*w.uiSnap)
 			if canResume {
 				providerLabel = formatAgentName(binding.Provider)
 				hint = fmt.Sprintf("已记录 %s 会话", providerLabel)
@@ -1700,7 +1712,10 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 				}
 			}
 			var actions func()
-			if canResume || canStart {
+			title := "终端未连接"
+			if canResume && !w.uiResumeAttempted {
+				title = "正在恢复终端…"
+			} else if canResume || canStart {
 				actions = func() {
 					if canResume {
 						label := fmt.Sprintf("恢复 %s 会话", providerLabel)
@@ -1720,7 +1735,7 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 					}
 				}
 			}
-			swarxEmptyState(c, p, iconTerminal, "终端未连接", subtitle, actions)
+			swarxEmptyState(c, p, iconTerminal, title, subtitle, actions)
 		} else {
 			ui.Box(c).Grow(1).FillWidth()
 		}

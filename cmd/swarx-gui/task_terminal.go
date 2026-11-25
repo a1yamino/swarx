@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,9 +30,20 @@ type cachedTerminal struct {
 	lastUsed  time.Time
 }
 
-type terminalResumeIssue struct {
+type terminalResumeAttempt struct {
 	binding *protocol.SessionBinding
 	message string
+}
+
+func canResumeTask(snap protocol.TaskSnapshot) bool {
+	return snap.SessionBinding != nil && len(snap.SessionBinding.ResumeArgv) > 0 &&
+		(!snap.Task.Status.Terminal() || snap.Task.Status == protocol.TaskCompleted)
+}
+
+func sameResumeBinding(a, b *protocol.SessionBinding) bool {
+	return a == b || (a != nil && b != nil && a.Provider == b.Provider &&
+		a.ExternalSessionID == b.ExternalSessionID && a.UpdatedAt.Equal(b.UpdatedAt) &&
+		a.Cwd == b.Cwd && slices.Equal(a.ResumeArgv, b.ResumeArgv))
 }
 
 func agyHistoryConflict(err error) *protocol.Error {
@@ -110,7 +122,7 @@ func (w *Workbench) ensureAutoSessionHooksOnce() {
 
 // A task switch and an SSE refresh can both request a connection. Serialize
 // the lookup and start so they reuse the same hosted session and LRU view pool.
-func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, action terminalAction) error {
+func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, action terminalAction) (err error) {
 	w.ptyMu.Lock()
 	defer w.ptyMu.Unlock()
 
@@ -129,6 +141,23 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 	if !active {
 		return nil
 	}
+
+	// Keep automatic failures visible until a retry or a new binding. This
+	// also covers list and attach errors before a terminal view is available.
+	defer func() {
+		if err == nil || (action != findTerminal && action != resumeTerminal) || !canResumeTask(snap) {
+			return
+		}
+		message := fmt.Sprintf("恢复会话失败：%v", err)
+		if problem := agyHistoryConflict(err); problem != nil {
+			message = problem.Message
+		}
+		w.mu.Lock()
+		w.store.resumeAttempts[taskID] = terminalResumeAttempt{binding: snap.SessionBinding, message: message}
+		w.store.bump()
+		w.mu.Unlock()
+		w.requestRedraw()
+	}()
 
 	sessions, err := w.refreshPTYSessionsLocked(ctx)
 	if err != nil {
@@ -152,15 +181,23 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 		}
 	}
 
-	if target == "" {
-		// Clear active view pointer & drop any stale cache for this task without
-		// closing unrelated tasks' cached terminal views.
-		var stale *cachedTerminal
-		w.mu.Lock()
-		if w.store.activeTaskID != taskID || w.store.windowClosed {
-			w.mu.Unlock()
-			return nil
+	w.mu.Lock()
+	if w.store.activeTaskID != taskID || w.store.windowClosed {
+		w.mu.Unlock()
+		return nil
+	}
+	snap, hasTask = w.store.snapshots[taskID]
+	if action == findTerminal && canResumeTask(snap) {
+		attempt := w.store.resumeAttempts[taskID]
+		if target != "" {
+			w.store.resumeAttempts[taskID] = terminalResumeAttempt{binding: snap.SessionBinding}
+		} else if !sameResumeBinding(attempt.binding, snap.SessionBinding) {
+			action = resumeTerminal
 		}
+	}
+	var stale *cachedTerminal
+	if target == "" {
+		// Drop the stale view for this task; keep other tasks' cached views.
 		if w.store.attachedTaskID != "" {
 			w.store.attachedTerm, w.store.attachedConn = nil, nil
 			w.store.attachedTaskID, w.store.attachedSessionID = "", ""
@@ -171,11 +208,13 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 				delete(w.store.termPool, taskID)
 			}
 		}
-		w.mu.Unlock()
-		if stale != nil {
-			closeTerminalView(stale.term, stale.conn)
-		}
+	}
+	w.mu.Unlock()
+	if stale != nil {
+		closeTerminalView(stale.term, stale.conn)
+	}
 
+	if target == "" {
 		if action != startTerminal && action != resumeTerminal && action != openShellTerminal {
 			w.requestRedraw()
 			return nil
@@ -189,23 +228,16 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 			return err
 		}
 		created, err := w.client.CreatePTYSession(ctx, req)
-		w.mu.Lock()
-		if action == resumeTerminal {
-			if problem := agyHistoryConflict(err); problem != nil && snap.SessionBinding != nil {
-				w.store.resumeIssues[taskID] = terminalResumeIssue{binding: snap.SessionBinding, message: problem.Message}
-			} else {
-				delete(w.store.resumeIssues, taskID)
-			}
-		}
-		if created != nil {
-			w.store.ptySessions = append(w.store.ptySessions, created.Session)
-			w.store.bump()
-		}
-		w.mu.Unlock()
 		if err != nil {
-			w.requestRedraw()
 			return err
 		}
+		w.mu.Lock()
+		if action == resumeTerminal && snap.SessionBinding != nil {
+			w.store.resumeAttempts[taskID] = terminalResumeAttempt{binding: snap.SessionBinding}
+		}
+		w.store.ptySessions = append(w.store.ptySessions, created.Session)
+		w.store.bump()
+		w.mu.Unlock()
 		target = created.Session.ID
 	} else if action != reconnectTerminal && cachedEntry != nil && cachedEntry.sessionID == target {
 		// Fast 0ms LRU cache hit!
@@ -313,7 +345,7 @@ func (w *Workbench) terminalRecoveryNotice() (message string, warn bool) {
 		case "empty":
 			return fmt.Sprintf("已发现旧会话历史。AGY 在核对期间仅报告渲染 %d 项，当前终端可能是空对话。", session.Recovery.Items), true
 		case "unconfirmed":
-			return "暂时无法确认 AGY 是否已显示会话历史。", true
+			return "暂时无法确认 AGY 是否已显示会话历史。", false
 		}
 	}
 	return "", false
@@ -398,15 +430,6 @@ func (w *Workbench) leadTerminalRequest(snap protocol.TaskSnapshot, action termi
 		Cols: 100, Rows: 30,
 		Env: map[string]string{"SWARX_SOCKET": w.client.SocketPath(), "SWARX_TASK_ID": task.ID, "PATH": os.Getenv("PATH")},
 	}
-	if w.defaultCmd != "" {
-		req.Command = w.defaultCmd
-		return req, nil
-	}
-
-	if action == openShellTerminal {
-		return w.loginShellRequest(req, snap.Workspace.RootPath)
-	}
-
 	// Generic resume path: when an external CLI bound a resumable command for
 	// this task (via `swarx session bind` or a CLI hook), execute it directly
 	// without hardcoding any specific agent CLI.
@@ -426,6 +449,15 @@ func (w *Workbench) leadTerminalRequest(snap protocol.TaskSnapshot, action termi
 		}
 		req.Cwd = pickExistingDir(snap.SessionBinding.Cwd, req.Cwd, w.workspaceDir)
 		return req, nil
+	}
+
+	if w.defaultCmd != "" {
+		req.Command = w.defaultCmd
+		return req, nil
+	}
+
+	if action == openShellTerminal {
+		return w.loginShellRequest(req, snap.Workspace.RootPath)
 	}
 
 	rawLead := strings.TrimSpace(task.LeadAgent)
@@ -559,6 +591,7 @@ func (w *Workbench) terminalExited(id string, code int) {
 // Detaching releases all local window views and cached attachments. The daemon owns the processes.
 func (w *Workbench) DetachPTY() {
 	w.mu.Lock()
+	clear(w.store.resumeAttempts)
 	oldTerm, oldConn := w.store.attachedTerm, w.store.attachedConn
 	w.store.attachedTerm, w.store.attachedConn = nil, nil
 	w.store.attachedSessionID, w.store.attachedTaskID = "", ""
