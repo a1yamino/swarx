@@ -13,14 +13,26 @@
 2. **「终端 / 原生对话 / Swarm 任务 / 历史入口」四合一强绑定**：桌面端左侧栏把四个生命周期完全不同的实体绑成 1:1；一旦用户在终端内执行 `/new` 或 `/resume`，列表标题、任务绑定与状态立即错位。
 3. **纯 Skill 场景下的人机介入断层**：任务默认 `manual` 审批模式导致频繁打断；且当 Lead 未处于 `swarm_wait` 阻塞态时，后台成员等待用户输入没有系统通知与轻量交互入口，只能等用户主动追问或切回终端敲命令。
 
+### 现状基线核对（对照当前实现）
+
+结合 `8efac76` 与 `ffacbb0` 已落地的 GUI 改动，当前代码基线核对如下，避免重复建设并锁定真缺口：
+
+| 模块 | 当前代码状态 | 剩余核心缺口 / 缺陷 |
+| :--- | :--- | :--- |
+| **R1 任务续跑** | 未实施 | `TaskCompleted.Terminal()` 仍返回 `true`；结单后 `SpawnWorker`、`ReuseTaskID`、右栏控件锁死；验收扫描未按结单帖划分轮次。 |
+| **R3 默认授权** | 未实施（GUI 存在硬编码） | `policy.yaml` 无配置级默认审批/合入开关；MCP 入口未明确拒绝前台传参提权；桌面端新建与恢复原生历史硬编码了 `ApprovalLeadDelegated`（违背 L1）。 |
+| **R4 托盘伴侣** | 骨架已落地（约 65%） | 点击系统通知在主窗关闭时仍强制拉起大主窗；`OnSecondInstance` 未忽略纯 `--tray` 参数；328px 浮窗缺少审批模式快切、红线标识、一键合入及熔断/成员失败卡。 |
+| **R2 侧栏减负** | 仅完成 `⌘K` 原生历史雏形（约 25%） | 左栏仍 1:1 绑定 `Task` 对话列表；`agy` 原生历史缺少 `--conversation <id>`，点击历史会往 `tasks` 表写入假任务；右栏未解耦历史协作切换。 |
+| **Agent 四态灯** | 未实施 | 仅支持灰空心/绿/黄/红，所有存活 PTY 统一亮绿灯，无法区分空闲、执行中、等待确认与错误退出。 |
+
 ### 需求总览
 
 | 编号 | 需求主题 | 核心痛点 | 目标方向 | 建议优先级 |
 | :--- | :--- | :--- | :--- | :--- |
-| **R1** | 任务「已完工」支持原任务续跑与多轮协作 | 一结单即锁死，无法在同一对话继续下一阶段 | 把 `completed` 改为可重开的「本轮已结单/待命」态，按结单帖划分轮次边界 | P0（建议先做） |
-| **R3** | 优先让 Lead 全盘决策（流畅度优先） | 默认 `manual` 导致纯 Skill 频繁卡人切终端审批 | 支持配置级 `default_approval_mode`，常规权限与细节由 Lead 决断，确定性红线兜底 | P0（建议先做） |
-| **R4** | 轻量状态栏托盘伴侣与紧凑审批/决策浮窗 | 纯 Skill 下后台卡住无感知、缺少轻量交互入口 | 复用现有 `mygo` 托盘与通知能力，提供静默托盘模式与置顶待办小窗 | P1 |
-| **R2** | 桌面端侧栏减负与原生历史检索 | 左侧「对话列表」与终端 `/new` 冲突 | 左栏改为按项目聚合的活跃 Agent 标签，历史靠原生会话只读检索 + 右侧协作历史 | P2 |
+| **R1** | 任务「已完工」支持原任务续跑与多轮协作 | 一结单即锁死，无法在同一对话继续下一阶段 | 把 `completed` 改为可重开的「本轮已结单/待命」态，按结单帖与 `round` 划分轮次边界 | P0（建议先做） |
+| **R3** | 优先让 Lead 全盘决策（流畅度优先） | 默认 `manual` 导致纯 Skill 频繁卡人切终端审批 | 支持配置级 `default_approval_mode` 与 `default_allow_lead_merge`，常规权限由 Lead 决断，确定性红线兜底 | P0（建议先做） |
+| **R4** | 轻量状态栏托盘伴侣与紧凑审批/决策浮窗 | 纯 Skill 下后台卡住无感知、缺少轻量交互入口 | 复用 `mygo` 托盘与通知底座，完善静默伴侣通知路由与置顶待办浮窗全量卡片 | P1 |
+| **R2 + 四态灯** | 桌面端侧栏减负、Agent 四态指示灯与原生历史检索 | 左侧「对话列表」与终端 `/new` 冲突、终端状态粒度不足 | 左栏重构为按项目聚合的四态 Agent 标签（蓝/绿/黄/红），全局原生历史只读检索 + 右侧协作历史切换 | P2 |
 
 ---
 
@@ -159,19 +171,69 @@
 
 ---
 
-## 六、建议实施顺序与待拍板设计点
+## 六、Agent 标签四态状态机与指示灯规范
 
-### 建议分阶段路线
+在 R2 重构后，左侧栏项目下的每一行都是一个 **Agent 标签**（承载前台托管 PTY 终端，并动态关联其最近发起的活跃 Swarm 协作）。为保证唯一真相源（AGENT-LINT L3），四态状态机在 `swarxd`（`ptyhost` + `Coordinator`）与桌面端聚合层共享同一套确定性规则。
 
-1. **第一阶段（先治卡顿与断流）：R3 + R1**
-   - 优先落配置级 `default_approval_mode` 与「已完工任务可重开续跑」，先把纯 Skill 和工作台日常使用中最频繁的“动辄暂停审批”和“一结单就不能继续干”两个断点打通。
-2. **第二阶段（补齐纯 Skill 兜底触达）：R4**
-   - 在现有 `swarx-gui` 托盘与通知底座上补出 `--tray` 伴侣模式与紧凑待办审批/回复浮窗，解决无人值守等待与红线审批痛点。
-3. **第三阶段（桌面端交互重构）：R2**
-   - 把桌面工作台左栏重构为项目下活跃 Agent 标签，接入原生会话历史只读检索与右侧协作历史切换。
+### 1. 四态定义、色值与优先级
 
-### 开工前需明确的开放设计点
+优先级严格为：**红色 `error` > 黄色 `waiting` > 绿色 `working` > 蓝色 `idle`**。
 
-- **R1 同名成员约束**：原任务重开新一轮后，若新一轮想复用上一轮同名成员（如 `@verifier`），是自动允许覆盖/接续旧成员记录、还是要求优先 `retry` 旧成员或换名 `spawn`？
-- **R4 托盘拉起时机与窗口形态**：托盘伴侣是作为独立常驻后台（如登录自启或由 `swarxd` / `swarx` 按配置按需拉起），还是由用户显式启动？紧凑浮窗采用独立小窗还是菜单栏下方弹出面板（Popover）？
-- **R2 原生历史读取边界**：历史抽屉扫描原生会话目录时，是否需要限制扫描窗口/条数以保证首屏秒开，以及对敏感项目路径的排除规则。
+| 状态 | 指示灯颜色 | B1 Dark / Light 色值 | 触发条件（前台终端 + 关联活跃 Swarm 聚合） | 逆向恢复条件（L3 闭环） |
+| :--- | :--- | :--- | :--- | :--- |
+| **`error`** | 红色 | `#F87171` / `#DC2626` | ① 托管 PTY 非零退出（`exit_code != 0`）、启动/恢复失败（如 AGY `agy_history_shadowed` / `empty`）或 daemon 断连；<br>② 关联活跃任务存在 `WorkerFailed` / `WorkerQuotaExhausted`、未解决 `PostEscalation`（3 轮熔断）、或 `merge_conflict` / `dirty_worktree` / `sha_drift`。 | 重启/重连终端、或重试/切换预设/停止异常成员、或发帖/通过验证解除熔断与冲突后立即回退。 |
+| **`waiting`** | 黄色 | `#FBBF24` / `#D97706` | ① 前台 CLI 通过生命周期 Hook 上报等待用户确认/输入（如 `Notification` / `PermissionRequest`）；<br>② 关联活跃任务存在 `PendingPermissions`（含不可委托红线，通过卡片红色徽标区分）、未答复 `PostClarification`、或待授权 `WaitingMerge` / `TaskWaitingConfirmation` / `TaskWaitingMerge`。 | 用户向 PTY 键入响应 / 回合继续；或权限审批完成、澄清已回复、合入已授权后立即回退。 |
+| **`working`** | 绿色 | `#34D399` / `#16A34A` | ① 前台 CLI Hook 上报回合执行中（`UserPromptSubmit` / `PreToolUse`）；<br>② 无 Hook 兜底：PTY 存活且处于有效输出活动期（防重绘抖动）或 Shell 前台进程组正在运行子命令；<br>③ 关联活跃任务存在 `WorkerStarting` / `WorkerRunning` 后台成员（即使前台已停在提示符）。 | 前台回合结束（`Stop` Hook）或 PTY 输出静默超时（3s），且后台无活跃成员时回落至 `idle`。 |
+| **`idle`** | 蓝色 | `#60A5FA` / `#2563EB` | 健康待命默认态：前台终端存活在提示符、无前台回合、无后台活跃成员、无阻塞与错误；含关联任务处于 R1「本轮已结单/待命（`completed`）」态、或 PTY 正常退出（`exit_code == 0`）及尚未启动的离线标签。 | 发起新输入/回合、派生后台成员或出现阻塞/异常时跃迁。 |
+
+> **视觉与无障碍细则**：
+> - **不可委托红线权限（如 `git push`）**：归属 **黄色 `waiting`**（系统正常拦截并等待人工拍板，而非程序故障），在待办卡片与托盘浮窗中使用红色「红线 · 需人工确认」胶囊强调高危级别，保持“红 = 报错/故障、黄 = 等人确认”的语义纯净。
+> - **离线/正常退出标签**：仍使用 **蓝色 `idle`** 语义，但灯体渲染为半透明蓝圈（区别于在线实心蓝点）并配合偏暗标签字色，避免无谓告警又清晰区分进程是否存活。
+> - **诊断信息可查**：悬停标签时在 Tooltip 展示中文原因（如 `工作中 · 前台输出 + 2 名后台成员`、`异常 · 终端退出码 1`），不依赖单一颜色传递状态。
+
+### 2. 双层信号采集架构（禁向 PTY 注入命令、防 SSE 风暴）
+
+1. **第一层（精确真相源）：CLI 生命周期 Hook**
+   - 扩展 `swarx session hook <provider> [--event <kind>]` 接收 `SessionStart`、`UserPromptSubmit` / `PreToolUse`（→ `working`）、`Notification` / `PermissionRequest`（→ `waiting`）、`Stop` / `SessionEnd`（→ `idle`）。
+   - 受 `SWARX_PTY_SESSION_ID` 与 `SWARX_SOCKET` 保护，外部终端零开销 no-op；仅在状态跃迁时通过 `POST /v1/pty/sessions/{id}/activity` 更新服务端状态并推一次 `StreamPTYUpdated`。
+   - 用户向 PTY `WriteInput` 输入数据时，服务端自动清除该会话粘滞的 `waiting` 标记。
+2. **第二层（通用兜底，覆盖 AGY / Shell / 自定义 CLI）**
+   - Shell 标签通过前台进程组（`tcgetpgrp`）区分提示符空闲与子命令运行；
+   - 未接 Turn Hook 的 TUI Agent 仅在用户输入提交后收到非 resize/控制重绘的持续输出时进入 `working`，输出静默超过 **3 秒**自动回落 `idle`；
+   - 进程退出码 `0` → `idle`，`!= 0` → `error`；一旦收到显式 Hook 事件即锁定 `hookDriven = true`，静默定时器不再覆盖 Hook 真相源。
+
+---
+
+## 七、已拍板设计决策与实施路线
+
+### 已拍板设计决策
+
+1. **R1 同名成员策略（采用 `round` 轮次隔离）**：
+   - 在 `tasks` 与 `workers` 表引入 `round` 字段（默认 `1`），将唯一约束迁移为 `UNIQUE(task_id, round, name)`。
+   - 重开任务后 `round` 递增，第二轮可直接 `spawn` 同名 `@fixer` / `@verifier` 并创建全新 `worker_id` 与 worktree，完全保留第一轮审计与消息板记录；`@all` 与按名解析默认限定当前轮次，阻止旧轮 `stopped` 成员被误唤醒；如需续用旧成员上下文仍可按 `worker_id` 显式 `retry`；Graph 与 Members 默认展示当前轮次并支持切换回看历史轮次。
+2. **四态灯对不可委托红线权限的归属**：
+   - 统一归属 **黄色 `waiting`**，红线属性在审批卡内以红色「红线」胶囊标出；**红色 `error`** 严格保留给程序故障、非零退出、成员失败、配额耗尽、熔断与合入冲突。
+3. **R4 托盘伴侣拉起方式**：
+   - 新增 `swarx tray` 命令行入口随时静默拉起托盘伴侣，并提供可选 `swarx setup tray [--enable | --disable | --status]` 管理用户级 `~/Library/LaunchAgents/io.swarx.tray.plist`，不在 `swarxd` 后台静默弹 GUI 进程。
+4. **R2 原生历史读取边界**：
+   - 严格 `mode=ro` 只读扫描，每源限制最近 **30 天内最多 50 条**保证首屏秒开；默认排除 `~/.ssh`、`~/.aws`、`~/.gnupg` 等敏感路径及用户配置项 `history_exclude_paths`。
+
+### 分阶段实施路线
+
+1. **阶段 0**：沉淀完整演进设计与四态规范进本文档。
+2. **阶段 1A（R3）**：实现配置级 `default_approval_mode` / `default_allow_lead_merge`、MCP 防提权、清理 GUI 硬编码、`swarx policy show` 与 Skill 同步。
+3. **阶段 1B（R1）**：拆分 `Terminal()` 与 `Closed()` 语义，落地 Migration v10 轮次隔离、`ReopenTask`（显式重开 + 原地续跑）、按结单帖隔离验收与桌面端续跑适配。
+4. **阶段 2（R4）**：修复通知路由在无主窗时直达 328px 浮窗、通知去重、补齐模式快切/红线/一键合入/熔断与失败卡，落地 `swarx tray` 与 `swarx setup tray`。
+5. **阶段 3（四态灯 + R2）**：实现 `AgentTab` 协议/存储、`ptyhost` 双层状态机与生命周期 Hook 扩展，重构左栏为四态 Agent 标签、补齐原生历史恢复与右栏协作切换器。
+
+---
+
+## 八、AGENT-LINT (L1–L7) 证伪验收矩阵
+
+| 编号 | 验收场景与可观测断言（消费端实测） | 覆盖条目 |
+| :--- | :--- | :--- |
+| **V1** | 全局 `lead_delegated`、项目 `manual`、CLI/GUI 省略参数与 `--allow-lead-merge=false` 覆盖：验证配置优先级生效；MCP `swarm_create_task` 传提权字段返回 `ErrForbidden`；红线 `git push` 在 `lead_delegated`/`always_allow` 下仍拦截返回 `ErrNonDelegablePermission`。 | L1, L4, L5, L7 |
+| **V2** | 第 1 轮送验/熔断/结单后原地 `spawn` 同名 `@fixer`/`@verifier`：验证 `status` 切回 `active`、`round=2`、Migration v10 保留既有外键子行、第 1 轮送验与熔断帖不阻断第 2 轮结单、第 1 轮 `stopped` 成员不被第 2 轮 `@all` 唤醒、冷重启后 `completed` 不自动拉起旧成员。 | L1, L2, L3, L7 |
+| **V3** | `--tray` 无主窗时外部纯 Skill 任务触发权限请求与 3 轮熔断：验证通知去重触达、点击通知仅弹 328px 浮窗（主窗未创建）、浮窗切 `lead_delegated` / 一键合入 / 答复澄清后以 `user` 落库并唤醒 worker；`swarx setup tray` 往返无副作用。 | L3, L5, L7 |
+| **V4** | 四态指示灯全往返回归（`ptyhost` + `ui.Tester`）：`idle`(蓝) → Hook/输出或派工 `working`(绿) → 权限/澄清 `waiting`(黄) → 审批/输入后回 `working`(绿) → 非零退出或成员失败 `error`(红) → 重启/重试后回 `idle`(蓝)，断言实际渲染色值与原因文本。 | L3, L6, L7 |
+| **V5** | 双项目多标签：模拟 `SessionStart` 更换外部会话 ID（`/new`），断言左栏标签不漂移、新 `/swarx` 开启独立任务不污染旧任务；`⌘K` 恢复原生历史不往 `tasks` 表写假任务、排除敏感目录；右栏切换本项目历史协作不中断当前终端。 | L2, L3, L4, L7 |
