@@ -1023,6 +1023,49 @@ func (a *App) cmdComplete(ctx context.Context, g *globalOpts, args []string) int
 	})
 }
 
+func (a *App) cmdReopen(ctx context.Context, g *globalOpts, args []string) int {
+	var (
+		taskID      string
+		reason      string
+		title       string
+		goal        string
+		conventions repeatStringFlag
+	)
+	fs := a.newFlagSet("reopen", g)
+	fs.StringVar(&taskID, "task", "", "Task ID (required)")
+	fs.StringVar(&reason, "reason", "", "Reason for reopening the task into a new collaboration round")
+	fs.StringVar(&title, "title", "", "Optional updated task title")
+	fs.StringVar(&goal, "goal", "", "Optional updated task goal")
+	fs.Var(&conventions, "convention", "Optional updated convention (repeatable)")
+
+	if code, ok := a.parseFlags(fs, args, g); !ok {
+		return code
+	}
+	if taskID == "" && fs.NArg() > 0 {
+		taskID = fs.Arg(0)
+	}
+	taskID = resolveTaskIDFlag(taskID)
+	if taskID == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
+	}
+
+	cli := a.newClient(*g)
+	defer cli.Close()
+
+	snap, err := cli.ReopenTask(ctx, taskID, protocol.ReopenTaskRequest{
+		Title:       title,
+		Goal:        goal,
+		Conventions: conventions,
+		Reason:      reason,
+	})
+	if err != nil {
+		return a.fail(*g, err)
+	}
+	return a.succeed(*g, snap, func(w io.Writer) {
+		fmt.Fprintf(w, "Reopened task %s (status=%s, round=%d)\n", snap.Task.ID, snap.Task.Status, snap.Task.Round)
+	})
+}
+
 func shortSHA(sha string) string {
 	if len(sha) > 7 {
 		return sha[:7]

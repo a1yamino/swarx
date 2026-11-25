@@ -36,7 +36,7 @@ func (s *Server) registerLeadTools() {
 		Description: "Create a new Swarx collaborative task in a workspace. Task approval and merge defaults come strictly from user policy.yaml configuration (never set by foreground LLM).",
 		InputSchema: objectSchema(map[string]any{
 			"workspace_path":   strProp("Project root directory path (defaults to server working directory)."),
-			"reuse_task_id":    strProp("Upgrade an existing open task with no members in place. A closed task or one with members returns a conflict. Defaults to SWARX_TASK_ID when forwarded."),
+			"reuse_task_id":    strProp("Upgrade an existing open or completed task in place. A failed or cancelled task returns a conflict. Defaults to SWARX_TASK_ID when forwarded."),
 			"title":            strProp("Short human-readable task title."),
 			"goal":             strProp("Detailed task goal and acceptance criteria."),
 			"conventions":      strArrayProp("Project conventions and constraints workers must follow."),
@@ -178,6 +178,18 @@ func (s *Server) registerLeadTools() {
 			"cleanup_forced": boolProp("Force clean up remaining temporary worktrees."),
 		}, []string{"task_id"}),
 	}, s.handleSwarmComplete)
+
+	s.registerTool(Tool{
+		Name:        "swarm_reopen",
+		Description: "Reopen a completed task for a new collaboration round while preserving prior-round history and isolating same-name workers.",
+		InputSchema: objectSchema(map[string]any{
+			"task_id":     strProp("Task ID."),
+			"reason":      strProp("Optional reason for starting the new collaboration round."),
+			"title":       strProp("Optional updated task title for the new round."),
+			"goal":        strProp("Optional updated task goal for the new round."),
+			"conventions": strArrayProp("Optional updated project conventions for the new round."),
+		}, []string{"task_id"}),
+	}, s.handleSwarmReopen)
 }
 
 func (s *Server) handleSwarmListProfiles(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -540,6 +552,29 @@ func (s *Server) handleSwarmComplete(ctx context.Context, raw json.RawMessage) (
 		Interrupt:     args.Interrupt,
 		Reason:        args.Reason,
 		CleanupForced: args.CleanupForced,
+	})
+}
+
+func (s *Server) handleSwarmReopen(ctx context.Context, raw json.RawMessage) (any, error) {
+	var args struct {
+		TaskID      string   `json:"task_id"`
+		Reason      string   `json:"reason"`
+		Title       string   `json:"title"`
+		Goal        string   `json:"goal"`
+		Conventions []string `json:"conventions"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	args.TaskID = resolveMCPTaskID(args.TaskID)
+	if args.TaskID == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
+	}
+	return s.backend.ReopenTask(ctx, args.TaskID, protocol.ReopenTaskRequest{
+		Title:       args.Title,
+		Goal:        args.Goal,
+		Conventions: args.Conventions,
+		Reason:      args.Reason,
 	})
 }
 

@@ -31,9 +31,17 @@ var TaskStatuses = []TaskStatus{
 
 func (s TaskStatus) Valid() bool { return contains(TaskStatuses, s) }
 
-// Terminal reports whether no further execution occurs on a task in this state.
+// Terminal reports whether a task has reached an irreversible terminal state
+// (`failed` or `cancelled`). Completed tasks enter a standby state that may be
+// reopened for another collaboration round.
 func (s TaskStatus) Terminal() bool {
-	return s == TaskCompleted || s == TaskFailed || s == TaskCancelled
+	return s == TaskFailed || s == TaskCancelled
+}
+
+// Closed reports whether the task currently has no active collaboration round
+// (`completed`, `failed`, or `cancelled`).
+func (s TaskStatus) Closed() bool {
+	return s == TaskCompleted || s.Terminal()
 }
 
 // WorkerStatus represents the lifecycle state of a background worker.
@@ -103,6 +111,7 @@ const (
 	PostVerifyPass          PostKind = "verify_pass"
 	PostVerifyFail          PostKind = "verify_fail"
 	PostTaskCompleted       PostKind = "task_completed"
+	PostTaskReopened        PostKind = "task_reopened"
 	PostClarification       PostKind = "clarification"
 	PostReply               PostKind = "reply"
 	PostEscalation          PostKind = "escalation"
@@ -118,6 +127,7 @@ var PostKinds = []PostKind{
 	PostVerifyPass,
 	PostVerifyFail,
 	PostTaskCompleted,
+	PostTaskReopened,
 	PostClarification,
 	PostReply,
 	PostEscalation,

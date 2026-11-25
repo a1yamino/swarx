@@ -17,11 +17,18 @@ func TestEnumsValidationAndHelpers(t *testing.T) {
 	if TaskStatus("unknown").Valid() {
 		t.Fatal("expected unknown TaskStatus to be invalid")
 	}
-	if !TaskCompleted.Terminal() || !TaskFailed.Terminal() || !TaskCancelled.Terminal() {
-		t.Fatal("expected completed/failed/cancelled to be terminal")
+	if !TaskFailed.Terminal() || !TaskCancelled.Terminal() {
+		t.Fatal("expected failed/cancelled to be terminal")
 	}
-	if TaskActive.Terminal() || TaskWaitingMerge.Terminal() || TaskWaitingConfirmation.Terminal() {
-		t.Fatal("expected active/waiting task statuses not to be terminal")
+	if TaskCompleted.Terminal() {
+		t.Fatal("expected completed task status to be reopenable (non-terminal)")
+	}
+	if !TaskCompleted.Closed() || !TaskFailed.Closed() || !TaskCancelled.Closed() {
+		t.Fatal("expected completed/failed/cancelled to be closed")
+	}
+	if TaskActive.Terminal() || TaskWaitingMerge.Terminal() || TaskWaitingConfirmation.Terminal() ||
+		TaskActive.Closed() || TaskWaitingMerge.Closed() || TaskWaitingConfirmation.Closed() {
+		t.Fatal("expected active/waiting task statuses not to be terminal or closed")
 	}
 
 	for _, s := range WorkerStatuses {

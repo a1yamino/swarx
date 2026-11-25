@@ -192,7 +192,7 @@ func (c *Coordinator) rehydrate(ctx context.Context) error {
 	}
 
 	for _, task := range tasks {
-		if task.Status.Terminal() {
+		if task.Status.Closed() {
 			continue
 		}
 
@@ -673,6 +673,7 @@ func (c *Coordinator) CreateTask(ctx context.Context, req protocol.CreateTaskReq
 	reuseID := strings.TrimSpace(req.ReuseTaskID)
 	leadAgent := strings.TrimSpace(req.LeadAgent)
 	var existing protocol.Task
+	wasCompletedReuse := false
 	reusing := reuseID != ""
 	if reusing {
 		t, err := c.store.GetTask(ctx, reuseID)
@@ -686,7 +687,14 @@ func (c *Coordinator) CreateTask(ctx context.Context, req protocol.CreateTaskReq
 		if err != nil {
 			return protocol.CreateTaskResponse{}, err
 		}
-		if len(workers) != 0 {
+		if t.Status == protocol.TaskCompleted {
+			for _, w := range workers {
+				if w.Status.Active() || w.Status.Blocked() {
+					return protocol.CreateTaskResponse{}, protocol.Errorf(protocol.ErrConflict, "cannot reuse %s: member @%s is still %s", reuseID, w.Name, w.Status)
+				}
+			}
+			wasCompletedReuse = true
+		} else if len(workers) != 0 {
 			return protocol.CreateTaskResponse{}, protocol.Errorf(protocol.ErrConflict, "cannot reuse %s: it already has members; continue with status or open a new conversation for a new task", reuseID)
 		}
 		existing = t
@@ -769,12 +777,33 @@ func (c *Coordinator) CreateTask(ctx context.Context, req protocol.CreateTaskReq
 		existing.Status = protocol.TaskActive
 		existing.UpdatedAt = time.Now().UTC()
 
-		if err := c.store.UpdateTaskOnReuse(ctx, existing); err != nil {
+		updatedExisting, err := c.store.UpdateTaskOnReuse(ctx, existing)
+		if err != nil {
 			return protocol.CreateTaskResponse{}, err
 		}
+		existing = updatedExisting
 		_, _ = c.store.MarkRead(ctx, existing.ID, protocol.MemberLead, 0)
 		c.touchTaskActivity(existing.ID)
 		c.events.PublishStream(protocol.StreamTaskUpdated, existing.ID, existing)
+		if wasCompletedReuse {
+			reopenBody := fmt.Sprintf("开始第 %d 轮协作", existing.Round)
+			if existing.Goal != "" {
+				reopenBody += "\n新目标: " + existing.Goal
+			}
+			if post, perr := c.store.AppendBoardPost(ctx, protocol.BoardPost{
+				TaskID:   existing.ID,
+				AuthorID: protocol.MemberLead,
+				Kind:     protocol.PostTaskReopened,
+				Body:     reopenBody,
+				Metadata: map[string]any{
+					"round":  existing.Round,
+					"reason": "reuse_completed_task",
+					"goal":   existing.Goal,
+				},
+			}); perr == nil {
+				c.events.PublishStream(protocol.StreamBoardPosted, existing.ID, post)
+			}
+		}
 		c.warmCatalogs(existing.ID)
 		return protocol.CreateTaskResponse{Task: existing}, nil
 	}
@@ -975,7 +1004,7 @@ func (c *Coordinator) GetTaskSnapshot(ctx context.Context, taskID string) (proto
 			} else {
 				waitingOn = protocol.MemberLead
 			}
-		case hasUnverified && !task.Status.Terminal() && !w.Status.Active():
+		case hasUnverified && !task.Status.Closed() && !w.Status.Active():
 			waitingOn = nonEmpty(sub.VerifierName, protocol.MemberLead)
 		}
 
@@ -1069,6 +1098,56 @@ func (c *Coordinator) RenameTask(ctx context.Context, taskID, title string) (pro
 	}
 	c.events.PublishStream(protocol.StreamTaskUpdated, taskID, updated)
 	return updated, nil
+}
+
+// ReopenTask transitions a completed task back to active, increments its
+// collaboration round, appends a task_reopened board post, and returns the
+// refreshed TaskSnapshot. If the task is already active/waiting, it returns the
+// snapshot without bumping the round.
+func (c *Coordinator) ReopenTask(ctx context.Context, taskID string, req protocol.ReopenTaskRequest) (protocol.TaskSnapshot, error) {
+	task, err := c.store.GetTask(ctx, taskID)
+	if err != nil {
+		return protocol.TaskSnapshot{}, err
+	}
+	if task.Status.Terminal() {
+		return protocol.TaskSnapshot{}, protocol.Errorf(protocol.ErrConflict, "cannot reopen %s task %q", task.Status, taskID)
+	}
+	wasCompleted := task.Status == protocol.TaskCompleted
+	updated, err := c.store.ReopenTask(ctx, taskID, req)
+	if err != nil {
+		return protocol.TaskSnapshot{}, err
+	}
+	if wasCompleted {
+		reason := strings.TrimSpace(req.Reason)
+		goal := strings.TrimSpace(req.Goal)
+		body := fmt.Sprintf("开始第 %d 轮协作", updated.Round)
+		if reason != "" {
+			body += fmt.Sprintf("（%s）", reason)
+		}
+		if goal != "" {
+			body += "\n新目标: " + goal
+		}
+		meta := map[string]any{"round": updated.Round}
+		if reason != "" {
+			meta["reason"] = reason
+		}
+		if goal != "" {
+			meta["goal"] = goal
+		}
+		post, perr := c.store.AppendBoardPost(ctx, protocol.BoardPost{
+			TaskID:   taskID,
+			AuthorID: protocol.MemberLead,
+			Kind:     protocol.PostTaskReopened,
+			Body:     body,
+			Metadata: meta,
+		})
+		if perr == nil {
+			c.events.PublishStream(protocol.StreamBoardPosted, taskID, post)
+		}
+		c.touchTaskActivity(taskID)
+		c.events.PublishStream(protocol.StreamTaskUpdated, taskID, updated)
+	}
+	return c.GetTaskSnapshot(ctx, taskID)
 }
 
 func isStreamingChunkActivity(kind string) bool {
@@ -1317,7 +1396,8 @@ func (c *Coordinator) ListBoardBySeqs(ctx context.Context, taskID string, seqs [
 }
 
 func (c *Coordinator) PostMessage(ctx context.Context, taskID string, req protocol.PostMessageRequest) (protocol.PostMessageResponse, error) {
-	if _, err := c.store.GetTask(ctx, taskID); err != nil {
+	task, err := c.store.GetTask(ctx, taskID)
+	if err != nil {
 		return protocol.PostMessageResponse{}, err
 	}
 	author := strings.TrimSpace(req.AuthorID)
@@ -1331,8 +1411,13 @@ func (c *Coordinator) PostMessage(ctx context.Context, taskID string, req protoc
 		kind = protocol.PostProgress
 	}
 	switch kind {
-	case protocol.PostSubmitVerify, protocol.PostIntegrationSnapshot, protocol.PostVerifyPass, protocol.PostVerifyFail, protocol.PostTaskCompleted:
+	case protocol.PostSubmitVerify, protocol.PostIntegrationSnapshot, protocol.PostVerifyPass, protocol.PostVerifyFail, protocol.PostTaskCompleted, protocol.PostTaskReopened:
 		return protocol.PostMessageResponse{}, protocol.Errorf(protocol.ErrForbidden, "post kind %q must be created by its dedicated task action", kind)
+	}
+	if task.Status == protocol.TaskCompleted && (author == protocol.MemberLead || author == protocol.MemberUser) {
+		if _, rerr := c.ReopenTask(ctx, taskID, protocol.ReopenTaskRequest{Reason: "board_post"}); rerr != nil {
+			return protocol.PostMessageResponse{}, rerr
+		}
 	}
 	recipients := c.canonicalizeRecipients(ctx, taskID, author, mergeRecipients(req.Recipients, extractMentions(req.Body)))
 
@@ -2003,7 +2088,7 @@ func (c *Coordinator) setWorkerStatus(ctx context.Context, taskID, workerID stri
 
 func (c *Coordinator) maybeRestoreTaskActive(ctx context.Context, taskID string) {
 	task, err := c.store.GetTask(ctx, taskID)
-	if err != nil || task.Status.Terminal() {
+	if err != nil || task.Status.Closed() {
 		return
 	}
 	pendingPerms, err := c.store.ListPermissionRequests(ctx, taskID, protocol.DecisionPending)
@@ -2144,7 +2229,30 @@ func findUnverifiedSubmits(posts []protocol.BoardPost, workers []protocol.Worker
 	return slices.DeleteFunc(subs, integration.resolves)
 }
 
+func currentRoundPosts(posts []protocol.BoardPost) []protocol.BoardPost {
+	for i := len(posts) - 1; i >= 0; i-- {
+		if posts[i].Kind == protocol.PostTaskCompleted || posts[i].Kind == protocol.PostTaskReopened {
+			return posts[i+1:]
+		}
+	}
+	return posts
+}
+
+func currentRoundWorkers(taskRound int, workers []protocol.Worker) []protocol.Worker {
+	if taskRound <= 0 {
+		return workers
+	}
+	out := make([]protocol.Worker, 0, len(workers))
+	for _, w := range workers {
+		if w.Round <= 0 || w.Round == taskRound {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
 func findReviewSubmits(posts []protocol.BoardPost, workers []protocol.Worker, includeFailed bool) []unverifiedSubmit {
+	posts = currentRoundPosts(posts)
 	workersByName := make(map[string]protocol.Worker, len(workers))
 	workersByID := make(map[string]protocol.Worker, len(workers))
 	for _, w := range workers {
@@ -2403,6 +2511,9 @@ func (c *Coordinator) resolveTargetWorker(ctx context.Context, taskID, workerID,
 	workers, err := c.store.ListWorkers(ctx, taskID)
 	if err != nil {
 		return protocol.Worker{}, err
+	}
+	if task, terr := c.store.GetTask(ctx, taskID); terr == nil {
+		workers = currentRoundWorkers(task.Round, workers)
 	}
 	var isolated []protocol.Worker
 	for _, w := range workers {

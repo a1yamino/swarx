@@ -61,3 +61,11 @@ Codex 驱动支持时，Swarx 将默认自动复核模式切至同等沙箱的�
 ## 处理结单冲突
 
 `complete` 返回仍在工作的成员或待验帖时，先按序号读取原帖及之后的正式回执。指定给验证员的送验由验证员完成。直接路由给负责人的送验，经实际核验可用 `--accept-submit SEQ --reason "依据"` 签收，多份可重复传参。存在遗留且明确决定中断时，用 `--interrupt --reason "中断原因与遗留事项"` 并向用户披露。`--force-cleanup` 独立控制工作树清理。正常任务结单后可以继续使用前台终端。
+
+## 重开已完工任务（第 N 轮协作）
+
+用户在同一会话对已完工任务追加需求时，无需放弃原任务：
+
+- 使用 `swarm_reopen`（CLI 对应 `swarx reopen --task TASK_ID [--reason ...] [--goal ...]`）开启下一轮协作，`task.round` 递增并在消息板写入 `task_reopened` 分隔帖；也可对已完工任务直接执行 `swarm_spawn` / `swarm_post` / `retry` 或 `reuse_task_id`，系统会自动重开进入新轮次。
+- 新轮次允许重新派出与上一轮同名的成员（如 `@fixer`、`@verifier`），上一轮历史记录与已停止成员保留在原轮次，不会被 `@all`、收件箱或送验签名交叉污染。
+- 失败（`failed`）或已取消（`cancelled`）的任务属于不可逆终态，须另建新任务。

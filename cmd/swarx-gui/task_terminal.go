@@ -37,16 +37,16 @@ type terminalResumeAttempt struct {
 
 func canResumeTask(snap protocol.TaskSnapshot) bool {
 	return snap.SessionBinding != nil && len(snap.SessionBinding.ResumeArgv) > 0 &&
-		(!snap.Task.Status.Terminal() || snap.Task.Status == protocol.TaskCompleted)
+		!snap.Task.Status.Terminal()
 }
 
 func canAutoResumeTask(snap protocol.TaskSnapshot) bool {
-	return !snap.Task.Archived && canResumeTask(snap) && (snap.Task.LeadOwner == "" || snap.Task.Status.Terminal())
+	return !snap.Task.Archived && canResumeTask(snap) && (snap.Task.LeadOwner == "" || snap.Task.Status.Closed())
 }
 
 func canStartAutomaticLead(task protocol.Task) bool {
 	lead := strings.ToLower(strings.TrimSpace(task.LeadAgent))
-	return !task.Status.Terminal() && strings.TrimSpace(task.Goal) != "" && lead != "" && lead != "shell" && lead != "终端"
+	return !task.Status.Closed() && strings.TrimSpace(task.Goal) != "" && lead != "" && lead != "shell" && lead != "终端"
 }
 
 func sameResumeBinding(a, b *protocol.SessionBinding) bool {
@@ -242,7 +242,7 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 		if !hasTask {
 			return fmt.Errorf("请先选择对话")
 		}
-		if expectedLeadOwner != nil && action == resumeTerminal && (snap.Task.Status.Terminal() || !canResumeTask(snap)) {
+		if expectedLeadOwner != nil && action == resumeTerminal && (snap.Task.Status.Closed() || !canResumeTask(snap)) {
 			return fmt.Errorf("该对话已结束或会话绑定已失效，请刷新后重试")
 		}
 		w.ensureAutoSessionHooksOnce()

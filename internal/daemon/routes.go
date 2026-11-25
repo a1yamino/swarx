@@ -60,6 +60,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		WorkerMCPOverridesGlobal:     true,
 		LeadOwnershipSupported:       true,
 		SidebarLifecycleSupported:    true,
+		TaskReopenSupported:          true,
 	})
 }
 
@@ -345,6 +346,31 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, task)
+
+	case "reopen":
+		if len(segs) != 2 {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(w, http.MethodPost)
+			return
+		}
+		if err := s.rejectIfWorkerRequest(r); err != nil {
+			writeError(w, err)
+			return
+		}
+		var req protocol.ReopenTaskRequest
+		if err := decodeJSONBody(r, &req, true); err != nil {
+			writeError(w, err)
+			return
+		}
+		snap, err := s.coord.ReopenTask(r.Context(), taskID, req)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, snap)
 
 	case "cancel":
 		if len(segs) != 2 {

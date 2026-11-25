@@ -916,3 +916,108 @@ func TestTaskSessionBindingCRUDAndCascade(t *testing.T) {
 		t.Fatalf("expected ErrNotFound deleting binding on unknown task, got %v", err)
 	}
 }
+
+func TestMigrationV10PreservesForeignKeysAndAllowsSameNameAcrossRounds(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-v9.db")
+
+	rawDB, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)")
+	if err != nil {
+		t.Fatalf("sql.Open raw: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)`); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	now := formatTime(time.Now().UTC())
+	for _, m := range migrations {
+		if m.version >= 10 {
+			continue
+		}
+		if _, err := rawDB.ExecContext(ctx, m.sql); err != nil {
+			t.Fatalf("apply legacy migration %d (%s): %v", m.version, m.name, err)
+		}
+		if _, err := rawDB.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)`, m.version, m.name, now); err != nil {
+			t.Fatalf("record legacy migration %d: %v", m.version, err)
+		}
+	}
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO workspaces(id, root_path, created_at) VALUES ('ws_1', '/tmp/ws1', ?)`, now); err != nil {
+		t.Fatalf("insert ws: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO tasks(id, workspace_id, title, goal, conventions_json, allowed_profiles_json, lead_agent, lead_profile, lead_approval_mode, allow_lead_merge, status, active_worktree_mode, rework_limit, created_at, updated_at) VALUES ('task_1', 'ws_1', 'Round 1', 'goal 1', '[]', '[]', 'codex', 'self', 'manual', 0, 'completed', 'auto', 3, ?, ?)`, now, now); err != nil {
+		t.Fatalf("insert task: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO workers(id, task_id, name, role, profile_id, driver, status, rework_count, updated_at) VALUES ('wrk_1', 'task_1', 'fixer', 'fixer', 'self', 'codex', 'stopped', 1, ?)`, now); err != nil {
+		t.Fatalf("insert worker: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO board_posts(id, task_id, seq, author_id, kind, body, created_at) VALUES ('post_1', 'task_1', 1, 'fixer', 'progress', 'round 1 post', ?)`, now); err != nil {
+		t.Fatalf("insert board post: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO permission_requests(id, task_id, worker_id, tool_name, command_or_path, decision, created_at) VALUES ('perm_1', 'task_1', 'wrk_1', 'exec', 'go test', 'allow', ?)`, now); err != nil {
+		t.Fatalf("insert perm: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO waiting_merges(task_id, worker_id, worker_name, branch_name, reason, updated_at) VALUES ('task_1', 'wrk_1', 'fixer', 'swarm/t1/fixer', 'unauthorized', ?)`, now); err != nil {
+		t.Fatalf("insert waiting_merge: %v", err)
+	}
+	_ = rawDB.Close()
+
+	s, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open (v9->v10 migration): %v", err)
+	}
+	defer s.Close()
+
+	if fkRows, err := s.db.QueryContext(ctx, "PRAGMA foreign_key_check;"); err != nil {
+		t.Fatalf("foreign_key_check: %v", err)
+	} else {
+		defer fkRows.Close()
+		if fkRows.Next() {
+			t.Fatal("expected zero foreign_key_check violations after v10 migration")
+		}
+	}
+
+	task, err := s.GetTask(ctx, "task_1")
+	if err != nil || task.Round != 1 || task.Status != protocol.TaskCompleted {
+		t.Fatalf("expected migrated task at round 1 completed, got %+v (%v)", task, err)
+	}
+	w1, err := s.GetWorker(ctx, "wrk_1")
+	if err != nil || w1.Round != 1 {
+		t.Fatalf("expected migrated worker at round 1, got %+v (%v)", w1, err)
+	}
+	perms, err := s.ListPermissionRequests(ctx, "task_1", "")
+	if err != nil || len(perms) != 1 || perms[0].ID != "perm_1" {
+		t.Fatalf("expected child permission_requests preserved, got %+v (%v)", perms, err)
+	}
+	merges, err := s.ListWaitingMerges(ctx, "task_1")
+	if err != nil || len(merges) != 1 || merges[0].WorkerID != "wrk_1" {
+		t.Fatalf("expected child waiting_merges preserved, got %+v (%v)", merges, err)
+	}
+
+	// Reopening completed task bumps round to 2 and allows same-name @fixer without collision.
+	reopened, err := s.ReopenTask(ctx, "task_1", protocol.ReopenTaskRequest{Goal: "goal 2"})
+	if err != nil || reopened.Status != protocol.TaskActive || reopened.Round != 2 || reopened.Goal != "goal 2" {
+		t.Fatalf("unexpected reopened task: %+v (%v)", reopened, err)
+	}
+	w2, err := s.CreateWorker(ctx, protocol.Worker{
+		TaskID:    "task_1",
+		Name:      "fixer",
+		Role:      protocol.RoleFixer,
+		ProfileID: "self",
+		Driver:    protocol.AgentCodex,
+	})
+	if err != nil || w2.Round != 2 || w2.ID == w1.ID {
+		t.Fatalf("expected new round-2 fixer, got %+v (%v)", w2, err)
+	}
+	if _, err := s.CreateWorker(ctx, protocol.Worker{
+		TaskID:    "task_1",
+		Name:      "fixer",
+		Role:      protocol.RoleFixer,
+		ProfileID: "self",
+		Driver:    protocol.AgentCodex,
+	}); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("expected ErrConflict for duplicate same-round name, got %v", err)
+	}
+	byName, err := s.GetWorkerByName(ctx, "task_1", "fixer")
+	if err != nil || byName.ID != w2.ID {
+		t.Fatalf("expected GetWorkerByName to resolve latest-round worker %s, got %+v (%v)", w2.ID, byName, err)
+	}
+}

@@ -8,9 +8,10 @@ import (
 )
 
 type migration struct {
-	version int
-	name    string
-	sql     string
+	version            int
+	name               string
+	sql                string
+	disableForeignKeys bool
 }
 
 var migrations = []migration{
@@ -190,6 +191,55 @@ CREATE TABLE model_catalogs (
 	{version: 7, name: "task_lead_owner", sql: "ALTER TABLE tasks ADD COLUMN lead_owner TEXT NOT NULL DEFAULT '';"},
 	{version: 8, name: "managed_task_session_bindings", sql: "ALTER TABLE task_session_bindings ADD COLUMN managed INTEGER NOT NULL DEFAULT 0;"},
 	{version: 9, name: "task_archived", sql: "ALTER TABLE tasks ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;"},
+	{
+		version:            10,
+		name:               "task_worker_rounds",
+		disableForeignKeys: true,
+		sql: `
+ALTER TABLE tasks ADD COLUMN round INTEGER NOT NULL DEFAULT 1;
+CREATE TABLE workers_v10 (
+	id                TEXT PRIMARY KEY,
+	task_id           TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+	round             INTEGER NOT NULL DEFAULT 1,
+	name              TEXT NOT NULL,
+	role              TEXT NOT NULL,
+	profile_id        TEXT NOT NULL,
+	driver            TEXT NOT NULL,
+	model             TEXT NOT NULL DEFAULT '',
+	thinking          TEXT NOT NULL DEFAULT '',
+	foreground_model  TEXT NOT NULL DEFAULT '',
+	native_session_id TEXT NOT NULL DEFAULT '',
+	worktree_path     TEXT NOT NULL DEFAULT '',
+	branch_name       TEXT NOT NULL DEFAULT '',
+	base_sha          TEXT NOT NULL DEFAULT '',
+	head_sha          TEXT NOT NULL DEFAULT '',
+	verified_sha      TEXT NOT NULL DEFAULT '',
+	assigned_verifier TEXT NOT NULL DEFAULT '',
+	status            TEXT NOT NULL DEFAULT 'starting',
+	rework_count      INTEGER NOT NULL DEFAULT 0,
+	last_error        TEXT NOT NULL DEFAULT '',
+	last_activity_at  TEXT NOT NULL DEFAULT '',
+	updated_at        TEXT NOT NULL,
+	UNIQUE(task_id, round, name)
+);
+INSERT INTO workers_v10(
+	id, task_id, round, name, role, profile_id, driver, model, thinking,
+	foreground_model, native_session_id, worktree_path, branch_name,
+	base_sha, head_sha, verified_sha, assigned_verifier,
+	status, rework_count, last_error, last_activity_at, updated_at
+)
+SELECT
+	id, task_id, 1, name, role, profile_id, driver, model, thinking,
+	foreground_model, native_session_id, worktree_path, branch_name,
+	base_sha, head_sha, verified_sha, assigned_verifier,
+	status, rework_count, last_error, last_activity_at, updated_at
+FROM workers;
+DROP TABLE workers;
+ALTER TABLE workers_v10 RENAME TO workers;
+CREATE INDEX IF NOT EXISTS idx_workers_task_status ON workers(task_id, status);
+CREATE INDEX IF NOT EXISTS idx_workers_task_round ON workers(task_id, round, name);
+`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -213,7 +263,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 			return fmt.Errorf("check migration %d: %w", m.version, err)
 		}
 
-		if err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		applyFn := func(conn *sql.Conn) error {
 			// Re-check inside write tx in case another process migrated concurrently.
 			var again int
 			if err := conn.QueryRowContext(ctx, "SELECT 1 FROM schema_migrations WHERE version = ?", m.version).Scan(&again); err == nil {
@@ -229,9 +279,46 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 				return fmt.Errorf("record migration %d: %w", m.version, err)
 			}
 			return nil
-		}); err != nil {
+		}
+
+		if m.disableForeignKeys {
+			if err := s.applyMigrationWithoutFK(ctx, m.version, applyFn); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := s.withWriteTx(ctx, applyFn); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (s *Store) applyMigrationWithoutFK(ctx context.Context, version int, fn func(*sql.Conn) error) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys=OFF;"); err != nil {
+		return fmt.Errorf("disable foreign keys for migration %d: %w", version, err)
+	}
+	txErr := withConnWriteTx(ctx, conn, fn)
+	_, fkErr := conn.ExecContext(ctx, "PRAGMA foreign_keys=ON;")
+	if txErr != nil {
+		return txErr
+	}
+	if fkErr != nil {
+		return fmt.Errorf("re-enable foreign keys after migration %d: %w", version, fkErr)
+	}
+	rows, err := conn.QueryContext(ctx, "PRAGMA foreign_key_check;")
+	if err != nil {
+		return fmt.Errorf("foreign_key_check after migration %d: %w", version, err)
+	}
+	defer rows.Close()
+	if rows.Next() {
+		return fmt.Errorf("foreign_key_check failed after migration %d", version)
+	}
+	return rows.Err()
 }

@@ -249,8 +249,8 @@ func (s *Store) ListClarificationHistory(ctx context.Context, taskID string) ([]
 	return s.queryBoardPosts(ctx, `
 SELECT id, task_id, seq, author_id, kind, recipients_json, ref_sha, body, metadata_json, created_at
 FROM board_posts
-WHERE task_id = ? AND kind IN (?, ?)
-ORDER BY seq ASC`, taskID, protocol.PostClarification, protocol.PostReply)
+WHERE task_id = ? AND kind IN (?, ?, ?, ?)
+ORDER BY seq ASC`, taskID, protocol.PostClarification, protocol.PostReply, protocol.PostTaskCompleted, protocol.PostTaskReopened)
 }
 
 func (s *Store) queryBoardPosts(ctx context.Context, query string, args ...any) ([]protocol.BoardPost, error) {

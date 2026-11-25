@@ -175,6 +175,10 @@ func (s *Store) runImmediateTx(ctx context.Context, fn func(conn *sql.Conn) erro
 	}
 	defer func() { _ = conn.Close() }()
 
+	return withConnWriteTx(ctx, conn, fn)
+}
+
+func withConnWriteTx(ctx context.Context, conn *sql.Conn, fn func(conn *sql.Conn) error) error {
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return err
 	}

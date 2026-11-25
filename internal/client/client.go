@@ -318,6 +318,22 @@ func (c *Client) RenameTask(ctx context.Context, taskID, title string) (*protoco
 	return &resp, nil
 }
 
+// ReopenTask transitions a completed task back into active state for a new
+// collaboration round and returns the updated snapshot.
+func (c *Client) ReopenTask(ctx context.Context, taskID string, req protocol.ReopenTaskRequest) (*protocol.TaskSnapshot, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	if err := c.requireLeadOwnership(ctx); err != nil {
+		return nil, err
+	}
+	var resp protocol.TaskSnapshot
+	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "reopen"), nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 // SetTaskArchived archives or restores a conversation in the task list.
 func (c *Client) SetTaskArchived(ctx context.Context, taskID string, archived bool) error {
 	if err := requireID("task_id", taskID); err != nil {

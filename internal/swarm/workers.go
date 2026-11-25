@@ -68,6 +68,13 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 	if task.Status.Terminal() {
 		return protocol.SpawnWorkerResponse{}, protocol.Errorf(protocol.ErrConflict, "cannot spawn worker on %s task %q", task.Status, taskID)
 	}
+	if task.Status == protocol.TaskCompleted {
+		snap, rerr := c.ReopenTask(ctx, taskID, protocol.ReopenTaskRequest{Reason: "spawn_worker"})
+		if rerr != nil {
+			return protocol.SpawnWorkerResponse{}, rerr
+		}
+		task = snap.Task
+	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		return protocol.SpawnWorkerResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "worker name is required")
@@ -118,6 +125,9 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 	}
 	activeWriters := 0
 	for _, w := range existingWorkers {
+		if w.Round > 0 && task.Round > 0 && w.Round < task.Round {
+			continue
+		}
 		if w.Role != protocol.RoleVerifier && w.Status != protocol.WorkerStopped && w.Status != protocol.WorkerFailed {
 			activeWriters++
 		}
@@ -156,6 +166,7 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 
 	newWorker := protocol.Worker{
 		TaskID:           taskID,
+		Round:            task.Round,
 		Name:             name,
 		Role:             role,
 		ProfileID:        prof.ID,
@@ -202,6 +213,9 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 	if preBriefSeq > 0 {
 		if _, err := c.store.MarkProcessed(ctx, taskID, worker.Name, preBriefSeq); err != nil {
 			return protocol.SpawnWorkerResponse{}, err
+		}
+		if task.Round > 1 {
+			_, _ = c.store.MarkRead(ctx, taskID, worker.Name, preBriefSeq)
 		}
 	}
 
@@ -273,6 +287,17 @@ func (c *Coordinator) RetryWorker(ctx context.Context, taskID, workerID string, 
 	if err != nil {
 		return protocol.WorkerActionResponse{}, err
 	}
+	if task.Status.Terminal() {
+		return protocol.WorkerActionResponse{}, protocol.Errorf(protocol.ErrConflict, "cannot retry worker on %s task %q", task.Status, taskID)
+	}
+	wasCompleted := task.Status == protocol.TaskCompleted
+	if wasCompleted {
+		snap, rerr := c.ReopenTask(ctx, taskID, protocol.ReopenTaskRequest{Reason: "retry_worker"})
+		if rerr != nil {
+			return protocol.WorkerActionResponse{}, rerr
+		}
+		task = snap.Task
+	}
 	ws, err := c.store.GetWorkspace(ctx, task.WorkspaceID)
 	if err != nil {
 		return protocol.WorkerActionResponse{}, err
@@ -280,6 +305,12 @@ func (c *Coordinator) RetryWorker(ctx context.Context, taskID, workerID string, 
 	worker, err := c.resolveTargetWorker(ctx, taskID, workerID, "")
 	if err != nil {
 		return protocol.WorkerActionResponse{}, err
+	}
+	if wasCompleted && task.Round > 0 && worker.Round < task.Round {
+		if uerr := c.store.UpdateWorkerRound(ctx, worker.ID, task.Round); uerr != nil {
+			return protocol.WorkerActionResponse{}, uerr
+		}
+		worker.Round = task.Round
 	}
 
 	opts, err := c.resolveProfileOptions(ctx, ws.RootPath, taskID, task.LeadAgent, task.AllowedProfiles)
@@ -304,6 +335,17 @@ func (c *Coordinator) SwitchWorkerProfile(ctx context.Context, taskID, workerID 
 	if err != nil {
 		return protocol.WorkerActionResponse{}, err
 	}
+	if task.Status.Terminal() {
+		return protocol.WorkerActionResponse{}, protocol.Errorf(protocol.ErrConflict, "cannot switch worker profile on %s task %q", task.Status, taskID)
+	}
+	wasCompleted := task.Status == protocol.TaskCompleted
+	if wasCompleted {
+		snap, rerr := c.ReopenTask(ctx, taskID, protocol.ReopenTaskRequest{Reason: "switch_profile"})
+		if rerr != nil {
+			return protocol.WorkerActionResponse{}, rerr
+		}
+		task = snap.Task
+	}
 	ws, err := c.store.GetWorkspace(ctx, task.WorkspaceID)
 	if err != nil {
 		return protocol.WorkerActionResponse{}, err
@@ -311,6 +353,12 @@ func (c *Coordinator) SwitchWorkerProfile(ctx context.Context, taskID, workerID 
 	worker, err := c.resolveTargetWorker(ctx, taskID, workerID, "")
 	if err != nil {
 		return protocol.WorkerActionResponse{}, err
+	}
+	if wasCompleted && task.Round > 0 && worker.Round < task.Round {
+		if uerr := c.store.UpdateWorkerRound(ctx, worker.ID, task.Round); uerr != nil {
+			return protocol.WorkerActionResponse{}, uerr
+		}
+		worker.Round = task.Round
 	}
 
 	opts, err := c.resolveProfileOptions(ctx, ws.RootPath, taskID, task.LeadAgent, task.AllowedProfiles)
@@ -455,7 +503,7 @@ func (c *Coordinator) SubmitVerify(ctx context.Context, taskID string, req proto
 	if err != nil {
 		return protocol.SubmitVerifyResponse{}, err
 	}
-	if task.Status.Terminal() {
+	if task.Status.Closed() {
 		return protocol.SubmitVerifyResponse{}, protocol.Errorf(protocol.ErrConflict, "cannot submit changes to a %s task", task.Status)
 	}
 	ws, err := c.store.GetWorkspace(ctx, task.WorkspaceID)
@@ -1411,7 +1459,7 @@ func (r *workerRunner) handleTurnError(err error) {
 // ReplyClarification once all pending clarifications are answered).
 func (c *Coordinator) wakeAddressedWorkers(ctx context.Context, taskID string, post protocol.BoardPost) {
 	task, err := c.store.GetTask(ctx, taskID)
-	if err != nil || task.Status.Terminal() {
+	if err != nil || task.Status.Closed() {
 		return
 	}
 	workers, err := c.store.ListWorkers(ctx, taskID)
@@ -1419,6 +1467,9 @@ func (c *Coordinator) wakeAddressedWorkers(ctx context.Context, taskID string, p
 		return
 	}
 	for _, w := range workers {
+		if w.Round > 0 && task.Round > 0 && w.Round < task.Round {
+			continue
+		}
 		if w.Name == post.AuthorID || w.ID == post.AuthorID {
 			continue
 		}
@@ -1476,7 +1527,7 @@ func (c *Coordinator) reviveWorkerAsync(taskID, workerID, reason string) {
 func (c *Coordinator) reviveWorker(ctx context.Context, taskID, workerID, reason string) error {
 	defer c.trackConversationWork(taskID)()
 	task, err := c.store.GetTask(ctx, taskID)
-	if err != nil || task.Status.Terminal() {
+	if err != nil || task.Status.Closed() {
 		return err
 	}
 	ws, err := c.store.GetWorkspace(ctx, task.WorkspaceID)
@@ -1548,6 +1599,7 @@ func buildInitialWorkerPrompt(task protocol.Task, worker protocol.Worker, brief 
 
 	b.WriteString("\nTeam Roster:\n")
 	b.WriteString("- @lead (coordinator)\n")
+	roster = currentRoundWorkers(task.Round, roster)
 	if len(roster) == 0 {
 		roster = []protocol.Worker{worker}
 	}

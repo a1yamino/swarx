@@ -161,6 +161,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return a.cmdSwitch(ctx, &globals, subArgs)
 	case "complete":
 		return a.cmdComplete(ctx, &globals, subArgs)
+	case "reopen":
+		return a.cmdReopen(ctx, &globals, subArgs)
 	case "attach":
 		return a.cmdAttach(ctx, &globals, subArgs)
 	case "session":
@@ -308,6 +310,7 @@ Commands:
   retry          Retry a failed, stopped, or quota-exhausted worker
   switch         Switch a worker to another allowlisted profile
   complete       Complete a task after final review
+  reopen         Reopen a completed task into a new collaboration round
   attach         Attach raw terminal to a daemon-hosted foreground PTY session
   session        Bind, clear, or manage hooks for external CLI sessions on a task
   setup          Connect Codex, Antigravity, or Claude Code to Swarx on demand

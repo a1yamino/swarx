@@ -212,7 +212,7 @@ func buildSwarmGraphWithOptions(snap *protocol.TaskSnapshot, board []protocol.Bo
 
 	leadLED := ledHollow
 	leadStatus := protocol.WorkerIdle
-	if !snap.Task.Status.Terminal() {
+	if !snap.Task.Status.Closed() {
 		leadLED = ledRunning
 		leadStatus = protocol.WorkerRunning
 		if snap.Task.Status == protocol.TaskWaitingConfirmation || snap.Task.Status == protocol.TaskWaitingMerge {
@@ -246,7 +246,7 @@ func buildSwarmGraphWithOptions(snap *protocol.TaskSnapshot, board []protocol.Bo
 	}) {
 		monLED := ledHollow
 		monStatus := protocol.WorkerIdle
-		if !snap.Task.Status.Terminal() {
+		if !snap.Task.Status.Closed() {
 			monLED = ledAttention
 			monStatus = protocol.WorkerRunning
 		}
@@ -384,12 +384,39 @@ func (w *Workbench) renderGraphTab(c *ui.Context) {
 			availH = max(240, lb.H-68)
 		}
 	}
-	model := buildSwarmGraphWithOptions(w.uiSnap, w.uiBoard, w.graphStep, w.graphLayoutOptionsFor(availW))
+	snap, board := w.graphRoundScope()
+	model := buildSwarmGraphWithOptions(snap, board, w.graphStep, w.graphLayoutOptionsFor(availW))
 	col.Children(func() {
 		w.renderGraphToolbar(c.Key("graph-toolbar"), p, model, availW, availH)
 		w.renderGraphCanvas(c.Key("graph-canvas"), p, model, false, &w.graphScroll)
 		w.renderGraphReplayBar(c.Key("graph-replay"), p, model)
 	})
+}
+
+func (w *Workbench) graphRoundScope() (*protocol.TaskSnapshot, []protocol.BoardPost) {
+	if w.uiSnap == nil || w.showHistoryRounds || w.uiSnap.Task.Round <= 1 {
+		return w.uiSnap, w.uiBoard
+	}
+	scopedSnap := *w.uiSnap
+	filteredWorkers := make([]protocol.Worker, 0, len(w.uiSnap.Workers))
+	for _, wk := range w.uiSnap.Workers {
+		if wk.Round <= 0 || wk.Round == w.uiSnap.Task.Round {
+			filteredWorkers = append(filteredWorkers, wk)
+		}
+	}
+	scopedSnap.Workers = filteredWorkers
+	lastReopenIdx := -1
+	for i := len(w.uiBoard) - 1; i >= 0; i-- {
+		if w.uiBoard[i].Kind == protocol.PostTaskReopened {
+			lastReopenIdx = i
+			break
+		}
+	}
+	scopedBoard := w.uiBoard
+	if lastReopenIdx >= 0 {
+		scopedBoard = w.uiBoard[lastReopenIdx+1:]
+	}
+	return &scopedSnap, scopedBoard
 }
 
 func (w *Workbench) renderGraphFullscreenModal(c *ui.Context) {
@@ -401,7 +428,8 @@ func (w *Workbench) renderGraphFullscreenModal(c *ui.Context) {
 	modalW := clampFloat32(cw-64, 680, 1180)
 	modalH := clampFloat32(ch-72, 460, 760)
 	availW := modalW - 16
-	model := buildSwarmGraphWithOptions(w.uiSnap, w.uiBoard, w.graphStep, w.graphLayoutOptionsFor(availW))
+	snap, board := w.graphRoundScope()
+	model := buildSwarmGraphWithOptions(snap, board, w.graphStep, w.graphLayoutOptionsFor(availW))
 	modalBg := ui.RGBA(244, 246, 249, 0.94)
 	if p.Dark {
 		modalBg = ui.RGBA(18, 20, 24, 0.92)
@@ -447,6 +475,16 @@ func (w *Workbench) renderGraphToolbar(c *ui.Context, p swarxPalette, model swar
 		if activeBtn.Clicked() && !w.graphFilterActive {
 			w.graphFilterActive = true
 			w.requestRedraw()
+		}
+
+		if w.uiSnap != nil && w.uiSnap.Task.Round > 1 {
+			histBtn := swarxGhostButton(c.Key("toggle-graph-rounds"), p, "显示历史轮次", w.showHistoryRounds).
+				Padding(2, 7).
+				Tooltip("切换仅当前轮次或全部轮次成员与连线")
+			if histBtn.Clicked() {
+				w.showHistoryRounds = !w.showHistoryRounds
+				w.requestRedraw()
+			}
 		}
 
 		if w.graphFocusNode != "" {

@@ -38,6 +38,7 @@ type HealthResponse struct {
 	LeadOwnershipSupported       bool      `json:"lead_ownership_supported,omitempty"`
 	SidebarLifecycleSupported    bool      `json:"sidebar_lifecycle_supported,omitempty"`
 	WorkerMCPOverridesGlobal     bool      `json:"worker_mcp_overrides_global,omitempty"`
+	TaskReopenSupported          bool      `json:"task_reopen_supported,omitempty"`
 }
 
 // ListProfilesRequest filters authorized profiles for a repo/task context.
@@ -146,6 +147,14 @@ type CreateTaskResponse struct {
 // UpdateTaskRequest updates editable metadata on an existing task.
 type UpdateTaskRequest struct {
 	Title string `json:"title"`
+}
+
+// ReopenTaskRequest reopens a completed task for a new collaboration round.
+type ReopenTaskRequest struct {
+	Title       string   `json:"title,omitempty"`
+	Goal        string   `json:"goal,omitempty"`
+	Conventions []string `json:"conventions,omitempty"`
+	Reason      string   `json:"reason,omitempty"`
 }
 
 // SetTaskArchivedRequest changes conversation visibility. A value is required.

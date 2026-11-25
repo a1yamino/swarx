@@ -60,7 +60,7 @@ func (w *Workbench) collectGlobalTrayTriage() trayTriageSnapshot {
 	w.mu.Lock()
 	out.Connected = w.store.connected
 	for _, task := range w.store.tasks {
-		if task.Archived || task.Status.Terminal() {
+		if task.Archived || task.Status.Closed() {
 			continue
 		}
 		out.ActiveTaskCount++

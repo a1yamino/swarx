@@ -384,6 +384,32 @@ func (w *Workbench) cancelTaskAction(taskID string) {
 	})
 }
 
+func (w *Workbench) reopenTaskAction(taskID string) {
+	if w.review.taskLifecyclePending[taskID] {
+		return
+	}
+	w.review.taskLifecyclePending[taskID] = true
+	w.runAction(func(ctx context.Context) {
+		snap, err := w.client.ReopenTask(ctx, taskID, protocol.ReopenTaskRequest{
+			Reason: "从桌面工作台重开",
+		})
+		w.postUI(func() {
+			delete(w.review.taskLifecyclePending, taskID)
+		})
+		if err != nil {
+			w.setNotice(fmt.Sprintf("重开协作失败: %v", err))
+			return
+		}
+		w.mu.Lock()
+		w.store.rememberTask(snap.Task)
+		w.store.snapshots[taskID] = *snap
+		w.store.bump()
+		w.mu.Unlock()
+		w.setNotice(fmt.Sprintf("已重开协作（第 %d 轮）：%s", snap.Task.Round, snap.Task.Title))
+		_ = w.RefreshAll(ctx)
+	})
+}
+
 func verifyPostMatchesDiff(post protocol.BoardPost, diff protocol.BranchDiff) bool {
 	if post.Kind != protocol.PostVerifyPass && post.Kind != protocol.PostVerifyFail {
 		return false

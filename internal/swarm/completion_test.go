@@ -3,6 +3,7 @@ package swarm
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -167,5 +168,172 @@ func TestCompleteTaskRecordsLeadAcceptanceOfActualSubmission(t *testing.T) {
 		board.Posts[1].Kind != protocol.PostTaskCompleted || board.Posts[1].AuthorID != protocol.MemberLead ||
 		!strings.Contains(board.Posts[1].Body, "Lead ran the reported checks") {
 		t.Fatalf("expected the original post and auditable completion: %+v (%v)", board, err)
+	}
+}
+
+func TestReopenCompletedTaskIsolatesRoundsAndSameNameMembersAcrossRestart(t *testing.T) {
+	ctx := context.Background()
+	woke := make(chan string, 8)
+	runtime := newScriptedRuntime(func(_ context.Context, cfg SessionConfig) (WorkerSession, error) {
+		return &scriptedSession{
+			id: "sess-" + cfg.WorkerID,
+			onPrompt: func(_ context.Context, text string, _ *scriptedSession) (TurnResult, error) {
+				woke <- cfg.WorkerID + ":" + cfg.WorkerName + ":" + text
+				return TurnResult{StopReason: "end_turn"}, nil
+			},
+		}, nil
+	})
+	wt := newStubWorktree()
+	coord, repoDir, homeDir := newTestCoordinator(t, runtime, wt, -1)
+	created, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: repoDir, Title: "Multi-round work", Goal: "Round 1 goal", LeadAgent: protocol.AgentAntigravity,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID := created.Task.ID
+
+	// Round 1: fixer + verifier complete and close the task.
+	f1, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "round 1 fix", Verifier: "verifier"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "round 1 verify"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 2*time.Second, "round 1 workers idle", func() bool {
+		a, _ := coord.Store().GetWorker(ctx, f1.Worker.ID)
+		b, _ := coord.Store().GetWorker(ctx, v1.Worker.ID)
+		return a.Status == protocol.WorkerIdle && b.Status == protocol.WorkerIdle
+	})
+
+	sub1, err := coord.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{WorkerID: f1.Worker.ID, Summary: "round 1 submit"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coord.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
+		VerifierID: v1.Worker.ID, TargetID: f1.Worker.ID, RefSHA: sub1.RefSHA,
+		SubmitPostSeq: sub1.Post.Seq, Result: protocol.VerifyPass, Summary: "round 1 verified",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 2*time.Second, "round 1 verifier idle before completion", func() bool {
+		b, _ := coord.Store().GetWorker(ctx, v1.Worker.ID)
+		return b.Status == protocol.WorkerIdle
+	})
+	if _, err := coord.CompleteTask(ctx, taskID, protocol.CompleteTaskRequest{Summary: "round 1 done"}); err != nil {
+		t.Fatalf("complete round 1: %v", err)
+	}
+
+	// Reopen in-place for Round 2 with a new goal.
+	snap2, err := coord.ReopenTask(ctx, taskID, protocol.ReopenTaskRequest{Reason: "follow-up polish", Goal: "Round 2 goal"})
+	if err != nil {
+		t.Fatalf("ReopenTask: %v", err)
+	}
+	if snap2.Task.Status != protocol.TaskActive || snap2.Task.Round != 2 || snap2.Task.Goal != "Round 2 goal" {
+		t.Fatalf("unexpected reopened snapshot: %+v", snap2.Task)
+	}
+
+	// Drain round 1 wakeup tokens before Round 2 actions.
+	for len(woke) > 0 {
+		<-woke
+	}
+
+	// Spawn fresh @fixer and @verifier with the exact same names in Round 2.
+	f2, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "round 2 fix", Verifier: "verifier"})
+	if err != nil {
+		t.Fatalf("spawn round 2 fixer: %v", err)
+	}
+	v2, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "round 2 verify"})
+	if err != nil {
+		t.Fatalf("spawn round 2 verifier: %v", err)
+	}
+	if f2.Worker.Round != 2 || v2.Worker.Round != 2 || f2.Worker.ID == f1.Worker.ID {
+		t.Fatalf("expected distinct round 2 workers, f1=%+v f2=%+v", f1.Worker, f2.Worker)
+	}
+	waitUntil(t, 2*time.Second, "round 2 workers idle", func() bool {
+		a, _ := coord.Store().GetWorker(ctx, f2.Worker.ID)
+		b, _ := coord.Store().GetWorker(ctx, v2.Worker.ID)
+		return a.Status == protocol.WorkerIdle && b.Status == protocol.WorkerIdle
+	})
+
+	// @all broadcast in Round 2 must never wake Round 1 stopped workers.
+	if _, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
+		AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Recipients: []string{"all"}, Body: "round 2 check-in",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	for len(woke) > 0 {
+		msg := <-woke
+		if strings.HasPrefix(msg, f1.Worker.ID+":") || strings.HasPrefix(msg, v1.Worker.ID+":") {
+			t.Fatalf("@all woke prior-round worker: %s", msg)
+		}
+	}
+
+	// Round 2 submission cannot be satisfied by Round 1 pass, and must verify cleanly in Round 2.
+	sub2, err := coord.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{WorkerID: f2.Worker.ID, Summary: "round 2 submit"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coord.CompleteTask(ctx, taskID, protocol.CompleteTaskRequest{}); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("expected unverified Round 2 submit to block CompleteTask, got %v", err)
+	}
+	if _, err := coord.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
+		VerifierID: v2.Worker.ID, TargetID: f2.Worker.ID, RefSHA: sub2.RefSHA,
+		SubmitPostSeq: sub2.Post.Seq, Result: protocol.VerifyPass, Summary: "round 2 verified",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 2*time.Second, "round 2 verifier idle", func() bool {
+		b, _ := coord.Store().GetWorker(ctx, v2.Worker.ID)
+		return b.Status == protocol.WorkerIdle
+	})
+
+	// Cold daemon restart before final CompleteTask: prior-round workers must remain stopped, round=2 preserved.
+	coord.Close()
+	coord2, err := New(Config{
+		Store:              coord.Store(),
+		Runtime:            runtime,
+		Worktree:           wt,
+		GlobalProfilesPath: filepath.Join(filepath.Dir(homeDir), "config", "profiles.yaml"),
+		GlobalPolicyPath:   filepath.Join(filepath.Dir(homeDir), "config", "policy.yaml"),
+		HomeDir:            homeDir,
+		LookPath: fakeLookPath(map[string]string{
+			"agy":       "/opt/homebrew/bin/agy",
+			"codex":     "/opt/homebrew/bin/codex",
+			"codex-acp": "/opt/homebrew/bin/codex-acp",
+		}),
+		MonitorInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("rehydrate coordinator: %v", err)
+	}
+	defer coord2.Close()
+	rehydratedSnap, err := coord2.GetTaskSnapshot(ctx, taskID)
+	if err != nil || rehydratedSnap.Task.Round != 2 || rehydratedSnap.Task.Status != protocol.TaskActive {
+		t.Fatalf("unexpected post-restart snapshot: %+v (%v)", rehydratedSnap, err)
+	}
+	r1Fix, _ := coord2.Store().GetWorker(ctx, f1.Worker.ID)
+	if r1Fix.Status != protocol.WorkerStopped || r1Fix.Round != 1 {
+		t.Fatalf("expected Round 1 fixer to remain stopped at round 1 after restart, got %+v", r1Fix)
+	}
+	if _, err := coord2.CompleteTask(ctx, taskID, protocol.CompleteTaskRequest{Summary: "round 2 done"}); err != nil {
+		t.Fatalf("complete round 2 after restart: %v", err)
+	}
+
+	// Terminal tasks (cancelled/failed) must still reject ReopenTask with ErrConflict.
+	cancelled, err := coord2.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: repoDir, Title: "Cancelled work", Goal: "cancel me", LeadAgent: protocol.AgentAntigravity,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coord2.CancelTask(ctx, cancelled.Task.ID, protocol.CancelTaskRequest{Reason: "abort"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coord2.ReopenTask(ctx, cancelled.Task.ID, protocol.ReopenTaskRequest{Reason: "should fail"}); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("expected ErrConflict reopening cancelled task, got %v", err)
 	}
 }

@@ -65,7 +65,7 @@ func (w *Workbench) collectTriageData(focused *protocol.Worker) triageBundle {
 		}
 	}
 
-	if !w.uiSnap.Task.Status.Terminal() && len(b.interventions) == 0 && focused == nil {
+	if !w.uiSnap.Task.Status.Closed() && len(b.interventions) == 0 && focused == nil {
 		w.mu.Lock()
 		escSeq, escFlagged := w.store.escalations[w.uiSnap.Task.ID]
 		w.mu.Unlock()
@@ -218,6 +218,12 @@ func (w *Workbench) renderSidePanel(c *ui.Context) {
 				}
 			}
 
+			if w.uiSnap != nil && w.uiSnap.Task.Status == protocol.TaskCompleted {
+				busy := w.review.taskLifecyclePending[w.uiSnap.Task.ID]
+				if swarxSecondaryButton(c.Key("reopen-task"), p, "重开协作").Disabled(busy).Clicked() {
+					w.reopenTaskAction(w.uiSnap.Task.ID)
+				}
+			}
 			if w.uiSnap != nil && !w.uiSnap.Task.Status.Terminal() {
 				w.renderPolicyControl(c, w.uiSnap)
 			}
@@ -749,9 +755,33 @@ func (w *Workbench) renderMembersTab(c *ui.Context) {
 	}
 
 	task := w.uiSnap.Task
+	visibleWorkers := make([]protocol.Worker, 0, len(w.uiSnap.Workers))
+	for _, wk := range w.uiSnap.Workers {
+		if !w.showHistoryRounds && task.Round > 1 && wk.Round > 0 && wk.Round < task.Round {
+			continue
+		}
+		visibleWorkers = append(visibleWorkers, wk)
+	}
 	ui.Scroll(c.Key("members-scroll-" + task.ID)).Grow(1).FillWidth().Padding(8, 10).Children(func() {
 		ui.Column(c.Key("members-list")).Gap(4).FillWidth().Children(func() {
-			if len(w.uiSnap.Workers) == 0 {
+			if task.Round > 1 {
+				ui.Row(c.Key("round-filter")).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
+					label := fmt.Sprintf("第 %d 轮成员", task.Round)
+					if w.showHistoryRounds {
+						label = fmt.Sprintf("全部轮次成员（共 %d 轮）", task.Round)
+					}
+					ui.Text(c.Key("round-label"), label).FontSize(10.5).TextColor(t.TextMuted).Grow(1).SingleLine()
+					toggleLabel := "显示历史轮次"
+					if w.showHistoryRounds {
+						toggleLabel = "仅看本轮"
+					}
+					if swarxGhostButton(c.Key("toggle-history-rounds"), p, toggleLabel, w.showHistoryRounds).Padding(2, 7).Clicked() {
+						w.showHistoryRounds = !w.showHistoryRounds
+						w.requestRedraw()
+					}
+				})
+			}
+			if len(visibleWorkers) == 0 {
 				var emptyActions func()
 				if !task.Status.Terminal() {
 					emptyActions = func() {
@@ -762,7 +792,7 @@ func (w *Workbench) renderMembersTab(c *ui.Context) {
 				}
 				swarxEmptyState(c, p, iconTabMembers, "尚未派出成员", "点击右上角 + 派出协作角色。", emptyActions)
 			}
-			for _, wk := range w.uiSnap.Workers {
+			for _, wk := range visibleWorkers {
 				w.renderMemberRow(c.Key("member-"+wk.ID), task, wk)
 			}
 		})
@@ -885,7 +915,7 @@ func (w *Workbench) renderMemberRow(c *ui.Context, task protocol.Task, wk protoc
 func (w *Workbench) renderMemberActions(c *ui.Context, task protocol.Task, wk protocol.Worker) {
 	t := c.Theme()
 	p := swarxPaletteOf(c)
-	active := !task.Status.Terminal()
+	active := !task.Status.Closed()
 	hasDiff := wk.BranchName != "" || !WorkerDiffStats(wk, w.uiDiffs).Empty()
 	hasTriage := w.collectTriageData(&wk).total > 0
 	if !active && !hasDiff && !hasTriage {
@@ -1011,7 +1041,7 @@ func boardPostKindStyle(t *ui.Theme, p swarxPalette, kind protocol.PostKind) (ui
 		return t.Danger, p.DangerTint
 	case protocol.PostClarification, protocol.PostMonitorPing:
 		return t.Warning, p.WarningTint
-	case protocol.PostSubmitVerify, protocol.PostBrief:
+	case protocol.PostSubmitVerify, protocol.PostBrief, protocol.PostTaskReopened:
 		return t.Accent, p.AccentTint
 	default:
 		return t.TextMuted, p.SurfaceSubtle
@@ -1024,7 +1054,7 @@ func boardPostLEDState(kind protocol.PostKind) swarxLEDState {
 		return ledRunning
 	case protocol.PostVerifyFail, protocol.PostEscalation:
 		return ledRedline
-	case protocol.PostClarification, protocol.PostMonitorPing, protocol.PostSubmitVerify:
+	case protocol.PostClarification, protocol.PostMonitorPing, protocol.PostSubmitVerify, protocol.PostTaskReopened:
 		return ledAttention
 	default:
 		return ledHollow
@@ -1043,6 +1073,18 @@ func (w *Workbench) renderBoardPosts(c *ui.Context, pending []protocol.BoardPost
 			post := w.uiBoard[i]
 			if slices.ContainsFunc(pending, func(p protocol.BoardPost) bool { return p.ID == post.ID }) {
 				continue
+			}
+			if post.Kind == protocol.PostTaskReopened {
+				roundNum := int(boardMetaInt64(post.Metadata, "round"))
+				divTitle := "开始新一轮协作"
+				if roundNum > 0 {
+					divTitle = fmt.Sprintf("第 %d 轮协作", roundNum)
+				}
+				ui.Row(c.Key(fmt.Sprintf("round-div-%d-%s", post.Seq, post.ID))).Gap(8).AlignItems(ui.Center).FillWidth().Padding(8, 4, 4, 4).Children(func() {
+					ui.Box(c).Height(1).Grow(1).Background(p.Hairline)
+					ui.Text(c, divTitle).FontSize(10.5).FontWeight(600).TextColor(t.Accent).SingleLine()
+					ui.Box(c).Height(1).Grow(1).Background(p.Hairline)
+				})
 			}
 			pc := c.Key(fmt.Sprintf("post-%d-%s", post.Seq, post.ID))
 			highlighted := post.Seq > 0 && post.Seq == w.highlightedBoardSeq

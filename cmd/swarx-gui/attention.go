@@ -363,7 +363,7 @@ func EvaluateTaskAttention(
 	flaggedEscalation bool,
 	flaggedSeq ...int64,
 ) *AttentionItem {
-	if task.Status.Terminal() {
+	if task.Status.Closed() {
 		return nil
 	}
 

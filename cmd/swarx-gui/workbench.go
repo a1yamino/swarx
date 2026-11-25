@@ -127,6 +127,7 @@ type Workbench struct {
 	graphHoverNode    string
 	graphFocusNode    string
 	graphFilterActive bool
+	showHistoryRounds bool
 	graphZoom         float32
 	graphFitMode      bool
 	graphFullscreen   bool
@@ -448,7 +449,7 @@ func (w *Workbench) RefreshAll(ctx context.Context) error {
 				case <-ctx.Done():
 					return
 				}
-				fetchDiff := !t.Status.Terminal() || t.ID == activeID
+				fetchDiff := !t.Status.Closed() || t.ID == activeID
 				_ = w.refreshTaskDetails(ctx, t.ID, t.ID == activeID, fetchDiff)
 			}()
 		}
@@ -1442,7 +1443,7 @@ func (w *Workbench) conversationLEDAndIcon(vm railTaskVM) (swarxLEDState, *ui.SV
 		}
 		return ledAttention, icon
 	}
-	if vm.Task.Status.Terminal() {
+	if vm.Task.Status.Closed() {
 		return ledHollow, icon
 	}
 	for _, s := range w.uiSessions {
@@ -1681,7 +1682,7 @@ func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm rail
 			ui.Icon(c, agentIcon).FontSize(12.5).TextColor(iconCol).Shrink(0)
 			swarxLED(c, p, ledState)
 			ui.Text(c, vm.Task.Title).SingleLine().FontSize(11).FontWeight(fw).TextColor(fg).Grow(1)
-			if vm.Task.Status.Terminal() {
+			if vm.Task.Status.Closed() {
 				ui.Text(c.Key("task-status"), taskStatusLabel(vm.Task.Status)).SingleLine().FontSize(10.5).TextColor(t.TextMuted).Shrink(0)
 			}
 		})
@@ -2220,7 +2221,7 @@ func (w *Workbench) renderWorkerConsolePane(c *ui.Context, wk protocol.Worker) {
 		})
 
 		// Bottom direct command bar for this worker.
-		if !w.uiSnap.Task.Status.Terminal() {
+		if !w.uiSnap.Task.Status.Closed() {
 			ui.Row(c.Key("console-compose")).Padding(8, 12).Gap(8).AlignItems(ui.Center).
 				BorderWidth(1, 0, 0, 0).BorderColor(p.Hairline).FillWidth().Children(func() {
 				ui.Icon(c, iconTerminal).FontSize(13).TextColor(t.TextMuted).Shrink(0)

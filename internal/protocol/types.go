@@ -26,6 +26,7 @@ type Task struct {
 	LeadApprovalMode   ApprovalMode `json:"lead_approval_mode"`
 	AllowLeadMerge     bool         `json:"allow_lead_merge"`
 	Status             TaskStatus   `json:"status"`
+	Round              int          `json:"round,omitempty"`
 	Archived           bool         `json:"archived,omitempty"`
 	ActiveWorktreeMode WorktreeMode `json:"active_worktree_mode"`
 	ReworkLimit        int          `json:"rework_limit"`
@@ -38,6 +39,7 @@ type Task struct {
 type Worker struct {
 	ID               string       `json:"id"`
 	TaskID           string       `json:"task_id"`
+	Round            int          `json:"round,omitempty"`
 	Name             string       `json:"name"`
 	Role             WorkerRole   `json:"role"`
 	ProfileID        string       `json:"profile_id"`

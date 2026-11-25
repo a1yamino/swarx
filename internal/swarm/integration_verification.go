@@ -88,7 +88,7 @@ func (c *Coordinator) integrationVerifier(ctx context.Context, taskID, verifierI
 	if err != nil {
 		return protocol.Worker{}, "", err
 	}
-	if task.Status.Terminal() {
+	if task.Status.Closed() {
 		return protocol.Worker{}, "", protocol.Errorf(protocol.ErrConflict, "cannot verify the integration of a %s task", task.Status)
 	}
 	ws, err := c.store.GetWorkspace(ctx, task.WorkspaceID)
@@ -202,6 +202,7 @@ func (r integrationReview) resolves(sub unverifiedSubmit) bool {
 }
 
 func supersededCoveredSubmits(posts []protocol.BoardPost, covered []int64) []int64 {
+	posts = currentRoundPosts(posts)
 	seen := make(map[string]bool)
 	var superseded []int64
 	for i := len(posts) - 1; i >= 0; i-- {
@@ -222,6 +223,7 @@ func supersededCoveredSubmits(posts []protocol.BoardPost, covered []int64) []int
 // The newest tested snapshot takes precedence. A later verdict on the same
 // snapshot replaces its earlier verdict, even when it changes pass to fail.
 func latestIntegrationReview(posts []protocol.BoardPost) integrationReview {
+	posts = currentRoundPosts(posts)
 	var review integrationReview
 	var snapshotSeq int64
 	for i := len(posts) - 1; i >= 0; i-- {

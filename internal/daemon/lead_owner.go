@@ -27,7 +27,7 @@ func (s *Server) lockLead(id string) func() {
 
 func guardsLeadAction(r *http.Request, action string) bool {
 	switch action {
-	case "workers", "complete", "cancel", "reply", "merge", "wait", "permissions", "submit-verify", "report-verify", "ask-lead":
+	case "workers", "complete", "reopen", "cancel", "reply", "merge", "wait", "permissions", "submit-verify", "report-verify", "ask-lead":
 		return r.Method == http.MethodPost
 	case "board":
 		q := r.URL.Query()

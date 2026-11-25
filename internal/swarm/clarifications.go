@@ -36,6 +36,7 @@ func (c *Coordinator) workerHasPendingClarifications(ctx context.Context, taskID
 // identify only a worker answer that worker's latest pending question at the
 // time of the reply. An explicit reference always takes precedence.
 func pendingClarifications(posts []protocol.BoardPost) map[int64]protocol.BoardPost {
+	posts = currentRoundPosts(posts)
 	pending := make(map[int64]protocol.BoardPost)
 	for _, post := range posts {
 		switch post.Kind {

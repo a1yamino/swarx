@@ -96,8 +96,8 @@ func (c *Coordinator) checkConversationDeletion(task store.TaskDeletionState) er
 	if runner != "" {
 		return protocol.Errorf(protocol.ErrConflict, "对话「%s」的成员 @%s 会话仍在运行，请先停止该成员", task.Title, runner)
 	}
-	if task.Status.Terminal() {
-		// History from a completed or cancelled task is no longer pending work.
+	if task.Status.Closed() {
+		// History from a completed, failed, or cancelled task is no longer pending work.
 		return nil
 	}
 	for _, worker := range task.Workers {

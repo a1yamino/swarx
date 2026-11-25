@@ -156,7 +156,7 @@ func checkTaskDeletion(ctx context.Context, conn *sql.Conn, task TaskDeletionSta
 		return err
 	}
 	task.Workers = workers
-	if !task.Status.Terminal() {
+	if !task.Status.Closed() {
 		task.Posts, err = listBoardPosts(ctx, conn, task.ID, 0, 0)
 		if err != nil {
 			return err

@@ -785,13 +785,13 @@ func FormatAmount(cents int64) string {
 	lead := rig.newLeadMCP()
 	defer lead.close()
 
-	// Verify Lead MCP tool list exposes exact 13 swarm_* tools (including swarm_worker)
+	// Verify Lead MCP tool list exposes exact 14 swarm_* tools (including swarm_worker and swarm_reopen)
 	// and excludes removed tools and worker_* tools.
 	leadTools := lead.listTools()
-	if len(leadTools) != 13 {
-		t.Fatalf("expected 13 lead tools, got %d: %v", len(leadTools), leadTools)
+	if len(leadTools) != 14 {
+		t.Fatalf("expected 14 lead tools, got %d: %v", len(leadTools), leadTools)
 	}
-	if !slices.Contains(leadTools, "swarm_list_profiles") || !slices.Contains(leadTools, "swarm_complete") || !slices.Contains(leadTools, "swarm_worker") {
+	if !slices.Contains(leadTools, "swarm_list_profiles") || !slices.Contains(leadTools, "swarm_complete") || !slices.Contains(leadTools, "swarm_reopen") || !slices.Contains(leadTools, "swarm_worker") {
 		t.Fatalf("unexpected lead tool list: %v", leadTools)
 	}
 	for _, removed := range []string{"swarm_set_approval_mode", "swarm_stop", "swarm_retry", "swarm_switch_profile"} {

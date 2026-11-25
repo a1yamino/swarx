@@ -231,14 +231,15 @@ func TestHandshakeAndModeToolLists(t *testing.T) {
 		"swarm_list_profiles",
 		"swarm_merge",
 		"swarm_post",
+		"swarm_reopen",
 		"swarm_reply",
 		"swarm_spawn",
 		"swarm_status",
 		"swarm_wait",
 		"swarm_worker",
 	}
-	if len(listRes.Tools) != 13 {
-		t.Fatalf("expected 13 lead tools, got %d", len(listRes.Tools))
+	if len(listRes.Tools) != 14 {
+		t.Fatalf("expected 14 lead tools, got %d", len(listRes.Tools))
 	}
 	var gotLead []string
 	for _, tool := range listRes.Tools {
