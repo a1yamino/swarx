@@ -21,6 +21,7 @@ type Task struct {
 	Conventions        []string     `json:"conventions,omitempty"`
 	AllowedProfiles    []string     `json:"allowed_profiles,omitempty"`
 	LeadAgent          string       `json:"lead_agent"`
+	LeadOwner          string       `json:"lead_owner,omitempty"`
 	LeadProfile        string       `json:"lead_profile"`
 	LeadApprovalMode   ApprovalMode `json:"lead_approval_mode"`
 	AllowLeadMerge     bool         `json:"allow_lead_merge"`

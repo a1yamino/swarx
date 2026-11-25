@@ -46,8 +46,8 @@ func TestOpenWALForeignKeysAndIdempotentMigrations(t *testing.T) {
 		t.Fatalf("expected foreign_keys=ON, got enabled=%v err=%v", fk, err)
 	}
 	v, err := s.SchemaVersion(ctx)
-	if err != nil || v != 6 {
-		t.Fatalf("expected schema version 6, got v=%d err=%v", v, err)
+	if err != nil || v != migrations[len(migrations)-1].version {
+		t.Fatalf("expected current schema version, got v=%d err=%v", v, err)
 	}
 
 	// Verify all required tables exist.
@@ -88,8 +88,8 @@ func TestOpenWALForeignKeysAndIdempotentMigrations(t *testing.T) {
 		t.Fatalf("re-open: %v", err)
 	}
 	defer s2.Close()
-	if v2, err := s2.SchemaVersion(ctx); err != nil || v2 != 6 {
-		t.Fatalf("expected schema version 6 on reopen, got %d (%v)", v2, err)
+	if v2, err := s2.SchemaVersion(ctx); err != nil || v2 != migrations[len(migrations)-1].version {
+		t.Fatalf("expected current schema version on reopen, got %d (%v)", v2, err)
 	}
 }
 
@@ -129,8 +129,8 @@ VALUES ('worker-1', 'task-1', 'Existing worker', 'general', 'self', 'codex', 'se
 	if err != nil || task.LeadWaitSeq != 0 {
 		t.Fatalf("expected legacy task to migrate with lead_wait_seq=0, got %+v (%v)", task, err)
 	}
-	if v, err := s.SchemaVersion(ctx); err != nil || v != 6 {
-		t.Fatalf("expected legacy DB upgraded to schema version 6, got %d (%v)", v, err)
+	if v, err := s.SchemaVersion(ctx); err != nil || v != migrations[len(migrations)-1].version {
+		t.Fatalf("expected legacy DB upgraded to current schema version, got %d (%v)", v, err)
 	}
 }
 

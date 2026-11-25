@@ -161,7 +161,7 @@ func NewManager(opts ...ManagerOption) *Manager {
 // Start launches a new persistent PTY session and registers it in the manager.
 func (m *Manager) Start(opts StartOptions) (*Session, error) {
 	if opts.ID == "" {
-		opts.ID = newSessionID()
+		opts.ID = NewSessionID()
 	}
 	if opts.Cols <= 0 {
 		opts.Cols = defaultCols
@@ -426,7 +426,10 @@ type Session struct {
 	cmd  *exec.Cmd
 	ptmx *os.File
 
-	writeMu sync.Mutex // serializes writes to ptmx
+	writeMu          sync.Mutex // serializes writes to ptmx
+	managedBindingMu sync.Mutex
+	lastManagedPID   int
+	lastManagedID    string
 
 	vtMu    sync.Mutex // serializes headless srvTerm access + size fields
 	srvTerm *terminal.Terminal
@@ -1178,7 +1181,7 @@ func (c *Client) mirrorLoop() {
 	}
 }
 
-func newSessionID() string {
+func NewSessionID() string {
 	var b [8]byte
 	_, _ = rand.Read(b[:])
 	return "pty_" + hex.EncodeToString(b[:])
@@ -1205,14 +1208,17 @@ func resolveCommand(command string, args []string) ([]string, string) {
 }
 
 var strippedPTYEnvKeys = map[string]bool{
-	"NO_COLOR":           true,
-	"CI":                 true,
-	"CODEX_CI":           true,
-	"CODEX_SHELL":        true,
-	"CODEX_TOOL_CALL_ID": true,
-	"FORCE_COLOR":        true,
-	"CLICOLOR_FORCE":     true,
-	"TERM_PROGRAM":       true,
+	"ANTIGRAVITY_CONVERSATION_ID": true,
+	"ANTIGRAVITY_SOURCE_METADATA": true,
+	"NO_COLOR":                    true,
+	"CI":                          true,
+	"CODEX_CI":                    true,
+	"CODEX_SHELL":                 true,
+	"CODEX_THREAD_ID":             true,
+	"CODEX_TOOL_CALL_ID":          true,
+	"FORCE_COLOR":                 true,
+	"CLICOLOR_FORCE":              true,
+	"TERM_PROGRAM":                true,
 }
 
 func buildPTYEnv(extra map[string]string) []string {

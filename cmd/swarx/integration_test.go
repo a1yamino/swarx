@@ -51,6 +51,7 @@ func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
 		"SWARX_SOCKET="+sockPath,
 		"SWARX_STATE_DIR="+stateDir,
 		"SWARX_CONFIG_DIR="+cfgDir,
+		"SWARX_LEAD_SOURCE=e2e-foreground",
 	)
 	command := func(ctx context.Context, taskID string, args ...string) *exec.Cmd {
 		cmd := exec.CommandContext(ctx, binPath, args...)

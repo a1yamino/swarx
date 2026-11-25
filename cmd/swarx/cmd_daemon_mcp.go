@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strings"
 
@@ -80,6 +81,9 @@ func (a *App) cmdMCP(ctx context.Context, g *globalOpts, args []string) int {
 	}
 
 	cli := a.newClient(*g, func(opts *client.Options) {
+		if mode == mcp.ModeLead && foregroundSessionSource() == "" {
+			opts.LeadSource = fmt.Sprintf("mcp:%d", os.Getpid())
+		}
 		if mode == mcp.ModeWorker {
 			opts.WorkerToken = token
 			opts.WorkerID = workerID

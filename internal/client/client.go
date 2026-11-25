@@ -49,6 +49,10 @@ type StartDaemonFunc func(ctx context.Context, socketPath string) error
 
 // Options configures a Client connecting to swarxd over a Unix socket.
 type Options struct {
+	// LeadSource identifies one foreground caller across its CLI/MCP requests.
+	LeadSource string
+	// InteractiveUser marks direct workbench actions performed by the user.
+	InteractiveUser bool
 	// SocketPath overrides DefaultSocketPath() when non-empty.
 	SocketPath string
 	// DisableAutoStart disables lazy-starting swarxd when the socket is
@@ -70,22 +74,27 @@ type Options struct {
 	WorkerToken string
 	// WorkerID attaches X-Swarx-Worker-ID to outgoing requests.
 	WorkerID string
+	// ManagedSession provides foreground recovery evidence for task calls.
+	ManagedSession *protocol.ManagedSession
 	// DialContext optionally overrides Unix socket dialing (mainly for tests).
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // Client is a thin Unix domain socket client for swarxd.
 type Client struct {
-	socketPath     string
-	autoStart      bool
-	startTimeout   time.Duration
-	requestTimeout time.Duration
-	daemonBinary   string
-	daemonArgs     []string
-	startDaemonFn  StartDaemonFunc
-	workerToken    string
-	workerID       string
-	dialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
+	leadSource      string
+	interactiveUser bool
+	socketPath      string
+	autoStart       bool
+	startTimeout    time.Duration
+	requestTimeout  time.Duration
+	daemonBinary    string
+	daemonArgs      []string
+	startDaemonFn   StartDaemonFunc
+	workerToken     string
+	workerID        string
+	managedSession  string
+	dialContext     func(ctx context.Context, network, addr string) (net.Conn, error)
 
 	httpClient *http.Client
 	startMu    sync.Mutex
@@ -136,17 +145,24 @@ func New(opts Options) *Client {
 		ResponseHeaderTimeout: 0, // Allow long-polling Wait and SSE streams.
 	}
 
+	source := strings.TrimSpace(opts.LeadSource)
+	if source == "" && !opts.InteractiveUser {
+		source = fmt.Sprintf("process:%d", os.Getpid())
+	}
 	return &Client{
-		socketPath:     socketPath,
-		autoStart:      !opts.DisableAutoStart,
-		startTimeout:   startTimeout,
-		requestTimeout: requestTimeout,
-		daemonBinary:   opts.DaemonBinary,
-		daemonArgs:     append([]string(nil), opts.DaemonArgs...),
-		startDaemonFn:  opts.StartDaemon,
-		workerToken:    opts.WorkerToken,
-		workerID:       opts.WorkerID,
-		dialContext:    dialFn,
+		leadSource:      source,
+		interactiveUser: opts.InteractiveUser,
+		socketPath:      socketPath,
+		autoStart:       !opts.DisableAutoStart,
+		startTimeout:    startTimeout,
+		requestTimeout:  requestTimeout,
+		daemonBinary:    opts.DaemonBinary,
+		daemonArgs:      append([]string(nil), opts.DaemonArgs...),
+		startDaemonFn:   opts.StartDaemon,
+		workerToken:     opts.WorkerToken,
+		workerID:        opts.WorkerID,
+		managedSession:  encodeManagedSession(opts),
+		dialContext:     dialFn,
 		httpClient: &http.Client{
 			Transport: transport,
 			Timeout:   0, // Controlled per-request via context deadlines.
@@ -248,6 +264,11 @@ func (c *Client) ListTasks(ctx context.Context, filter ListTasksFilter) (*protoc
 
 // CreateTask creates a new swarm task in a workspace.
 func (c *Client) CreateTask(ctx context.Context, req protocol.CreateTaskRequest) (*protocol.CreateTaskResponse, error) {
+	if req.ReuseTaskID != "" {
+		if err := c.requireLeadOwnership(ctx); err != nil {
+			return nil, err
+		}
+	}
 	var resp protocol.CreateTaskResponse
 	if err := c.doJSON(ctx, http.MethodPost, protocol.PathTasks, nil, req, &resp); err != nil {
 		return nil, err
@@ -495,7 +516,19 @@ func (c *Client) SubmitVerify(ctx context.Context, taskID string, req protocol.S
 	return &resp, nil
 }
 
-// ReportVerify records a verifier's pass/fail report against an immutable SHA.
+// IntegrationSnapshot records the workspace state the verifier is about to test.
+func (c *Client) IntegrationSnapshot(ctx context.Context, taskID string, req protocol.IntegrationSnapshotRequest) (*protocol.PostMessageResponse, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	var resp protocol.PostMessageResponse
+	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "integration-snapshot"), nil, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// ReportVerify records a verifier's pass/fail report against a submission or an integration snapshot.
 func (c *Client) ReportVerify(ctx context.Context, taskID string, req protocol.ReportVerifyRequest) (*protocol.ReportVerifyResponse, error) {
 	if err := requireID("task_id", taskID); err != nil {
 		return nil, err
@@ -669,6 +702,11 @@ func (c *Client) ListPTYSessions(ctx context.Context, filter ListPTYFilter) (*pr
 
 // CreatePTYSession starts a daemon-hosted foreground CLI PTY session.
 func (c *Client) CreatePTYSession(ctx context.Context, req protocol.CreatePTYRequest) (*protocol.CreatePTYResponse, error) {
+	if req.ExpectedLeadOwner != nil {
+		if err := c.requireLeadOwnership(ctx); err != nil {
+			return nil, err
+		}
+	}
 	var resp protocol.CreatePTYResponse
 	if err := c.doJSON(ctx, http.MethodPost, protocol.PathPTYSessions, nil, req, &resp); err != nil {
 		return nil, err
@@ -814,6 +852,14 @@ func (c *Client) sendRequest(ctx context.Context, method, path string, query url
 }
 
 func (c *Client) applyAuthHeaders(h http.Header) {
+	if c.workerToken == "" && c.workerID == "" {
+		if c.interactiveUser {
+			h.Set(protocol.HeaderInteractiveUser, "1")
+		} else {
+			h.Set(protocol.HeaderLeadSource, c.leadSource)
+			c.applyManagedSessionHeader(h)
+		}
+	}
 	if c.workerToken != "" {
 		h.Set(HeaderWorkerToken, c.workerToken)
 		h.Set("Authorization", "Bearer "+c.workerToken)
@@ -918,4 +964,29 @@ func classifyTransportError(ctx context.Context, err error, socketPath string) e
 		return protocol.WrapError(protocol.ErrDaemonUnavailable, fmt.Sprintf("swarxd unavailable at %s", socketPath), err).WithRetryable(true)
 	}
 	return protocol.WrapError(protocol.ErrDaemonUnavailable, "daemon transport error", err).WithRetryable(true)
+}
+
+// Older daemons ignore new fields. Check before asking them to reuse a task
+// or launch a process whose safe start depends on comparing lead owners.
+func (c *Client) requireLeadOwnership(ctx context.Context) error {
+	var health protocol.HealthResponse
+	if err := c.doJSON(ctx, http.MethodGet, protocol.PathHealth, nil, nil, &health); err != nil {
+		return err
+	}
+	if !health.LeadOwnershipSupported {
+		return protocol.NewError(protocol.ErrConflict, "running swarxd does not support strict task reuse or lead handoff; restart the updated daemon after active sessions finish")
+	}
+	return nil
+}
+
+// Takeover transfers the named task from the observed owner to this foreground caller.
+func (c *Client) Takeover(ctx context.Context, taskID, from string) (*protocol.Task, error) {
+	if err := requireID("task_id", taskID); err != nil {
+		return nil, err
+	}
+	var task protocol.Task
+	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "takeover"), nil, protocol.TakeoverRequest{ExpectedOwner: &from}, &task); err != nil {
+		return nil, err
+	}
+	return &task, nil
 }

@@ -476,12 +476,13 @@ func (e *Engine) evaluateBaselineFile(req Request, baseDir string, allowedRoots 
 }
 
 var allowedWorkerMCPTools = map[string]bool{
-	"worker_post":          true,
-	"worker_submit_verify": true,
-	"worker_report_verify": true,
-	"worker_ask_lead":      true,
-	"worker_read_board":    true,
-	"worker_diff":          true,
+	"worker_post":                 true,
+	"worker_submit_verify":        true,
+	"worker_report_verify":        true,
+	"worker_integration_snapshot": true,
+	"worker_ask_lead":             true,
+	"worker_read_board":           true,
+	"worker_diff":                 true,
 }
 
 func evaluateBaselineMCPTool(toolName string) Evaluation {

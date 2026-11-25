@@ -560,7 +560,7 @@ func (w *Workbench) refreshTaskDetails(ctx context.Context, taskID string, loadP
 	if snap.Task.LeadApprovalMode != protocol.ApprovalAlwaysAllow && snap.Task.LeadApprovalMode.Valid() {
 		w.store.prevMode[taskID] = snap.Task.LeadApprovalMode
 	}
-	restoreNewBinding := bindingChanged && canResumeTask(snap) && w.store.activeTaskID == taskID && !w.store.windowClosed
+	restoreNewBinding := bindingChanged && canAutoResumeTask(snap) && w.store.activeTaskID == taskID && !w.store.windowClosed
 	w.store.bump()
 	w.mu.Unlock()
 	w.requestRedraw()
@@ -1579,6 +1579,12 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 	t := c.Theme()
 	p := swarxPaletteOf(c)
 	taskID := w.uiTaskID
+	leadAction, leadLabel := w.leadLaunchAction()
+	var launchLead func()
+	if leadLabel != "" {
+		owner := w.uiSnap.Task.LeadOwner
+		launchLead = func() { w.requestLeadLaunch(taskID, owner, leadAction, leadLabel) }
+	}
 	ui.Column(c).Fill().Children(func() {
 		swarxHeaderBar(c, p, func() {
 			title := "终端"
@@ -1626,10 +1632,13 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 				}
 				if m.Item("重连终端").Disabled(w.uiSessionID == "").Chosen() {
 					w.runAction(func(ctx context.Context) {
-						if err := w.connectTaskTerminal(ctx, taskID, reconnectTerminal); err != nil {
+						if err := w.connectTaskTerminal(ctx, taskID, reconnectTerminal, nil); err != nil {
 							w.setNotice(fmt.Sprintf("重连终端失败：%v", err))
 						}
 					})
+				}
+				if w.uiTerm != nil && launchLead != nil && m.Item(leadLabel).Chosen() {
+					launchLead()
 				}
 				if m.Item("清除会话绑定").Disabled(w.uiSnap == nil || w.uiSnap.SessionBinding == nil).Chosen() {
 					w.clearSessionBinding(taskID)
@@ -1691,9 +1700,10 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 			var hint string
 			var providerLabel string
 			status := w.uiSnap.Task.Status
-			canStart := !status.Terminal()
+			canOpen := !status.Terminal()
 			binding := w.uiSnap.SessionBinding
 			canResume := canResumeTask(*w.uiSnap)
+			canAutoResume := canAutoResumeTask(*w.uiSnap)
 			if canResume {
 				providerLabel = formatAgentName(binding.Provider)
 				hint = fmt.Sprintf("已记录 %s 会话", providerLabel)
@@ -1713,11 +1723,11 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 			}
 			var actions func()
 			title := "终端未连接"
-			if canResume && !w.uiResumeAttempted {
+			if canAutoResume && !w.uiResumeAttempted {
 				title = "正在恢复终端…"
-			} else if canResume || canStart {
+			} else if canResume || canOpen {
 				actions = func() {
-					if canResume {
+					if canAutoResume {
 						label := fmt.Sprintf("恢复 %s 会话", providerLabel)
 						if w.uiResumeIssue != "" {
 							label = "重试恢复"
@@ -1725,13 +1735,14 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 						if ui.PrimaryButton(c.Key("center-resume-bound"), label).Padding(6, 16).Clicked() {
 							w.resumeBoundSession(taskID)
 						}
-						if canStart && ui.Button(c.Key("center-open-shell"), "打开空 Shell").Padding(6, 14).Clicked() {
-							w.openShell(taskID)
+						if canOpen && ui.Button(c.Key("center-open-shell"), "打开空 Shell").Padding(6, 14).Clicked() {
+							w.openTerminal(taskID, openShellTerminal)
 						}
-					} else {
-						if ui.PrimaryButton(c.Key("center-open-lead"), "打开终端").Padding(6, 16).Clicked() {
-							w.openLead(taskID)
-						}
+					} else if canOpen && ui.PrimaryButton(c.Key("center-open-shell"), "打开终端").Padding(6, 16).Clicked() {
+						w.openTerminal(taskID, startTerminal)
+					}
+					if launchLead != nil && ui.Button(c.Key("center-launch-lead"), leadLabel).Padding(6, 14).Clicked() {
+						launchLead()
 					}
 				}
 			}

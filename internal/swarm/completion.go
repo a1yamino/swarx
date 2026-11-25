@@ -29,7 +29,21 @@ func (c *Coordinator) CompleteTask(ctx context.Context, taskID string, req proto
 	if err != nil {
 		return protocol.Task{}, err
 	}
-	checkedAnchors, err := c.verifyCompletionAnchors(ctx, taskID, ws.RootPath, req)
+	posts, err := c.store.ListBoardPosts(ctx, taskID, 0, 0)
+	if err != nil {
+		return protocol.Task{}, err
+	}
+	integration := latestIntegrationReview(posts)
+	if !req.Interrupt && integration.Verdict.Kind == protocol.PostVerifyPass {
+		root, err := integrationWorkspaceRoot(ws.RootPath)
+		if err != nil {
+			return protocol.Task{}, err
+		}
+		if err := verifyIntegrationAnchor(ctx, root, integration.Snapshot); err != nil {
+			return protocol.Task{}, err
+		}
+	}
+	checkedAnchors, err := c.verifyCompletionAnchors(ctx, taskID, ws.RootPath, req, posts, integration)
 	if err != nil {
 		return protocol.Task{}, err
 	}
@@ -44,7 +58,10 @@ func (c *Coordinator) CompleteTask(ctx context.Context, taskID string, req proto
 	}, func(post *protocol.BoardPost, workers []protocol.Worker, posts []protocol.BoardPost) error {
 		post.Body = body
 		post.Metadata = nil
-		return reviewTaskCompletion(req, post, workers, posts, func(sub protocol.CompletionSubmit, worker protocol.Worker) error {
+		if !req.Interrupt && latestIntegrationReview(posts).Verdict.ID != integration.Verdict.ID {
+			return protocol.NewError(protocol.ErrConflict, "the integration verdict changed during completion; read the board and retry")
+		}
+		return reviewTaskCompletion(req, post, workers, posts, integration, func(sub protocol.CompletionSubmit, worker protocol.Worker) error {
 			before := checkedAnchors[sub.Seq]
 			if before.ID != worker.ID || before.HeadSHA != worker.HeadSHA ||
 				before.WorktreePath != worker.WorktreePath || before.BranchName != worker.BranchName {
@@ -82,7 +99,7 @@ func (c *Coordinator) CompleteTask(ctx context.Context, taskID string, req proto
 
 // Verify Git before the completion transaction. The transaction rechecks the
 // current board and compares each verified worker's persisted worktree handle.
-func (c *Coordinator) verifyCompletionAnchors(ctx context.Context, taskID, repoRoot string, req protocol.CompleteTaskRequest) (map[int64]protocol.Worker, error) {
+func (c *Coordinator) verifyCompletionAnchors(ctx context.Context, taskID, repoRoot string, req protocol.CompleteTaskRequest, posts []protocol.BoardPost, integration integrationReview) (map[int64]protocol.Worker, error) {
 	if len(req.AcceptSubmits) == 0 {
 		return nil, nil
 	}
@@ -90,12 +107,8 @@ func (c *Coordinator) verifyCompletionAnchors(ctx context.Context, taskID, repoR
 	if err != nil {
 		return nil, err
 	}
-	posts, err := c.store.ListBoardPosts(ctx, taskID, 0, 0)
-	if err != nil {
-		return nil, err
-	}
 	checked := make(map[int64]protocol.Worker, len(req.AcceptSubmits))
-	err = reviewTaskCompletion(req, &protocol.BoardPost{}, workers, posts, func(sub protocol.CompletionSubmit, worker protocol.Worker) error {
+	err = reviewTaskCompletion(req, &protocol.BoardPost{}, workers, posts, integration, func(sub protocol.CompletionSubmit, worker protocol.Worker) error {
 		if worker.HeadSHA != "" && worker.HeadSHA != sub.RefSHA {
 			return protocol.Errorf(protocol.ErrSHADrift, "submission #%d ref_sha %q does not match worker @%s head_sha %q", sub.Seq, sub.RefSHA, worker.Name, worker.HeadSHA)
 		}
@@ -112,7 +125,7 @@ func (c *Coordinator) verifyCompletionAnchors(ctx context.Context, taskID, repoR
 	return checked, err
 }
 
-func reviewTaskCompletion(req protocol.CompleteTaskRequest, post *protocol.BoardPost, workers []protocol.Worker, posts []protocol.BoardPost, verifyAnchor func(protocol.CompletionSubmit, protocol.Worker) error) error {
+func reviewTaskCompletion(req protocol.CompleteTaskRequest, post *protocol.BoardPost, workers []protocol.Worker, posts []protocol.BoardPost, integration integrationReview, verifyAnchor func(protocol.CompletionSubmit, protocol.Worker) error) error {
 	var active []string
 	for _, w := range workers {
 		if w.Status.Active() || w.Status.Blocked() {
@@ -130,6 +143,9 @@ func reviewTaskCompletion(req protocol.CompleteTaskRequest, post *protocol.Board
 	var accepted, pending []protocol.CompletionSubmit
 	var pendingLabels []string
 	for _, sub := range findReviewSubmits(posts, workers, true) {
+		if !req.Interrupt && integration.resolves(sub) {
+			continue
+		}
 		entry := protocol.CompletionSubmit{
 			Seq: sub.Post.Seq, Author: sub.AuthorName, RefSHA: sub.Post.RefSHA,
 			Verifier: sub.VerifierName, Failed: sub.Failed,
@@ -149,7 +165,7 @@ func reviewTaskCompletion(req protocol.CompleteTaskRequest, post *protocol.Board
 		}
 	}
 
-	if !req.Interrupt && (len(active) > 0 || len(pending) > 0) {
+	if !req.Interrupt && (len(active) > 0 || len(pending) > 0 || integration.Verdict.Kind == protocol.PostVerifyFail) {
 		var blockers []string
 		if len(active) > 0 {
 			blockers = append(blockers, "members still working or waiting: "+strings.Join(active, ", "))
@@ -157,8 +173,12 @@ func reviewTaskCompletion(req protocol.CompleteTaskRequest, post *protocol.Board
 		if len(pending) > 0 {
 			blockers = append(blockers, "unresolved submissions: "+strings.Join(pendingLabels, ", "))
 		}
-		return protocol.NewError(protocol.ErrConflict, "cannot complete task: "+strings.Join(blockers, "; ")+". Wait for reports or read the listed submissions and record an explicit decision.").
-			WithDetails(map[string]any{"active_workers": active, "pending_submissions": pending})
+		details := map[string]any{"active_workers": active, "pending_submissions": pending}
+		if integration.Verdict.Kind == protocol.PostVerifyFail {
+			blockers = append(blockers, fmt.Sprintf("integration verification failed in #%d; resolve the failure and run integration verification again", integration.Verdict.Seq))
+			details["integration_verify_post_seq"] = integration.Verdict.Seq
+		}
+		return protocol.NewError(protocol.ErrConflict, "cannot complete task: "+strings.Join(blockers, "; ")+". Wait for reports or read the listed submissions and record an explicit decision.").WithDetails(details)
 	}
 
 	for _, sub := range accepted {
@@ -202,6 +222,18 @@ func reviewTaskCompletion(req protocol.CompleteTaskRequest, post *protocol.Board
 			}
 		}
 		post.Body += "\nReason: " + req.Reason
+	}
+	if !req.Interrupt && integration.Verdict.Kind == protocol.PostVerifyPass {
+		if post.Metadata == nil {
+			post.Metadata = map[string]any{}
+		}
+		coverage := metaSeqs(integration.Snapshot.Metadata, "covered_submit_seqs")
+		post.Metadata["integration_verify_post_seq"] = integration.Verdict.Seq
+		post.Metadata["covered_submit_seqs"] = coverage
+		if superseded := supersededCoveredSubmits(posts, coverage); len(superseded) > 0 {
+			post.Metadata["superseded_submit_seqs"] = superseded
+		}
+		post.Body += fmt.Sprintf("\nShared workspace integration verified in #%d.", integration.Verdict.Seq)
 	}
 	return nil
 }

@@ -86,6 +86,27 @@ func TestForegroundModelRequiresSupportBeforeSpawn(t *testing.T) {
 	}
 }
 
+func TestOldDaemonCannotSilentlyForkOrLaunchASecondLead(t *testing.T) {
+	sock := shortSocketPath(t)
+	startUnixServer(t, sock, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != protocol.PathHealth {
+			t.Errorf("old daemon received %s %s", r.Method, r.URL.Path)
+		}
+		writeJSON(w, http.StatusOK, protocol.HealthResponse{Status: "ok"})
+	}))
+	c := New(Options{SocketPath: sock, DisableAutoStart: true})
+	defer c.Close()
+	owner := ""
+	_, err := c.CreateTask(context.Background(), protocol.CreateTaskRequest{ReuseTaskID: "closed"})
+	if !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatal(err)
+	}
+	_, err = c.CreatePTYSession(context.Background(), protocol.CreatePTYRequest{TaskID: "busy", ExpectedLeadOwner: &owner})
+	if !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatal(err)
+	}
+}
+
 func TestCodexOnlyDaemonDoesNotStartAntigravityWithDefaultModel(t *testing.T) {
 	sock := shortSocketPath(t)
 	startUnixServer(t, sock, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -20,6 +20,14 @@ func (s *Store) AppendBoardPost(ctx context.Context, post protocol.BoardPost) (p
 	return s.appendBoardPost(ctx, post, nil)
 }
 
+// AppendOpenTaskBoardPost checks that the task is still open in the same
+// transaction that records evidence used by completion.
+func (s *Store) AppendOpenTaskBoardPost(ctx context.Context, post protocol.BoardPost) (protocol.BoardPost, error) {
+	return s.appendBoardPost(ctx, post, func(conn *sql.Conn, post *protocol.BoardPost) error {
+		return requireTaskOpen(ctx, conn, post.TaskID)
+	})
+}
+
 // AppendVerificationReport writes the verdict and its effects on merge eligibility together.
 func (s *Store) AppendVerificationReport(ctx context.Context, workerID string, post protocol.BoardPost) (protocol.BoardPost, int, error) {
 	var reworkCount int

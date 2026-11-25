@@ -366,6 +366,11 @@ func (c *Coordinator) rehydrate(ctx context.Context) error {
 				}
 
 			case protocol.PostVerifyPass:
+				if metaInt64(p.Metadata, "integration_snapshot_seq") > 0 {
+					integration := integrationVerdictEvent(p)
+					ev = &integration
+					break
+				}
 				targetID := metaString(p.Metadata, "target_worker_id")
 				targetName := metaString(p.Metadata, "target_worker_name")
 				branchName := metaString(p.Metadata, "branch_name")
@@ -397,6 +402,12 @@ func (c *Coordinator) rehydrate(ctx context.Context) error {
 						Merged:     true,
 						Summary:    p.Body,
 					},
+				}
+
+			case protocol.PostVerifyFail:
+				if metaInt64(p.Metadata, "integration_snapshot_seq") > 0 {
+					integration := integrationVerdictEvent(p)
+					ev = &integration
 				}
 
 			case protocol.PostSubmitVerify:
@@ -657,23 +668,32 @@ func (c *Coordinator) CreateTask(ctx context.Context, req protocol.CreateTaskReq
 
 	reuseID := strings.TrimSpace(req.ReuseTaskID)
 	leadAgent := strings.TrimSpace(req.LeadAgent)
-	var (
-		reusing  bool
-		existing protocol.Task
-	)
-	if reuseID != "" {
-		if t, err := c.store.GetTask(ctx, reuseID); err == nil {
-			if leadAgent == "" {
-				leadAgent = t.LeadAgent
-			}
-			if !t.Status.Terminal() {
-				if workers, wErr := c.store.ListWorkers(ctx, reuseID); wErr == nil && len(workers) == 0 {
-					reusing = true
-					existing = t
-				}
-			}
+	var existing protocol.Task
+	reusing := reuseID != ""
+	if reusing {
+		t, err := c.store.GetTask(ctx, reuseID)
+		if err != nil {
+			return protocol.CreateTaskResponse{}, err
+		}
+		if t.Status.Terminal() {
+			return protocol.CreateTaskResponse{}, protocol.Errorf(protocol.ErrConflict, "cannot reuse %s: task is %s; open a new conversation to start an independent task", reuseID, t.Status)
+		}
+		workers, err := c.store.ListWorkers(ctx, reuseID)
+		if err != nil {
+			return protocol.CreateTaskResponse{}, err
+		}
+		if len(workers) != 0 {
+			return protocol.CreateTaskResponse{}, protocol.Errorf(protocol.ErrConflict, "cannot reuse %s: it already has members; continue with status or open a new conversation for a new task", reuseID)
+		}
+		existing = t
+		if leadAgent == "" {
+			leadAgent = t.LeadAgent
+		}
+		if req.LeadSource != "" {
+			existing.LeadOwner = req.LeadSource
 		}
 	}
+
 	if leadAgent == "" {
 		return protocol.CreateTaskResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "lead_agent is required")
 	}
@@ -753,6 +773,7 @@ func (c *Coordinator) CreateTask(ctx context.Context, req protocol.CreateTaskReq
 
 	task, err := c.store.CreateTask(ctx, protocol.Task{
 		WorkspaceID:        ws.ID,
+		LeadOwner:          req.LeadSource,
 		Title:              strings.TrimSpace(req.Title),
 		Goal:               strings.TrimSpace(req.Goal),
 		Conventions:        conventions,
@@ -1285,7 +1306,7 @@ func (c *Coordinator) PostMessage(ctx context.Context, taskID string, req protoc
 		kind = protocol.PostProgress
 	}
 	switch kind {
-	case protocol.PostSubmitVerify, protocol.PostVerifyPass, protocol.PostVerifyFail, protocol.PostTaskCompleted:
+	case protocol.PostSubmitVerify, protocol.PostIntegrationSnapshot, protocol.PostVerifyPass, protocol.PostVerifyFail, protocol.PostTaskCompleted:
 		return protocol.PostMessageResponse{}, protocol.Errorf(protocol.ErrForbidden, "post kind %q must be created by its dedicated task action", kind)
 	}
 	recipients := c.canonicalizeRecipients(ctx, taskID, author, mergeRecipients(req.Recipients, extractMentions(req.Body)))
@@ -1393,6 +1414,10 @@ func (c *Coordinator) Inbox(ctx context.Context, taskID, memberID string) (proto
 // persisted server-side lead_wait_seq cursor is used so repeated Wait(0) calls
 // never re-deliver already consumed events without touching member_cursors.last_read_seq.
 func (c *Coordinator) Wait(ctx context.Context, taskID string, sinceSeq int64, timeout time.Duration) (protocol.WaitEvent, error) {
+	return c.WaitForLead(ctx, taskID, sinceSeq, timeout, "")
+}
+
+func (c *Coordinator) WaitForLead(ctx context.Context, taskID string, sinceSeq int64, timeout time.Duration, owner string) (protocol.WaitEvent, error) {
 	task, err := c.store.GetTask(ctx, taskID)
 	if err != nil {
 		return protocol.WaitEvent{}, err
@@ -1409,7 +1434,11 @@ func (c *Coordinator) Wait(ctx context.Context, taskID string, sinceSeq int64, t
 	}
 	ev, err := c.events.Wait(ctx, taskID, effectiveSince, timeout)
 	if err == nil && ev.Type.NeedsLead() && ev.Seq > 0 {
-		_ = c.store.UpdateTaskLeadWaitSeq(context.Background(), taskID, ev.Seq)
+		if owner != "" {
+			err = c.store.AdvanceOwnedWait(ctx, taskID, owner, ev.Seq)
+		} else {
+			err = c.store.UpdateTaskLeadWaitSeq(ctx, taskID, ev.Seq)
+		}
 	}
 	return ev, err
 }
@@ -2070,6 +2099,7 @@ type unverifiedSubmit struct {
 	AuthorName   string
 	VerifierName string
 	Failed       bool
+	VerdictSeq   int64
 }
 
 type unverifiedSubmitTarget struct {
@@ -2080,7 +2110,9 @@ type unverifiedSubmitTarget struct {
 }
 
 func findUnverifiedSubmits(posts []protocol.BoardPost, workers []protocol.Worker) []unverifiedSubmit {
-	return findReviewSubmits(posts, workers, false)
+	subs := findReviewSubmits(posts, workers, false)
+	integration := latestIntegrationReview(posts)
+	return slices.DeleteFunc(subs, integration.resolves)
 }
 
 func findReviewSubmits(posts []protocol.BoardPost, workers []protocol.Worker, includeFailed bool) []unverifiedSubmit {
@@ -2130,13 +2162,13 @@ func findReviewSubmits(posts []protocol.BoardPost, workers []protocol.Worker, in
 			}
 		}
 
-		var verdict protocol.PostKind
+		var verdict protocol.BoardPost
 		for i := len(posts) - 1; i >= 0; i-- {
 			p := posts[i]
 			if p.Seq <= sub.Seq {
 				break
 			}
-			if p.Kind != protocol.PostVerifyPass && p.Kind != protocol.PostVerifyFail {
+			if (p.Kind != protocol.PostVerifyPass && p.Kind != protocol.PostVerifyFail) || metaInt64(p.Metadata, "integration_snapshot_seq") > 0 {
 				continue
 			}
 			targetName := metaString(p.Metadata, "target_worker_name")
@@ -2153,10 +2185,10 @@ func findReviewSubmits(posts []protocol.BoardPost, workers []protocol.Worker, in
 			if sub.RefSHA != "" && p.RefSHA != "" && p.RefSHA != sub.RefSHA {
 				continue
 			}
-			verdict = p.Kind
+			verdict = p
 			break
 		}
-		if verdict == protocol.PostVerifyPass || (verdict == protocol.PostVerifyFail && !includeFailed) {
+		if verdict.Kind == protocol.PostVerifyPass || (verdict.Kind == protocol.PostVerifyFail && !includeFailed) {
 			continue
 		}
 
@@ -2178,7 +2210,8 @@ func findReviewSubmits(posts []protocol.BoardPost, workers []protocol.Worker, in
 			AuthorID:     subWorkerID,
 			AuthorName:   authorKey,
 			VerifierName: verifierName,
-			Failed:       verdict == protocol.PostVerifyFail,
+			Failed:       verdict.Kind == protocol.PostVerifyFail,
+			VerdictSeq:   verdict.Seq,
 		})
 	}
 	return out

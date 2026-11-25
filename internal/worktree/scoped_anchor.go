@@ -136,3 +136,20 @@ func VerifySharedAnchor(ctx context.Context, handle Handle, expectedSHA string) 
 	}
 	return nil
 }
+
+// SharedIntegrationAnchor covers the entire Git workspace and any additional
+// declared inputs, including files ignored by Git.
+func SharedIntegrationAnchor(ctx context.Context, dir string, paths []string) (string, error) {
+	workspace, _, err := sharedWorkspaceAnchor(ctx, dir)
+	if err != nil {
+		return "", err
+	}
+	if len(paths) == 0 {
+		return workspace, nil
+	}
+	inputs, err := SharedInputAnchor(ctx, dir, paths)
+	if err != nil {
+		return "", err
+	}
+	return workspace + "+" + inputs, nil
+}

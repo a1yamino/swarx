@@ -162,17 +162,45 @@ func (w *Workbench) renderWelcome(c *ui.Context) {
 	})
 }
 
-func (w *Workbench) openLead(taskID string) {
-	if w.uiTerm != nil {
-		w.focusTerminal = true
-		w.requestRedraw()
+func (w *Workbench) leadLaunchAction() (terminalAction, string) {
+	if w.uiSnap == nil || w.uiSnap.Task.Status.Terminal() {
+		return findTerminal, ""
+	}
+	snap := *w.uiSnap
+	owner := snap.Task.LeadOwner
+	if ownerID, hosted := strings.CutPrefix(owner, "pty:"); hosted {
+		for _, session := range w.uiSessions {
+			if session.ID == ownerID && session.Status == protocol.PTYRunning {
+				return findTerminal, ""
+			}
+		}
+		if canResumeTask(snap) {
+			return resumeTerminal, "恢复并接管"
+		}
+	}
+	if canStartAutomaticLead(snap.Task) {
+		if owner == "" {
+			return startLeadTerminal, "启动自动接续"
+		}
+		return startLeadTerminal, "接管并自动接续"
+	}
+	return findTerminal, ""
+}
+
+func (w *Workbench) requestLeadLaunch(taskID, owner string, action terminalAction, label string) {
+	launch := func() {
+		w.runAction(func(ctx context.Context) {
+			if err := w.connectTaskTerminal(ctx, taskID, action, &owner); err != nil {
+				w.setNotice(fmt.Sprintf("%s失败：%v", label, err))
+			}
+			_ = w.RefreshTask(ctx, taskID)
+		})
+	}
+	if owner == "" {
+		launch()
 		return
 	}
-	w.runAction(func(ctx context.Context) {
-		if err := w.StartAndAttachPTY(ctx, taskID); err != nil {
-			w.setNotice(fmt.Sprintf("打开终端失败：%v", err))
-		}
-	})
+	w.openConfirmDialog("接管任务负责人？", "此任务已记录负责人。接管后，原负责人将无法继续派工、发帖或结单。", "取消", label, launch)
 }
 
 func (w *Workbench) resumeBoundSession(taskID string) {
@@ -188,15 +216,15 @@ func (w *Workbench) resumeBoundSession(taskID string) {
 	})
 }
 
-func (w *Workbench) openShell(taskID string) {
+func (w *Workbench) openTerminal(taskID string, action terminalAction) {
 	if w.uiTerm != nil {
 		w.focusTerminal = true
 		w.requestRedraw()
 		return
 	}
 	w.runAction(func(ctx context.Context) {
-		if err := w.OpenShellAndAttachPTY(ctx, taskID); err != nil {
-			w.setNotice(fmt.Sprintf("打开空 Shell 失败：%v", err))
+		if err := w.connectTaskTerminal(ctx, taskID, action, nil); err != nil {
+			w.setNotice(fmt.Sprintf("打开终端失败：%v", err))
 		}
 	})
 }
@@ -227,7 +255,7 @@ func (s *workbenchStore) rememberTask(task protocol.Task) {
 }
 
 // The task already exists when this runs. A terminal failure stays on that
-// task so the user can retry opening its lead without creating another task.
+// task so the user can retry opening the terminal without creating another task.
 func (w *Workbench) openCreatedTask(ctx context.Context, task protocol.Task) error {
 	w.mu.Lock()
 	w.store.activeTaskID = task.ID

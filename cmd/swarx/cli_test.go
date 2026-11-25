@@ -566,6 +566,10 @@ func TestSwarxTaskIDEnvFallbackInCLI(t *testing.T) {
 	var seenPaths []string
 	var createBody map[string]any
 	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
+		if r.URL.Path == protocol.PathHealth {
+			writeJSONResp(w, http.StatusOK, protocol.HealthResponse{LeadOwnershipSupported: true})
+			return
+		}
 		seenPaths = append(seenPaths, r.Method+" "+r.URL.Path)
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == protocol.PathTasks:

@@ -48,7 +48,7 @@ func (a *App) cmdCreate(ctx context.Context, g *globalOpts, args []string) int {
 	fs.BoolVar(&allowLeadMerge, "allow-lead-merge", false, "Authorize foreground lead to merge verified worktree branches")
 	fs.StringVar(&worktreeStr, "worktree", worktreeStr, "Worktree mode: auto | on | off")
 	fs.IntVar(&reworkLimit, "rework-limit", 0, "Max verification rework rounds before escalation (default 3)")
-	fs.StringVar(&reuseTaskID, "reuse-task", reuseTaskID, "Reuse/upgrade existing hosted task ID in-place (defaults to $SWARX_TASK_ID)")
+	fs.StringVar(&reuseTaskID, "reuse-task", reuseTaskID, "Upgrade an open task with no members in place (defaults to $SWARX_TASK_ID; conflicts do not create a task)")
 	fs.Var(&conventions, "convention", "Task convention/constraint (repeatable)")
 	fs.Var(&allowedProfiles, "allow-profile", "Task-scoped allowed profile IDs (repeatable or comma-separated)")
 
@@ -110,7 +110,6 @@ func (a *App) cmdCreate(ctx context.Context, g *globalOpts, args []string) int {
 	if err != nil {
 		return a.fail(*g, err)
 	}
-	a.maybeAutoBindCurrentSession(ctx, cli, resp.Task.ID, req.WorkspacePath, resp.Task.LeadAgent)
 	return a.succeed(*g, resp, func(w io.Writer) {
 		fmt.Fprintf(w, "Created task %s: %s (status=%s, approval=%s, allow_lead_merge=%v)\n",
 			resp.Task.ID, resp.Task.Title, resp.Task.Status, resp.Task.LeadApprovalMode, resp.Task.AllowLeadMerge)
@@ -472,6 +471,9 @@ func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) int {
 			fmt.Fprintf(w, "Task %s: %s\n", snap.Task.ID, snap.Task.Title)
 			fmt.Fprintf(w, "  Status: %s | Approval: %s | AllowLeadMerge: %v | BoardSeq: %d\n",
 				snap.Task.Status, snap.Task.LeadApprovalMode, snap.Task.AllowLeadMerge, snap.LatestBoardSeq)
+			if snap.Task.LeadOwner != "" {
+				fmt.Fprintf(w, "  Lead owner: %s\n", snap.Task.LeadOwner)
+			}
 			if len(snap.Workers) > 0 {
 				stateByWorker := make(map[string]protocol.WorkerRuntimeState, len(snap.WorkerStates))
 				for _, st := range snap.WorkerStates {

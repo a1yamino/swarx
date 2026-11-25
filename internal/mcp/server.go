@@ -50,6 +50,7 @@ type Backend interface {
 
 	// Worker-scoped operations.
 	SubmitVerify(ctx context.Context, taskID string, req protocol.SubmitVerifyRequest) (*protocol.SubmitVerifyResponse, error)
+	IntegrationSnapshot(ctx context.Context, taskID string, req protocol.IntegrationSnapshotRequest) (*protocol.PostMessageResponse, error)
 	ReportVerify(ctx context.Context, taskID string, req protocol.ReportVerifyRequest) (*protocol.ReportVerifyResponse, error)
 	AskLead(ctx context.Context, taskID string, req protocol.AskLeadRequest) (*protocol.PostMessageResponse, error)
 	ListBoard(ctx context.Context, taskID string, opts client.ListBoardOptions) (*protocol.ListBoardResponse, error)

@@ -137,10 +137,10 @@ swarx/
   - `swarm_create_task` / `swarm_spawn`：仅接受白名单内的 `profile` ID，可选 `worktree: auto|on|off`、`role` 及初始 `lead_approval_mode` / `allow_lead_merge` 授权标志。
   - `swarm_wait`：阻塞等待首个需要前台处理或关注的事件（权限挂起 `permission_requested`、设计澄清 `clarification_requested`、返工熔断 `rework_escalated`、合并冲突 `merge_conflict`、验证完成 `ready_for_lead` 或超时心跳），返回结构化事件，避免前台盲轮询。
   - `swarm_inbox` / `swarm_post` / `swarm_reply`：拉取未读事件、发指令、回复设计澄清。
-  - `swarm_approve` / `swarm_set_approval_mode`：在用户授权前台或持续同意开关控制下，执行单次权限放行/拒绝或动态开关 `manual` / `lead_delegated` / `always_allow` 模式。
-  - `swarm_merge` / `swarm_switch_profile` / `swarm_complete`：在用户授权前提下由前台代为将通过验证的 worktree 分支合入主分支/主工作区（未授权或遇冲突则暂停于 `waiting_merge`）、换预设续跑失败成员、终审完工。
+  - `swarm_approve` / CLI `swarx approve-mode`：在用户授权前台或持续同意开关控制下，执行单次权限放行/拒绝或动态开关 `manual` / `lead_delegated` / `always_allow` 模式。
+  - `swarm_merge` / `swarm_worker(action=switch_profile)` / `swarm_complete`：在用户授权前提下由前台代为将通过验证的 worktree 分支合入主分支/主工作区（未授权或遇冲突则暂停于 `waiting_merge`）、换预设续跑失败成员、终审完工。
 - **后台成员工具集**（通过 ACP `NewSessionRequest.McpServers` 注入，经 Spike 0.1 实测两个主力驱动均原生支持）：
-  - `worker_post`、`worker_submit_verify`（将当前 worktree 改动提交至成员独立分支并采集 `git rev-parse HEAD` / patch 摘要作为版本锚点）、`worker_report_verify`（`pass` / `fail` + 失败用例与复现步骤）、`worker_ask_lead`（抛出设计/业务澄清问题）、`worker_read_board`。
+  - `worker_post`、`worker_submit_verify`（将当前 worktree 改动提交至成员独立分支并采集 `git rev-parse HEAD` / patch 摘要作为版本锚点）、`worker_integration_snapshot`（共享工作区验证员在测试前记录整仓版本与覆盖的送验帖号）、`worker_report_verify`（单项或整体验收的 `pass` / `fail` 与可复查的证据）、`worker_ask_lead`（抛出设计/业务澄清问题）、`worker_read_board`、`worker_diff`。
   - 后台成员**无权**调用 `swarm_complete`、`swarm_approve`、`swarm_merge` 或修改权限规则。
 
 ### 5. 状态流转与返工/合入闭环
@@ -211,7 +211,7 @@ stateDiagram-v2
 
 ### Phase 3：Skill-first 闭环（CLI + MCP Server + `SKILL.md`）
 
-- 实现 `internal/mcp`：提供完整前台负责人工具集（含 `swarm_approve`、`swarm_set_approval_mode`、`swarm_merge`）与受限后台成员工具集；同步暴露等价 `swarx --json` CLI 子命令（兼容不支持 MCP 的客户端）。
+- 实现 `internal/mcp`：提供完整前台负责人工具集（含 `swarm_approve`、`swarm_merge`；任务审批模式可在工作台或 CLI `approve-mode` 调整）与受限后台成员工具集；同步暴露等价 `swarx --json` CLI 子命令（兼容不支持 MCP 的客户端）。
 - 完善 `swarx` CLI：`status`、`board`、`diff`、`approve`、`approve-mode`、`reply`、`merge`、`switch`、`doctor`、`daemon`。
 - 编写 `skills/swarx/SKILL.md`：
   - 指导前台通过 `swarm_list_profiles` 查看授权成员；

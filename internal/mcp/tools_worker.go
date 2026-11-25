@@ -37,17 +37,27 @@ func (s *Server) registerWorkerTools() {
 	}, s.handleWorkerSubmitVerify)
 
 	s.registerTool(Tool{
-		Name:        "worker_report_verify",
-		Description: "Report independent verification pass/fail results (optionally anchored to an immutable commit SHA or submit post sequence).",
+		Name:        "worker_integration_snapshot",
+		Description: "Record the whole shared Git workspace before integration tests. Requires a verifier working in that workspace.",
 		InputSchema: objectSchema(map[string]any{
-			"target_id":       strProp("Author worker ID whose changes were verified."),
-			"ref_sha":         strProp("Optional immutable commit SHA that was verified (required for branch/anchored workers)."),
-			"result":          enumProp("Verification outcome.", "pass", "fail"),
-			"summary":         strProp("Summary of verification findings and test evidence."),
-			"failed_tests":    strArrayProp("Names of failed test cases (when result is 'fail')."),
-			"repro_steps":     strProp("Concrete reproduction steps for failures."),
-			"submit_post_seq": intProp("Optional submit_verify board post sequence number."),
-		}, []string{"target_id", "result", "summary"}),
+			"covered_submit_seqs": intArrayProp("Explicit submit_verify board sequences covered by the integration test. Every sequence must be a shared-workspace submission."),
+			"verify_paths":        strArrayProp("Additional project-relative test inputs such as Git-ignored dependencies. Paths declared at spawn by covered workers are included automatically."),
+		}, []string{"covered_submit_seqs"}),
+	}, s.handleWorkerIntegrationSnapshot)
+
+	s.registerTool(Tool{
+		Name:        "worker_report_verify",
+		Description: "Report an independent verdict on a member submission or a shared-workspace integration snapshot. For integration, supply integration_snapshot_seq in place of target_id, ref_sha, and submit_post_seq.",
+		InputSchema: objectSchema(map[string]any{
+			"target_id":                strProp("Author worker ID whose changes were verified."),
+			"ref_sha":                  strProp("Optional immutable commit SHA that was verified (required for branch/anchored workers)."),
+			"result":                   enumProp("Verification outcome.", "pass", "fail"),
+			"summary":                  strProp("Summary of verification findings and test evidence."),
+			"failed_tests":             strArrayProp("Names of failed test cases (when result is 'fail')."),
+			"repro_steps":              strProp("Concrete reproduction steps for failures."),
+			"submit_post_seq":          intProp("Optional submit_verify board post sequence number."),
+			"integration_snapshot_seq": intProp("Integration snapshot board sequence returned before running integration tests."),
+		}, []string{"result", "summary"}),
 	}, s.handleWorkerReportVerify)
 
 	s.registerTool(Tool{
@@ -139,20 +149,20 @@ func (s *Server) handleWorkerSubmitVerify(ctx context.Context, raw json.RawMessa
 	})
 }
 
-func (s *Server) handleWorkerReportVerify(ctx context.Context, raw json.RawMessage) (any, error) {
-	var args struct {
-		TargetID      string                `json:"target_id"`
-		RefSHA        string                `json:"ref_sha"`
-		Result        protocol.VerifyResult `json:"result"`
-		Summary       string                `json:"summary"`
-		FailedTests   []string              `json:"failed_tests"`
-		ReproSteps    string                `json:"repro_steps"`
-		SubmitPostSeq int64                 `json:"submit_post_seq"`
-	}
+func (s *Server) handleWorkerIntegrationSnapshot(ctx context.Context, raw json.RawMessage) (any, error) {
+	var args protocol.IntegrationSnapshotRequest
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(args.TargetID) == "" {
+	return s.backend.IntegrationSnapshot(ctx, s.cfg.TaskID, args)
+}
+
+func (s *Server) handleWorkerReportVerify(ctx context.Context, raw json.RawMessage) (any, error) {
+	var args protocol.ReportVerifyRequest
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	if args.IntegrationSnapshotSeq == 0 && strings.TrimSpace(args.TargetID) == "" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "target_id is required")
 	}
 	if !args.Result.Valid() {
@@ -164,16 +174,8 @@ func (s *Server) handleWorkerReportVerify(ctx context.Context, raw json.RawMessa
 	if args.SubmitPostSeq < 0 {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "submit_post_seq must be non-negative")
 	}
-	return s.backend.ReportVerify(ctx, s.cfg.TaskID, protocol.ReportVerifyRequest{
-		VerifierID:    s.cfg.WorkerID,
-		TargetID:      args.TargetID,
-		RefSHA:        args.RefSHA,
-		Result:        args.Result,
-		Summary:       args.Summary,
-		FailedTests:   args.FailedTests,
-		ReproSteps:    args.ReproSteps,
-		SubmitPostSeq: args.SubmitPostSeq,
-	})
+	args.VerifierID = s.cfg.WorkerID
+	return s.backend.ReportVerify(ctx, s.cfg.TaskID, args)
 }
 
 func (s *Server) handleWorkerAskLead(ctx context.Context, raw json.RawMessage) (any, error) {

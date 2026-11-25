@@ -40,6 +40,15 @@ func canResumeTask(snap protocol.TaskSnapshot) bool {
 		(!snap.Task.Status.Terminal() || snap.Task.Status == protocol.TaskCompleted)
 }
 
+func canAutoResumeTask(snap protocol.TaskSnapshot) bool {
+	return canResumeTask(snap) && (snap.Task.LeadOwner == "" || snap.Task.Status.Terminal())
+}
+
+func canStartAutomaticLead(task protocol.Task) bool {
+	lead := strings.ToLower(strings.TrimSpace(task.LeadAgent))
+	return !task.Status.Terminal() && strings.TrimSpace(task.Goal) != "" && lead != "" && lead != "shell" && lead != "终端"
+}
+
 func sameResumeBinding(a, b *protocol.SessionBinding) bool {
 	return a == b || (a != nil && b != nil && a.Provider == b.Provider &&
 		a.ExternalSessionID == b.ExternalSessionID && a.UpdatedAt.Equal(b.UpdatedAt) &&
@@ -62,22 +71,19 @@ const (
 	resumeTerminal
 	openShellTerminal
 	reconnectTerminal
+	startLeadTerminal
 )
 
 func (w *Workbench) EnsurePTYAttached(ctx context.Context, taskID string) error {
-	return w.connectTaskTerminal(ctx, taskID, findTerminal)
+	return w.connectTaskTerminal(ctx, taskID, findTerminal, nil)
 }
 
 func (w *Workbench) StartAndAttachPTY(ctx context.Context, taskID string) error {
-	return w.connectTaskTerminal(ctx, taskID, startTerminal)
+	return w.connectTaskTerminal(ctx, taskID, startTerminal, nil)
 }
 
 func (w *Workbench) ResumeAndAttachPTY(ctx context.Context, taskID string) error {
-	return w.connectTaskTerminal(ctx, taskID, resumeTerminal)
-}
-
-func (w *Workbench) OpenShellAndAttachPTY(ctx context.Context, taskID string) error {
-	return w.connectTaskTerminal(ctx, taskID, openShellTerminal)
+	return w.connectTaskTerminal(ctx, taskID, resumeTerminal, nil)
 }
 
 // EnableAutoSessionHooks lazily registers Swarx's SessionStart hook once per
@@ -122,7 +128,10 @@ func (w *Workbench) ensureAutoSessionHooksOnce() {
 
 // A task switch and an SSE refresh can both request a connection. Serialize
 // the lookup and start so they reuse the same hosted session and LRU view pool.
-func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, action terminalAction) (err error) {
+func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, action terminalAction, expectedLeadOwner *string) (err error) {
+	if action == startLeadTerminal && expectedLeadOwner == nil {
+		return fmt.Errorf("启动自动接续需要确认任务的负责人归属")
+	}
 	w.ptyMu.Lock()
 	defer w.ptyMu.Unlock()
 
@@ -145,7 +154,7 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 	// Keep automatic failures visible until a retry or a new binding. This
 	// also covers list and attach errors before a terminal view is available.
 	defer func() {
-		if err == nil || (action != findTerminal && action != resumeTerminal) || !canResumeTask(snap) {
+		if err == nil || expectedLeadOwner != nil || (action != findTerminal && action != resumeTerminal) || !canResumeTask(snap) {
 			return
 		}
 		message := fmt.Sprintf("恢复会话失败：%v", err)
@@ -164,21 +173,29 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 		return err
 	}
 	target := ""
+	ownerTerminal := ""
 	for _, session := range sessions {
 		if session.Status != protocol.PTYRunning || session.TaskID != taskID {
 			continue
 		}
-		if cachedEntry != nil && session.ID == cachedEntry.sessionID {
-			target = cachedEntry.sessionID
-			break
+		if snap.Task.LeadOwner == "pty:"+session.ID {
+			ownerTerminal = session.ID
 		}
-		if session.ID == current {
-			target = current
-			break
-		}
-		if target == "" {
+		if target == "" || session.ID == current || (cachedEntry != nil && session.ID == cachedEntry.sessionID) {
 			target = session.ID
 		}
+	}
+	if ownerTerminal != "" && target != current && (cachedEntry == nil || target != cachedEntry.sessionID) {
+		target = ownerTerminal
+	}
+	// A deliberate Lead launch must reach the daemon's ownership check even
+	// when an ordinary shell is running. Never start a second copy of a bound
+	// conversation while its current hosted owner is alive.
+	if expectedLeadOwner != nil {
+		if action == resumeTerminal && ownerTerminal != "" {
+			return fmt.Errorf("负责人终端仍在运行，请连接原终端")
+		}
+		target = ""
 	}
 
 	w.mu.Lock()
@@ -187,7 +204,7 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 		return nil
 	}
 	snap, hasTask = w.store.snapshots[taskID]
-	if action == findTerminal && canResumeTask(snap) {
+	if action == findTerminal && canAutoResumeTask(snap) {
 		attempt := w.store.resumeAttempts[taskID]
 		if target != "" {
 			w.store.resumeAttempts[taskID] = terminalResumeAttempt{binding: snap.SessionBinding}
@@ -196,7 +213,7 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 		}
 	}
 	var stale *cachedTerminal
-	if target == "" {
+	if target == "" && expectedLeadOwner == nil {
 		// Drop the stale view for this task; keep other tasks' cached views.
 		if w.store.attachedTaskID != "" {
 			w.store.attachedTerm, w.store.attachedConn = nil, nil
@@ -215,18 +232,22 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 	}
 
 	if target == "" {
-		if action != startTerminal && action != resumeTerminal && action != openShellTerminal {
+		if action != startTerminal && action != resumeTerminal && action != openShellTerminal && action != startLeadTerminal {
 			w.requestRedraw()
 			return nil
 		}
 		if !hasTask {
 			return fmt.Errorf("请先选择对话")
 		}
+		if expectedLeadOwner != nil && action == resumeTerminal && (snap.Task.Status.Terminal() || !canResumeTask(snap)) {
+			return fmt.Errorf("该对话已结束或会话绑定已失效，请刷新后重试")
+		}
 		w.ensureAutoSessionHooksOnce()
 		req, err := w.leadTerminalRequest(snap, action)
 		if err != nil {
 			return err
 		}
+		req.ExpectedLeadOwner = expectedLeadOwner
 		created, err := w.client.CreatePTYSession(ctx, req)
 		if err != nil {
 			return err
@@ -451,12 +472,15 @@ func (w *Workbench) leadTerminalRequest(snap protocol.TaskSnapshot, action termi
 		return req, nil
 	}
 
-	if w.defaultCmd != "" {
+	if action != startLeadTerminal && w.defaultCmd != "" {
 		req.Command = w.defaultCmd
 		return req, nil
 	}
 
-	if action == openShellTerminal {
+	if action == startLeadTerminal && !canStartAutomaticLead(task) {
+		return req, fmt.Errorf("此对话没有可自动接续的任务和负责人程序")
+	}
+	if action == openShellTerminal || (action == startTerminal && (task.LeadOwner != "" || strings.TrimSpace(task.Goal) != "")) {
 		return w.loginShellRequest(req, snap.Workspace.RootPath)
 	}
 
@@ -466,32 +490,25 @@ func (w *Workbench) leadTerminalRequest(snap protocol.TaskSnapshot, action termi
 		return w.loginShellRequest(req, snap.Workspace.RootPath)
 	}
 
-	// Agent startup arguments are passed directly as argv. Nothing is typed
-	// into a running terminal, including when a window simply reconnects.
-	// When Goal is empty, start the CLI cleanly with zero injected prompt while
-	// preserving SWARX_SOCKET/SWARX_TASK_ID.
-	goal := strings.TrimSpace(task.Goal)
+	// Only an explicit Lead launch may inject instructions. Reopening the
+	// workspace or reconnecting simply attaches or starts an ordinary CLI.
 	var prompt string
-	if goal != "" {
-		mergeAuth := "未授权代合入（验证通过后等待用户确认）"
-		if task.AllowLeadMerge {
-			mergeAuth = "已授权代合入（验证通过后可自动合入分支）"
-		}
+	if action == startLeadTerminal {
 		prompt = fmt.Sprintf(
-			"请作为负责人接续已有的 Swarx 任务 %s。先用 swarx --json status --task %s 读取目标、已有成员和当前进展，再直接按任务已有授权推进（无需重复向用户询问以下已配置项）：审批模式=%s；分支合入=%s。\n任务目标：%s",
-			task.ID, task.ID, task.LeadApprovalMode, mergeAuth, task.Goal,
+			"请作为负责人接续 Swarx 任务 %s。先运行 swarx --json status --task %s 读取任务目标、成员和进展，并从现有进度继续。在处理审批或合入前重新执行此命令，按 data.task.lead_approval_mode 和 data.task.allow_lead_merge 判断当前授权。",
+			task.ID, task.ID,
 		)
 	}
 
 	switch agent {
 	case protocol.AgentCodex, "codex-acp":
 		agent = protocol.AgentCodex
-		if goal != "" {
+		if prompt != "" {
 			req.Args = []string{prompt}
 		}
 	case "antigravity", protocol.AgentAntigravity:
 		agent = protocol.AgentAntigravity
-		if goal != "" {
+		if prompt != "" {
 			req.Args = []string{"--prompt-interactive", prompt}
 		}
 	default:
@@ -510,7 +527,7 @@ func (w *Workbench) leadTerminalRequest(snap protocol.TaskSnapshot, action termi
 		if len(fields) > 1 {
 			req.Args = append(req.Args, fields[1:]...)
 		}
-		if goal != "" {
+		if prompt != "" {
 			req.Args = append(req.Args, prompt)
 		}
 		req.Cwd = pickExistingDir(req.Cwd, w.workspaceDir)
@@ -584,7 +601,7 @@ func (w *Workbench) terminalExited(id string, code int) {
 	}
 	if matchesActive {
 		w.requestRedraw()
-		w.setNotice(fmt.Sprintf("负责人会话已退出（退出码 %d）。可重新打开。", code))
+		w.setNotice(fmt.Sprintf("终端已退出（退出码 %d）。可重新打开。", code))
 	}
 }
 

@@ -96,16 +96,17 @@ func (r WorkerRole) Valid() bool { return contains(WorkerRoles, r) }
 type PostKind string
 
 const (
-	PostBrief         PostKind = "brief"
-	PostProgress      PostKind = "progress"
-	PostSubmitVerify  PostKind = "submit_verify"
-	PostVerifyPass    PostKind = "verify_pass"
-	PostVerifyFail    PostKind = "verify_fail"
-	PostTaskCompleted PostKind = "task_completed"
-	PostClarification PostKind = "clarification"
-	PostReply         PostKind = "reply"
-	PostEscalation    PostKind = "escalation"
-	PostMonitorPing   PostKind = "monitor_ping"
+	PostBrief               PostKind = "brief"
+	PostProgress            PostKind = "progress"
+	PostSubmitVerify        PostKind = "submit_verify"
+	PostIntegrationSnapshot PostKind = "integration_snapshot"
+	PostVerifyPass          PostKind = "verify_pass"
+	PostVerifyFail          PostKind = "verify_fail"
+	PostTaskCompleted       PostKind = "task_completed"
+	PostClarification       PostKind = "clarification"
+	PostReply               PostKind = "reply"
+	PostEscalation          PostKind = "escalation"
+	PostMonitorPing         PostKind = "monitor_ping"
 )
 
 // PostKinds lists all valid PostKind values.
@@ -113,6 +114,7 @@ var PostKinds = []PostKind{
 	PostBrief,
 	PostProgress,
 	PostSubmitVerify,
+	PostIntegrationSnapshot,
 	PostVerifyPass,
 	PostVerifyFail,
 	PostTaskCompleted,

@@ -450,6 +450,9 @@ func (c *Coordinator) SubmitVerify(ctx context.Context, taskID string, req proto
 	if err != nil {
 		return protocol.SubmitVerifyResponse{}, err
 	}
+	if task.Status.Terminal() {
+		return protocol.SubmitVerifyResponse{}, protocol.Errorf(protocol.ErrConflict, "cannot submit changes to a %s task", task.Status)
+	}
 	ws, err := c.store.GetWorkspace(ctx, task.WorkspaceID)
 	if err != nil {
 		return protocol.SubmitVerifyResponse{}, err
@@ -584,7 +587,7 @@ func (c *Coordinator) SubmitVerify(ctx context.Context, taskID string, req proto
 		meta["patch_summary"] = patchSummary
 	}
 
-	post, err := c.store.AppendBoardPost(ctx, protocol.BoardPost{
+	post, err := c.store.AppendOpenTaskBoardPost(ctx, protocol.BoardPost{
 		TaskID:     taskID,
 		AuthorID:   worker.Name,
 		Kind:       protocol.PostSubmitVerify,
@@ -638,6 +641,12 @@ func (c *Coordinator) SubmitVerify(ctx context.Context, taskID string, req proto
 func (c *Coordinator) ReportVerify(ctx context.Context, taskID string, req protocol.ReportVerifyRequest) (protocol.ReportVerifyResponse, error) {
 	if !req.Result.Valid() {
 		return protocol.ReportVerifyResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "result must be 'pass' or 'fail', got %q", req.Result)
+	}
+	if req.IntegrationSnapshotSeq < 0 {
+		return protocol.ReportVerifyResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "integration_snapshot_seq must be positive")
+	}
+	if req.IntegrationSnapshotSeq > 0 {
+		return c.reportIntegrationVerify(ctx, taskID, req)
 	}
 	if req.SubmitPostSeq < 0 {
 		return protocol.ReportVerifyResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "submit_post_seq must be non-negative")
@@ -1505,6 +1514,8 @@ func submitPostMatchesWorker(post protocol.BoardPost, target protocol.Worker) bo
 	return true
 }
 
+const integrationHandoff = "- For a shared Git workspace integration assignment, read the named submissions and call worker_integration_snapshot with their covered_submit_seqs before running tests. Include any extra Git-ignored test inputs through verify_paths. Run tests against the snapshot's worktree_path, then use worker_report_verify with integration_snapshot_seq, result, and summary. If the snapshot has drifted, take a new snapshot and rerun the tests. This is the entire handoff for an integration assignment.\n"
+
 func buildInitialWorkerPrompt(task protocol.Task, worker protocol.Worker, brief protocol.BoardPost, roster []protocol.Worker) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "You are background worker @%s (role: %s) in Swarx task %q.\n", worker.Name, worker.Role, task.Title)
@@ -1549,7 +1560,7 @@ func buildInitialWorkerPrompt(task protocol.Task, worker protocol.Worker, brief 
 	b.WriteString("\nWorker MCP Tools (do NOT spawn private subagents):\n")
 	b.WriteString("- worker_post: post coordination messages or replies (use @name only when waking the next actor).\n")
 	b.WriteString("- worker_submit_verify: commit/anchor your work and request verification (include sample_paths and verify_commands when applicable).\n")
-	b.WriteString("- worker_report_verify: (verifier role only) report pass or fail with target_id, ref_sha, and submit_post_seq.\n")
+	b.WriteString("- worker_report_verify: (verifier role only) report pass or fail for an individual submission or an integration snapshot.\n")
 	b.WriteString("- worker_ask_lead: ask @lead for clarification when blocked on requirements or design.\n")
 	b.WriteString("- worker_read_board: read board history via since_seq/limit or targeted seqs (use seqs to inspect specific #seq posts without advancing your unread cursor).\n")
 	b.WriteString("- worker_diff: inspect branch/worktree diffs.\n")
@@ -1565,7 +1576,10 @@ func buildInitialWorkerPrompt(task protocol.Task, worker protocol.Worker, brief 
 
 	b.WriteString("\nHandoff Workflow:\n")
 	if worker.Role == protocol.RoleVerifier {
-		b.WriteString("- Inspect the submitted worktree_path, ref_sha, sample_paths, verify_commands, and #seq from wakeup messages (or use worker_diff / worker_read_board).\n")
+		if worker.BranchName == "" {
+			b.WriteString(integrationHandoff)
+		}
+		b.WriteString("- For an individual verification assignment, inspect the submitted worktree_path, ref_sha, sample_paths, verify_commands, and #seq from wakeup messages (or use worker_diff / worker_read_board).\n")
 		b.WriteString("- Run independent verification in the submitted worktree/workspace.\n")
 		b.WriteString("- Report your verdict via worker_report_verify (passing target_id, ref_sha, submit_post_seq, result, summary, and failed_tests/repro_steps on fail).\n")
 		b.WriteString("- The runtime wakes the author on fail and handles merge/lead notification on pass; do not add extra @ chatter afterwards.\n\n")
@@ -1606,13 +1620,15 @@ func (c *Coordinator) buildHandoffPrompt(
 	}
 	if worker.BranchName != "" {
 		fmt.Fprintf(&b, "Worktree: %s (branch %s, head %s)\n", worker.WorktreePath, worker.BranchName, worker.HeadSHA)
+	} else if worker.Role == protocol.RoleVerifier {
+		b.WriteString(integrationHandoff)
 	}
 
 	// Include key board posts (brief, failures, replies, escalations).
 	if posts, err := c.store.ListBoardPosts(ctx, task.ID, 0, 50); err == nil && len(posts) > 0 {
 		b.WriteString("\nKey board history:\n")
 		for _, p := range posts {
-			if p.Kind == protocol.PostBrief || p.Kind == protocol.PostVerifyFail || p.Kind == protocol.PostClarification || p.Kind == protocol.PostReply || p.Kind == protocol.PostSubmitVerify || p.Kind == protocol.PostEscalation {
+			if p.Kind == protocol.PostBrief || p.Kind == protocol.PostVerifyFail || p.Kind == protocol.PostClarification || p.Kind == protocol.PostReply || p.Kind == protocol.PostSubmitVerify || p.Kind == protocol.PostEscalation || p.Kind == protocol.PostIntegrationSnapshot {
 				fmt.Fprintf(&b, "- #%d [%s] %s -> %v (sha=%s): %s\n", p.Seq, p.Kind, p.AuthorID, p.Recipients, p.RefSHA, p.Body)
 			}
 		}

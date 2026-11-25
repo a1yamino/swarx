@@ -920,11 +920,11 @@ func FormatAmount(cents int64) string {
 			workerStatusByID(snap.Workers, verifierSpawn.Worker.ID) == protocol.WorkerIdle
 	})
 
-	// Assert worker MCP tool list has exact 6 tools including worker_diff and excluding swarm_*.
+	// Check the tools exposed to the actual worker session, including integration review.
 	mu.Lock()
-	if len(workerToolsSeen) != 6 || !slices.Contains(workerToolsSeen, "worker_diff") {
+	if len(workerToolsSeen) != 7 || !slices.Contains(workerToolsSeen, "worker_diff") || !slices.Contains(workerToolsSeen, "worker_integration_snapshot") {
 		mu.Unlock()
-		t.Fatalf("expected 6 worker tools including worker_diff, got %v", workerToolsSeen)
+		t.Fatalf("expected seven worker tools including diff and integration snapshot, got %v", workerToolsSeen)
 	}
 	for _, wt := range workerToolsSeen {
 		if strings.HasPrefix(wt, "swarm_") {

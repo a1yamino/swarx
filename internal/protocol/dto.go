@@ -33,6 +33,7 @@ type HealthResponse struct {
 	DBPath                       string    `json:"db_path,omitempty"`
 	ForegroundModelSupported     bool      `json:"foreground_model_supported,omitempty"`
 	ForegroundModelForAllDrivers bool      `json:"foreground_model_for_all_drivers,omitempty"`
+	LeadOwnershipSupported       bool      `json:"lead_ownership_supported,omitempty"`
 	WorkerMCPOverridesGlobal     bool      `json:"worker_mcp_overrides_global,omitempty"`
 }
 
@@ -108,6 +109,7 @@ type ValidateProfilesResponse struct {
 
 // CreateTaskRequest creates a new swarm task in a workspace.
 type CreateTaskRequest struct {
+	LeadSource       string       `json:"-"` // Set by the daemon from the calling foreground session.
 	WorkspacePath    string       `json:"workspace_path"`
 	Title            string       `json:"title"`
 	Goal             string       `json:"goal"`
@@ -318,17 +320,23 @@ type SubmitVerifyResponse struct {
 	Post   BoardPost `json:"post"`
 }
 
-// ReportVerifyRequest is used by a verifier (worker_report_verify) to report
-// pass or fail against a specific immutable commit SHA.
+// IntegrationSnapshotRequest records the final shared workspace state for independent verification.
+type IntegrationSnapshotRequest struct {
+	CoveredSubmitSeqs []int64  `json:"covered_submit_seqs"`
+	VerifyPaths       []string `json:"verify_paths,omitempty"`
+}
+
+// ReportVerifyRequest records a verdict on a worker submission or an integration snapshot.
 type ReportVerifyRequest struct {
-	VerifierID    string       `json:"verifier_id"`
-	TargetID      string       `json:"target_id"`
-	RefSHA        string       `json:"ref_sha"`
-	Result        VerifyResult `json:"result"`
-	Summary       string       `json:"summary"`
-	FailedTests   []string     `json:"failed_tests,omitempty"`
-	ReproSteps    string       `json:"repro_steps,omitempty"`
-	SubmitPostSeq int64        `json:"submit_post_seq,omitempty"`
+	VerifierID             string       `json:"verifier_id"`
+	TargetID               string       `json:"target_id,omitempty"`
+	RefSHA                 string       `json:"ref_sha,omitempty"`
+	Result                 VerifyResult `json:"result"`
+	Summary                string       `json:"summary"`
+	FailedTests            []string     `json:"failed_tests,omitempty"`
+	ReproSteps             string       `json:"repro_steps,omitempty"`
+	SubmitPostSeq          int64        `json:"submit_post_seq,omitempty"`
+	IntegrationSnapshotSeq int64        `json:"integration_snapshot_seq,omitempty"`
 }
 
 // ReportVerifyResponse reports the post and whether escalation or merge was
@@ -437,14 +445,15 @@ type DiffResponse struct {
 
 // CreatePTYRequest starts a daemon-hosted foreground CLI PTY session.
 type CreatePTYRequest struct {
-	WorkspacePath string            `json:"workspace_path"`
-	TaskID        string            `json:"task_id,omitempty"`
-	Command       string            `json:"command"`
-	Args          []string          `json:"args,omitempty"`
-	Cwd           string            `json:"cwd,omitempty"`
-	Env           map[string]string `json:"env,omitempty"`
-	Cols          int               `json:"cols,omitempty"`
-	Rows          int               `json:"rows,omitempty"`
+	ExpectedLeadOwner *string           `json:"expected_lead_owner,omitempty"` // Compare and transfer ownership before running a lead.
+	WorkspacePath     string            `json:"workspace_path"`
+	TaskID            string            `json:"task_id,omitempty"`
+	Command           string            `json:"command"`
+	Args              []string          `json:"args,omitempty"`
+	Cwd               string            `json:"cwd,omitempty"`
+	Env               map[string]string `json:"env,omitempty"`
+	Cols              int               `json:"cols,omitempty"`
+	Rows              int               `json:"rows,omitempty"`
 }
 
 // CreatePTYResponse returns the newly created PTYSession.

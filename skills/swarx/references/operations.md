@@ -20,6 +20,14 @@ swarx --json board --task TASK_ID --seqs 16
 
 共享目录默认核对整仓版本。若本次验收只涉及明确的源码、目录和依赖，可在派工时重复传 `--verify-path`（MCP 使用 `verify_paths`）列出全部验收输入。临时脚本、截图和日志写入验证员首轮提示提供的证据目录。需要交付的测试脚本应作为送验版本的一部分。
 
+## 共享目录整体验收
+
+多名成员在同一 Git 工作区交付、且需要一次整体验收时，先收齐各自的 `submit_verify` 帖，再派一名在共享目录中的独立验证员。派工说明应给出需覆盖的送验序号和验收条件。
+
+1. 验证员读取送验帖，在测试前调用 `worker_integration_snapshot(covered_submit_seqs=[...])`。快照覆盖整仓，并纳入各项送验声明的验证路径。若整体验收还依赖其他被 Git 忽略的文件，可以通过 `verify_paths` 补充。
+2. 在回执中的 `worktree_path` 运行验收。用 `worker_report_verify` 提交 `integration_snapshot_seq`（快照帖序号）、`result` 和 `summary`。失败时提供 `failed_tests` 和 `repro_steps`。
+3. 负责人收到整体验收通过的正式 `verify_pass` 后，使用普通 `swarm_complete` 或 `swarx complete`。Swarx 会重新核对测试使用的工作区版本，按序号核销已列出的共享送验，并在结单帖记录被较新送验替代的覆盖项。未覆盖的最新送验和隔离分支仍各自走验收。工作区发生变化时，取新快照并重新验证。
+
 ## 成员预设
 
 用户要求新增或调整预设时，用 `swarx profiles set`；需要收窄项目白名单时，用 `swarx profiles allow`。只填写用户指定的模型和推理档位。运行 `swarx profiles validate`，说明不兼容的档位，再查名册确认结果。发现本机装有某个 CLI 不代表用户已授权使用它的订阅。

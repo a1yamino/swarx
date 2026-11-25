@@ -1336,23 +1336,30 @@ func TestCreateTaskReuseUpgradesEmptySessionInPlace(t *testing.T) {
 	}
 
 	// 3. Once a worker has been spawned, calling CreateTask with the same ReuseTaskID
-	// must NOT overwrite the active multi-worker task; it creates a fresh task instead.
+	// must NOT overwrite the active multi-worker task; the caller must explicitly start a separate conversation.
 	if _, err := coord.SpawnWorker(ctx, upgraded.Task.ID, protocol.SpawnWorkerRequest{
 		Name: "shop", Role: protocol.RoleGeneral, ProfileID: "self", Brief: "say hi", Worktree: protocol.WorktreeOff,
 	}); err != nil {
 		t.Fatalf("spawn worker: %v", err)
 	}
-	second, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
-		WorkspacePath: repoDir,
-		Title:         "第二个独立任务",
-		Goal:          "不能覆盖已有成员的任务",
-		ReuseTaskID:   placeholder.Task.ID,
-	})
-	if err != nil {
-		t.Fatalf("create second task when reuse has workers: %v", err)
+	for _, tc := range []struct {
+		id   string
+		code protocol.ErrorCode
+	}{{upgraded.Task.ID, protocol.ErrConflict}, {"missing", protocol.ErrNotFound}} {
+		_, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: repoDir, Title: "New task", ReuseTaskID: tc.id})
+		if !protocol.IsCode(err, tc.code) {
+			t.Fatalf("reuse %s: %v", tc.id, err)
+		}
 	}
-	if second.Task.ID == placeholder.Task.ID {
-		t.Fatalf("expected new task ID when reused task already has workers, got same ID %q", second.Task.ID)
+	if _, err := coord.CancelTask(ctx, upgraded.Task.ID, protocol.CancelTaskRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: repoDir, Title: "New task", ReuseTaskID: upgraded.Task.ID}); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("reuse terminal task: %v", err)
+	}
+	all, err = coord.ListTasks(ctx, "", "", "")
+	if err != nil || len(all.Tasks) != 1 || all.Tasks[0].Title != upgraded.Task.Title || !all.Tasks[0].Status.Terminal() {
+		t.Fatalf("reuse changed tasks: %+v, %v", all.Tasks, err)
 	}
 }
 

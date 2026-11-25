@@ -116,6 +116,7 @@ type Server struct {
 	ptyHandler http.Handler
 	handler    http.Handler
 
+	leadLocks    sync.Map // task ID -> *sync.Mutex; serializes handoff with admitted writes
 	mu           sync.Mutex
 	listener     net.Listener
 	httpServer   *http.Server

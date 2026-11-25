@@ -258,20 +258,11 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				writeJSONError(w, protocol.WrapError(protocol.ErrInvalidArgument, "invalid create PTY body", err))
 				return
 			}
-			cwd := req.Cwd
-			if cwd == "" {
-				cwd = req.WorkspacePath
+			if req.ExpectedLeadOwner != nil {
+				writeJSONError(w, protocol.NewError(protocol.ErrInvalidArgument, "lead handoff requires a coordinator"))
+				return
 			}
-			s, err := m.Start(StartOptions{
-				WorkspaceID: req.WorkspacePath,
-				TaskID:      req.TaskID,
-				Command:     req.Command,
-				Args:        req.Args,
-				Cwd:         cwd,
-				Env:         req.Env,
-				Cols:        req.Cols,
-				Rows:        req.Rows,
-			})
+			s, err := m.StartRequest(req, "")
 			if err != nil {
 				writeJSONError(w, err)
 				return
@@ -377,4 +368,23 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func writeJSONError(w http.ResponseWriter, err error) {
 	status, env := formatSessionError(err)
 	writeJSON(w, status, env)
+}
+
+// StartRequest starts the requested PTY with an optional ID reserved for a lead handoff.
+func (m *Manager) StartRequest(req protocol.CreatePTYRequest, id string) (*Session, error) {
+	cwd := req.Cwd
+	if cwd == "" {
+		cwd = req.WorkspacePath
+	}
+	return m.Start(StartOptions{
+		ID:          id,
+		WorkspaceID: req.WorkspacePath,
+		TaskID:      req.TaskID,
+		Command:     req.Command,
+		Args:        req.Args,
+		Cwd:         cwd,
+		Env:         req.Env,
+		Cols:        req.Cols,
+		Rows:        req.Rows,
+	})
 }

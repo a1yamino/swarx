@@ -622,6 +622,9 @@ func TestBuildPTYEnvStripsNoColorAndHeadlessVars(t *testing.T) {
 	t.Setenv("CODEX_CI", "1")
 	t.Setenv("CODEX_SHELL", "1")
 	t.Setenv("CODEX_TOOL_CALL_ID", "call_123")
+	t.Setenv("CODEX_THREAD_ID", "parent-codex")
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "parent-agy")
+	t.Setenv("ANTIGRAVITY_SOURCE_METADATA", `{"tool":{"conversationId":"parent-agy"}}`)
 	t.Setenv("FORCE_COLOR", "0")
 	t.Setenv("CLICOLOR_FORCE", "0")
 	t.Setenv("TERM_PROGRAM", "headless")
@@ -636,7 +639,10 @@ func TestBuildPTYEnvStripsNoColorAndHeadlessVars(t *testing.T) {
 		}
 	}
 
-	for _, stripped := range []string{"NO_COLOR", "CI", "CODEX_CI", "CODEX_SHELL", "CODEX_TOOL_CALL_ID", "FORCE_COLOR", "CLICOLOR_FORCE", "TERM_PROGRAM"} {
+	for _, stripped := range []string{
+		"NO_COLOR", "CI", "CODEX_CI", "CODEX_SHELL", "CODEX_TOOL_CALL_ID", "CODEX_THREAD_ID",
+		"ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_SOURCE_METADATA", "FORCE_COLOR", "CLICOLOR_FORCE", "TERM_PROGRAM",
+	} {
 		if _, exists := got[stripped]; exists {
 			t.Fatalf("expected %s to be stripped from PTY env, got %q", stripped, got[stripped])
 		}

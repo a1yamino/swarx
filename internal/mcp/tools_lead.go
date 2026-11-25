@@ -36,7 +36,7 @@ func (s *Server) registerLeadTools() {
 		Description: "Create a new Swarx collaborative task in a workspace.",
 		InputSchema: objectSchema(map[string]any{
 			"workspace_path":     strProp("Project root directory path (defaults to server working directory)."),
-			"reuse_task_id":      strProp("Existing hosted task ID to upgrade on this daemon. Defaults to SWARX_TASK_ID if forwarded to the MCP process."),
+			"reuse_task_id":      strProp("Upgrade an existing open task with no members in place. A closed task or one with members returns a conflict. Defaults to SWARX_TASK_ID when forwarded."),
 			"title":              strProp("Short human-readable task title."),
 			"goal":               strProp("Detailed task goal and acceptance criteria."),
 			"conventions":        strArrayProp("Project conventions and constraints workers must follow."),

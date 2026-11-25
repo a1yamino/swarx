@@ -249,7 +249,7 @@ func TestHandshakeAndModeToolLists(t *testing.T) {
 		t.Fatalf("lead tools mismatch:\ngot:  %v\nwant: %v", gotLead, wantLead)
 	}
 
-	// Worker mode tools/list must expose ONLY the 6 worker_* tools.
+	// Worker mode tools/list must expose only worker_* tools.
 	workerSrv, err := NewServer(cli, Config{Mode: ModeWorker, TaskID: "t-1", WorkerID: "w-1", WorkerToken: "tok"})
 	if err != nil {
 		t.Fatalf("NewServer worker: %v", err)
@@ -264,6 +264,7 @@ func TestHandshakeAndModeToolLists(t *testing.T) {
 	wantWorker := []string{
 		"worker_ask_lead",
 		"worker_diff",
+		"worker_integration_snapshot",
 		"worker_post",
 		"worker_read_board",
 		"worker_report_verify",

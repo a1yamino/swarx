@@ -19,8 +19,33 @@ import (
 	"github.com/a1yamino/swarx/internal/sessionhook"
 )
 
-func TestHostedLeadReceivesExistingTask(t *testing.T) {
-	d := startTestDaemonServer(t)
+func startLeadTestDaemon(t *testing.T) *client.Client {
+	t.Helper()
+	stateDir, err := os.MkdirTemp("/tmp", "swarx-gui-lead-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
+	sock := filepath.Join(stateDir, "d.sock")
+	srv, err := daemon.NewServer(daemon.Config{
+		SocketPath: sock, StateDir: stateDir, DisableGlobalConfig: true, MonitorInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if err := srv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+	cli := newDaemonClient(sock)
+	t.Cleanup(func() { _ = cli.Close() })
+	return cli
+}
+
+func TestExplicitHostedLeadQueriesCurrentTaskPolicy(t *testing.T) {
+	cli := startLeadTestDaemon(t)
 	binDir := t.TempDir()
 	t.Setenv("PATH", binDir)
 	// Record the official CLI's argument boundary and environment as seen
@@ -31,19 +56,36 @@ func TestHostedLeadReceivesExistingTask(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	w := NewWorkbench(newDaemonClient(d.sockPath), "", "")
+	w := NewWorkbench(cli, "", "")
 	defer w.DetachPTY()
-	for _, tc := range []struct{ taskID, agent string }{{"task_csv", protocol.AgentAntigravity}, {"task_bench", protocol.AgentCodex}} {
+	ctx := context.Background()
+	tt := ui.NewTester(w.View, 1380, 800)
+	workspace := t.TempDir()
+	for _, tc := range []struct {
+		agent string
+		mode  protocol.ApprovalMode
+	}{{protocol.AgentAntigravity, protocol.ApprovalManual}, {protocol.AgentCodex, protocol.ApprovalAlwaysAllow}} {
 		t.Run(tc.agent, func(t *testing.T) {
-			d.mu.Lock()
-			snap := d.snapshots[tc.taskID]
-			snap.Task.LeadAgent = tc.agent
-			d.snapshots[tc.taskID] = snap
-			d.mu.Unlock()
-			if err := w.openCreatedTask(context.Background(), snap.Task); err != nil {
+			const goal = "读取现有进度并检查导出"
+			created, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
+				WorkspacePath: workspace, Title: tc.agent, Goal: goal, LeadAgent: tc.agent,
+				LeadApprovalMode: tc.mode, AllowLeadMerge: tc.mode == protocol.ApprovalAlwaysAllow,
+			})
+			if err != nil {
 				t.Fatal(err)
 			}
-			out := filepath.Join(snap.Workspace.RootPath, tc.taskID+".call")
+			taskID := created.Task.ID
+			w.selectTask(taskID)
+			if err := w.RefreshTask(ctx, taskID); err != nil {
+				t.Fatal(err)
+			}
+			waitUI(t, tt, "the explicit lead launch is available", func() bool {
+				return w.uiTaskID == taskID && tt.HasText("启动自动接续")
+			})
+			if err := tt.Click("启动自动接续"); err != nil {
+				t.Fatal(err)
+			}
+			out := filepath.Join(workspace, taskID+".call")
 			deadline := time.Now().Add(3 * time.Second)
 			var raw []byte
 			for time.Now().Before(deadline) {
@@ -55,12 +97,12 @@ func TestHostedLeadReceivesExistingTask(t *testing.T) {
 			}
 			record := strings.Split(string(bytes.TrimSuffix(raw, []byte{0})), "\x00")
 			// macOS exposes /var through /private/var. Both identify the same cwd.
-			wantDir, err := filepath.EvalSymlinks(snap.Workspace.RootPath)
+			wantDir, err := filepath.EvalSymlinks(workspace)
 			if err != nil {
 				t.Fatal(err)
 			}
 			gotDir, err := filepath.EvalSymlinks(record[0])
-			if err != nil || len(record) < 4 || gotDir != wantDir || record[1] != tc.taskID || record[2] != d.sockPath {
+			if err != nil || len(record) < 4 || gotDir != wantDir || record[1] != taskID || record[2] != cli.SocketPath() {
 				t.Fatalf("wrong project, task or socket in new lead: %q", record)
 			}
 			args := record[3:]
@@ -70,11 +112,158 @@ func TestHostedLeadReceivesExistingTask(t *testing.T) {
 				}
 				args = args[1:]
 			}
-			if len(args) != 1 || !strings.Contains(args[0], tc.taskID) || !strings.Contains(args[0], snap.Task.Goal) {
-				t.Fatalf("lead must receive the existing task and its goal in one prompt: %q", args)
+			if len(args) != 1 || !strings.Contains(args[0], "swarx --json status --task "+taskID) ||
+				!strings.Contains(args[0], "lead_approval_mode") || !strings.Contains(args[0], "allow_lead_merge") ||
+				strings.Contains(args[0], goal) || strings.Contains(args[0], string(tc.mode)) ||
+				strings.Contains(args[0], "已授权") || strings.Contains(args[0], "未授权") {
+				t.Fatalf("the running lead should get live-query instructions without goal or policy snapshots: %q", args)
+			}
+			waitUI(t, tt, "explicitly started lead is attached", func() bool {
+				return w.uiTerm != nil && w.uiTaskID == taskID && w.uiSnap.Task.LeadOwner == "pty:"+w.uiSessionID
+			})
+			for _, mode := range []protocol.ApprovalMode{protocol.ApprovalAlwaysAllow, protocol.ApprovalManual} {
+				allowMerge := mode == protocol.ApprovalAlwaysAllow
+				if _, err := cli.SetApprovalMode(ctx, taskID, protocol.SetApprovalModeRequest{Mode: mode, UpdatedBy: protocol.MemberUser}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := cli.SetLeadMergeAuthorization(ctx, taskID, allowMerge); err != nil {
+					t.Fatal(err)
+				}
+				live, err := cli.GetTask(ctx, taskID)
+				if err != nil || live.Task.LeadApprovalMode != mode || live.Task.AllowLeadMerge != allowMerge {
+					t.Fatalf("status should return live policy %s/%t: %+v, %v", mode, allowMerge, live, err)
+				}
 			}
 		})
 	}
+}
+
+func TestOrdinaryTerminalDoesNotTakeOverExternalLead(t *testing.T) {
+	ctx := context.Background()
+	cli := startLeadTestDaemon(t)
+
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir+":/bin:/usr/bin")
+	t.Setenv("SHELL", "/bin/sh")
+	if err := os.WriteFile(filepath.Join(binDir, "agy"), []byte("#!/bin/sh\nprintf '%s\\n' \"$SWARX_PTY_SESSION_ID\" > lead-started\nexec /bin/cat\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	const owner = "external:desktop-test"
+	external := client.New(client.Options{SocketPath: cli.SocketPath(), DisableAutoStart: true, LeadSource: owner})
+	defer external.Close()
+	workspace := t.TempDir()
+	created, err := external.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: workspace, Title: "从外部运行的任务", Goal: "继续处理导出", LeadAgent: protocol.AgentAntigravity,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID := created.Task.ID
+	if created.Task.LeadOwner != owner {
+		t.Fatalf("expected external create to own the task, got %q", created.Task.LeadOwner)
+	}
+	w := NewWorkbench(cli, workspace, "")
+	defer w.DetachPTY()
+	if err := w.RefreshAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tt := ui.NewTester(w.View, 1380, 800)
+	click := func(label string) {
+		t.Helper()
+		if err := tt.Click(label); err != nil {
+			t.Fatalf("click %q: %v", label, err)
+		}
+	}
+	sessions := func(want int) []protocol.PTYSession {
+		t.Helper()
+		got, err := cli.ListPTYSessions(ctx, client.ListPTYFilter{TaskID: taskID})
+		if err != nil || len(got.Sessions) != want {
+			t.Fatalf("expected %d PTY sessions, got %+v: %v", want, got, err)
+		}
+		return got.Sessions
+	}
+	if err := w.EnsurePTYAttached(ctx, taskID); err != nil {
+		t.Fatal(err)
+	}
+	sessions(0)
+	click("打开终端")
+	waitUI(t, tt, "ordinary shell opens", func() bool { return w.uiTerm != nil })
+	shell := sessions(1)[0]
+	if !strings.HasPrefix(shell.Command, "/bin/sh") || shell.ID != w.uiSessionID {
+		t.Fatalf("ordinary open must use an attached shell, got %+v", shell)
+	}
+	if live, err := cli.GetTask(ctx, taskID); err != nil || live.Task.LeadOwner != owner {
+		t.Fatalf("opening a shell must preserve external ownership: %+v, %v", live, err)
+	}
+	click("终端操作")
+	click("接管并自动接续")
+	waitUI(t, tt, "takeover requires confirmation", func() bool { return tt.HasText("接管任务负责人？") })
+	sessions(1)
+	click("取消")
+	sessions(1)
+
+	click("终端操作")
+	click("接管并自动接续")
+	confirmed := owner
+	competing, err := cli.CreatePTYSession(ctx, protocol.CreatePTYRequest{
+		TaskID: taskID, WorkspacePath: workspace, Command: "/bin/cat", ExpectedLeadOwner: &confirmed,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	click("接管并自动接续")
+	waitUI(t, tt, "a takeover confirmation for the old owner is rejected", func() bool {
+		return tt.HasText("接管并自动接续失败") && w.uiSnap.Task.LeadOwner == "pty:"+competing.Session.ID
+	})
+	sessions(2)
+	if _, err := os.Stat(filepath.Join(workspace, "lead-started")); !os.IsNotExist(err) {
+		t.Fatalf("neither ordinary open nor stale takeover may start the configured lead: %v", err)
+	}
+
+	resume := filepath.Join(binDir, "resume-fixture")
+	if err := os.WriteFile(resume, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > restored-argv\nexec /bin/cat\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cli.BindTaskSession(ctx, taskID, protocol.BindSessionRequest{
+		Provider: "fixture", PTYSessionID: competing.Session.ID, ExternalSessionID: "original",
+		Cwd: workspace, ResumeArgv: []string{resume, "--resume", "original"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.DeletePTYSession(ctx, competing.Session.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.RefreshTask(ctx, taskID); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.EnsurePTYAttached(ctx, taskID); err != nil {
+		t.Fatal(err)
+	}
+	sessions(1)
+	click("终端操作")
+	click("恢复并接管")
+	waitUI(t, tt, "restoring dispatch control requires confirmation", func() bool { return tt.HasText("接管任务负责人？") })
+	sessions(1)
+	click("恢复并接管")
+	var argv []byte
+	waitUI(t, tt, "the restored conversation is attached and owns the task", func() bool {
+		argv, _ = os.ReadFile(filepath.Join(workspace, "restored-argv"))
+		return len(argv) > 0 && w.uiTerm != nil && w.uiSessionID != shell.ID &&
+			w.uiSessionID != competing.Session.ID && w.uiSnap.Task.LeadOwner == "pty:"+w.uiSessionID
+	})
+	if string(argv) != "--resume\noriginal\n" {
+		t.Fatalf("takeover should restore the original conversation without injecting a prompt: %q", argv)
+	}
+	cold := NewWorkbench(cli, workspace, "")
+	defer cold.DetachPTY()
+	if err := cold.RefreshAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	coldUI := ui.NewTester(cold.View, 1380, 800)
+	waitUI(t, coldUI, "another window attaches the running lead instead of launching a new one", func() bool {
+		return cold.uiTerm != nil && cold.uiSessionID == w.uiSessionID
+	})
+	sessions(2)
 }
 
 func TestQuickLaunchEmptyGoalStartsCleanInteractiveCLI(t *testing.T) {
@@ -168,12 +357,12 @@ func TestExtensibleLeadTerminalSupportsShellAndCustomCommands(t *testing.T) {
 	customGoalReq, err := w.leadTerminalRequest(protocol.TaskSnapshot{
 		Task:      protocol.Task{ID: "t_custom_goal", LeadAgent: "myagent --fast", Goal: "Inspect bug"},
 		Workspace: protocol.Workspace{RootPath: wsDir},
-	}, startTerminal)
+	}, startLeadTerminal)
 	if err != nil {
 		t.Fatalf("custom with goal leadTerminalRequest failed: %v", err)
 	}
 	if customGoalReq.Command != customBin || len(customGoalReq.Args) != 2 ||
-		customGoalReq.Args[0] != "--fast" || !strings.Contains(customGoalReq.Args[1], "Inspect bug") {
+		customGoalReq.Args[0] != "--fast" || !strings.Contains(customGoalReq.Args[1], "swarx --json status --task t_custom_goal") {
 		t.Fatalf("unexpected custom goal request: cmd=%q args=%q", customGoalReq.Command, customGoalReq.Args)
 	}
 }

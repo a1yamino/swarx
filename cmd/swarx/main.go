@@ -44,13 +44,13 @@ var DefaultDaemonRunner DaemonRunner
 
 // App encapsulates CLI dependencies and I/O streams for clean testing.
 type App struct {
-	Stdin        io.Reader
-	Stdout       io.Writer
-	Stderr       io.Writer
-	DaemonRunner DaemonRunner
+	Stdin         io.Reader
+	Stdout        io.Writer
+	Stderr        io.Writer
+	DaemonRunner  DaemonRunner
 	ClientFactory func(opts client.Options) *client.Client
-	Getwd        func() (string, error)
-	LookPath     func(file string) (string, error)
+	Getwd         func() (string, error)
+	LookPath      func(file string) (string, error)
 }
 
 func defaultApp() *App {
@@ -75,9 +75,9 @@ func main() {
 }
 
 type globalOpts struct {
-	jsonOut       bool
-	socketPath    string
-	noAutoStart   bool
+	jsonOut     bool
+	socketPath  string
+	noAutoStart bool
 }
 
 // Run parses arguments, dispatches the requested subcommand, writes formatted
@@ -125,6 +125,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return a.cmdProfiles(ctx, &globals, subArgs)
 	case "create", "create-task":
 		return a.cmdCreate(ctx, &globals, subArgs)
+	case "takeover":
+		return a.cmdTakeover(ctx, &globals, subArgs)
 	case "current-model":
 		return a.cmdCurrentModel(&globals, subArgs)
 	case "spawn":
@@ -222,6 +224,8 @@ func (a *App) newClient(g globalOpts, extra ...func(*client.Options)) *client.Cl
 	opts := client.Options{
 		SocketPath:       g.socketPath,
 		DisableAutoStart: g.noAutoStart,
+		LeadSource:       currentLeadSource(),
+		ManagedSession:   a.managedSessionCandidate(g),
 	}
 	for _, fn := range extra {
 		fn(&opts)
@@ -280,6 +284,7 @@ Usage:
 
 Commands:
   daemon         Run the swarxd local daemon
+  takeover       Transfer ownership to this caller (--task <id> --from <current lead_owner>)
   mcp            Start stdio JSON-RPC 2.0 MCP server (--mode=lead|worker)
   models         List authorized runtime model choices (profiles list)
   profiles       Manage member profiles (list | set | allow | validate)

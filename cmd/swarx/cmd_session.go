@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -391,42 +392,23 @@ func (a *App) cmdSessionHookStatus(g *globalOpts, args []string) int {
 	})
 }
 
-// maybeAutoBindCurrentSession opportunistically records an active external CLI
-// session when `swarx` is invoked directly from inside a Swarx-managed
-// terminal (e.g. a Codex turn running `$swarx` without hooks installed).
-func (a *App) maybeAutoBindCurrentSession(ctx context.Context, cli *client.Client, taskID, cwd, leadAgent string) {
-	managedTask := strings.TrimSpace(os.Getenv("SWARX_TASK_ID"))
-	if managedTask == "" || taskID == "" || managedTask != taskID {
-		return
+// managedSessionCandidate is shared by CLI calls and the stdio MCP backend.
+// The daemon checks the live PTY before using any of these hints.
+func (a *App) managedSessionCandidate(g globalOpts) *protocol.ManagedSession {
+	taskID := strings.TrimSpace(os.Getenv("SWARX_TASK_ID"))
+	ptyID := strings.TrimSpace(os.Getenv("SWARX_PTY_SESSION_ID"))
+	socketPath := strings.TrimSpace(os.Getenv(client.EnvSocketPath))
+	if taskID == "" || ptyID == "" || socketPath == "" ||
+		filepath.Clean(firstNonEmpty(g.socketPath, socketPath)) != filepath.Clean(socketPath) {
+		return nil
 	}
-	var threadID string
-	switch leadAgent {
-	case "agy", "antigravity":
-		leadAgent = protocol.AgentAntigravity
-		threadID = agysession.CurrentConversationID()
-	case protocol.AgentCodex:
-		threadID = strings.TrimSpace(os.Getenv("CODEX_THREAD_ID"))
-	default:
-		return
+	return &protocol.ManagedSession{
+		TaskID:        taskID,
+		PTYID:         ptyID,
+		AGYID:         agysession.CurrentConversationID(),
+		HasAGYContext: os.Getenv("ANTIGRAVITY_CONVERSATION_ID") != "" || os.Getenv("ANTIGRAVITY_SOURCE_METADATA") != "",
+		CodexID:       strings.TrimSpace(os.Getenv("CODEX_THREAD_ID")),
 	}
-	if threadID == "" {
-		return
-	}
-	if strings.TrimSpace(cwd) == "" {
-		if wd, err := a.Getwd(); err == nil {
-			cwd = wd
-		}
-	}
-	bindCtx, cancel := context.WithTimeout(ctx, hookReportTimeout)
-	defer cancel()
-	_, _ = cli.BindTaskSession(bindCtx, taskID, protocol.BindSessionRequest{
-		Provider:            leadAgent,
-		ExternalSessionID:   threadID,
-		PTYSessionID:        strings.TrimSpace(os.Getenv("SWARX_PTY_SESSION_ID")),
-		Cwd:                 cwd,
-		ResumeArgv:          buildHookResumeArgv(leadAgent, threadID, cwd, nil),
-		InferAGYPermissions: isAGYProvider(leadAgent),
-	})
 }
 
 func isAGYProvider(provider string) bool {

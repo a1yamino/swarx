@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 )
 
@@ -22,3 +23,5 @@ func getTermSize(uintptr) (int, int, error) {
 }
 
 func watchWinch(chan<- os.Signal) bool { return false }
+
+func terminalLeadSource() string { return fmt.Sprintf("parent:%d", os.Getppid()) }

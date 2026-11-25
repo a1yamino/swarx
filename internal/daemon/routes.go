@@ -56,6 +56,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		ForegroundModelSupported:     true,
 		ForegroundModelForAllDrivers: true,
 		WorkerMCPOverridesGlobal:     true,
+		LeadOwnershipSupported:       true,
 	})
 }
 
@@ -179,11 +180,21 @@ func (s *Server) handleTasksRoot(w http.ResponseWriter, r *http.Request) {
 			writeError(w, err)
 			return
 		}
+		req.LeadSource = leadSource(r)
+		if id := strings.TrimSpace(req.ReuseTaskID); id != "" {
+			unlock := s.lockLead(id)
+			defer unlock()
+			if err := s.checkLead(r, id, false); err != nil {
+				writeError(w, err)
+				return
+			}
+		}
 		resp, err := s.coord.CreateTask(r.Context(), req)
 		if err != nil {
 			writeError(w, err)
 			return
 		}
+		s.maybeBindManagedSession(r, resp.Task.ID)
 		writeJSON(w, http.StatusCreated, resp)
 	default:
 		writeMethodNotAllowed(w, http.MethodGet, http.MethodPost)
@@ -212,6 +223,28 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 	if taskID == "" {
 		writeError(w, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required"))
 		return
+	}
+
+	if len(segs) == 2 && segs[1] == "takeover" {
+		s.handleTakeover(w, r, taskID)
+		return
+	}
+	_, _, worker := extractWorkerAuth(r)
+	if !worker && len(segs) >= 2 && guardsLeadAction(r, segs[1]) {
+		unlock := s.lockLead(taskID)
+		err := s.checkLead(r, taskID, segs[1] != "session-binding")
+		if segs[1] == "wait" {
+			unlock() // Long polls fence the cursor update against the owner separately.
+		} else {
+			defer unlock()
+		}
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+	}
+	if !worker && !(len(segs) >= 2 && segs[1] == "session-binding") {
+		s.maybeBindManagedSession(r, taskID)
 	}
 
 	// GET / PATCH /v1/tasks/{id}
@@ -424,6 +457,36 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, resp)
 
+	case "integration-snapshot":
+		if len(segs) != 2 {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(w, http.MethodPost)
+			return
+		}
+		workerID, isWorker, err := s.authenticateWorkerRequest(r, taskID)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		if !isWorker {
+			writeError(w, protocol.NewError(protocol.ErrForbidden, "integration verification requires an authenticated verifier"))
+			return
+		}
+		var req protocol.IntegrationSnapshotRequest
+		if err := decodeJSONBody(r, &req, false); err != nil {
+			writeError(w, err)
+			return
+		}
+		resp, err := s.coord.IntegrationSnapshot(r.Context(), taskID, workerID, req)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+
 	case "report-verify":
 		if len(segs) != 2 {
 			http.NotFound(w, r)
@@ -443,6 +506,9 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 			return
 		} else if isWorker {
 			req.VerifierID = workerID
+		} else if req.IntegrationSnapshotSeq != 0 {
+			writeError(w, protocol.NewError(protocol.ErrForbidden, "integration verification requires an authenticated verifier"))
+			return
 		}
 		resp, err := s.coord.ReportVerify(r.Context(), taskID, req)
 		if err != nil {
@@ -502,7 +568,7 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 		}
 		waitCtx, cancel := s.withShutdownCancel(r.Context())
 		defer cancel()
-		ev, err := s.coord.Wait(waitCtx, taskID, req.SinceSeq, timeout)
+		ev, err := s.coord.WaitForLead(waitCtx, taskID, req.SinceSeq, timeout, leadSource(r))
 		if err != nil {
 			writeError(w, err)
 			return
@@ -953,6 +1019,11 @@ func (s *Server) handlePTY(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.ptyHandler == nil {
 		writeError(w, protocol.NewError(protocol.ErrDriverUnavailable, "PTY host is not configured on this daemon"))
+		return
+	}
+
+	if r.Method == http.MethodPost && r.URL.Path == protocol.PathPTYSessions && s.ptyMgr != nil && s.ptyHandler == s.ptyMgr {
+		s.createHostedPTY(w, r)
 		return
 	}
 

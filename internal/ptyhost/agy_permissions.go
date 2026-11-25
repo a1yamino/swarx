@@ -13,15 +13,20 @@ func (s *Session) AGYSkipsPermissions(taskID string) bool {
 	if taskID == "" || s.taskID != taskID {
 		return false
 	}
+	_, argv := s.foregroundProgram()
+	return agySkipFlag(argv)
+}
+
+func (s *Session) foregroundProgram() (int, []string) {
 	conn, err := s.ptmx.SyscallConn()
 	if err != nil {
-		return false
+		return 0, nil
 	}
 	var pid int
 	if err := conn.Control(func(fd uintptr) { pid, _ = unix.IoctlGetInt(int(fd), unix.TIOCGPGRP) }); err != nil || pid <= 0 {
-		return false
+		return 0, nil
 	}
-	return agySkipFlag(processArgv(pid))
+	return pid, processArgv(pid)
 }
 
 func agySkipFlag(argv []string) bool {

@@ -150,12 +150,12 @@ func (s *Store) CreateTask(ctx context.Context, task protocol.Task) (protocol.Ta
 INSERT INTO tasks(
 	id, workspace_id, title, goal, conventions_json, allowed_profiles_json,
 	lead_agent, lead_profile, lead_approval_mode, allow_lead_merge,
-	status, active_worktree_mode, rework_limit, lead_wait_seq, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	status, active_worktree_mode, rework_limit, lead_wait_seq, created_at, updated_at, lead_owner
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			task.ID, task.WorkspaceID, task.Title, task.Goal, convJSON, allowJSON,
 			task.LeadAgent, task.LeadProfile, string(task.LeadApprovalMode), boolToInt(task.AllowLeadMerge),
 			string(task.Status), string(task.ActiveWorktreeMode), task.ReworkLimit, task.LeadWaitSeq,
-			formatTime(task.CreatedAt), formatTime(task.UpdatedAt),
+			formatTime(task.CreatedAt), formatTime(task.UpdatedAt), task.LeadOwner,
 		)
 		return err
 	})
@@ -169,7 +169,7 @@ func (s *Store) GetTask(ctx context.Context, id string) (protocol.Task, error) {
 	row := s.db.QueryRowContext(ctx, `
 SELECT id, workspace_id, title, goal, conventions_json, allowed_profiles_json,
        lead_agent, lead_profile, lead_approval_mode, allow_lead_merge,
-       status, active_worktree_mode, rework_limit, lead_wait_seq, created_at, updated_at
+       status, active_worktree_mode, rework_limit, lead_wait_seq, created_at, updated_at, lead_owner
 FROM tasks WHERE id = ?`, id)
 	task, err := scanTask(row)
 	if err != nil {
@@ -192,7 +192,7 @@ func (s *Store) ListTasks(ctx context.Context, filter TaskFilter) ([]protocol.Ta
 
 	q := `SELECT id, workspace_id, title, goal, conventions_json, allowed_profiles_json,
 	             lead_agent, lead_profile, lead_approval_mode, allow_lead_merge,
-	             status, active_worktree_mode, rework_limit, lead_wait_seq, created_at, updated_at
+	             status, active_worktree_mode, rework_limit, lead_wait_seq, created_at, updated_at, lead_owner
 	      FROM tasks`
 	if len(conds) > 0 {
 		q += " WHERE " + strings.Join(conds, " AND ")
@@ -313,17 +313,30 @@ func (s *Store) UpdateTaskOnReuse(ctx context.Context, task protocol.Task) error
 	if updatedAt.IsZero() {
 		updatedAt = time.Now().UTC()
 	}
-	return s.execTaskUpdate(ctx, task.ID, `
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		if err := requireTaskOpen(ctx, conn, task.ID); err != nil {
+			return err
+		}
+		result, err := conn.ExecContext(ctx, `
 UPDATE tasks SET
 	workspace_id = ?, title = ?, goal = ?, conventions_json = ?, allowed_profiles_json = ?,
 	lead_agent = ?, lead_profile = ?, lead_approval_mode = ?, allow_lead_merge = ?,
-	status = ?, active_worktree_mode = ?, rework_limit = ?, updated_at = ?
-WHERE id = ?`,
-		task.WorkspaceID, task.Title, task.Goal, convJSON, allowJSON,
-		task.LeadAgent, task.LeadProfile, string(task.LeadApprovalMode), boolToInt(task.AllowLeadMerge),
-		string(task.Status), string(task.ActiveWorktreeMode), task.ReworkLimit, formatTime(updatedAt),
-		task.ID,
-	)
+	status = ?, active_worktree_mode = ?, rework_limit = ?, updated_at = ?, lead_owner = ?
+WHERE id = ? AND NOT EXISTS (SELECT 1 FROM workers WHERE task_id = tasks.id)`,
+			task.WorkspaceID, task.Title, task.Goal, convJSON, allowJSON,
+			task.LeadAgent, task.LeadProfile, string(task.LeadApprovalMode), boolToInt(task.AllowLeadMerge),
+			string(task.Status), string(task.ActiveWorktreeMode), task.ReworkLimit, formatTime(updatedAt), task.LeadOwner,
+			task.ID,
+		)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err == nil && n == 0 {
+			return protocol.Errorf(protocol.ErrConflict, "cannot reuse %s: task already has members", task.ID)
+		}
+		return err
+	})
 }
 
 func (s *Store) execTaskUpdate(ctx context.Context, taskID, query string, args ...any) error {
@@ -351,7 +364,7 @@ func scanTask(sc scanner) (protocol.Task, error) {
 	if err := sc.Scan(
 		&t.ID, &t.WorkspaceID, &t.Title, &t.Goal, &convRaw, &allowRaw,
 		&t.LeadAgent, &t.LeadProfile, &modeRaw, &allowMerge,
-		&statusRaw, &wtRaw, &t.ReworkLimit, &t.LeadWaitSeq, &createdRaw, &updatedRaw,
+		&statusRaw, &wtRaw, &t.ReworkLimit, &t.LeadWaitSeq, &createdRaw, &updatedRaw, &t.LeadOwner,
 	); err != nil {
 		return protocol.Task{}, err
 	}
@@ -765,7 +778,8 @@ ON CONFLICT(task_id) DO UPDATE SET
 	external_session_id = excluded.external_session_id,
 	cwd = excluded.cwd,
 	resume_argv_json = excluded.resume_argv_json,
-	updated_at = excluded.updated_at`,
+	updated_at = excluded.updated_at,
+	managed = 0`,
 			binding.TaskID, binding.PTYSessionID, binding.Provider, binding.ExternalSessionID,
 			binding.Cwd, argvJSON, formatTime(binding.UpdatedAt),
 		)
