@@ -126,6 +126,9 @@ type PTYActivity struct {
 	ExitCode   *int           `json:"exit_code,omitempty"`
 	Source     string         `json:"source,omitempty"`
 	UpdatedAt  time.Time      `json:"updated_at"`
+	// ForegroundProvider is the live CLI provider or "shell" when the original
+	// shell owns the foreground. An empty value means it has not been identified.
+	ForegroundProvider string `json:"foreground_provider,omitempty"`
 }
 
 // AgentTab represents an independent interactive terminal or CLI agent tab inside

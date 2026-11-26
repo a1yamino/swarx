@@ -517,6 +517,32 @@ func resolveExecutable(cmd string) (string, error) {
 	return filepath.Abs(bin)
 }
 
+// Activity events and list responses can arrive in either order. A delayed
+// snapshot must not put an idle shell back on its previous foreground icon.
+func (s *workbenchStore) updatePTYActivity(act protocol.PTYActivity) bool {
+	if previous, ok := s.ptyActivities[act.SessionID]; ok && act.UpdatedAt.Before(previous.UpdatedAt) {
+		return false
+	}
+	if s.ptyActivities == nil {
+		s.ptyActivities = make(map[string]protocol.PTYActivity)
+	}
+	s.ptyActivities[act.SessionID] = act
+	return true
+}
+
+func (s *workbenchStore) setPTYSessions(sessions []protocol.PTYSession) {
+	for i := range sessions {
+		session := &sessions[i]
+		if session.Activity != nil {
+			s.updatePTYActivity(*session.Activity)
+		}
+		if latest, ok := s.ptyActivities[session.ID]; ok {
+			session.Activity = &latest
+		}
+	}
+	s.ptySessions = sessions
+}
+
 // Serialize list refreshes with creation and attachment. Stream events invalidate
 // the list, so replayed events cannot overwrite a newer daemon snapshot.
 func (w *Workbench) refreshPTYSessionsLocked(ctx context.Context) ([]protocol.PTYSession, error) {
@@ -525,15 +551,7 @@ func (w *Workbench) refreshPTYSessionsLocked(ctx context.Context) ([]protocol.PT
 		return nil, err
 	}
 	w.mu.Lock()
-	w.store.ptySessions = resp.Sessions
-	if w.store.ptyActivities == nil {
-		w.store.ptyActivities = make(map[string]protocol.PTYActivity)
-	}
-	for _, s := range resp.Sessions {
-		if s.Activity != nil {
-			w.store.ptyActivities[s.ID] = *s.Activity
-		}
-	}
+	w.store.setPTYSessions(resp.Sessions)
 	w.store.bump()
 	w.mu.Unlock()
 	w.requestRedraw()

@@ -401,15 +401,16 @@ func (w *Workbench) renderProfileEditor(c *ui.Context) {
 							}
 							ui.Text(c, dirText).Font("monospace").FontSize(11).TextColor(t.TextMuted).
 								SingleLine().TruncateMiddle().Grow(1).Tooltip(e.workspace)
-							if swarxGhostButton(c.Key("profile-pick"), p, "选择项目目录", false).Padding(3, 8).Disabled(e.busy).Clicked() {
-								dir, err := w.pickProjectDir(e.workspace)
-								if err != nil {
-									e.problem = fmt.Sprintf("选择项目目录失败：%v", err)
-								} else if dir != "" && dir != e.workspace {
-									e.workspace, e.editing, e.notice = dir, "", ""
-									e.draft = protocol.SetProfileRequest{}
-									w.loadProfileEditor()
-								}
+							if swarxGhostButton(c.Key("profile-pick"), p, "选择项目目录", false).Padding(3, 8).Disabled(e.busy || w.projectPickerOpen).Clicked() {
+								w.pickProjectDir(e.workspace, func(dir string, err error) {
+									if err != nil {
+										e.problem = fmt.Sprintf("选择项目目录失败：%v", err)
+									} else if dir != e.workspace {
+										e.workspace, e.editing, e.notice = dir, "", ""
+										e.draft = protocol.SetProfileRequest{}
+										w.loadProfileEditor()
+									}
+								})
 							}
 						})
 					}

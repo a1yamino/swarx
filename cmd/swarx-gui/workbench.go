@@ -36,12 +36,13 @@ const (
 type NotifyFunc func(id, title, subtitle, body string)
 
 type railTaskVM struct {
-	Tab           *protocol.AgentTab
-	Task          protocol.Task
-	WorkspacePath string
-	Branch        string
-	Attention     *AttentionItem
-	Visual        AgentTabVisualState
+	Tab                *protocol.AgentTab
+	Task               protocol.Task
+	WorkspacePath      string
+	Branch             string
+	Attention          *AttentionItem
+	Visual             AgentTabVisualState
+	ForegroundProvider string
 }
 
 func (vm railTaskVM) railID() string {
@@ -170,6 +171,7 @@ type Workbench struct {
 
 	// UI-thread-only state (accessed exclusively inside View).
 	page                 workbenchPage
+	projectPickerOpen    bool
 	profileBack          workbenchPage
 	profileEditor        profileEditor
 	taskComposer         taskComposer
@@ -569,15 +571,7 @@ func (w *Workbench) RefreshAll(ctx context.Context) error {
 	}
 	activeTabID = w.store.activeTabID
 	if ptyLoaded {
-		w.store.ptySessions = ptySessions
-		if w.store.ptyActivities == nil {
-			w.store.ptyActivities = make(map[string]protocol.PTYActivity)
-		}
-		for _, s := range ptySessions {
-			if s.Activity != nil {
-				w.store.ptyActivities[s.ID] = *s.Activity
-			}
-		}
+		w.store.setPTYSessions(ptySessions)
 	}
 	w.store.bump()
 	w.mu.Unlock()
@@ -846,10 +840,10 @@ func (w *Workbench) HandleStreamEvent(ctx context.Context, ev protocol.StreamEve
 		var act protocol.PTYActivity
 		if json.Unmarshal(ev.Payload, &act) == nil && act.SessionID != "" {
 			w.mu.Lock()
-			if w.store.ptyActivities == nil {
-				w.store.ptyActivities = make(map[string]protocol.PTYActivity)
+			if !w.store.updatePTYActivity(act) {
+				w.mu.Unlock()
+				return
 			}
-			w.store.ptyActivities[act.SessionID] = act
 			for i := range w.store.ptySessions {
 				if w.store.ptySessions[i].ID == act.SessionID {
 					actCopy := act
@@ -1249,12 +1243,13 @@ func (w *Workbench) syncUIState() {
 			ptyPtr, actPtr := resolvePTYAndActivity(&tabCopy, task.ID)
 			vis := EvaluateAgentTabStatus(&tabCopy, ptyPtr, actPtr, snapPtr, inboxPtr)
 			rail = append(rail, railTaskVM{
-				Tab:           &tabCopy,
-				Task:          task,
-				WorkspacePath: wsPath,
-				Branch:        branch,
-				Attention:     taskAttn,
-				Visual:        vis,
+				Tab:                &tabCopy,
+				Task:               task,
+				WorkspacePath:      wsPath,
+				Branch:             branch,
+				Attention:          taskAttn,
+				Visual:             vis,
+				ForegroundProvider: liveForegroundProvider(ptyPtr, actPtr),
 			})
 		}
 
@@ -1266,11 +1261,12 @@ func (w *Workbench) syncUIState() {
 			ptyPtr, actPtr := resolvePTYAndActivity(nil, task.ID)
 			vis := EvaluateAgentTabStatus(nil, ptyPtr, actPtr, snapPtr, &inbox)
 			rail = append(rail, railTaskVM{
-				Task:          task,
-				WorkspacePath: wsPath,
-				Branch:        branch,
-				Attention:     taskAttn,
-				Visual:        vis,
+				Task:               task,
+				WorkspacePath:      wsPath,
+				Branch:             branch,
+				Attention:          taskAttn,
+				Visual:             vis,
+				ForegroundProvider: liveForegroundProvider(ptyPtr, actPtr),
 			})
 		}
 
@@ -1872,7 +1868,17 @@ func groupRailTasks(tasks []railTaskVM, workspaces []protocol.Workspace) []railW
 	return groups
 }
 
+func liveForegroundProvider(pty *protocol.PTYSession, activity *protocol.PTYActivity) string {
+	if pty == nil || pty.Status != protocol.PTYRunning || activity == nil {
+		return ""
+	}
+	return activity.ForegroundProvider
+}
+
 func (w *Workbench) railEntryIcon(vm railTaskVM) *ui.SVG {
+	if vm.ForegroundProvider != "" {
+		return agentIconFor(vm.ForegroundProvider)
+	}
 	if vm.Tab != nil {
 		if p := strings.TrimSpace(vm.Tab.Provider); p != "" {
 			return agentIconFor(p)
@@ -1882,9 +1888,13 @@ func (w *Workbench) railEntryIcon(vm railTaskVM) *ui.SVG {
 	w.mu.Lock()
 	snap, hasSnap := w.store.snapshots[vm.Task.ID]
 	w.mu.Unlock()
-	if hasSnap && snap.SessionBinding != nil && strings.TrimSpace(snap.SessionBinding.Provider) != "" {
-		if strings.TrimSpace(agent) == "" || strings.EqualFold(strings.TrimSpace(agent), "shell") {
-			agent = snap.SessionBinding.Provider
+	if hasSnap && snap.SessionBinding != nil && (strings.TrimSpace(agent) == "" || strings.EqualFold(strings.TrimSpace(agent), "shell")) {
+		provider := strings.TrimSpace(snap.SessionBinding.Provider)
+		// A resume binding can still name AGY while another shell job is
+		// running. Live AGY is reported by the PTY above.
+		isAGY := strings.EqualFold(provider, protocol.AgentAntigravity) || strings.EqualFold(provider, "antigravity")
+		if provider != "" && (vm.Visual.Offline || !isAGY) {
+			agent = provider
 		}
 	}
 	return agentIconFor(agent)

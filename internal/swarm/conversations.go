@@ -38,23 +38,23 @@ func (c *Coordinator) trackConversationWork(taskID string) func() {
 	}
 }
 
-func (c *Coordinator) DeleteTask(ctx context.Context, taskID string, runningTerminals map[string]bool) error {
-	_, err := c.deleteConversations(ctx, taskID, "", runningTerminals)
+func (c *Coordinator) DeleteTask(ctx context.Context, taskID string, terminalBusy func(string) bool) error {
+	_, err := c.deleteConversations(ctx, taskID, "", terminalBusy)
 	return err
 }
 
-func (c *Coordinator) DeleteWorkspace(ctx context.Context, workspaceID string, runningTerminals map[string]bool) ([]string, error) {
-	return c.deleteConversations(ctx, "", workspaceID, runningTerminals)
+func (c *Coordinator) DeleteWorkspace(ctx context.Context, workspaceID string, terminalBusy func(string) bool) ([]string, error) {
+	return c.deleteConversations(ctx, "", workspaceID, terminalBusy)
 }
 
-func (c *Coordinator) deleteConversations(ctx context.Context, taskID, workspaceID string, runningTerminals map[string]bool) ([]string, error) {
+func (c *Coordinator) deleteConversations(ctx context.Context, taskID, workspaceID string, terminalBusy func(string) bool) ([]string, error) {
 	c.conversationMu.Lock()
 	defer c.conversationMu.Unlock()
 
 	var workerIDs []string
 	check := func(task store.TaskDeletionState) error {
-		if runningTerminals[task.ID] {
-			return protocol.Errorf(protocol.ErrConflict, "对话「%s」有运行中的终端，请先结束该终端会话", task.Title)
+		if terminalBusy(task.ID) {
+			return protocol.Errorf(protocol.ErrConflict, "对话「%s」有正在使用的终端，请先结束命令或退出终端", task.Title)
 		}
 		if err := c.checkConversationDeletion(task); err != nil {
 			return err

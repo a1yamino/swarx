@@ -63,15 +63,15 @@ func (w *Workbench) renderConversationComposer(c *ui.Context) {
 				if pathInput.Submitted() {
 					w.submitConversationComposer()
 				}
-				if swarxSecondaryButton(c.Key("choose"), p, "选择目录").Disabled(draft.busy).Clicked() {
-					path, err := w.pickProjectDir(draft.workspace)
-					if err != nil {
-						draft.issue = fmt.Sprintf("选择项目目录失败：%v", err)
-					} else if path != "" {
+				if swarxSecondaryButton(c.Key("choose"), p, "选择目录").Disabled(draft.busy || w.projectPickerOpen).Clicked() {
+					w.pickProjectDir(draft.workspace, func(path string, err error) {
+						if err != nil {
+							draft.issue = fmt.Sprintf("选择项目目录失败：%v", err)
+							return
+						}
 						draft.workspace = path
 						draft.issue = ""
-					}
-					w.requestRedraw()
+					})
 				}
 			})
 			if len(w.uiRecentWorkspaces) > 0 {

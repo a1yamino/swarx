@@ -3,8 +3,6 @@ package ptyhost
 import (
 	"path/filepath"
 	"strings"
-
-	"golang.org/x/sys/unix"
 )
 
 // AGYSkipsPermissions reads the current foreground job, including agy launched
@@ -15,18 +13,6 @@ func (s *Session) AGYSkipsPermissions(taskID string) bool {
 	}
 	_, argv := s.foregroundProgram()
 	return agySkipFlag(argv)
-}
-
-func (s *Session) foregroundProgram() (int, []string) {
-	conn, err := s.ptmx.SyscallConn()
-	if err != nil {
-		return 0, nil
-	}
-	var pid int
-	if err := conn.Control(func(fd uintptr) { pid, _ = unix.IoctlGetInt(int(fd), unix.TIOCGPGRP) }); err != nil || pid <= 0 {
-		return 0, nil
-	}
-	return pid, processArgv(pid)
 }
 
 func agySkipFlag(argv []string) bool {

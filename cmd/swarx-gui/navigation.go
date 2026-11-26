@@ -101,14 +101,35 @@ func (w *Workbench) HandleNotificationClick(notificationID string) {
 	w.requestRedraw()
 }
 
-func (w *Workbench) pickProjectDir(current string) (string, error) {
-	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-		Title: "选择项目目录", DefaultPath: current, ButtonLabel: "选择项目", Directory: true,
-	})
-	if err != nil || len(paths) == 0 {
-		return "", err
+// Dialog.Open waits for the native panel. Return from the render callback
+// before waiting so AppKit can present the sheet and finish the click.
+func (w *Workbench) pickProjectDir(current string, complete func(string, error)) {
+	if w.projectPickerOpen {
+		return
 	}
-	return paths[0], nil
+	parent := mygo.FocusedWindow()
+	if parent == nil {
+		complete("", fmt.Errorf("请先激活工作台窗口后重试"))
+		return
+	}
+	page := w.page
+	w.projectPickerOpen = true
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent: parent, Title: "选择项目目录", DefaultPath: current, ButtonLabel: "选择项目", Directory: true,
+		})
+		w.postUI(func() {
+			w.projectPickerOpen = false
+			if parent.IsDestroyed() || w.page != page {
+				return
+			}
+			if err != nil {
+				complete("", err)
+			} else if len(paths) > 0 {
+				complete(paths[0], nil)
+			}
+		})
+	}()
 }
 
 var (

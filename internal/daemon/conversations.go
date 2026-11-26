@@ -84,10 +84,10 @@ func (s *Server) deleteConversation(ctx context.Context, taskID string) error {
 	defer s.ptyLifecycle.Unlock()
 
 	sessions := s.conversationTerminals()
-	if err := s.coord.DeleteTask(ctx, taskID, runningTerminalTasks(sessions)); err != nil {
+	if err := s.coord.DeleteTask(ctx, taskID, s.terminalBlocker(ctx, sessions)); err != nil {
 		return err
 	}
-	s.forgetExitedTerminals(sessions, map[string]bool{taskID: true}, nil)
+	s.closeDeletedTerminals(sessions, map[string]bool{taskID: true}, nil)
 	s.coord.Events().PublishStream(protocol.StreamTaskListUpdated, "", nil)
 	return nil
 }
@@ -104,12 +104,17 @@ func (s *Server) deleteWorkspace(ctx context.Context, id string) error {
 		return err
 	}
 	sessions := s.conversationTerminals()
+	// Also check unbound terminals in this workspace. Let the coordinator
+	// match terminals in other directories by their owning task.
+	var outside []protocol.PTYSession
 	for _, sess := range sessions {
-		if sess.Status == protocol.PTYRunning && terminalInWorkspace(sess, ws) {
-			return protocol.NewError(protocol.ErrConflict, "项目有运行中的终端，请先结束该终端会话")
+		if !terminalInWorkspace(sess, ws) {
+			outside = append(outside, sess)
+		} else if s.terminalBlocksDeletion(ctx, sess) {
+			return protocol.NewError(protocol.ErrConflict, "项目有正在使用的终端，请先结束命令或退出终端")
 		}
 	}
-	ids, err := s.coord.DeleteWorkspace(ctx, id, runningTerminalTasks(sessions))
+	ids, err := s.coord.DeleteWorkspace(ctx, id, s.terminalBlocker(ctx, outside))
 	if err != nil {
 		return err
 	}
@@ -117,7 +122,7 @@ func (s *Server) deleteWorkspace(ctx context.Context, id string) error {
 	for _, id := range ids {
 		tasks[id] = true
 	}
-	s.forgetExitedTerminals(sessions, tasks, &ws)
+	s.closeDeletedTerminals(sessions, tasks, &ws)
 	s.coord.Events().PublishStream(protocol.StreamTaskListUpdated, "", nil)
 	return nil
 }
@@ -131,14 +136,23 @@ func (s *Server) conversationTerminals() []protocol.PTYSession {
 	return s.ptyMgr.List()
 }
 
-func runningTerminalTasks(sessions []protocol.PTYSession) map[string]bool {
-	tasks := make(map[string]bool)
-	for _, sess := range sessions {
-		if sess.Status == protocol.PTYRunning && sess.TaskID != "" {
-			tasks[sess.TaskID] = true
+func (s *Server) terminalBlocker(ctx context.Context, sessions []protocol.PTYSession) func(string) bool {
+	return func(taskID string) bool {
+		for _, sess := range sessions {
+			if sess.TaskID == taskID && s.terminalBlocksDeletion(ctx, sess) {
+				return true
+			}
 		}
+		return false
 	}
-	return tasks
+}
+
+func (s *Server) terminalBlocksDeletion(ctx context.Context, meta protocol.PTYSession) bool {
+	if meta.Status == protocol.PTYExited {
+		return false
+	}
+	session, ok := s.ptyMgr.Get(meta.ID)
+	return ok && !session.IdleInteractiveShell(ctx)
 }
 
 func terminalInWorkspace(session protocol.PTYSession, ws protocol.Workspace) bool {
@@ -150,9 +164,9 @@ func terminalInWorkspace(session protocol.PTYSession, ws protocol.Workspace) boo
 	return path == ws.ID || (err == nil && path != "" && absolute == ws.RootPath)
 }
 
-func (s *Server) forgetExitedTerminals(sessions []protocol.PTYSession, tasks map[string]bool, ws *protocol.Workspace) {
+func (s *Server) closeDeletedTerminals(sessions []protocol.PTYSession, tasks map[string]bool, ws *protocol.Workspace) {
 	for _, sess := range sessions {
-		if sess.Status == protocol.PTYExited && (tasks[sess.TaskID] || (ws != nil && terminalInWorkspace(sess, *ws))) {
+		if tasks[sess.TaskID] || (ws != nil && terminalInWorkspace(sess, *ws)) {
 			_ = s.ptyMgr.CloseSession(sess.ID)
 		}
 	}

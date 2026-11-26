@@ -44,10 +44,10 @@ const (
 )
 
 const (
-	defaultCols          = 80
-	defaultRows          = 24
-	defaultCellW         = 8
-	defaultCellH         = 16
+	defaultCols            = 80
+	defaultRows            = 24
+	defaultCellW           = 8
+	defaultCellH           = 16
 	mirrorDueRetryDelay    = 20 * time.Millisecond
 	clientSendQueueDepth   = 256
 	defaultActivitySilence = 3 * time.Second
@@ -137,7 +137,7 @@ func WithSessionCallback(fn func(protocol.PTYSession)) ManagerOption {
 }
 
 // WithActivityCallback installs a hook invoked whenever a PTY session's
-// 4-state activity transitions (hook event, output burst, silence, or exit).
+// activity state or foreground provider changes.
 func WithActivityCallback(fn func(protocol.PTYActivity)) ManagerOption {
 	return func(m *Manager) {
 		m.onActivity = fn
@@ -262,6 +262,7 @@ func (m *Manager) Start(opts StartOptions) (*Session, error) {
 		command:         cmdDisplay,
 		cwd:             cwd,
 		createdAt:       now,
+		shellSession:    isShellCommand(argv[0]),
 		cmd:             cmd,
 		ptmx:            ptmx,
 		ring:            newRingBuffer(opts.RingBufferBytes),
@@ -278,6 +279,11 @@ func (m *Manager) Start(opts StartOptions) (*Session, error) {
 		readDone:        make(chan struct{}),
 		onChange:        m.onSession,
 		onActivity:      m.onActivity,
+	}
+	if s.shellSession {
+		s.refreshForegroundLocked()
+	} else if isAGYProgram(argv) {
+		s.foregroundProvider = protocol.AgentAntigravity
 	}
 
 	if recovery != nil {
@@ -311,6 +317,9 @@ func (m *Manager) Start(opts StartOptions) (*Session, error) {
 	go s.readLoop()
 
 	m.notify(s.Metadata())
+	if s.shellSession {
+		go s.watchForeground()
+	}
 	if recovery != nil && recovery.observation != nil {
 		go s.observeAGYResume(recovery, 20*time.Second, 3*time.Second)
 	}
@@ -472,13 +481,14 @@ func (c *ptyReplyConn) Close() error {
 // Session represents a single persistent foreground PTY process and its
 // headless Ghostty VT state.
 type Session struct {
-	id          string
-	workspaceID string
-	taskID      string
-	tabID       string
-	command     string
-	cwd         string
-	createdAt   time.Time
+	id           string
+	workspaceID  string
+	taskID       string
+	tabID        string
+	command      string
+	cwd          string
+	createdAt    time.Time
+	shellSession bool
 
 	cmd  *exec.Cmd
 	ptmx *os.File
@@ -497,21 +507,23 @@ type Session struct {
 
 	ring *ringBuffer
 
-	mu              sync.Mutex // guards lifecycle status, activity & client registry
-	status          protocol.PTYStatus
-	recovery        *protocol.PTYRecovery
-	exited          bool
-	exitCode        int
-	closed          bool
-	activityState   protocol.AgentTabStatus
-	hookDriven      bool
-	activitySource  string
-	activityAt      time.Time
-	activityGen     uint64
-	silenceDuration time.Duration
-	silenceTimer    *time.Timer
-	nextClient      uint64
-	clients         map[uint64]*Client
+	mu                 sync.Mutex // guards lifecycle status, activity & client registry
+	status             protocol.PTYStatus
+	recovery           *protocol.PTYRecovery
+	exited             bool
+	exitCode           int
+	closed             bool
+	activityState      protocol.AgentTabStatus
+	hookDriven         bool
+	activitySource     string
+	activityAt         time.Time
+	activityGen        uint64
+	foregroundGroup    int
+	foregroundProvider string
+	silenceDuration    time.Duration
+	silenceTimer       *time.Timer
+	nextClient         uint64
+	clients            map[uint64]*Client
 
 	waitDone   chan struct{}
 	readDone   chan struct{}
@@ -543,12 +555,13 @@ func (s *Session) ID() string { return s.id }
 
 func (s *Session) activitySnapshotLocked() protocol.PTYActivity {
 	act := protocol.PTYActivity{
-		SessionID:  s.id,
-		TabID:      s.tabID,
-		State:      s.activityState,
-		HookDriven: s.hookDriven,
-		Source:     s.activitySource,
-		UpdatedAt:  s.activityAt,
+		SessionID:          s.id,
+		TabID:              s.tabID,
+		State:              s.activityState,
+		HookDriven:         s.hookDriven,
+		ForegroundProvider: s.foregroundProvider,
+		Source:             s.activitySource,
+		UpdatedAt:          s.activityAt,
 	}
 	if s.exited {
 		code := s.exitCode
@@ -595,22 +608,30 @@ func (s *Session) ReportHookActivity(state protocol.AgentTabStatus, source strin
 	if !state.Valid() {
 		state = protocol.AgentTabIdle
 	}
+	source = strings.TrimSpace(source)
 	s.mu.Lock()
-	if s.exited {
+	if s.exited || s.closed {
 		act := s.activitySnapshotLocked()
 		s.mu.Unlock()
 		return act
 	}
-	if s.silenceTimer != nil {
-		s.silenceTimer.Stop()
-		s.silenceTimer = nil
+	changed := false
+	if s.shellSession {
+		changed = s.refreshForegroundLocked()
 	}
-	s.activityGen++
-	s.hookDriven = true
-	changed := s.activityState != state || s.activitySource != source
-	s.activityState = state
-	s.activitySource = strings.TrimSpace(source)
-	s.activityAt = time.Now().UTC()
+	provider, _, _ := strings.Cut(source, ":")
+	if !s.shellSession || !isAGYName(provider) || s.foregroundProvider == protocol.AgentAntigravity {
+		if s.silenceTimer != nil {
+			s.silenceTimer.Stop()
+			s.silenceTimer = nil
+		}
+		s.activityGen++
+		changed = changed || !s.hookDriven || s.activityState != state || s.activitySource != source
+		s.hookDriven = true
+		s.activityState = state
+		s.activitySource = source
+		s.activityAt = time.Now().UTC()
+	}
 	act := s.activitySnapshotLocked()
 	cb := s.onActivity
 	s.mu.Unlock()
@@ -656,62 +677,29 @@ func (s *Session) handleSilenceTimeout(gen uint64) {
 		s.mu.Unlock()
 		return
 	}
-	var shellPID int
-	var ptyFd int
-	if s.cmd != nil && s.cmd.Process != nil {
-		shellPID = s.cmd.Process.Pid
+	changed := false
+	if s.shellSession {
+		changed = s.refreshForegroundLocked()
 	}
-	if s.ptmx != nil {
-		ptyFd = int(s.ptmx.Fd())
+	hasOtherForegroundJob := s.shellSession &&
+		s.foregroundGroup > 0 && s.foregroundGroup != s.cmd.Process.Pid &&
+		s.foregroundProvider != protocol.AgentAntigravity
+	if hasOtherForegroundJob {
+		s.silenceTimer = time.AfterFunc(s.silenceDuration, func() {
+			s.handleSilenceTimeout(gen)
+		})
+	} else {
+		s.silenceTimer = nil
+		changed = changed || s.activityState != protocol.AgentTabIdle
+		s.activityState = protocol.AgentTabIdle
+		s.activitySource = "pty_silence"
+		s.activityAt = time.Now().UTC()
 	}
-	isPlainShell := isShellCommand(s.command)
-	dur := s.silenceDuration
-	if dur <= 0 {
-		dur = defaultActivitySilence
-	}
-	s.mu.Unlock()
-
-	if isPlainShell && shellPID > 0 && ptyFd > 0 {
-		if fg := foregroundPgrpPID(ptyFd); fg > 0 && fg != shellPID {
-			s.mu.Lock()
-			if !s.exited && !s.closed && !s.hookDriven && s.activityGen == gen {
-				s.silenceTimer = time.AfterFunc(dur, func() {
-					s.handleSilenceTimeout(gen)
-				})
-			}
-			s.mu.Unlock()
-			return
-		}
-	}
-
-	s.mu.Lock()
-	if s.exited || s.closed || s.hookDriven || s.activityGen != gen {
-		s.mu.Unlock()
-		return
-	}
-	s.silenceTimer = nil
-	changed := s.activityState != protocol.AgentTabIdle
-	s.activityState = protocol.AgentTabIdle
-	s.activitySource = "pty_silence"
-	s.activityAt = time.Now().UTC()
 	act := s.activitySnapshotLocked()
 	cb := s.onActivity
 	s.mu.Unlock()
 	if changed && cb != nil {
 		cb(act)
-	}
-}
-
-func isShellCommand(cmd string) bool {
-	base := strings.ToLower(strings.TrimSpace(cmd))
-	if fields := strings.Fields(base); len(fields) > 0 {
-		base = filepath.Base(fields[0])
-	}
-	switch base {
-	case "sh", "zsh", "bash", "fish", "dash":
-		return true
-	default:
-		return false
 	}
 }
 

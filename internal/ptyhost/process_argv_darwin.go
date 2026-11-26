@@ -7,6 +7,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const getTermios = unix.TIOCGETA
+
 func processArgv(pid int) []string {
 	raw, err := unix.SysctlRaw("kern.procargs2", pid)
 	if err != nil || len(raw) < 4 {

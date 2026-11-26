@@ -1,7 +1,10 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -198,4 +201,74 @@ func TestAgentTabFourStateRoundTripV4Rendering(t *testing.T) {
 	wb.store.bump()
 	wb.mu.Unlock()
 	checkTooltip("空闲")
+}
+
+func TestShellRailFollowsForegroundActivity(t *testing.T) {
+	for _, tabRow := range []bool{false, true} {
+		name := "conversation"
+		if tabRow {
+			name = "tab"
+		}
+		t.Run(name, func(t *testing.T) {
+			w := NewWorkbench(nil, "", "")
+			task := protocol.Task{ID: "task", WorkspaceID: "ws", Title: "我的终端", LeadAgent: "shell"}
+			session := protocol.PTYSession{ID: "pty", TaskID: task.ID, Status: protocol.PTYRunning}
+			w.store.tasks = []protocol.Task{task}
+			// A saved resume binding may outlive the foreground process.
+			w.store.snapshots[task.ID] = protocol.TaskSnapshot{
+				Task: task, SessionBinding: &protocol.SessionBinding{Provider: protocol.AgentAntigravity},
+			}
+			if tabRow {
+				session.TabID = "tab"
+				w.store.agentTabs = []protocol.AgentTab{{
+					ID: session.TabID, ActiveTaskID: task.ID, PTYSessionID: session.ID,
+					Provider: "shell", Title: task.Title, WorkspaceID: task.WorkspaceID,
+				}}
+			}
+			activity := protocol.PTYActivity{SessionID: session.ID, State: protocol.AgentTabIdle,
+				ForegroundProvider: "shell", UpdatedAt: time.Unix(1, 0)}
+			session.Activity = &activity
+			w.store.setPTYSessions([]protocol.PTYSession{session})
+			check := func(icon *ui.SVG, state protocol.AgentTabStatus) {
+				t.Helper()
+				w.syncUIState()
+				if len(w.uiRailTasks) != 1 {
+					t.Fatalf("sidebar has %d rows", len(w.uiRailTasks))
+				}
+				row := w.uiRailTasks[0]
+				if w.railEntryIcon(row) != icon || w.railEntryVisual(row).Status != state || row.displayTitle() != task.Title {
+					t.Fatalf("unexpected sidebar row: %+v", row)
+				}
+			}
+			send := func(act protocol.PTYActivity) {
+				t.Helper()
+				payload, err := json.Marshal(act)
+				if err != nil {
+					t.Fatal(err)
+				}
+				w.HandleStreamEvent(context.Background(), protocol.StreamEvent{Type: protocol.StreamPTYActivity, Payload: payload})
+			}
+			check(iconAgentShell, protocol.AgentTabIdle)
+			agy := activity
+			agy.ForegroundProvider, agy.State, agy.UpdatedAt = protocol.AgentAntigravity, protocol.AgentTabWorking, time.Unix(2, 0)
+			send(agy)
+			check(iconAgentAGY, protocol.AgentTabWorking)
+			back := activity
+			back.UpdatedAt = time.Unix(3, 0)
+			send(back)
+			check(iconAgentShell, protocol.AgentTabIdle)
+			// Replaying a delayed refresh or event must not reverse the switch.
+			session.Activity = &agy
+			w.store.setPTYSessions([]protocol.PTYSession{session})
+			w.store.bump()
+			send(agy)
+			check(iconAgentShell, protocol.AgentTabIdle)
+			other := back
+			other.ForegroundProvider = ""
+			other.State = protocol.AgentTabWorking
+			other.UpdatedAt = time.Unix(4, 0)
+			send(other)
+			check(iconAgentShell, protocol.AgentTabWorking)
+		})
+	}
 }
