@@ -283,6 +283,13 @@ JOIN task_session_bindings b ON b.task_id = t.id
 WHERE t.archived = 0;
 `,
 	},
+	{
+		version: 12,
+		name:    "worker_verification_output_dir",
+		sql: `
+ALTER TABLE workers ADD COLUMN verification_output_dir TEXT NOT NULL DEFAULT '';
+`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

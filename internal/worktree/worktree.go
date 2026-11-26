@@ -54,6 +54,14 @@ func WithWorktreeRoot(dir string) Option {
 	}
 }
 
+// WithStateDir overrides the base Swarx state directory used to derive per-repo
+// worktree directories when WithWorktreeRoot is not explicitly set.
+func WithStateDir(dir string) Option {
+	return func(m *Manager) {
+		m.stateDir = strings.TrimSpace(dir)
+	}
+}
+
 // WithAuthor overrides the fallback git commit author used when the repository
 // has no local/global user.name or user.email configured.
 func WithAuthor(name, email string) Option {
@@ -72,6 +80,7 @@ func WithAuthor(name, email string) Option {
 type Manager struct {
 	repoRoot     string
 	worktreeRoot string
+	stateDir     string
 	authorName   string
 	authorEmail  string
 
@@ -180,7 +189,11 @@ func NewManager(repoRoot string, opts ...Option) (*Manager, error) {
 		}
 	}
 	if strings.TrimSpace(m.worktreeRoot) == "" {
-		m.worktreeRoot = defaultWorktreeRoot(top)
+		if strings.TrimSpace(m.stateDir) != "" {
+			m.worktreeRoot = filepath.Join(m.stateDir, "worktrees", repoSlug(top))
+		} else {
+			m.worktreeRoot = defaultWorktreeRoot(top)
+		}
 	}
 	return m, nil
 }
@@ -832,9 +845,13 @@ func (m *Manager) gitCommitArgs(args ...string) []string {
 	return append(prefix, args...)
 }
 
-func defaultWorktreeRoot(repoRoot string) string {
+func repoSlug(repoRoot string) string {
 	sum := sha256.Sum256([]byte(repoRoot))
-	slug := sanitizeRefSegment(filepath.Base(repoRoot), "repo") + "-" + hex.EncodeToString(sum[:4])
+	return sanitizeRefSegment(filepath.Base(repoRoot), "repo") + "-" + hex.EncodeToString(sum[:4])
+}
+
+func defaultWorktreeRoot(repoRoot string) string {
+	slug := repoSlug(repoRoot)
 
 	if stateDir := strings.TrimSpace(os.Getenv("SWARX_STATE_DIR")); stateDir != "" {
 		return filepath.Join(stateDir, "worktrees", slug)

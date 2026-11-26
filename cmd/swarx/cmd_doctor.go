@@ -8,10 +8,13 @@ import (
 	"os/exec"
 	"path/filepath"
 
+	"github.com/a1yamino/swarx/internal/buildinfo"
 	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/profile"
 	"github.com/a1yamino/swarx/internal/protocol"
 )
+
+var doctorBuildID = buildinfo.Current
 
 func defaultLookPath(file string) (string, error) {
 	return exec.LookPath(file)
@@ -21,9 +24,11 @@ func defaultLookPath(file string) (string, error) {
 // daemon health checks produced by `swarx doctor`.
 type DoctorReport struct {
 	Version        string                             `json:"version"`
+	BuildID        string                             `json:"build_id,omitempty"`
 	SocketPath     string                             `json:"socket_path"`
 	ProfileError   string                             `json:"profile_error,omitempty"`
 	DaemonRunning  bool                               `json:"daemon_running"`
+	DaemonStale    bool                               `json:"daemon_stale,omitempty"`
 	DaemonHealth   *protocol.HealthResponse           `json:"daemon_health,omitempty"`
 	DaemonError    string                             `json:"daemon_error,omitempty"`
 	GitPath        string                             `json:"git_path,omitempty"`
@@ -58,6 +63,7 @@ func (a *App) cmdDoctor(ctx context.Context, g *globalOpts, args []string) int {
 
 	report := DoctorReport{
 		Version:        Version,
+		BuildID:        doctorBuildID(),
 		SocketPath:     cli.SocketPath(),
 		ConfigDir:      cfgDir,
 		StateDir:       stateDir,
@@ -77,6 +83,9 @@ func (a *App) cmdDoctor(ctx context.Context, g *globalOpts, args []string) int {
 	if health, err := cli.Health(ctx); err == nil {
 		report.DaemonRunning = true
 		report.DaemonHealth = health
+		if report.BuildID != "" && health.BuildID != report.BuildID {
+			report.DaemonStale = true
+		}
 		profiles, err := cli.ListProfiles(ctx, protocol.ListProfilesRequest{WorkspacePath: workspace, TaskID: taskID, LeadAgent: leadAgent, IncludeDetect: true})
 		if err != nil {
 			report.ProfileError = err.Error()
@@ -103,7 +112,12 @@ func (a *App) cmdDoctor(ctx context.Context, g *globalOpts, args []string) int {
 		fmt.Fprintf(w, "swarx doctor (version %s)\n", report.Version)
 		fmt.Fprintf(w, "  Socket:   %s\n", report.SocketPath)
 		if report.DaemonRunning {
-			fmt.Fprintf(w, "  Daemon:   running (pid=%d)\n", report.DaemonHealth.PID)
+			if report.DaemonStale {
+				fmt.Fprintf(w, "  Daemon:   running (pid=%d, STALE build=%q, expected=%q; restart swarxd when idle)\n",
+					report.DaemonHealth.PID, report.DaemonHealth.BuildID, report.BuildID)
+			} else {
+				fmt.Fprintf(w, "  Daemon:   running (pid=%d)\n", report.DaemonHealth.PID)
+			}
 		} else {
 			fmt.Fprintf(w, "  Daemon:   stopped (%s)\n", report.DaemonError)
 		}

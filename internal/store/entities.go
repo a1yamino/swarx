@@ -498,7 +498,7 @@ func scanTask(sc scanner) (protocol.Task, error) {
 // --- Workers ---
 
 const workerSelectCols = `id, task_id, round, name, role, profile_id, driver, model, thinking, foreground_model, native_session_id,
-       worktree_path, branch_name, base_sha, head_sha, verified_sha, assigned_verifier,
+       worktree_path, branch_name, base_sha, head_sha, verified_sha, assigned_verifier, verification_output_dir,
        status, rework_count, last_error, last_activity_at, updated_at`
 
 func (s *Store) CreateWorker(ctx context.Context, w protocol.Worker) (protocol.Worker, error) {
@@ -551,11 +551,11 @@ func (s *Store) CreateWorker(ctx context.Context, w protocol.Worker) (protocol.W
 		_, err = conn.ExecContext(ctx, `
 INSERT INTO workers(
 	id, task_id, round, name, role, profile_id, driver, model, thinking, foreground_model, native_session_id,
-	worktree_path, branch_name, base_sha, head_sha, verified_sha, assigned_verifier,
+	worktree_path, branch_name, base_sha, head_sha, verified_sha, assigned_verifier, verification_output_dir,
 	status, rework_count, last_error, last_activity_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			w.ID, w.TaskID, w.Round, w.Name, string(w.Role), w.ProfileID, w.Driver, w.Model, w.Thinking, w.ForegroundModel, w.NativeSessionID,
-			w.WorktreePath, w.BranchName, w.BaseSHA, w.HeadSHA, w.VerifiedSHA, w.AssignedVerifier,
+			w.WorktreePath, w.BranchName, w.BaseSHA, w.HeadSHA, w.VerifiedSHA, w.AssignedVerifier, w.VerificationOutputDir,
 			string(w.Status), w.ReworkCount, w.LastError, lastActivityRaw, formatTime(w.UpdatedAt),
 		)
 		if isSQLiteConstraint(err) && strings.Contains(strings.ToLower(err.Error()), "unique") {
@@ -733,12 +733,32 @@ func (s *Store) UpdateWorkerLastActivity(ctx context.Context, workerID string, a
 	})
 }
 
+func (s *Store) UpdateWorkerVerificationOutputDir(ctx context.Context, workerID, dir string) error {
+	if strings.TrimSpace(workerID) == "" {
+		return protocol.NewError(protocol.ErrInvalidArgument, "worker_id is required")
+	}
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx,
+			"UPDATE workers SET verification_output_dir = ? WHERE id = ?",
+			strings.TrimSpace(dir), workerID,
+		)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return protocol.Errorf(protocol.ErrNotFound, "worker %q not found", workerID)
+		}
+		return nil
+	})
+}
+
 func scanWorker(sc scanner) (protocol.Worker, error) {
 	var w protocol.Worker
 	var roleRaw, statusRaw, lastActivityRaw, updatedRaw string
 	if err := sc.Scan(
 		&w.ID, &w.TaskID, &w.Round, &w.Name, &roleRaw, &w.ProfileID, &w.Driver, &w.Model, &w.Thinking, &w.ForegroundModel, &w.NativeSessionID,
-		&w.WorktreePath, &w.BranchName, &w.BaseSHA, &w.HeadSHA, &w.VerifiedSHA, &w.AssignedVerifier,
+		&w.WorktreePath, &w.BranchName, &w.BaseSHA, &w.HeadSHA, &w.VerifiedSHA, &w.AssignedVerifier, &w.VerificationOutputDir,
 		&statusRaw, &w.ReworkCount, &w.LastError, &lastActivityRaw, &updatedRaw,
 	); err != nil {
 		return protocol.Worker{}, err
@@ -832,6 +852,24 @@ func (s *Store) UpdatePTYSessionStatus(ctx context.Context, id string, status pr
 func (s *Store) UpdatePTYSessionSize(ctx context.Context, id string, cols, rows int) error {
 	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, "UPDATE pty_sessions SET cols = ?, rows = ? WHERE id = ?", cols, rows, id)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return protocol.Errorf(protocol.ErrNotFound, "pty_session %q not found", id)
+		}
+		return nil
+	})
+}
+
+func (s *Store) UpdatePTYSessionTaskID(ctx context.Context, id, taskID string) error {
+	var tid sql.NullString
+	if trimmed := strings.TrimSpace(taskID); trimmed != "" {
+		tid = sql.NullString{String: trimmed, Valid: true}
+	}
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx, "UPDATE pty_sessions SET task_id = ? WHERE id = ?", tid, id)
 		if err != nil {
 			return err
 		}

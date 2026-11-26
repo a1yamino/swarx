@@ -443,14 +443,16 @@ func (a *App) cmdSessionHookStatus(g *globalOpts, args []string) int {
 // The daemon checks the live PTY before using any of these hints.
 func (a *App) managedSessionCandidate(g globalOpts) *protocol.ManagedSession {
 	taskID := strings.TrimSpace(os.Getenv("SWARX_TASK_ID"))
+	tabID := strings.TrimSpace(os.Getenv("SWARX_TAB_ID"))
 	ptyID := strings.TrimSpace(os.Getenv("SWARX_PTY_SESSION_ID"))
 	socketPath := strings.TrimSpace(os.Getenv(client.EnvSocketPath))
-	if taskID == "" || ptyID == "" || socketPath == "" ||
+	if ptyID == "" || socketPath == "" ||
 		filepath.Clean(firstNonEmpty(g.socketPath, socketPath)) != filepath.Clean(socketPath) {
 		return nil
 	}
 	return &protocol.ManagedSession{
 		TaskID:        taskID,
+		TabID:         tabID,
 		PTYID:         ptyID,
 		AGYID:         agysession.CurrentConversationID(),
 		HasAGYContext: os.Getenv("ANTIGRAVITY_CONVERSATION_ID") != "" || os.Getenv("ANTIGRAVITY_SOURCE_METADATA") != "",

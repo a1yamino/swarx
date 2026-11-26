@@ -555,10 +555,17 @@ func TestDoctorSubcommandRunningAndStoppedDaemon(t *testing.T) {
 	}
 
 	// 2. Running daemon: includes daemon health & profile validation.
+	origBuildID := doctorBuildID
+	doctorBuildID = func() string { return "cli-build-new" }
+	t.Cleanup(func() { doctorBuildID = origBuildID })
+
+	daemonBuild := "daemon-build-old"
 	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
 		switch r.URL.Path {
 		case protocol.PathHealth:
-			writeJSONResp(w, http.StatusOK, protocol.HealthResponse{Status: "ok", PID: 777})
+			writeJSONResp(w, http.StatusOK, protocol.HealthResponse{
+				Status: "ok", PID: 777, BuildID: daemonBuild, ForegroundProviderSupported: true,
+			})
 		case protocol.PathProfilesValidate:
 			writeJSONResp(w, http.StatusOK, protocol.ValidateProfilesResponse{Valid: true, Profiles: []protocol.ProfileView{{ID: "self"}}})
 		default:
@@ -573,8 +580,22 @@ func TestDoctorSubcommandRunningAndStoppedDaemon(t *testing.T) {
 	dataUp, _ := json.Marshal(envUp.Data)
 	var repUp DoctorReport
 	_ = json.Unmarshal(dataUp, &repUp)
-	if !repUp.DaemonRunning || repUp.DaemonHealth == nil || repUp.DaemonHealth.PID != 777 || repUp.Validation == nil || !repUp.Validation.Valid {
-		t.Fatalf("unexpected running doctor report: %+v", repUp)
+	if !repUp.DaemonRunning || !repUp.DaemonStale || repUp.DaemonHealth == nil || repUp.DaemonHealth.PID != 777 || !repUp.DaemonHealth.ForegroundProviderSupported || repUp.Validation == nil || !repUp.Validation.Valid {
+		t.Fatalf("unexpected stale running doctor report: %+v", repUp)
+	}
+
+	// 3. Matching build_id clears daemon_stale.
+	daemonBuild = "cli-build-new"
+	appFresh, stdoutFresh, _ := newTestApp(md.sock, nil)
+	if code := appFresh.Run(context.Background(), []string{"--json", "doctor"}); code != 0 {
+		t.Fatalf("doctor with fresh daemon failed: %d", code)
+	}
+	envFresh := decodeCLIEnvelope(t, stdoutFresh.Bytes())
+	dataFresh, _ := json.Marshal(envFresh.Data)
+	var repFresh DoctorReport
+	_ = json.Unmarshal(dataFresh, &repFresh)
+	if repFresh.DaemonStale {
+		t.Fatalf("expected daemon_stale=false when build_id matches, got %+v", repFresh)
 	}
 }
 

@@ -104,14 +104,54 @@ func (s *Server) createHostedPTY(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.TaskID = strings.TrimSpace(req.TaskID)
+	req.TabID = strings.TrimSpace(req.TabID)
 	var workspaceID string
-	if req.TaskID != "" {
+	if req.TaskID != "" && s.store != nil {
 		task, err := s.store.GetTask(r.Context(), req.TaskID)
 		if err != nil {
 			writeError(w, err)
 			return
 		}
 		workspaceID = task.WorkspaceID
+	}
+	var tab *protocol.AgentTab
+	if req.TabID != "" && s.store != nil {
+		if t, err := s.store.GetAgentTab(r.Context(), req.TabID); err == nil {
+			tab = &t
+			if workspaceID == "" {
+				workspaceID = t.WorkspaceID
+			}
+		}
+	}
+	if workspaceID == "" && s.store != nil {
+		root := strings.TrimSpace(req.WorkspacePath)
+		if root == "" {
+			root = strings.TrimSpace(req.Cwd)
+		}
+		if root != "" {
+			ws, err := s.store.GetWorkspace(r.Context(), root)
+			if protocol.IsCode(err, protocol.ErrNotFound) {
+				ws, err = s.store.EnsureWorkspace(r.Context(), root)
+			}
+			if err == nil {
+				workspaceID = ws.ID
+			}
+		}
+	}
+	if req.TabID != "" && req.ExpectedLeadOwner == nil && s.ptyMgr != nil {
+		tabPTYID := ""
+		if tab != nil {
+			tabPTYID = tab.PTYSessionID
+		}
+		for _, meta := range s.ptyMgr.List() {
+			if meta.TabID == req.TabID || (tabPTYID != "" && meta.ID == tabPTYID) {
+				if existing, ok := s.ptyMgr.Get(meta.ID); ok && existing.IsAlive() {
+					writeError(w, protocol.Errorf(protocol.ErrConflict, "tab %q already has a running PTY session %q", req.TabID, meta.ID).
+						WithDetails(map[string]any{"existing_pty_id": meta.ID}))
+					return
+				}
+			}
+		}
 	}
 	id := ptyhost.NewSessionID()
 	owner := "pty:" + id
@@ -123,7 +163,7 @@ func (s *Server) createHostedPTY(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	session, err := s.ptyMgr.StartRequest(req, id)
+	session, err := s.ptyMgr.StartRequestWithWorkspace(req, id, workspaceID)
 	if err != nil {
 		if req.ExpectedLeadOwner != nil {
 			rollbackErr := s.store.ChangeLeadOwner(context.WithoutCancel(r.Context()), req.TaskID, owner, *req.ExpectedLeadOwner)
@@ -136,9 +176,9 @@ func (s *Server) createHostedPTY(w http.ResponseWriter, r *http.Request) {
 	}
 	s.registerPTYSession(session.Metadata(), workspaceID)
 	s.syncPTYSessionToStore(session.Metadata())
-	if tabID := strings.TrimSpace(req.TabID); tabID != "" && s.store != nil {
+	if req.TabID != "" && s.store != nil {
 		pid := session.Metadata().ID
-		if updated, uerr := s.store.UpdateAgentTab(r.Context(), tabID, protocol.UpdateAgentTabRequest{PTYSessionID: &pid}); uerr == nil {
+		if updated, uerr := s.store.UpdateAgentTab(r.Context(), req.TabID, protocol.UpdateAgentTabRequest{PTYSessionID: &pid}); uerr == nil {
 			s.coord.Events().PublishStream(protocol.StreamTabUpdated, updated.ActiveTaskID, updated)
 		}
 	}

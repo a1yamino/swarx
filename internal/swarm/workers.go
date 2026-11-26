@@ -1404,7 +1404,8 @@ func (r *workerRunner) run() {
 				r.handleTurnError(err)
 				return
 			}
-			promptText += fmt.Sprintf("\n\nVerification output directory: %q. Write temporary check scripts, screenshots and logs there. Include the paths of retained evidence in your report. Changes to deliverable source, dependencies or committed tests require a fresh submission before acceptance.", dir)
+			_ = r.coord.store.UpdateWorkerVerificationOutputDir(context.Background(), r.workerID, dir)
+			promptText += fmt.Sprintf("\n\nVerification output directory: %q. Write temporary check scripts, screenshots and logs there (it is cleaned up on normal task completion; copy any requested deliverables to their target path). Include the paths of retained evidence in your report. Changes to deliverable source, dependencies or committed tests require a fresh submission before acceptance.", dir)
 			r.needsVerificationOutput = false
 		}
 
@@ -1571,7 +1572,7 @@ func submitPostMatchesWorker(post protocol.BoardPost, target protocol.Worker) bo
 	return true
 }
 
-const integrationHandoff = "- For a shared Git workspace integration assignment, read the named submissions and call worker_integration_snapshot with their covered_submit_seqs before running tests. Include any extra Git-ignored test inputs through verify_paths. Run tests against the snapshot's worktree_path, then use worker_report_verify with integration_snapshot_seq, result, and summary. If the snapshot has drifted, take a new snapshot and rerun the tests. This is the entire handoff for an integration assignment.\n"
+const integrationHandoff = "- For a shared-workspace integration assignment (Git or non-Git directory), read the named submissions and call worker_integration_snapshot with their covered_submit_seqs before running tests. Include any extra Git-ignored or newly built integration outputs through verify_paths. Run tests against the snapshot's worktree_path, then use worker_report_verify with integration_snapshot_seq, result, and summary. If the snapshot has drifted, take a new snapshot and rerun the tests. This is the entire handoff for an integration assignment.\n"
 
 func buildInitialWorkerPrompt(task protocol.Task, worker protocol.Worker, brief protocol.BoardPost, roster []protocol.Worker) string {
 	var b strings.Builder

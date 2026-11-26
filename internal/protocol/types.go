@@ -53,12 +53,13 @@ type Worker struct {
 	BaseSHA          string       `json:"base_sha,omitempty"`
 	HeadSHA          string       `json:"head_sha,omitempty"`
 	VerifiedSHA      string       `json:"verified_sha,omitempty"`
-	AssignedVerifier string       `json:"assigned_verifier,omitempty"`
-	Status           WorkerStatus `json:"status"`
-	ReworkCount      int          `json:"rework_count"`
-	LastError        string       `json:"last_error,omitempty"`
-	LastActivityAt   *time.Time   `json:"last_activity_at,omitempty"`
-	UpdatedAt        time.Time    `json:"updated_at"`
+	AssignedVerifier      string       `json:"assigned_verifier,omitempty"`
+	VerificationOutputDir string       `json:"verification_output_dir,omitempty"`
+	Status                WorkerStatus `json:"status"`
+	ReworkCount           int          `json:"rework_count"`
+	LastError             string       `json:"last_error,omitempty"`
+	LastActivityAt        *time.Time   `json:"last_activity_at,omitempty"`
+	UpdatedAt             time.Time    `json:"updated_at"`
 }
 
 // SelectionLabel identifies both named presets and worker-scoped selections in status views.

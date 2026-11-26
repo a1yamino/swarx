@@ -77,7 +77,7 @@ func SharedInputAnchor(ctx context.Context, dir string, paths []string) (string,
 				return err
 			}
 			for _, child := range children {
-				if child.Name() == ".git" {
+				if child.Name() == ".git" || strings.HasPrefix(child.Name(), ".swarx-verify-") {
 					continue
 				}
 				if err := visit(filepath.Join(name, child.Name())); err != nil {

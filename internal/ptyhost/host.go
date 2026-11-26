@@ -553,6 +553,20 @@ func (s *Session) initHeadlessTerminal(cols, rows, cellW, cellH int) error {
 // ID returns the unique session identifier.
 func (s *Session) ID() string { return s.id }
 
+// TaskID returns the current bound task ID for this session.
+func (s *Session) TaskID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.taskID
+}
+
+// SetTaskID updates the bound task ID for this live session.
+func (s *Session) SetTaskID(taskID string) {
+	s.mu.Lock()
+	s.taskID = strings.TrimSpace(taskID)
+	s.mu.Unlock()
+}
+
 func (s *Session) activitySnapshotLocked() protocol.PTYActivity {
 	act := protocol.PTYActivity{
 		SessionID:          s.id,
@@ -578,6 +592,7 @@ func (s *Session) Metadata() protocol.PTYSession {
 
 	s.mu.Lock()
 	status := s.status
+	taskID := s.taskID
 	var recovery *protocol.PTYRecovery
 	if s.recovery != nil {
 		snapshot := *s.recovery
@@ -590,7 +605,7 @@ func (s *Session) Metadata() protocol.PTYSession {
 		Recovery:    recovery,
 		ID:          s.id,
 		WorkspaceID: s.workspaceID,
-		TaskID:      s.taskID,
+		TaskID:      taskID,
 		TabID:       s.tabID,
 		Command:     s.command,
 		Cwd:         s.cwd,

@@ -108,13 +108,27 @@ func (w *Workbench) EnsureTabPTYAttached(ctx context.Context, tabID string) erro
 		return err
 	}
 	target := ""
+	byTab, byTask := "", ""
 	for _, s := range sessions {
 		if s.Status != protocol.PTYRunning {
 			continue
 		}
-		if s.TabID == tabID || (tab.PTYSessionID != "" && s.ID == tab.PTYSessionID) || (tab.ActiveTaskID != "" && s.TaskID == tab.ActiveTaskID) {
+		if tab.PTYSessionID != "" && s.ID == tab.PTYSessionID {
 			target = s.ID
 			break
+		}
+		if byTab == "" && s.TabID == tabID {
+			byTab = s.ID
+		}
+		if byTask == "" && tab.ActiveTaskID != "" && s.TaskID == tab.ActiveTaskID {
+			byTask = s.ID
+		}
+	}
+	if target == "" {
+		if byTab != "" {
+			target = byTab
+		} else {
+			target = byTask
 		}
 	}
 	if target == "" {
@@ -127,6 +141,27 @@ func (w *Workbench) EnsureTabPTYAttached(ctx context.Context, tabID string) erro
 func (w *Workbench) startTabPTY(ctx context.Context, tab protocol.AgentTab, customArgv []string) error {
 	w.ptyMu.Lock()
 	defer w.ptyMu.Unlock()
+
+	if len(customArgv) == 0 {
+		if sessions, err := w.refreshPTYSessionsLocked(ctx); err == nil {
+			existing := ""
+			for _, s := range sessions {
+				if s.Status != protocol.PTYRunning {
+					continue
+				}
+				if tab.PTYSessionID != "" && s.ID == tab.PTYSessionID {
+					existing = s.ID
+					break
+				}
+				if existing == "" && s.TabID == tab.ID {
+					existing = s.ID
+				}
+			}
+			if existing != "" {
+				return w.attachResolvedSessionLocked(ctx, tab.ID, tab.ActiveTaskID, existing, false)
+			}
+		}
+	}
 
 	w.ensureAutoSessionHooksOnce()
 	req, err := w.buildTabPTYRequest(tab, customArgv)
@@ -210,9 +245,11 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 
 	w.mu.Lock()
 	tabID := ""
+	tabPTYID := ""
 	for _, t := range w.store.agentTabs {
 		if t.ActiveTaskID == taskID {
 			tabID = t.ID
+			tabPTYID = t.PTYSessionID
 			break
 		}
 	}
@@ -259,12 +296,22 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 	}
 	target := ""
 	ownerTerminal := ""
+	tabTerminal := ""
 	for _, session := range sessions {
-		if session.Status != protocol.PTYRunning || session.TaskID != taskID {
+		if session.Status != protocol.PTYRunning {
 			continue
 		}
-		if snap.Task.LeadOwner == "pty:"+session.ID {
+		matchesTask := session.TaskID == taskID
+		matchesTab := tabID != "" && (session.TabID == tabID || (tabPTYID != "" && session.ID == tabPTYID))
+		matchesOwner := snap.Task.LeadOwner != "" && snap.Task.LeadOwner == "pty:"+session.ID
+		if !matchesTask && !matchesTab && !matchesOwner {
+			continue
+		}
+		if matchesOwner {
 			ownerTerminal = session.ID
+		}
+		if tabPTYID != "" && session.ID == tabPTYID {
+			tabTerminal = session.ID
 		}
 		if target == "" || session.ID == current || (cachedEntry != nil && session.ID == cachedEntry.sessionID) {
 			target = session.ID
@@ -272,6 +319,8 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 	}
 	if ownerTerminal != "" && target != current && (cachedEntry == nil || target != cachedEntry.sessionID) {
 		target = ownerTerminal
+	} else if tabTerminal != "" && target != current && (cachedEntry == nil || target != cachedEntry.sessionID) {
+		target = tabTerminal
 	}
 	// A deliberate Lead launch must reach the daemon's ownership check even
 	// when an ordinary shell is running. Never start a second copy of a bound

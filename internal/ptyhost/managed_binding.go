@@ -10,15 +10,16 @@ import (
 // ObserveManagedBinding records recovery information only for this task's live
 // foreground program. Deduplicate per process and conversation so clearing
 // a binding is not undone by another call from the same conversation.
-func (s *Session) ObserveManagedBinding(evidence protocol.ManagedSession, record func(protocol.SessionBinding) (bool, error)) error {
-	if s.taskID == "" || s.taskID != evidence.TaskID || s.id != evidence.PTYID || !s.IsAlive() {
+func (s *Session) ObserveManagedBinding(taskID string, evidence protocol.ManagedSession, record func(protocol.SessionBinding) (bool, error)) error {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" || s.TaskID() != taskID || s.id != evidence.PTYID || !s.IsAlive() {
 		return nil
 	}
 	pid, argv := s.foregroundProgram()
 	if len(argv) == 0 {
 		return nil
 	}
-	binding := protocol.SessionBinding{TaskID: s.taskID, PTYSessionID: s.id, Cwd: s.cwd}
+	binding := protocol.SessionBinding{TaskID: taskID, PTYSessionID: s.id, Cwd: s.cwd}
 	switch filepath.Base(argv[0]) {
 	case "agy", "antigravity":
 		id := evidence.AGYID

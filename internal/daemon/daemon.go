@@ -20,11 +20,13 @@ import (
 	"time"
 
 	"github.com/a1yamino/swarx/internal/acp"
+	"github.com/a1yamino/swarx/internal/buildinfo"
 	"github.com/a1yamino/swarx/internal/profile"
 	"github.com/a1yamino/swarx/internal/protocol"
 	"github.com/a1yamino/swarx/internal/ptyhost"
 	"github.com/a1yamino/swarx/internal/store"
 	"github.com/a1yamino/swarx/internal/swarm"
+	"github.com/a1yamino/swarx/internal/worktree"
 )
 
 const (
@@ -46,6 +48,7 @@ type Config struct {
 	PIDPath    string
 	LockPath   string
 	Version    string
+	BuildID    string
 
 	// Optional pre-constructed dependencies (if nil, Server initializes defaults).
 	Store       *store.Store
@@ -102,6 +105,7 @@ type Server struct {
 	pidPath      string
 	lockPath     string
 	version      string
+	buildID      string
 	sseKeepalive time.Duration
 	startedAt    time.Time
 
@@ -166,6 +170,10 @@ func NewServer(cfg Config) (*Server, error) {
 	if version == "" {
 		version = defaultVersion
 	}
+	buildID := strings.TrimSpace(cfg.BuildID)
+	if buildID == "" {
+		buildID = buildinfo.Current()
+	}
 	keepalive := cfg.SSEKeepalive
 	if keepalive <= 0 {
 		keepalive = defaultSSEKeepalive
@@ -193,6 +201,7 @@ func NewServer(cfg Config) (*Server, error) {
 		pidPath:      pidPath,
 		lockPath:     lockPath,
 		version:      version,
+		buildID:      buildID,
 		sseKeepalive: keepalive,
 		startedAt:    time.Now().UTC(),
 		shutdownCh:   make(chan struct{}),
@@ -229,7 +238,7 @@ func NewServer(cfg Config) (*Server, error) {
 		}
 		wt := cfg.Worktree
 		if wt == nil {
-			wt = NewWorktreeManager()
+			wt = NewWorktreeManager(worktree.WithStateDir(stateDir))
 		}
 		mcpFn := cfg.WorkerMCPConfig
 		if mcpFn == nil {

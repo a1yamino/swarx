@@ -22,9 +22,9 @@ swarx --json board --task TASK_ID --seqs 16
 
 ## 共享目录整体验收
 
-多名成员在同一 Git 工作区交付、且需要一次整体验收时，先收齐各自的 `submit_verify` 帖，再派一名在共享目录中的独立验证员。派工说明应给出需覆盖的送验序号和验收条件。
+多名成员在同一共享工作区（Git 仓库或普通目录）交付、且需要一次整体验收时，先收齐各自的 `submit_verify` 帖，再派一名在共享目录中的独立验证员。派工说明应给出需覆盖的送验序号和验收条件。验证员在共享目录运行时，临时验证脚本、截图和日志只写入证据目录（正常结单时会自动清理），需要交付的测试代码应由执行成员或负责人纳入送验版本。
 
-1. 验证员读取送验帖，在测试前调用 `worker_integration_snapshot(covered_submit_seqs=[...])`。快照覆盖整仓，并纳入各项送验声明的验证路径。若整体验收还依赖其他被 Git 忽略的文件，可以通过 `verify_paths` 补充。
+1. 验证员读取送验帖，在测试前调用 `worker_integration_snapshot(covered_submit_seqs=[...])`。Git 目录默认覆盖整仓并纳入各项送验声明的验证路径；非 Git 目录汇总各项送验与 `verify_paths` 指定的路径（未指定时覆盖整个工作区，自动排除 `.swarx-verify-*`）。若整体验收还依赖其他被 Git 忽略或新生成的集成产物，可以通过 `verify_paths` 补充。
 2. 在回执中的 `worktree_path` 运行验收。用 `worker_report_verify` 提交 `integration_snapshot_seq`（快照帖序号）、`result` 和 `summary`。失败时提供 `failed_tests` 和 `repro_steps`。
 3. 负责人收到整体验收通过的正式 `verify_pass` 后，使用普通 `swarm_complete` 或 `swarx complete`。Swarx 会重新核对测试使用的工作区版本，按序号核销已列出的共享送验，并在结单帖记录被较新送验替代的覆盖项。未覆盖的最新送验和隔离分支仍各自走验收。工作区发生变化时，取新快照并重新验证。
 

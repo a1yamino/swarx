@@ -8,7 +8,7 @@ import (
 // AGYSkipsPermissions reads the current foreground job, including agy launched
 // inside an interactive shell. The PTY display command loses argv boundaries.
 func (s *Session) AGYSkipsPermissions(taskID string) bool {
-	if taskID == "" || s.taskID != taskID {
+	if taskID == "" || s.TaskID() != taskID {
 		return false
 	}
 	_, argv := s.foregroundProgram()

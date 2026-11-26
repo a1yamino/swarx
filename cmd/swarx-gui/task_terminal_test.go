@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -936,5 +939,115 @@ func TestWorkbenchAutoSessionHooksRegisterOnceOnFirstShellOpen(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), sessionhook.Marker) || !strings.Contains(string(raw), fakeSwarx) {
 		t.Fatalf("unexpected auto-registered hook contents:\n%s", string(raw))
+	}
+}
+
+func TestShellTabTaskReconnectReusesExistingPTYWithoutDuplication(t *testing.T) {
+	var createCalls int
+	var attachPaths []string
+	origTab := protocol.AgentTab{
+		ID:           "tab_shell",
+		WorkspaceID:  "ws_1",
+		Title:        "Shell",
+		Provider:     "shell",
+		Cwd:          t.TempDir(),
+		PTYSessionID: "pty_orig",
+		ActiveTaskID: "task_shell",
+	}
+	sessions := []protocol.PTYSession{
+		{
+			ID:          "pty_dup",
+			WorkspaceID: "ws_1",
+			TabID:       "tab_shell",
+			TaskID:      "task_shell",
+			Command:     "/bin/zsh -l",
+			Cwd:         origTab.Cwd,
+			Status:      protocol.PTYRunning,
+		},
+		{
+			ID:          "pty_orig",
+			WorkspaceID: "ws_1",
+			TabID:       "tab_shell",
+			TaskID:      "", // Simulate un-synced task_id on older daemon.
+			Command:     "/bin/zsh -l",
+			Cwd:         origTab.Cwd,
+			Status:      protocol.PTYRunning,
+		},
+	}
+	sockDir, err := os.MkdirTemp("", "swarx-gui-sock-*")
+	if err != nil {
+		t.Fatalf("mkdtemp sock: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "m.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen mock unix: %v", err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == protocol.PathPTYSessions:
+			createCalls++
+			w.WriteHeader(http.StatusConflict)
+		case r.Method == http.MethodGet && r.URL.Path == protocol.PathPTYSessions:
+			_ = json.NewEncoder(w).Encode(protocol.ListPTYResponse{Sessions: sessions})
+		case r.Method == http.MethodGet && r.URL.Path == protocol.PathAgentTabs:
+			_ = json.NewEncoder(w).Encode(protocol.ListAgentTabsResponse{Tabs: []protocol.AgentTab{origTab}})
+		case r.Method == http.MethodGet && r.URL.Path == protocol.PathTasks+"/task_shell":
+			_ = json.NewEncoder(w).Encode(protocol.TaskSnapshot{
+				Task: protocol.Task{
+					ID:          "task_shell",
+					WorkspaceID: "ws_1",
+					Title:       "Shell Task",
+					LeadOwner:   "pty:pty_orig",
+					Status:      protocol.TaskActive,
+				},
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/attach"):
+			attachPaths = append(attachPaths, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		_ = srv.Close()
+		_ = ln.Close()
+	})
+
+	wb := NewWorkbench(newDaemonClient(sock), origTab.Cwd, "/bin/sh")
+	wb.mu.Lock()
+	wb.store.activeTabID = origTab.ID
+	wb.store.activeTaskID = origTab.ActiveTaskID
+	wb.store.agentTabs = []protocol.AgentTab{origTab}
+	wb.store.snapshots["task_shell"] = protocol.TaskSnapshot{
+		Task: protocol.Task{
+			ID:          "task_shell",
+			WorkspaceID: "ws_1",
+			Title:       "Shell Task",
+			LeadOwner:   "pty:pty_orig",
+			Status:      protocol.TaskActive,
+		},
+	}
+	wb.mu.Unlock()
+
+	// Neither EnsurePTYAttached, EnsureTabPTYAttached, nor startTabPTY(nil) may create a second PTY,
+	// and all three must target the original PTY rather than pty_dup.
+	_ = wb.EnsurePTYAttached(context.Background(), "task_shell")
+	_ = wb.EnsureTabPTYAttached(context.Background(), "tab_shell")
+	_ = wb.startTabPTY(context.Background(), origTab, nil)
+	if createCalls != 0 {
+		t.Fatalf("expected 0 CreatePTYSession calls when live tab/owner PTY exists, got %d", createCalls)
+	}
+	wantAttach := protocol.PathPTYSessions + "/pty_orig/attach"
+	if len(attachPaths) != 3 {
+		t.Fatalf("expected 3 attach attempts to %q, got %v", wantAttach, attachPaths)
+	}
+	for _, p := range attachPaths {
+		if p != wantAttach {
+			t.Fatalf("expected attach to %q (never pty_dup), got %v", wantAttach, attachPaths)
+		}
 	}
 }

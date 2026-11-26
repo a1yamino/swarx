@@ -12,6 +12,7 @@ import (
 	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/mcp"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/worktree"
 )
 
 func TestSharedIntegrationVerificationCompletesCurrentCoveredSubmissions(t *testing.T) {
@@ -268,5 +269,143 @@ func TestSharedIntegrationVerificationRejectsIsolatedSubmission(t *testing.T) {
 	current, err := srv.Coordinator().Store().GetWorker(ctx, fixer.Worker.ID)
 	if err != nil || current.VerifiedSHA != "" || current.HeadSHA != sub.RefSHA {
 		t.Fatalf("isolated submission verification was modified: %+v (%v)", current, err)
+	}
+}
+
+func TestNonGitSharedIntegrationVerificationAndVerifyDirCleanup(t *testing.T) {
+	ctx := t.Context()
+	srv, lead, workspace := startTestDaemon(t, nil)
+	// Intentionally NO initGitRepo(t, workspace): plain shared directory.
+	write := func(rel, data string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(workspace, rel), []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("mod_a.js", "export const a = 1;\n")
+	write("mod_b.js", "export const b = 2;\n")
+
+	task, err := lead.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: workspace, Title: "Plain Dir Release", LeadAgent: protocol.AgentAntigravity, WorktreeMode: protocol.WorktreeOff,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := task.Task.ID
+
+	spawn := func(name string, role protocol.WorkerRole, paths ...string) (*client.Client, protocol.Worker) {
+		t.Helper()
+		created, err := lead.SpawnWorker(ctx, id, protocol.SpawnWorkerRequest{
+			Name: name, Role: role, Worktree: protocol.WorktreeOff, ProfileID: "self", VerifyPaths: paths,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tok, ok := srv.Coordinator().WorkerToken(created.Worker.ID)
+		if !ok {
+			t.Fatalf("missing token for %s", name)
+		}
+		cli := client.New(client.Options{SocketPath: srv.SocketPath(), DisableAutoStart: true, WorkerID: created.Worker.ID, WorkerToken: tok})
+		t.Cleanup(func() { _ = cli.Close() })
+		return cli, created.Worker
+	}
+
+	fixerA, _ := spawn("fixer-a", protocol.RoleFixer, "mod_a.js")
+	fixerB, _ := spawn("fixer-b", protocol.RoleFixer, "mod_b.js")
+	qa, qaWorker := spawn("qa", protocol.RoleVerifier)
+
+	subA, err := fixerA.SubmitVerify(ctx, id, protocol.SubmitVerifyRequest{Summary: "A ready", Verifiers: []string{protocol.MemberLead}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subB, err := fixerB.SubmitVerify(ctx, id, protocol.SubmitVerifyRequest{Summary: "B ready", Verifiers: []string{protocol.MemberLead}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Built integration artifact outside individual fixer verify_paths.
+	write("bundle.html", "<html>v1</html>\n")
+
+	snap, err := qa.IntegrationSnapshot(ctx, id, protocol.IntegrationSnapshotRequest{
+		CoveredSubmitSeqs: []int64{subA.Post.Seq, subB.Post.Seq},
+		VerifyPaths:       []string{"bundle.html"},
+	})
+	if err != nil {
+		t.Fatalf("non-git IntegrationSnapshot failed: %v", err)
+	}
+
+	// Simulate verifier temporary output directory (.swarx-verify-*); writing evidence must NOT cause drift.
+	verifyDir := filepath.Join(workspace, ".swarx-verify-test123")
+	if err := os.MkdirAll(verifyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(verifyDir, "e2e-report.json"), []byte(`{"ok":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Coordinator().Store().UpdateWorkerVerificationOutputDir(ctx, qaWorker.ID, verifyDir); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := qa.ReportVerify(ctx, id, protocol.ReportVerifyRequest{
+		VerifierID: qaWorker.ID, IntegrationSnapshotSeq: snap.Post.Seq, Result: protocol.VerifyPass, Summary: "E2E passed",
+	}); err != nil {
+		t.Fatalf("ReportVerify after .swarx-verify-* write failed: %v", err)
+	}
+
+	// Tampering with bundle.html must be caught by CompleteTask with ErrSHADrift.
+	write("bundle.html", "<html>tampered</html>\n")
+	if _, err := lead.CompleteTask(ctx, id, protocol.CompleteTaskRequest{Summary: "Should fail drift"}); !protocol.IsCode(err, protocol.ErrSHADrift) {
+		t.Fatalf("expected ErrSHADrift on tampered bundle.html, got %v", err)
+	}
+
+	// Restore bundle.html -> ordinary completion succeeds and cleans up .swarx-verify-*.
+	write("bundle.html", "<html>v1</html>\n")
+	completed, err := lead.CompleteTask(ctx, id, protocol.CompleteTaskRequest{Summary: "Plain dir release passed"})
+	if err != nil || completed.Status != protocol.TaskCompleted {
+		t.Fatalf("CompleteTask failed: %+v (%v)", completed, err)
+	}
+	if _, err := os.Stat(verifyDir); !os.IsNotExist(err) {
+		t.Fatalf("expected .swarx-verify-* cleaned up on normal completion, stat=%v", err)
+	}
+
+	// Inverse path (L2): interrupted completion preserves .swarx-verify-*, and
+	// CleanupVerificationOutput never deletes non-.swarx-verify-* directories.
+	regularDir := filepath.Join(workspace, "keep-me")
+	if err := os.MkdirAll(regularDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := worktree.CleanupVerificationOutput(workspace, regularDir); err != nil {
+		t.Fatalf("CleanupVerificationOutput regularDir: %v", err)
+	}
+	if _, err := os.Stat(regularDir); err != nil {
+		t.Fatalf("CleanupVerificationOutput must not delete non-verify dir: %v", err)
+	}
+
+	t2, err := lead.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: workspace, Title: "Interrupted Release", LeadAgent: protocol.AgentAntigravity, WorktreeMode: protocol.WorktreeOff,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	qa2Resp, err := lead.SpawnWorker(ctx, t2.Task.ID, protocol.SpawnWorkerRequest{
+		Name: "qa2", Role: protocol.RoleVerifier, ProfileID: "self",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	interruptDir := filepath.Join(workspace, ".swarx-verify-interrupt")
+	if err := os.MkdirAll(interruptDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Coordinator().Store().UpdateWorkerVerificationOutputDir(ctx, qa2Resp.Worker.ID, interruptDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lead.CompleteTask(ctx, t2.Task.ID, protocol.CompleteTaskRequest{
+		Interrupt: true, Reason: "preserve evidence",
+	}); err != nil {
+		t.Fatalf("interrupted CompleteTask failed: %v", err)
+	}
+	if _, err := os.Stat(interruptDir); err != nil {
+		t.Fatalf("expected .swarx-verify-* preserved on interrupted completion: %v", err)
 	}
 }

@@ -218,6 +218,33 @@ func TestNormalizeToolCallTrustedParams(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("codex heredoc command does not pollute ToolName while MCP title is preserved", func(t *testing.T) {
+		adapter := acp.NewCodexAdapter(acp.CodexOptions{})
+		scriptTitle := "/bin/zsh -lc \"python3 - <<'PY'\nprint('hello')\nPY\""
+		shellGot := adapter.NormalizeToolCall(sdk.ToolCallUpdate{
+			ToolCallId: "tc-cdx-heredoc",
+			Kind:       sdk.PatchSet(sdk.ToolKindExecute),
+			Title:      sdk.PatchSet(scriptTitle),
+			RawInput:   sdk.PatchSet(json.RawMessage(`{"command":["/bin/zsh","-lc","python3 - <<'PY'\nprint('hello')\nPY"],"cwd":"/workspace/lol"}`)),
+		})
+		if shellGot.ToolName != "execute" {
+			t.Fatalf("expected normalized ToolName 'execute', got %q", shellGot.ToolName)
+		}
+		if shellGot.Command == "" || shellGot.CommandOrPath != shellGot.Command {
+			t.Fatalf("expected Command preserved in CommandOrPath, got %+v", shellGot)
+		}
+
+		mcpGot := adapter.NormalizeToolCall(sdk.ToolCallUpdate{
+			ToolCallId: "tc-cdx-mcp",
+			Kind:       sdk.PatchSet(sdk.ToolKindOther),
+			Title:      sdk.PatchSet("mcp.swarx.worker_read_board"),
+			RawInput:   sdk.PatchSet(json.RawMessage(`{"server":"swarx","tool":"worker_read_board","arguments":{"limit":10}}`)),
+		})
+		if mcpGot.ToolName != "mcp.swarx.worker_read_board" {
+			t.Fatalf("expected Codex MCP ToolName preserved, got %q", mcpGot.ToolName)
+		}
+	})
 }
 
 func TestStreamingConfigOptionsAndThinkingWarning(t *testing.T) {

@@ -137,10 +137,13 @@ func (s *Server) handleAgentTabs(w http.ResponseWriter, r *http.Request) {
 			writeError(w, err)
 			return
 		}
-		tab, _, err := s.store.UpdateAgentTabSession(r.Context(), tabID, req)
+		tab, unbound, err := s.store.UpdateAgentTabSession(r.Context(), tabID, req)
 		if err != nil {
 			writeError(w, err)
 			return
+		}
+		if unbound && tab.PTYSessionID != "" {
+			s.syncTabPTYTask(r.Context(), tab.PTYSessionID, "")
 		}
 		s.coord.Events().PublishStream(protocol.StreamTabUpdated, tab.ActiveTaskID, tab)
 		writeJSON(w, http.StatusOK, tab)
@@ -148,6 +151,22 @@ func (s *Server) handleAgentTabs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	http.NotFound(w, r)
+}
+
+func (s *Server) syncTabPTYTask(ctx context.Context, ptyID, taskID string) {
+	ptyID = strings.TrimSpace(ptyID)
+	if ptyID == "" {
+		return
+	}
+	taskID = strings.TrimSpace(taskID)
+	if s.ptyMgr != nil {
+		if sess, ok := s.ptyMgr.Get(ptyID); ok {
+			sess.SetTaskID(taskID)
+		}
+	}
+	if s.store != nil {
+		_ = s.store.UpdatePTYSessionTaskID(ctx, ptyID, taskID)
+	}
 }
 
 func (s *Server) bindTaskToCallerTab(ctx context.Context, r *http.Request, explicitTabID, taskID string) {
@@ -158,27 +177,33 @@ func (s *Server) bindTaskToCallerTab(ctx context.Context, r *http.Request, expli
 	if tabID == "" && r != nil {
 		tabID = strings.TrimSpace(r.Header.Get(protocol.HeaderTabID))
 	}
+	var ptyID string
+	if r != nil {
+		if src := leadSource(r); strings.HasPrefix(src, "pty:") {
+			ptyID = strings.TrimSpace(strings.TrimPrefix(src, "pty:"))
+		}
+	}
 	var (
 		tab protocol.AgentTab
 		err error
 	)
 	if tabID != "" {
 		tab, err = s.store.BindAgentTabTask(ctx, tabID, taskID)
-	} else if r != nil {
-		src := leadSource(r)
-		if strings.HasPrefix(src, "pty:") {
-			if found, ferr := s.store.GetAgentTabByPTYSession(ctx, strings.TrimPrefix(src, "pty:")); ferr == nil {
-				tab, err = s.store.BindAgentTabTask(ctx, found.ID, taskID)
-			} else {
-				return
-			}
+	} else if ptyID != "" {
+		if found, ferr := s.store.GetAgentTabByPTYSession(ctx, ptyID); ferr == nil {
+			tab, err = s.store.BindAgentTabTask(ctx, found.ID, taskID)
 		} else {
+			s.syncTabPTYTask(ctx, ptyID, taskID)
 			return
 		}
 	} else {
 		return
 	}
 	if err == nil {
+		if ptyID == "" {
+			ptyID = tab.PTYSessionID
+		}
+		s.syncTabPTYTask(ctx, ptyID, taskID)
 		s.coord.Events().PublishStream(protocol.StreamTabUpdated, taskID, tab)
 	}
 }

@@ -388,13 +388,23 @@ func writeJSONError(w http.ResponseWriter, err error) {
 
 // StartRequest starts the requested PTY with an optional ID reserved for a lead handoff.
 func (m *Manager) StartRequest(req protocol.CreatePTYRequest, id string) (*Session, error) {
+	return m.StartRequestWithWorkspace(req, id, "")
+}
+
+// StartRequestWithWorkspace starts the requested PTY with an optional reserved ID
+// and canonical workspace ID override.
+func (m *Manager) StartRequestWithWorkspace(req protocol.CreatePTYRequest, id, workspaceID string) (*Session, error) {
 	cwd := req.Cwd
 	if cwd == "" {
 		cwd = req.WorkspacePath
 	}
+	wsID := strings.TrimSpace(workspaceID)
+	if wsID == "" {
+		wsID = req.WorkspacePath
+	}
 	return m.Start(StartOptions{
 		ID:          id,
-		WorkspaceID: req.WorkspacePath,
+		WorkspaceID: wsID,
 		TaskID:      req.TaskID,
 		TabID:       req.TabID,
 		Command:     req.Command,

@@ -802,3 +802,16 @@ func TestSharedWorkspaceAnchorHashCollisionResistance(t *testing.T) {
 		t.Fatalf("cross-file boundary collision produced identical anchor %q", oneFileAnchor.HeadSHA)
 	}
 }
+
+func TestWithStateDirIsolatesWorktreeRoot(t *testing.T) {
+	repoDir, _ := initTempRepo(t)
+	customState := filepath.Join(t.TempDir(), "isolated-state")
+	mgr, err := NewManager(repoDir, WithStateDir(customState))
+	if err != nil {
+		t.Fatalf("NewManager with WithStateDir: %v", err)
+	}
+	wantPrefix := filepath.Join(customState, "worktrees") + string(filepath.Separator)
+	if !strings.HasPrefix(mgr.WorktreeRoot(), wantPrefix) {
+		t.Fatalf("expected WorktreeRoot under %q, got %q", wantPrefix, mgr.WorktreeRoot())
+	}
+}

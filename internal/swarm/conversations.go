@@ -5,6 +5,7 @@ import (
 
 	"github.com/a1yamino/swarx/internal/protocol"
 	"github.com/a1yamino/swarx/internal/store"
+	"github.com/a1yamino/swarx/internal/worktree"
 )
 
 func (c *Coordinator) SetTaskArchived(ctx context.Context, taskID string, archived bool) error {
@@ -52,6 +53,7 @@ func (c *Coordinator) deleteConversations(ctx context.Context, taskID, workspace
 	defer c.conversationMu.Unlock()
 
 	var workerIDs []string
+	var verifyOutputs []protocol.Worker
 	check := func(task store.TaskDeletionState) error {
 		if terminalBusy(task.ID) {
 			return protocol.Errorf(protocol.ErrConflict, "对话「%s」有正在使用的终端，请先结束命令或退出终端", task.Title)
@@ -61,6 +63,9 @@ func (c *Coordinator) deleteConversations(ctx context.Context, taskID, workspace
 		}
 		for _, worker := range task.Workers {
 			workerIDs = append(workerIDs, worker.ID)
+			if worker.VerificationOutputDir != "" {
+				verifyOutputs = append(verifyOutputs, worker)
+			}
 		}
 		return nil
 	}
@@ -76,6 +81,9 @@ func (c *Coordinator) deleteConversations(ctx context.Context, taskID, workspace
 	}
 	for _, id := range taskIDs {
 		c.clearTaskMemory(id)
+	}
+	for _, w := range verifyOutputs {
+		_ = worktree.CleanupVerificationOutput(w.WorktreePath, w.VerificationOutputDir)
 	}
 	c.mu.Lock()
 	for _, id := range workerIDs {

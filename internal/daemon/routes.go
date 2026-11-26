@@ -53,12 +53,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, protocol.HealthResponse{
 		Status:                       "ok",
 		Version:                      s.version,
+		BuildID:                      s.buildID,
 		PID:                          os.Getpid(),
 		StartedAt:                    s.startedAt,
 		SocketPath:                   s.socketPath,
 		DBPath:                       s.dbPath,
 		ForegroundModelSupported:     true,
 		ForegroundModelForAllDrivers: true,
+		ForegroundProviderSupported:  true,
 		WorkerMCPOverridesGlobal:     true,
 		LeadOwnershipSupported:       true,
 		SidebarLifecycleSupported:    true,
@@ -227,8 +229,8 @@ func (s *Server) handleTasksRoot(w http.ResponseWriter, r *http.Request) {
 			writeError(w, err)
 			return
 		}
-		s.maybeBindManagedSession(r, resp.Task.ID)
 		s.bindTaskToCallerTab(r.Context(), r, req.TabID, resp.Task.ID)
+		s.maybeBindManagedSession(r, resp.Task.ID)
 		writeJSON(w, http.StatusCreated, resp)
 	default:
 		writeMethodNotAllowed(w, http.MethodGet, http.MethodPost)

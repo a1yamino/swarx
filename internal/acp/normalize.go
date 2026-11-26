@@ -91,18 +91,6 @@ func normalizeToolCallFields(
 		RawParams:  rawInput,
 	}
 
-	if out.ToolName == "" {
-		out.ToolName = out.Title
-	}
-	if out.ToolName == "" && out.ToolKind != "" {
-		out.ToolName = out.ToolKind
-	}
-
-	// Spike 0.1: agy prefixes injected MCP tools as `mcp_<server>_<tool>`.
-	if srv := extractMCPServerPrefix(out.ToolName); srv != "" {
-		out.MCPServer = srv
-	}
-
 	var paths []string
 	addPath := func(p string) {
 		p = strings.TrimSpace(p)
@@ -127,6 +115,28 @@ func normalizeToolCallFields(
 	}
 
 	out.Paths = paths
+
+	if out.ToolName == "" {
+		switch {
+		case out.Command != "":
+			if out.ToolKind != "" {
+				out.ToolName = out.ToolKind
+			} else {
+				out.ToolName = "shell"
+			}
+		case out.Title != "" && !strings.ContainsAny(out.Title, "\r\n") && len(out.Title) <= 80:
+			out.ToolName = out.Title
+		case out.ToolKind != "":
+			out.ToolName = out.ToolKind
+		default:
+			out.ToolName = out.Title
+		}
+	}
+
+	// Spike 0.1: agy prefixes injected MCP tools as `mcp_<server>_<tool>`.
+	if srv := extractMCPServerPrefix(out.ToolName); srv != "" {
+		out.MCPServer = srv
+	}
 
 	switch {
 	case out.Command != "":

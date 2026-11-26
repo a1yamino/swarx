@@ -20,11 +20,26 @@ else
   BIN_DIR="${GOPATH%%:*}/bin"
 fi
 
+BUILD_ID=""
+if command -v git >/dev/null 2>&1 && git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  REV=$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || true)
+  if [ -n "$REV" ]; then
+    BUILD_ID="$REV"
+    if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null || true)" ]; then
+      BUILD_ID="${BUILD_ID}-dirty"
+    fi
+  fi
+fi
+if [ -z "$BUILD_ID" ]; then
+  BUILD_ID=$(date -u +%Y%m%d%H%M%S)
+fi
+LDFLAGS="-X github.com/a1yamino/swarx/internal/buildinfo.BuildID=$BUILD_ID"
+
 echo "正在构建并安装 Swarx…"
 if [ "$OS" = "Darwin" ]; then
-  (cd "$ROOT" && CGO_ENABLED=0 go install ./cmd/swarx ./cmd/swarx-gui)
+  (cd "$ROOT" && CGO_ENABLED=0 go install -ldflags "$LDFLAGS" ./cmd/swarx ./cmd/swarx-gui)
 else
-  (cd "$ROOT" && CGO_ENABLED=0 go install ./cmd/swarx)
+  (cd "$ROOT" && CGO_ENABLED=0 go install -ldflags "$LDFLAGS" ./cmd/swarx)
 fi
 
 SWARX_BIN="$BIN_DIR/swarx"
@@ -83,6 +98,10 @@ fi
 RESOLVED_SWARX=$(command -v swarx 2>/dev/null || true)
 if [ "$RESOLVED_SWARX" != "$SWARX_BIN" ]; then
   echo "提示：请确保 $BIN_DIR 在 PATH 中，以便终端找到刚安装的 swarx。"
+fi
+
+if "$SWARX_BIN" doctor --json 2>/dev/null | grep -q '"daemon_stale":true'; then
+  echo "警告：检测到当前运行中的 swarxd 仍为旧版本（已保留运行以免中断活跃终端）。请在所有终端空闲后重启 swarxd 使守护进程修复生效。" >&2
 fi
 
 echo "按需接入客户端（可选）：swarx setup codex | swarx setup agy | swarx setup claude"

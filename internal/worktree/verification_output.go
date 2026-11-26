@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // NewVerificationOutput creates a private directory for temporary verifier scripts
@@ -19,4 +20,29 @@ func NewVerificationOutput(workspace string) (string, error) {
 		return "", fmt.Errorf("initialize verification output: %w", err)
 	}
 	return dir, nil
+}
+
+// CleanupVerificationOutput removes a temporary .swarx-verify-* directory only
+// when it resides directly under workspace, keeping other paths untouched.
+func CleanupVerificationOutput(workspace, dir string) error {
+	cleanDir := filepath.Clean(strings.TrimSpace(dir))
+	cleanWS := filepath.Clean(strings.TrimSpace(workspace))
+	if cleanDir == "" || cleanDir == "." || cleanWS == "" || cleanWS == "." {
+		return nil
+	}
+	base := filepath.Base(cleanDir)
+	if !strings.HasPrefix(base, ".swarx-verify-") {
+		return nil
+	}
+	parent := filepath.Dir(cleanDir)
+	if evalParent, err := filepath.EvalSymlinks(parent); err == nil {
+		parent = filepath.Clean(evalParent)
+	}
+	if evalWS, err := filepath.EvalSymlinks(cleanWS); err == nil {
+		cleanWS = filepath.Clean(evalWS)
+	}
+	if parent != cleanWS {
+		return nil
+	}
+	return os.RemoveAll(cleanDir)
 }

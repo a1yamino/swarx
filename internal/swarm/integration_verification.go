@@ -3,6 +3,7 @@ package swarm
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -14,7 +15,7 @@ import (
 // IntegrationSnapshot records what a shared-workspace verifier is about to
 // test. Its assignment is the explicitly selected board submissions.
 func (c *Coordinator) IntegrationSnapshot(ctx context.Context, taskID, verifierID string, req protocol.IntegrationSnapshotRequest) (protocol.PostMessageResponse, error) {
-	verifier, root, err := c.integrationVerifier(ctx, taskID, verifierID)
+	verifier, root, isGit, err := c.integrationVerifier(ctx, taskID, verifierID)
 	if err != nil {
 		return protocol.PostMessageResponse{}, err
 	}
@@ -51,7 +52,15 @@ func (c *Coordinator) IntegrationSnapshot(ctx context.Context, taskID, verifierI
 	if err != nil {
 		return protocol.PostMessageResponse{}, err
 	}
-	ref, err := worktree.SharedIntegrationAnchor(ctx, root, paths)
+	if !isGit && len(paths) == 0 {
+		paths = []string{"."}
+	}
+	var ref string
+	if isGit {
+		ref, err = worktree.SharedIntegrationAnchor(ctx, root, paths)
+	} else {
+		ref, err = worktree.SharedInputAnchor(ctx, root, paths)
+	}
 	if err != nil {
 		return protocol.PostMessageResponse{}, err
 	}
@@ -73,48 +82,66 @@ func (c *Coordinator) IntegrationSnapshot(ctx context.Context, taskID, verifierI
 	return protocol.PostMessageResponse{Post: post}, nil
 }
 
-func (c *Coordinator) integrationVerifier(ctx context.Context, taskID, verifierID string) (protocol.Worker, string, error) {
+func (c *Coordinator) integrationVerifier(ctx context.Context, taskID, verifierID string) (protocol.Worker, string, bool, error) {
 	if strings.TrimSpace(verifierID) == "" {
-		return protocol.Worker{}, "", protocol.NewError(protocol.ErrForbidden, "an independent verifier is required for integration verification")
+		return protocol.Worker{}, "", false, protocol.NewError(protocol.ErrForbidden, "an independent verifier is required for integration verification")
 	}
 	verifier, err := c.resolveTargetWorker(ctx, taskID, verifierID, "")
 	if err != nil {
-		return protocol.Worker{}, "", err
+		return protocol.Worker{}, "", false, err
 	}
 	if verifier.Role != protocol.RoleVerifier {
-		return protocol.Worker{}, "", protocol.NewError(protocol.ErrForbidden, "integration verification requires the verifier role")
+		return protocol.Worker{}, "", false, protocol.NewError(protocol.ErrForbidden, "integration verification requires the verifier role")
 	}
 	task, err := c.store.GetTask(ctx, taskID)
 	if err != nil {
-		return protocol.Worker{}, "", err
+		return protocol.Worker{}, "", false, err
 	}
 	if task.Status.Closed() {
-		return protocol.Worker{}, "", protocol.Errorf(protocol.ErrConflict, "cannot verify the integration of a %s task", task.Status)
+		return protocol.Worker{}, "", false, protocol.Errorf(protocol.ErrConflict, "cannot verify the integration of a %s task", task.Status)
 	}
 	ws, err := c.store.GetWorkspace(ctx, task.WorkspaceID)
 	if err != nil {
-		return protocol.Worker{}, "", err
+		return protocol.Worker{}, "", false, err
 	}
-	root, err := integrationWorkspaceRoot(ws.RootPath)
+	root, isGit, err := integrationWorkspaceRoot(ws.RootPath)
 	if err != nil {
-		return protocol.Worker{}, "", err
+		return protocol.Worker{}, "", false, err
 	}
 	if !integrationWorkerUsesWorkspace(verifier, root) {
-		return protocol.Worker{}, "", protocol.NewError(protocol.ErrInvalidArgument, "integration verification requires a verifier working in the shared task workspace")
+		return protocol.Worker{}, "", false, protocol.NewError(protocol.ErrInvalidArgument, "integration verification requires a verifier working in the shared task workspace")
 	}
-	return verifier, root, nil
+	return verifier, root, isGit, nil
 }
 
-func integrationWorkspaceRoot(path string) (string, error) {
-	repo, err := worktree.NewManager(path)
-	if err != nil {
-		return "", protocol.WrapError(protocol.ErrInvalidArgument, "integration verification requires a shared Git workspace", err)
+func canonicalWorkspacePath(path string) string {
+	clean := filepath.Clean(strings.TrimSpace(path))
+	if clean == "" || clean == "." {
+		return ""
 	}
-	return repo.RepoRoot(), nil
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return clean
+}
+
+func integrationWorkspaceRoot(path string) (string, bool, error) {
+	if repo, err := worktree.NewManager(path); err == nil {
+		return repo.RepoRoot(), true, nil
+	}
+	canonical := canonicalWorkspacePath(path)
+	if canonical == "" {
+		return "", false, protocol.NewError(protocol.ErrInvalidArgument, "integration verification requires a valid shared workspace directory")
+	}
+	info, err := os.Stat(canonical)
+	if err != nil || !info.IsDir() {
+		return "", false, protocol.WrapError(protocol.ErrInvalidArgument, "integration verification requires an existing shared workspace directory", err)
+	}
+	return canonical, false, nil
 }
 
 func integrationWorkerUsesWorkspace(worker protocol.Worker, workspace string) bool {
-	return worker.BranchName == "" && worker.WorktreePath != "" && filepath.Clean(worker.WorktreePath) == filepath.Clean(workspace)
+	return worker.BranchName == "" && worker.WorktreePath != "" && canonicalWorkspacePath(worker.WorktreePath) == canonicalWorkspacePath(workspace)
 }
 
 func (c *Coordinator) reportIntegrationVerify(ctx context.Context, taskID string, req protocol.ReportVerifyRequest) (protocol.ReportVerifyResponse, error) {
@@ -124,7 +151,7 @@ func (c *Coordinator) reportIntegrationVerify(ctx context.Context, taskID string
 	if strings.TrimSpace(req.Summary) == "" {
 		return protocol.ReportVerifyResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "summary is required for an integration verdict")
 	}
-	verifier, root, err := c.integrationVerifier(ctx, taskID, req.VerifierID)
+	verifier, root, isGit, err := c.integrationVerifier(ctx, taskID, req.VerifierID)
 	if err != nil {
 		return protocol.ReportVerifyResponse{}, err
 	}
@@ -138,7 +165,7 @@ func (c *Coordinator) reportIntegrationVerify(ctx context.Context, taskID string
 	if metaString(snapshot.Metadata, "verifier_worker_id") != verifier.ID {
 		return protocol.ReportVerifyResponse{}, protocol.Errorf(protocol.ErrForbidden, "integration snapshot #%d belongs to another verifier", snapshot.Seq)
 	}
-	if err := verifyIntegrationAnchor(ctx, root, snapshot); err != nil {
+	if err := verifyIntegrationAnchor(ctx, root, isGit, snapshot); err != nil {
 		return protocol.ReportVerifyResponse{}, err
 	}
 	kind := protocol.PostVerifyPass
@@ -176,11 +203,23 @@ func integrationVerdictEvent(post protocol.BoardPost) protocol.WaitEvent {
 	}
 }
 
-func verifyIntegrationAnchor(ctx context.Context, root string, snapshot protocol.BoardPost) error {
-	if snapshot.RefSHA == "" || metaString(snapshot.Metadata, "worktree_path") != root {
+func verifyIntegrationAnchor(ctx context.Context, root string, isGit bool, snapshot protocol.BoardPost) error {
+	if snapshot.RefSHA == "" || canonicalWorkspacePath(metaString(snapshot.Metadata, "worktree_path")) != canonicalWorkspacePath(root) {
 		return protocol.NewError(protocol.ErrConflict, "integration verdict has no snapshot for the current workspace; run integration verification again")
 	}
-	actual, err := worktree.SharedIntegrationAnchor(ctx, root, metaStringSlice(snapshot.Metadata, "verify_paths"))
+	var (
+		actual string
+		err    error
+	)
+	if isGit {
+		actual, err = worktree.SharedIntegrationAnchor(ctx, root, metaStringSlice(snapshot.Metadata, "verify_paths"))
+	} else {
+		paths := metaStringSlice(snapshot.Metadata, "verify_paths")
+		if len(paths) == 0 {
+			paths = []string{"."}
+		}
+		actual, err = worktree.SharedInputAnchor(ctx, root, paths)
+	}
 	if err != nil {
 		return err
 	}

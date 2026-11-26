@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/worktree"
 )
 
 func (c *Coordinator) CompleteTask(ctx context.Context, taskID string, req protocol.CompleteTaskRequest) (protocol.Task, error) {
@@ -36,11 +37,11 @@ func (c *Coordinator) CompleteTask(ctx context.Context, taskID string, req proto
 	}
 	integration := latestIntegrationReview(posts)
 	if !req.Interrupt && integration.Verdict.Kind == protocol.PostVerifyPass {
-		root, err := integrationWorkspaceRoot(ws.RootPath)
+		root, isGit, err := integrationWorkspaceRoot(ws.RootPath)
 		if err != nil {
 			return protocol.Task{}, err
 		}
-		if err := verifyIntegrationAnchor(ctx, root, integration.Snapshot); err != nil {
+		if err := verifyIntegrationAnchor(ctx, root, isGit, integration.Snapshot); err != nil {
 			return protocol.Task{}, err
 		}
 	}
@@ -86,6 +87,9 @@ func (c *Coordinator) CompleteTask(ctx context.Context, taskID string, req proto
 		if w.BranchName != "" {
 			handle := worktreeHandleFromWorker(w, ws.RootPath)
 			_ = c.worktree.Cleanup(ctx, ws.RootPath, handle, !req.CleanupForced, req.CleanupForced)
+		}
+		if !req.Interrupt && w.VerificationOutputDir != "" {
+			_ = worktree.CleanupVerificationOutput(ws.RootPath, w.VerificationOutputDir)
 		}
 	}
 	c.clearTaskTracking(taskID)

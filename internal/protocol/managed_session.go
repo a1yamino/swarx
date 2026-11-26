@@ -5,7 +5,8 @@ package protocol
 const HeaderManagedSession = "X-Swarx-Managed-Session"
 
 type ManagedSession struct {
-	TaskID        string `json:"task_id"`
+	TaskID        string `json:"task_id,omitempty"`
+	TabID         string `json:"tab_id,omitempty"`
 	PTYID         string `json:"pty_id"`
 	AGYID         string `json:"agy_id,omitempty"`
 	HasAGYContext bool   `json:"has_agy_context,omitempty"`

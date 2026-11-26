@@ -30,12 +30,14 @@ type CLIResponse struct {
 type HealthResponse struct {
 	Status                       string    `json:"status"` // "ok"
 	Version                      string    `json:"version,omitempty"`
+	BuildID                      string    `json:"build_id,omitempty"`
 	PID                          int       `json:"pid"`
 	StartedAt                    time.Time `json:"started_at"`
 	SocketPath                   string    `json:"socket_path,omitempty"`
 	DBPath                       string    `json:"db_path,omitempty"`
 	ForegroundModelSupported     bool      `json:"foreground_model_supported,omitempty"`
 	ForegroundModelForAllDrivers bool      `json:"foreground_model_for_all_drivers,omitempty"`
+	ForegroundProviderSupported  bool      `json:"foreground_provider_supported,omitempty"`
 	LeadOwnershipSupported       bool      `json:"lead_ownership_supported,omitempty"`
 	SidebarLifecycleSupported    bool      `json:"sidebar_lifecycle_supported,omitempty"`
 	WorkerMCPOverridesGlobal     bool      `json:"worker_mcp_overrides_global,omitempty"`
