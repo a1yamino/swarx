@@ -47,6 +47,13 @@ type AttentionItem struct {
 	Priority    int // lower is higher urgency
 }
 
+func compareAttentionItems(a, b AttentionItem) int {
+	if a.Priority != b.Priority {
+		return a.Priority - b.Priority
+	}
+	return strings.Compare(a.TaskID, b.TaskID)
+}
+
 // DiffLineStats aggregates added and deleted lines across one or more diffs.
 type DiffLineStats struct {
 	Added   int

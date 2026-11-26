@@ -87,6 +87,9 @@ func TestBuildAppBundle(t *testing.T) {
 			t.Errorf("Info.plist missing %q", want)
 		}
 	}
+	if strings.Contains(plist, "<key>LSUIElement</key>") {
+		t.Error("workbench bundle must appear in the Dock")
+	}
 
 	execInfo, err := os.Stat(filepath.Join(appDir, "Contents", "MacOS", "swarx-gui"))
 	if err != nil {
@@ -113,6 +116,38 @@ func TestBuildAppBundle(t *testing.T) {
 	}
 	if !bytes.Equal(iconBytes, embeddedAppIconICNS) {
 		t.Fatalf("bundled AppIcon.icns bytes (%d) do not match embedded icon (%d)", len(iconBytes), len(embeddedAppIconICNS))
+	}
+
+	trayContents := filepath.Join(appDir, "Contents", "Helpers", "Swarx Tray.app", "Contents")
+	trayPlist, err := os.ReadFile(filepath.Join(trayContents, "Info.plist"))
+	if err != nil {
+		t.Fatalf("read tray Info.plist: %v", err)
+	}
+	for _, want := range []string{
+		"<key>CFBundleDisplayName</key>\n\t<string>Swarx Tray</string>",
+		"<key>CFBundleName</key>\n\t<string>Swarx Tray</string>",
+		"<key>CFBundleIdentifier</key>\n\t<string>io.swarx.test.workbench.tray</string>",
+		"<key>CFBundleExecutable</key>\n\t<string>swarx-gui</string>",
+		"<key>LSUIElement</key>\n\t<true/>",
+	} {
+		if !strings.Contains(string(trayPlist), want) {
+			t.Errorf("tray Info.plist missing %q", want)
+		}
+	}
+	trayExec := filepath.Join(trayContents, "MacOS", "swarx-gui")
+	trayExecInfo, err := os.Stat(trayExec)
+	if err != nil {
+		t.Fatalf("stat tray executable: %v", err)
+	}
+	if trayExecInfo.Mode()&0o111 == 0 {
+		t.Errorf("tray executable mode %v is not executable", trayExecInfo.Mode())
+	}
+	trayBytes, err := os.ReadFile(trayExec)
+	if err != nil {
+		t.Fatalf("read tray executable: %v", err)
+	}
+	if string(trayBytes) != "#!/bin/sh\necho ok\n" {
+		t.Error("tray executable does not match the supplied GUI binary")
 	}
 }
 

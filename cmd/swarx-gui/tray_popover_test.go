@@ -66,7 +66,7 @@ func TestTrayCompanionPopoverApproveAndInlineClarify(t *testing.T) {
 	opened := false
 	wb.SetTrayHooks(
 		func() { dismissed = true },
-		func() { opened = true },
+		func(trayWorkbenchTarget) { opened = true },
 	)
 
 	tt := ui.NewTester(wb.TrayView, 328, 460)
@@ -195,6 +195,8 @@ func TestTrayTriageCardsMergeRetryRedlineFocusAndDedup(t *testing.T) {
 	wb.store.bump()
 	wb.mu.Unlock()
 
+	targets := make(chan trayWorkbenchTarget, 1)
+	wb.SetTrayHooks(nil, func(target trayWorkbenchTarget) { targets <- target })
 	tt := ui.NewTester(wb.TrayView, 328, 460)
 	waitUI(t, tt, "tray displays redline perm, matched rule, merge and failed worker", func() bool {
 		_, hasAlways := tt.Access("允许并持续同意")
@@ -205,6 +207,24 @@ func TestTrayTriageCardsMergeRetryRedlineFocusAndDedup(t *testing.T) {
 			tt.HasText("查看 Diff") &&
 			tt.HasText("重试")
 	})
+
+	if err := tt.Click("查看 Diff"); err != nil {
+		t.Fatalf("click 查看 Diff: %v", err)
+	}
+	select {
+	case target := <-targets:
+		encoded, err := json.Marshal(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		routed := decodeTrayTarget(string(encoded), "")
+		if routed.TaskID != "task_csv" || routed.Merge == nil || routed.Merge.WorkerID != "w_fixer" ||
+			routed.Merge.BranchName != "swarm/task_csv/fixer" || routed.Merge.HeadSHA != "9f1c2ab0000001" {
+			t.Fatalf("wrong workbench destination for merge preview: %+v (%s)", routed, encoded)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("tray did not forward the selected merge preview")
+	}
 
 	// 1-click merge directly from tray.
 	if err := tt.Click("授权并合入"); err != nil {

@@ -119,7 +119,8 @@ func (a *App) cmdSetupTray(g *globalOpts, args []string) int {
 	if enable {
 		targetBin := strings.TrimSpace(guiBin)
 		if targetBin == "" {
-			targetBin = resolveTrayBinaryForPlist(a.LookPath)
+			exe, _ := os.Executable()
+			targetBin = resolveTrayBinaryForPlist(runtime.GOOS, exe, a.LookPath)
 		}
 		if targetBin == "" {
 			return a.fail(*g, protocol.NewError(protocol.ErrNotFound, "could not locate swarx-gui binary or /Applications/Swarx.app"))
@@ -206,13 +207,18 @@ func (a *App) cmdSetupTray(g *globalOpts, args []string) int {
 	})
 }
 
-func resolveTrayBinaryForPlist(lookPath func(string) (string, error)) string {
+func resolveTrayBinaryForPlist(goos, exePath string, lookPath func(string) (string, error)) string {
+	if goos == "darwin" {
+		if tray := packagedTrayExecutable(exePath, os.Stat); tray != "" {
+			return tray
+		}
+	}
 	appBin := filepath.Join(macOSAppBundlePath, "Contents", "MacOS", "swarx-gui")
 	if info, err := os.Stat(appBin); err == nil && !info.IsDir() {
 		return appBin
 	}
-	if exe, err := os.Executable(); err == nil {
-		cand := filepath.Join(filepath.Dir(exe), "swarx-gui")
+	if exePath != "" {
+		cand := filepath.Join(filepath.Dir(exePath), "swarx-gui")
 		if info, statErr := os.Stat(cand); statErr == nil && !info.IsDir() {
 			return cand
 		}

@@ -997,6 +997,36 @@ func TestTrayLaunchCommandAndSetupTrayPlist(t *testing.T) {
 		t.Fatalf("unexpected tray launch args: cmd=%q args=%v", cmd, args)
 	}
 
+	appBundle := filepath.Join(tmp, "Swarx.app")
+	bundledCLI := filepath.Join(appBundle, "Contents", "MacOS", "swarx")
+	trayBin := filepath.Join(appBundle, "Contents", "Helpers", "Swarx Tray.app", "Contents", "MacOS", "swarx-gui")
+	if err := os.MkdirAll(filepath.Dir(trayBin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(trayBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd, args, err = resolveGUILaunchCommandWithFlags("darwin", bundledCLI, "/tmp/tray.sock", "", true, os.Stat, nil)
+	if err != nil || cmd != trayBin || strings.Join(args, "|") != "--tray|--socket|/tmp/tray.sock" {
+		t.Fatalf("unexpected bundled tray launch: cmd=%q args=%v err=%v", cmd, args, err)
+	}
+	if got := resolveTrayBinaryForPlist("darwin", bundledCLI, nil); got != trayBin {
+		t.Fatalf("resolved LaunchAgent executable = %q, want %q", got, trayBin)
+	}
+	appInfo, err := os.Stat(appBundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd, args, err = resolveGUILaunchCommandWithFlags("darwin", bundledCLI, "/tmp/tray.sock", "", true, func(path string) (os.FileInfo, error) {
+		if path == macOSAppBundlePath {
+			return appInfo, nil
+		}
+		return nil, os.ErrNotExist
+	}, nil)
+	if err != nil || cmd != "open" || strings.Join(args, "|") != "-a|"+macOSAppBundlePath+"|--hide|--args|--tray|--socket|/tmp/tray.sock" {
+		t.Fatalf("unexpected legacy tray launch: cmd=%q args=%v err=%v", cmd, args, err)
+	}
+
 	plistDir := filepath.Join(tmp, "LaunchAgents")
 	app1, out1, err1 := newTestApp("", nil)
 	if code := app1.Run(context.Background(), []string{"--json", "setup", "tray", "--enable", "--plist-dir", plistDir, "--gui-bin", guiBin}); code != 0 {

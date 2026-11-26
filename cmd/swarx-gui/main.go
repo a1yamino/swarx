@@ -23,6 +23,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/a1yamino/swarx/internal/client"
+	"github.com/a1yamino/swarx/internal/desktop"
 )
 
 func newDaemonClient(socketPath string) *client.Client {
@@ -35,30 +36,35 @@ func newDaemonClient(socketPath string) *client.Client {
 }
 
 type guiShell struct {
-	mu                sync.Mutex
-	wb                *Workbench
-	win               *mygo.Window
-	tray              *mygo.Tray
-	trayPanel         *mygo.Window
-	cancel            context.CancelFunc
-	ready             bool
-	pendingTaskID     string
-	pendingNotifID    string
-	pendingTrayOnly   bool
-	lastAttnCount     int
-	lastTopItems      []AttentionItem
+	mu              sync.Mutex
+	wb              *Workbench
+	win             *mygo.Window
+	tray            *mygo.Tray
+	trayPanel       *mygo.Window
+	cancel          context.CancelFunc
+	ready           bool
+	pendingTarget   trayWorkbenchTarget
+	pendingNotifID  string
+	pendingTrayOnly bool
+	lastAttnCount   int
+	lastTopItems    []AttentionItem
+	workbenchBundle string // set only in the independent tray process
 }
 
 func parseTaskFlagFromArgs(args []string) string {
+	return parseStringFlagFromArgs(args, "task")
+}
+
+func parseStringFlagFromArgs(args []string, name string) string {
 	for i := 0; i < len(args); i++ {
 		arg := strings.TrimSpace(args[i])
-		for _, prefix := range []string{"--task=", "-task="} {
-			if strings.HasPrefix(arg, prefix) {
-				return strings.TrimSpace(strings.TrimPrefix(arg, prefix))
+		for _, flag := range []string{"--" + name, "-" + name} {
+			if value, ok := strings.CutPrefix(arg, flag+"="); ok {
+				return strings.TrimSpace(value)
 			}
-		}
-		if (arg == "--task" || arg == "-task") && i+1 < len(args) {
-			return strings.TrimSpace(args[i+1])
+			if arg == flag && i+1 < len(args) {
+				return strings.TrimSpace(args[i+1])
+			}
 		}
 	}
 	return ""
@@ -95,19 +101,39 @@ func main() {
 	workspaceFlag := flag.String("workspace", "", "default workspace directory when starting a new foreground PTY session")
 	cmdFlag := flag.String("cmd", "", "override the command for a new ordinary terminal (uses the task agent for automatic continuation and the bound command for resume)")
 	taskFlag := flag.String("task", "", "focus the given task ID on startup")
+	trayTargetFlag := flag.String("tray-target", "", "focus the workbench target selected in the tray")
 	trayFlag := flag.Bool("tray", false, "start in silent menu bar companion mode without opening the main workbench window")
 	openWindowFlag := flag.Bool("open-window", false, "explicitly open the main workbench window even if --tray was also passed")
 	verifyStartup := flag.Bool("verify-startup", false, "verify libghostty-vt loading and notification capability inside App.WhenReady, then exit")
-	bundleOut := flag.String("bundle-app", "", "build a minimal macOS .app bundle at the target path (with CFBundleIdentifier, AppIcon.icns, and libghostty-vt.dylib) and exit")
+	bundleOut := flag.String("bundle-app", "", "build the macOS workbench bundle with its menu bar companion and exit")
 	bundleID := flag.String("bundle-id", defaultBundleID, "CFBundleIdentifier used with --bundle-app")
 	flag.Parse()
 
-	if err := terminal.Load(); err != nil {
-		log.Fatalf("terminal.Load failed: %v", err)
+	exe, _ := os.Executable()
+	workbenchBundle, independentTray := macOSWorkbenchBundle(exe)
+	trayBundle := ""
+	if workbenchBundle != "" {
+		if info, err := os.Stat(desktop.TrayExecutablePath(workbenchBundle)); err == nil && !info.IsDir() {
+			trayBundle = desktop.TrayBundlePath(workbenchBundle)
+		}
 	}
-	libPath, err := terminal.LibraryPath()
-	if err != nil {
-		log.Fatalf("terminal.LibraryPath failed: %v", err)
+	if !independentTray && trayBundle != "" && *trayFlag && !*openWindowFlag && *taskFlag == "" && *trayTargetFlag == "" && *bundleOut == "" && !*verifyStartup {
+		if err := openTrayBundle(trayBundle, *socketFlag); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+
+	var libPath string
+	if !independentTray || *bundleOut != "" || *verifyStartup {
+		if err := terminal.Load(); err != nil {
+			log.Fatalf("terminal.Load failed: %v", err)
+		}
+		var err error
+		libPath, err = terminal.LibraryPath()
+		if err != nil {
+			log.Fatalf("terminal.LibraryPath failed: %v", err)
+		}
 	}
 
 	if *bundleOut != "" {
@@ -155,15 +181,23 @@ func main() {
 		}
 	}
 	daemonCli := newDaemonClient(*socketFlag)
+	defer daemonCli.Close()
 	wb := NewWorkbench(daemonCli, *workspaceFlag, *cmdFlag)
-	wb.EnablePrefs("")
-	wb.EnableAutoSessionHooks(findSwarxBinary())
+	if independentTray {
+		wb.store.windowClosed = true
+	} else {
+		wb.EnablePrefs("")
+		wb.EnableAutoSessionHooks(findSwarxBinary())
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 
 	shell := &guiShell{
 		wb:            wb,
 		cancel:        cancel,
-		pendingTaskID: strings.TrimSpace(*taskFlag),
+		pendingTarget: decodeTrayTarget(*trayTargetFlag, strings.TrimSpace(*taskFlag)),
+	}
+	if independentTray {
+		shell.workbenchBundle = workbenchBundle
 	}
 
 	if !mygo.App.RequestSingleInstanceLock() {
@@ -171,18 +205,17 @@ func main() {
 		return
 	}
 
-	// Keep the app alive in the menu bar / system tray when all windows close
-	// so swarxd, hosted PTYs, and background workers continue seamlessly.
+	// Keep accepting requests to reopen the workbench or flyout after closing it.
 	mygo.App.OnWindowAllClosed(func() {})
 
 	mygo.App.OnSecondInstance(func(args []string, _ string) {
-		tid := parseTaskFlagFromArgs(args)
+		target := decodeTrayTarget(parseStringFlagFromArgs(args, "tray-target"), parseTaskFlagFromArgs(args))
 		trayOnly := isTrayOnlySecondInstance(args)
 		shell.mu.Lock()
 		ready := shell.ready
 		if !ready {
-			if tid != "" {
-				shell.pendingTaskID = tid
+			if target.TaskID != "" {
+				shell.pendingTarget = target
 			}
 			if trayOnly {
 				shell.pendingTrayOnly = true
@@ -192,21 +225,18 @@ func main() {
 		if !ready {
 			return
 		}
-		if trayOnly {
+		if independentTray || trayOnly {
 			shell.ensureTrayFlyout(ctx)
 			return
 		}
-		shell.ensureWindow(ctx)
-		if tid != "" {
-			wb.SelectTaskByID(tid)
-		}
+		shell.openWorkbench(ctx, target)
 	})
 
 	mygo.App.OnActivate(func(hasVisibleWindows bool) {
 		shell.mu.Lock()
 		ready := shell.ready
 		shell.mu.Unlock()
-		if ready && !hasVisibleWindows {
+		if ready && !independentTray && !hasVisibleWindows {
 			shell.ensureWindow(ctx)
 		}
 	})
@@ -234,19 +264,18 @@ func main() {
 	// ALL mygo backend calls (NotificationsSupported, NewTray, NewWindow) MUST
 	// execute strictly inside App.WhenReady after App.Run initializes the backend.
 	mygo.App.WhenReady(func() {
-		if !mygo.App.IsPackaged() && len(embeddedAppIconPNG) > 0 {
+		if independentTray {
+			mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
+		} else if !mygo.App.IsPackaged() && len(embeddedAppIconPNG) > 0 {
 			_ = mygo.App.Dock.SetIcon(embeddedAppIconPNG)
 		}
-		notifySupported := mygo.NotificationsSupported()
+		hasTray := independentTray || trayBundle == ""
+		// The tray owns system notifications when the installed app is split.
+		notifySupported := hasTray && mygo.NotificationsSupported()
 
-		mygo.App.SetMenu(buildAppMenu(
-			wb,
-			func() { shell.ensureWindow(ctx) },
-			func() {
-				shell.shutdown()
-				mygo.App.Quit()
-			},
-		))
+		if !independentTray {
+			mygo.App.SetMenu(buildAppMenu(wb, func() { shell.ensureWindow(ctx) }, mygo.App.Quit))
+		}
 
 		wb.SetCallbacks(
 			func() {
@@ -259,6 +288,9 @@ func main() {
 				}
 				if panel != nil {
 					panel.Invalidate()
+				}
+				if independentTray {
+					shell.refreshTrayChrome()
 				}
 			},
 			func(id, title, subtitle, body string) {
@@ -282,12 +314,12 @@ func main() {
 		)
 		wb.SetTrayHooks(
 			func() { shell.closeTrayFlyout() },
-			func() {
-				shell.closeTrayFlyout()
-				shell.ensureWindow(ctx)
-			},
+			func(target trayWorkbenchTarget) { shell.openWorkbench(ctx, target) },
 		)
 		wb.SetOSChrome(func(attnCount int, topTitle string, topItems []AttentionItem) {
+			if independentTray {
+				return
+			}
 			mygo.App.SetBadgeCount(attnCount)
 			shell.mu.Lock()
 			win := shell.win
@@ -310,47 +342,21 @@ func main() {
 			}
 		})
 
-		trayOpts := mygo.TrayOptions{
-			ID:              "io.swarx.workbench.tray",
-			Icon:            renderTrayTemplatePNG(),
-			IconIsTemplate:  true,
-			MonospacedTitle: true,
-			ToolTip:         "Swarx Desktop Workbench",
-		}
-		if runtime.GOOS == "linux" {
-			trayOpts.Menu = shell.buildTrayMenu(ctx, 0, nil)
-		}
-		if tray, err := mygo.NewTray(trayOpts); err == nil {
-			shell.mu.Lock()
-			shell.tray = tray
-			shell.mu.Unlock()
-			if runtime.GOOS != "linux" {
-				tray.OnClick(func() { shell.toggleTrayFlyout(ctx) })
-				tray.OnRightClick(func() {
-					shell.closeTrayFlyout()
-					shell.mu.Lock()
-					attn := shell.lastAttnCount
-					items := slices.Clone(shell.lastTopItems)
-					shell.mu.Unlock()
-					tray.SetMenu(shell.buildTrayMenu(ctx, attn, items))
-					defer tray.SetMenu(nil)
-					tray.PopUpMenu()
-				})
-			}
-			mygo.App.OnWillQuit(func(*mygo.QuitEvent) { tray.Destroy() })
+		if hasTray {
+			shell.installTray(ctx)
 		}
 
 		shell.mu.Lock()
 		shell.ready = true
-		pendingTask := shell.pendingTaskID
+		pendingTarget := shell.pendingTarget
 		pendingNotif := shell.pendingNotifID
 		pendingTrayOnly := shell.pendingTrayOnly
-		shell.pendingTaskID = ""
+		shell.pendingTarget = trayWorkbenchTarget{}
 		shell.pendingNotifID = ""
 		shell.pendingTrayOnly = false
 		shell.mu.Unlock()
 
-		silentTray := (*trayFlag && !*openWindowFlag && pendingTask == "") || (pendingTrayOnly && pendingTask == "")
+		silentTray := independentTray || (*trayFlag && !*openWindowFlag && pendingTarget.TaskID == "") || (pendingTrayOnly && pendingTarget.TaskID == "")
 		if silentTray {
 			mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
 			if pendingNotif != "" {
@@ -358,16 +364,19 @@ func main() {
 				shell.ensureTrayFlyout(ctx)
 			}
 		} else {
-			shell.ensureWindow(ctx)
+			shell.openWorkbench(ctx, pendingTarget)
 			if pendingNotif != "" {
 				wb.HandleNotificationClick(pendingNotif)
-			} else if pendingTask != "" {
-				wb.SelectTaskByID(pendingTask)
 			}
 		}
 
 		go func() {
 			maybeLazyStartDaemon(ctx, daemonCli)
+			if !independentTray && trayBundle != "" {
+				if err := openTrayBundle(trayBundle, daemonCli.SocketPath()); err != nil {
+					wb.setNotice(fmt.Sprintf("无法启动状态栏伴侣：%v", err))
+				}
+			}
 			rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
 			_ = wb.RefreshAll(rctx)
 			rcancel()
@@ -379,6 +388,42 @@ func main() {
 		log.Fatal(err)
 	}
 	shell.shutdown()
+}
+
+func (s *guiShell) installTray(ctx context.Context) {
+	opts := mygo.TrayOptions{
+		ID:              "io.swarx.workbench.tray",
+		Icon:            renderTrayTemplatePNG(),
+		IconIsTemplate:  true,
+		MonospacedTitle: true,
+		ToolTip:         "Swarx Desktop Workbench",
+	}
+	if runtime.GOOS == "linux" {
+		opts.Menu = s.buildTrayMenu(ctx, 0, nil)
+	}
+	tray, err := mygo.NewTray(opts)
+	if err != nil {
+		s.wb.setNotice(fmt.Sprintf("无法创建状态栏图标：%v", err))
+		log.Print(err)
+		return
+	}
+	s.mu.Lock()
+	s.tray = tray
+	s.mu.Unlock()
+	if runtime.GOOS != "linux" {
+		tray.OnClick(func() { s.toggleTrayFlyout(ctx) })
+		tray.OnRightClick(func() {
+			s.closeTrayFlyout()
+			s.mu.Lock()
+			attn := s.lastAttnCount
+			items := slices.Clone(s.lastTopItems)
+			s.mu.Unlock()
+			tray.SetMenu(s.buildTrayMenu(ctx, attn, items))
+			defer tray.SetMenu(nil)
+			tray.PopUpMenu()
+		})
+	}
+	mygo.App.OnWillQuit(func(*mygo.QuitEvent) { tray.Destroy() })
 }
 
 func (s *guiShell) buildTrayMenu(ctx context.Context, attnCount int, topItems []AttentionItem) *mygo.Menu {
@@ -393,18 +438,26 @@ func (s *guiShell) buildTrayMenu(ctx context.Context, attnCount int, topItems []
 			items = append(items, &mygo.MenuItem{
 				Label: fmt.Sprintf("%s · %s", it.TaskTitle, it.Badge),
 				Click: func(*mygo.MenuItem, *mygo.Window) {
-					s.ensureWindow(ctx)
-					s.wb.jumpToAttention(it)
+					if s.workbenchBundle != "" {
+						s.openWorkbench(ctx, trayWorkbenchTarget{TaskID: it.TaskID, Tab: &it.TargetTab})
+					} else {
+						s.ensureWindow(ctx)
+						s.wb.jumpToAttention(it)
+					}
 				},
 			})
 		}
 		items = append(items, mygo.Separator())
 	}
+	quitLabel := "退出工作台（保持 daemon 运行）"
+	if s.workbenchBundle != "" {
+		quitLabel = "退出状态栏伴侣"
+	}
 	items = append(items,
 		&mygo.MenuItem{
 			Label: "显示 Swarx 工作台",
 			Click: func(*mygo.MenuItem, *mygo.Window) {
-				s.ensureWindow(ctx)
+				s.openWorkbench(ctx, trayWorkbenchTarget{})
 			},
 		},
 		&mygo.MenuItem{
@@ -419,10 +472,9 @@ func (s *guiShell) buildTrayMenu(ctx context.Context, attnCount int, topItems []
 		},
 		mygo.Separator(),
 		&mygo.MenuItem{
-			Label:       "退出工作台（保持 daemon 运行）",
+			Label:       quitLabel,
 			Accelerator: "CmdOrCtrl+Q",
 			Click: func(*mygo.MenuItem, *mygo.Window) {
-				s.shutdown()
 				mygo.App.Quit()
 			},
 		},
@@ -639,6 +691,9 @@ func findSwarxBinary() string {
 		name += ".exe"
 	}
 	if exe, err := os.Executable(); err == nil {
+		if bundle, tray := macOSWorkbenchBundle(exe); tray {
+			exe = filepath.Join(bundle, "Contents", "MacOS", defaultExecName)
+		}
 		cand := filepath.Join(filepath.Dir(exe), name)
 		if info, statErr := os.Stat(cand); statErr == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
 			return cand

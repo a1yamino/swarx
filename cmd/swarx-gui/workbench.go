@@ -154,20 +154,20 @@ type Workbench struct {
 	workspaceDir    string
 	defaultCmd      string
 
-	mu           sync.Mutex
-	listMu       sync.Mutex
-	ptyMu        sync.Mutex // Serialize creation, reconnect and detach of this window's PTY view.
-	uiActions    []func()
-	store        workbenchStore
-	invalidate   func()
-	notifyFn     NotifyFunc
-	osChromeFn   func(attnCount int, topTitle string, topItems []AttentionItem)
+	mu                  sync.Mutex
+	listMu              sync.Mutex
+	ptyMu               sync.Mutex // Serialize creation, reconnect and detach of this window's PTY view.
+	uiActions           []func()
+	store               workbenchStore
+	invalidate          func()
+	notifyFn            NotifyFunc
+	osChromeFn          func(attnCount int, topTitle string, topItems []AttentionItem)
 	openPathFn          func(string) error
 	revealPathFn        func(string)
 	openURLFn           func(string) error
 	copyTextFn          func(string)
 	trayDismissFn       func()
-	trayOpenWorkbenchFn func()
+	trayOpenWorkbenchFn func(trayWorkbenchTarget)
 
 	// UI-thread-only state (accessed exclusively inside View).
 	page                 workbenchPage
@@ -374,7 +374,7 @@ func (w *Workbench) SetShellHooks(openPath func(string) error, revealPath func(s
 	w.mu.Unlock()
 }
 
-func (w *Workbench) SetTrayHooks(dismiss, openWorkbench func()) {
+func (w *Workbench) SetTrayHooks(dismiss func(), openWorkbench func(trayWorkbenchTarget)) {
 	w.mu.Lock()
 	w.trayDismissFn = dismiss
 	w.trayOpenWorkbenchFn = openWorkbench
@@ -1270,15 +1270,7 @@ func (w *Workbench) syncUIState() {
 			})
 		}
 
-		slices.SortStableFunc(attnQueue, func(a, b AttentionItem) int {
-			if a.Priority != b.Priority {
-				if a.Priority < b.Priority {
-					return -1
-				}
-				return 1
-			}
-			return strings.Compare(a.TaskID, b.TaskID)
-		})
+		slices.SortStableFunc(attnQueue, compareAttentionItems)
 		w.uiRailTasks = rail
 		w.uiAttentionQueue = attnQueue
 		w.uiRecentWorkspaces = recentDirs

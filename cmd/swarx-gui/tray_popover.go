@@ -60,12 +60,12 @@ func (w *Workbench) dismissTrayPopover() {
 	}
 }
 
-func (w *Workbench) openWorkbenchFromTray() {
+func (w *Workbench) openWorkbenchFromTray(target trayWorkbenchTarget) {
 	w.mu.Lock()
 	fn := w.trayOpenWorkbenchFn
 	w.mu.Unlock()
 	if fn != nil {
-		fn()
+		fn(target)
 	}
 }
 
@@ -324,7 +324,7 @@ func (w *Workbench) TrayView(c *ui.Context) {
 				ui.Text(c, "打开工作台").FontSize(11).FontWeight(500).TextColor(t.Text).SingleLine()
 			})
 			if openBtn.Clicked() {
-				w.openWorkbenchFromTray()
+				w.openWorkbenchFromTray(trayWorkbenchTarget{})
 			}
 		})
 	})
@@ -446,9 +446,13 @@ func (w *Workbench) renderTrayMergeCard(c *ui.Context, p swarxPalette, item tray
 			ui.Text(c, "等待合入 · "+branchText).Font("monospace").FontSize(10.5).TextColor(t.TextMuted).SingleLine().TruncateMiddle()
 			ui.Row(c).Gap(6).Wrap().Justify(ui.End).FillWidth().Children(func() {
 				if swarxSecondaryButton(c.Key("diff-merge"), p, "查看 Diff").Padding(3, 8).Clicked() {
-					w.selectTask(item.TaskID)
-					w.showMergeDiff(item.TaskID, item.Merge)
-					w.openWorkbenchFromTray()
+					w.openWorkbenchFromTray(trayWorkbenchTarget{
+						TaskID: item.TaskID,
+						Merge: &protocol.MergeConflictInfo{
+							WorkerID: item.Merge.WorkerID, WorkerName: item.Merge.WorkerName,
+							BranchName: item.Merge.BranchName, HeadSHA: item.Merge.HeadSHA,
+						},
+					})
 				}
 				if !hasConflict {
 					mergeLabel := "立即合入"
@@ -460,9 +464,8 @@ func (w *Workbench) renderTrayMergeCard(c *ui.Context, p swarxPalette, item tray
 						w.mergeBranch(item.TaskID, item.Merge, enableLead)
 					}
 				} else if swarxSecondaryButton(c.Key("inspect-merge"), p, "定位审阅").Padding(3, 8).Clicked() {
-					w.selectTask(item.TaskID)
-					w.sideTab = sideTabDiff
-					w.openWorkbenchFromTray()
+					tab := sideTabDiff
+					w.openWorkbenchFromTray(trayWorkbenchTarget{TaskID: item.TaskID, Tab: &tab})
 				}
 			})
 		})
@@ -488,10 +491,8 @@ func (w *Workbench) renderTrayWorkerCard(c *ui.Context, p swarxPalette, item tra
 			}
 			ui.Row(c).Gap(6).Wrap().Justify(ui.End).FillWidth().Children(func() {
 				if swarxSecondaryButton(c.Key("open-wk"), p, "打开工作台").Padding(3, 8).Clicked() {
-					w.selectTask(item.TaskID)
-					w.focusedWorkerID = item.Worker.ID
-					w.sideTab = sideTabMembers
-					w.openWorkbenchFromTray()
+					tab := sideTabMembers
+					w.openWorkbenchFromTray(trayWorkbenchTarget{TaskID: item.TaskID, Tab: &tab, WorkerID: item.Worker.ID})
 				}
 				if item.AltProfileID != "" {
 					if swarxSecondaryButton(c.Key("switch-wk"), p, "切至 "+item.AltProfileID).Padding(3, 8).Clicked() {

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/a1yamino/swarx/internal/desktop"
 	"github.com/egoist/mygo/plugins/terminal"
 )
 
@@ -26,8 +27,7 @@ var embeddedAppIconICNS []byte
 var embeddedAppIconPNG []byte
 
 // BundleOptions configures generating a minimal macOS .app bundle containing
-// Info.plist (with CFBundleIdentifier so UNUserNotificationCenter is enabled),
-// AppIcon.icns, and libghostty-vt.dylib inside Contents/Resources/.
+// Info.plist, AppIcon.icns, libghostty-vt.dylib, and the menu bar app.
 type BundleOptions struct {
 	OutputDir      string
 	BinaryPath     string
@@ -44,6 +44,7 @@ type BundleOptions struct {
 //	<OutputDir>/Contents/MacOS/swarx-gui
 //	<OutputDir>/Contents/Resources/AppIcon.icns
 //	<OutputDir>/Contents/Resources/libghostty-vt.dylib
+//	<OutputDir>/Contents/Helpers/Swarx Tray.app
 func BuildAppBundle(opts BundleOptions) (string, error) {
 	if strings.TrimSpace(opts.OutputDir) == "" {
 		return "", fmt.Errorf("bundle output directory is required")
@@ -118,18 +119,44 @@ func BuildAppBundle(opts BundleOptions) (string, error) {
 		}
 	}
 
-	plist := renderInfoPlist(opts.BundleID, opts.AppName, defaultExecName, opts.Version, iconName)
+	plist := renderInfoPlist(opts.BundleID, opts.AppName, defaultExecName, opts.Version, iconName, false)
 	plistPath := filepath.Join(contentsDir, "Info.plist")
 	if err := os.WriteFile(plistPath, []byte(plist), 0o644); err != nil {
 		return "", fmt.Errorf("write Info.plist: %w", err)
 	}
+	if err := buildTrayBundle(appDir, opts); err != nil {
+		return "", err
+	}
 	return appDir, nil
 }
 
-func renderInfoPlist(bundleID, appName, execName, version, iconFile string) string {
+func buildTrayBundle(workbenchBundle string, opts BundleOptions) error {
+	executable := desktop.TrayExecutablePath(workbenchBundle)
+	if err := os.MkdirAll(filepath.Dir(executable), 0o755); err != nil {
+		return fmt.Errorf("create tray bundle directory: %w", err)
+	}
+	if err := copyFile(opts.BinaryPath, executable, 0o755); err != nil {
+		return fmt.Errorf("copy binary into tray bundle: %w", err)
+	}
+	plist := renderInfoPlist(opts.BundleID+".tray", desktop.TrayAppName, filepath.Base(executable), opts.Version, "", true)
+	plistPath := filepath.Join(desktop.TrayBundlePath(workbenchBundle), "Contents", "Info.plist")
+	if err := os.WriteFile(plistPath, []byte(plist), 0o644); err != nil {
+		return fmt.Errorf("write tray bundle Info.plist: %w", err)
+	}
+	return nil
+}
+
+func renderInfoPlist(bundleID, appName, execName, version, iconFile string, agent bool) string {
 	esc := func(s string) string {
 		r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 		return r.Replace(s)
+	}
+	var extraKeys strings.Builder
+	if iconFile != "" {
+		fmt.Fprintf(&extraKeys, "\t<key>CFBundleIconFile</key>\n\t<string>%s</string>\n", esc(iconFile))
+	}
+	if agent {
+		extraKeys.WriteString("\t<key>LSUIElement</key>\n\t<true/>\n")
 	}
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -140,8 +167,6 @@ func renderInfoPlist(bundleID, appName, execName, version, iconFile string) stri
 	<key>CFBundleDisplayName</key>
 	<string>%s</string>
 	<key>CFBundleExecutable</key>
-	<string>%s</string>
-	<key>CFBundleIconFile</key>
 	<string>%s</string>
 	<key>CFBundleIdentifier</key>
 	<string>%s</string>
@@ -159,9 +184,9 @@ func renderInfoPlist(bundleID, appName, execName, version, iconFile string) stri
 	<string>13.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
-</dict>
+%s</dict>
 </plist>
-`, esc(appName), esc(execName), esc(iconFile), esc(bundleID), esc(appName), esc(version), esc(version))
+`, esc(appName), esc(execName), esc(bundleID), esc(appName), esc(version), esc(version), extraKeys.String())
 }
 
 func copyFile(src, dst string, mode os.FileMode) error {

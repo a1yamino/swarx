@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/a1yamino/swarx/internal/desktop"
 	"github.com/a1yamino/swarx/internal/protocol"
 )
 
@@ -151,6 +152,11 @@ func resolveGUILaunchCommandWithFlags(
 	}
 
 	if goos == "darwin" {
+		if trayOnly {
+			if tray := packagedTrayExecutable(exePath, statFn); tray != "" {
+				return tray, guiArgs, nil
+			}
+		}
 		if info, err := statFn(macOSAppBundlePath); err == nil && info.IsDir() {
 			openArgs := []string{"-a", macOSAppBundlePath}
 			if trayOnly {
@@ -181,4 +187,21 @@ func resolveGUILaunchCommandWithFlags(
 	}
 
 	return "", nil, protocol.Errorf(protocol.ErrNotFound, "could not locate %s or %s", guiBinName, macOSAppBundlePath)
+}
+
+func packagedTrayExecutable(exePath string, statFn func(string) (os.FileInfo, error)) string {
+	bundles := []string{macOSAppBundlePath}
+	macOSDir := filepath.Dir(exePath)
+	contentsDir := filepath.Dir(macOSDir)
+	callerBundle := filepath.Dir(contentsDir)
+	if filepath.Base(macOSDir) == "MacOS" && filepath.Base(contentsDir) == "Contents" && filepath.Ext(callerBundle) == ".app" && callerBundle != macOSAppBundlePath {
+		bundles = append([]string{callerBundle}, bundles...)
+	}
+	for _, bundle := range bundles {
+		tray := desktop.TrayExecutablePath(bundle)
+		if info, err := statFn(tray); err == nil && info.Mode().IsRegular() {
+			return tray
+		}
+	}
+	return ""
 }
