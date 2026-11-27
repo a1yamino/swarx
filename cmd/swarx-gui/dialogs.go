@@ -44,13 +44,20 @@ func (w *Workbench) renderConfirmDialog(c *ui.Context) {
 	if !w.confirmDialog.open {
 		return
 	}
-	chosen := ui.AlertDialog(
+	p := swarxPaletteOf(c)
+	danger := strings.Contains(w.confirmDialog.confirmLabel, "删除") ||
+		strings.Contains(w.confirmDialog.confirmLabel, "取消") ||
+		strings.Contains(w.confirmDialog.confirmLabel, "停止")
+	chosen := swarxGlassAlertDialog(
 		c,
+		"confirm-modal",
+		p,
 		&w.confirmDialog.open,
 		w.confirmDialog.title,
 		w.confirmDialog.message,
 		w.confirmDialog.cancelLabel,
 		w.confirmDialog.confirmLabel,
+		danger,
 	)
 	if chosen == 1 && w.confirmDialog.onConfirm != nil {
 		fn := w.confirmDialog.onConfirm
@@ -182,7 +189,7 @@ func (w *Workbench) renderRenameDialog(c *ui.Context) {
 	}
 	t := c.Theme()
 	p := swarxPaletteOf(c)
-	swarxGlassModal(c.Key("rename-modal"), p, &w.renameDialog.open, 420, func() {
+	swarxGlassModal(c, "rename-modal", p, &w.renameDialog.open, 420, func() {
 		d := &w.renameDialog
 		ui.Column(c.Key("rename-body")).FillWidth().Padding(16, 18).Gap(10).Children(func() {
 			ui.Text(c, "重命名对话").FontSize(13).FontWeight(600)
@@ -198,17 +205,19 @@ func (w *Workbench) renderRenameDialog(c *ui.Context) {
 					d.needFocus = false
 				}
 				if d.err != "" {
-					ui.Text(c, d.err).FontSize(11.5).TextColor(t.Danger).Wrap()
+					ui.Row(c.Key("rename-err")).FillWidth().Transition(swarxBannerTransition()).Children(func() {
+						ui.Text(c, d.err).FontSize(11.5).TextColor(t.Danger).Wrap().Grow(1)
+					})
 				}
 				ui.Row(c).Gap(8).Justify(ui.End).FillWidth().Padding(4, 0, 0, 0).Children(func() {
-					if swarxSecondaryButton(c.Key("rename-cancel"), p, "取消").Disabled(d.busy).Clicked() {
+					if swarxSecondaryButton(c.Key("rename-cancel"), p, "取消", d.busy).Clicked() {
 						w.renameDialog.open = false
 					}
 					saveLabel := "保存名称"
 					if d.busy {
 						saveLabel = "正在保存…"
 					}
-					if swarxPrimaryButton(c.Key("rename-save"), p, saveLabel).Disabled(d.busy).Clicked() || in.Submitted() {
+					if swarxPrimaryButton(c.Key("rename-save"), p, saveLabel, d.busy).Clicked() || in.Submitted() {
 						w.submitRenameDialog()
 					}
 				})
@@ -247,7 +256,11 @@ func (w *Workbench) renderPolicyControl(c *ui.Context, snap *protocol.TaskSnapsh
 		bg = t.SurfaceHover
 		fg = t.Text
 	}
+	bg = swarxAnimateColor(c, anchor, "policy-bg", bg)
+	fg = swarxAnimateColor(c, anchor, "policy-fg", fg)
+	border = swarxAnimateColor(c, anchor, "policy-border", border)
 	anchor.Background(bg).Border(1, border).TextColor(fg)
+	swarxApplyPressScale(c, anchor)
 	anchor.Children(func() {
 		ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
 			ui.Icon(c, iconShieldCheck).FontSize(11).TextColor(fg)
@@ -265,13 +278,13 @@ func (w *Workbench) renderPolicyControl(c *ui.Context, snap *protocol.TaskSnapsh
 		w.policyPopoverOpen = !w.policyPopoverOpen
 	}
 
-	ui.Popover(c.Key("policy-popover"), anchor, &w.policyPopoverOpen, func() {
+	swarxGlassPopover(c.Key("policy-popover"), p, anchor, &w.policyPopoverOpen, func() {
 		ui.Column(c.Key("policy-pop-body")).Width(336).Padding(14).Gap(10).Children(func() {
 			ui.Text(c, "协作设置").FontSize(13).FontWeight(600)
 			ui.Column(c).Gap(6).FillWidth().Children(func() {
 				swarxSectionLabel(c, "权限审批模式")
 				modeIdx := approvalModeIndex(task.LeadApprovalMode)
-				if ui.Segmented(c.Key("mode-seg"), &modeIdx, "手动把关", "委托负责人", "持续同意").
+				if swarxSegmented(c.Key("mode-seg"), p, &modeIdx, policyModeMatch{}, "手动把关", "委托负责人", "持续同意").
 					FillEqually().Label("审批模式选择").Changed() {
 					w.changeApprovalMode(task.ID, approvalModeFromIndex(modeIdx))
 				}
@@ -312,10 +325,14 @@ func (w *Workbench) renderPolicyControl(c *ui.Context, snap *protocol.TaskSnapsh
 				cFg := t.Text
 				if busy {
 					cFg = t.TextMuted
+				} else if completeBtn.Pressed() {
+					cBg = t.SurfacePressed
 				} else if completeBtn.Hovered() {
 					cBg = t.SurfaceHover
 				}
+				cBg = swarxAnimateColor(c, completeBtn, "complete-bg", cBg)
 				completeBtn.Background(cBg).Border(1, p.Hairline).TextColor(cFg)
+				swarxApplyPressScale(c, completeBtn)
 				completeBtn.Children(func() {
 					ui.Text(c, "标记完工").FontSize(12).FontWeight(500).SingleLine().TextColor(cFg)
 				})
@@ -333,10 +350,14 @@ func (w *Workbench) renderPolicyControl(c *ui.Context, snap *protocol.TaskSnapsh
 				if busy {
 					dFg = t.TextMuted
 					dBg = p.SurfaceSubtle
+				} else if cancelBtn.Pressed() {
+					dBg = t.Danger.Alpha(0.28)
 				} else if cancelBtn.Hovered() {
 					dBg = t.Danger.Alpha(0.20)
 				}
+				dBg = swarxAnimateColor(c, cancelBtn, "cancel-bg", dBg)
 				cancelBtn.Background(dBg).Border(1, t.Danger.Alpha(0.25)).TextColor(dFg)
+				swarxApplyPressScale(c, cancelBtn)
 				cancelBtn.Children(func() {
 					ui.Text(c, "取消协作").FontSize(12).FontWeight(500).SingleLine().TextColor(dFg)
 				})

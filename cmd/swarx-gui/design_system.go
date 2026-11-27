@@ -1,10 +1,10 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/plugins/terminal"
@@ -325,31 +325,6 @@ func applySwarxTheme(c *ui.Context) swarxPalette {
 	return buildSwarxPalette(dark, vibrant)
 }
 
-func swarxApplyPressScale(c *ui.Context, e ui.Element) {
-	if c == nil || c.Preferences().ReduceMotion {
-		return
-	}
-	target := float32(1)
-	if e.Pressed() {
-		target = 0.97
-	}
-	s := e.Animate("press-scale", target, 110*time.Millisecond)
-	if s != 1 {
-		e.Scale(s, s)
-	}
-}
-
-func swarxAnimateColor(c *ui.Context, e ui.Element, key any, target ui.Color) ui.Color {
-	if c == nil || c.Preferences().ReduceMotion {
-		return target
-	}
-	return e.AnimateColor(key, target, ui.Animation{
-		Duration: 140 * time.Millisecond,
-		Ease:     ui.EaseOut,
-		Oklab:    true,
-	})
-}
-
 func swarxHeaderBar(c *ui.Context, _ swarxPalette, children func()) ui.Element {
 	row := ui.Row(c).
 		Height(swarxHeaderHeight).
@@ -365,9 +340,12 @@ func swarxHeaderBar(c *ui.Context, _ swarxPalette, children func()) ui.Element {
 	return row
 }
 
-func swarxGhostButton(c *ui.Context, p swarxPalette, label string, active bool) ui.Element {
+func swarxGhostButton(c *ui.Context, p swarxPalette, label string, active bool, disabled ...bool) ui.Element {
 	t := c.Theme()
 	b := ui.ButtonBase(c).Padding(4, 9).Gap(5).Radius(6)
+	if len(disabled) > 0 && disabled[0] {
+		b.Disabled(true)
+	}
 	if label != "" {
 		b.Label(label)
 	}
@@ -385,6 +363,7 @@ func swarxGhostButton(c *ui.Context, p swarxPalette, label string, active bool) 
 		fg = t.Text
 	}
 	bg = swarxAnimateColor(c, b, "bg", bg)
+	fg = swarxAnimateColor(c, b, "fg", fg)
 	b.Background(bg).TextColor(fg)
 	swarxApplyPressScale(c, b)
 	if label != "" {
@@ -395,19 +374,33 @@ func swarxGhostButton(c *ui.Context, p swarxPalette, label string, active bool) 
 	return b
 }
 
-func swarxPrimaryButton(c *ui.Context, p swarxPalette, label string) ui.Element {
+func swarxPrimaryButton(c *ui.Context, p swarxPalette, label string, disabled ...bool) ui.Element {
 	b := ui.ButtonBase(c).Padding(5, 11).Gap(5).Radius(7).Shrink(0)
+	if len(disabled) > 0 && disabled[0] {
+		b.Disabled(true)
+	}
 	if label != "" {
 		b.Label(label)
 	}
 	bg := p.PrimaryBtnBg
 	if b.Pressed() {
-		bg = p.PrimaryBtnBg.Alpha(0.86)
+		bg = p.PrimaryBtnBg.Alpha(0.84)
 	} else if b.Hovered() {
 		bg = p.PrimaryBtnHover
 	}
 	bg = swarxAnimateColor(c, b, "bg", bg)
 	b.Background(bg).TextColor(p.PrimaryBtnFg)
+	shadowCol := ui.Transparent
+	if b.Hovered() && !b.Pressed() {
+		shadowAlpha := float32(0.16)
+		if p.Dark {
+			shadowAlpha = 0.34
+		}
+		shadowCol = ui.RGBA(0, 0, 0, shadowAlpha)
+	}
+	if sh := swarxAnimateColor(c, b, "shadow", shadowCol); sh.A > 0 {
+		b.Shadow(0, 3, 10, 0, sh)
+	}
 	swarxApplyPressScale(c, b)
 	if label != "" {
 		b.Children(func() {
@@ -417,21 +410,64 @@ func swarxPrimaryButton(c *ui.Context, p swarxPalette, label string) ui.Element 
 	return b
 }
 
-func swarxSecondaryButton(c *ui.Context, p swarxPalette, label string) ui.Element {
+func swarxDangerButton(c *ui.Context, p swarxPalette, label string, disabled ...bool) ui.Element {
 	t := c.Theme()
-	b := ui.ButtonBase(c).Padding(5, 10).Gap(5).Radius(7).Border(1, p.BorderStrong).Shrink(0)
+	b := ui.ButtonBase(c).Padding(5, 11).Gap(5).Radius(7).Shrink(0)
+	if len(disabled) > 0 && disabled[0] {
+		b.Disabled(true)
+	}
+	if label != "" {
+		b.Label(label)
+	}
+	bg := t.Danger
+	if b.Pressed() {
+		bg = t.Danger.Alpha(0.84)
+	} else if b.Hovered() {
+		bg = t.Danger.Alpha(0.92)
+	}
+	bg = swarxAnimateColor(c, b, "bg", bg)
+	fg := ui.Hex("#FFFFFF")
+	if p.Dark {
+		fg = ui.Hex("#0D0F12")
+	}
+	b.Background(bg).TextColor(fg)
+	shadowCol := ui.Transparent
+	if b.Hovered() && !b.Pressed() {
+		shadowCol = t.Danger.Alpha(0.28)
+	}
+	if sh := swarxAnimateColor(c, b, "shadow", shadowCol); sh.A > 0 {
+		b.Shadow(0, 3, 10, 0, sh)
+	}
+	swarxApplyPressScale(c, b)
+	if label != "" {
+		b.Children(func() {
+			ui.Text(c, label).FontSize(11).FontWeight(600).SingleLine().TextColor(fg)
+		})
+	}
+	return b
+}
+
+func swarxSecondaryButton(c *ui.Context, p swarxPalette, label string, disabled ...bool) ui.Element {
+	t := c.Theme()
+	b := ui.ButtonBase(c).Padding(5, 10).Gap(5).Radius(7).Shrink(0)
+	if len(disabled) > 0 && disabled[0] {
+		b.Disabled(true)
+	}
 	if label != "" {
 		b.Label(label)
 	}
 	bg := p.SurfaceSubtle
+	border := p.BorderStrong
 	fg := t.Text
 	if b.Pressed() {
 		bg = t.SurfacePressed
 	} else if b.Hovered() {
 		bg = t.SurfaceHover
+		border = t.TextMuted.Alpha(0.32)
 	}
 	bg = swarxAnimateColor(c, b, "bg", bg)
-	b.Background(bg).TextColor(fg)
+	border = swarxAnimateColor(c, b, "border", border)
+	b.Background(bg).Border(1, border).TextColor(fg)
 	swarxApplyPressScale(c, b)
 	if label != "" {
 		b.Children(func() {
@@ -441,12 +477,15 @@ func swarxSecondaryButton(c *ui.Context, p swarxPalette, label string) ui.Elemen
 	return b
 }
 
-func swarxIconButton(c *ui.Context, p swarxPalette, icon *ui.SVG, size float32, tooltipOrLabel string, active bool) ui.Element {
+func swarxIconButton(c *ui.Context, p swarxPalette, icon *ui.SVG, size float32, tooltipOrLabel string, active bool, disabled ...bool) ui.Element {
 	t := c.Theme()
 	if size <= 0 {
 		size = 24
 	}
 	b := ui.ButtonBase(c).Size(size, size).Justify(ui.Center).AlignItems(ui.Center).Radius(6).Shrink(0)
+	if len(disabled) > 0 && disabled[0] {
+		b.Disabled(true)
+	}
 	if tooltipOrLabel != "" {
 		b.Label(tooltipOrLabel).Tooltip(tooltipOrLabel)
 	}
@@ -464,6 +503,7 @@ func swarxIconButton(c *ui.Context, p swarxPalette, icon *ui.SVG, size float32, 
 		fg = t.Text
 	}
 	bg = swarxAnimateColor(c, b, "bg", bg)
+	fg = swarxAnimateColor(c, b, "fg", fg)
 	b.Background(bg).TextColor(fg)
 	swarxApplyPressScale(c, b)
 	if icon != nil {
@@ -531,7 +571,134 @@ func swarxTabLED(c *ui.Context, p swarxPalette, status protocol.AgentTabStatus, 
 		return dot.Border(1.25, p.TabIdle.Alpha(0.55))
 	}
 	col := swarxAnimateColor(c, dot, "tab-led-col", agentTabStatusColor(p, status))
-	return dot.Background(col)
+	dot.Background(col)
+	if c != nil && !c.Preferences().ReduceMotion &&
+		(status == protocol.AgentTabWorking || status == protocol.AgentTabWaiting) {
+		periodMs := int64(2200)
+		blurSpan := float32(5.0)
+		alphaBase, alphaSpan := float32(0.16), float32(0.34)
+		if status == protocol.AgentTabWaiting {
+			periodMs = 1700
+			blurSpan = 5.5
+			alphaBase, alphaSpan = 0.20, 0.40
+		}
+		ease := ui.Bounce(ui.EaseInOut)
+		dot.Draw(func(pr *ui.Painter, r ui.Rect) {
+			pr.AnimationFrameRate(30)
+			phase := float32(pr.Now().UnixMilli()%periodMs) / float32(periodMs)
+			pulse := ease(phase)
+			pr.Shadow(r, 999, 0, 0, 3+blurSpan*pulse, 1+1.5*pulse, col.Alpha(alphaBase+alphaSpan*pulse))
+		})
+	}
+	return dot
+}
+
+func swarxInteractiveChip(c *ui.Context, p swarxPalette, label string, active bool, disabled ...bool) (ui.Element, ui.Color) {
+	t := c.Theme()
+	btn := ui.ButtonBase(c).Padding(3, 8).Gap(5).Radius(999).Shrink(0)
+	if len(disabled) > 0 && disabled[0] {
+		btn.Disabled(true)
+	}
+	if label != "" {
+		btn.Label(label)
+	}
+	bg := p.SurfaceSubtle
+	fg := t.TextMuted
+	border := p.Hairline
+	switch {
+	case active:
+		bg = p.SelectionBg
+		fg = t.Text
+		border = t.Accent
+	case btn.Pressed():
+		bg = t.SurfacePressed
+		fg = t.Text
+		border = p.BorderStrong
+	case btn.Hovered():
+		bg = t.SurfaceHover
+		fg = t.Text
+		border = p.BorderStrong
+	}
+	bg = swarxAnimateColor(c, btn, "chip-bg", bg)
+	fg = swarxAnimateColor(c, btn, "chip-fg", fg)
+	border = swarxAnimateColor(c, btn, "chip-border", border)
+	btn.Background(bg).Border(1, border).TextColor(fg)
+	swarxApplyPressScale(c, btn)
+	return btn, fg
+}
+
+func swarxSegmented(c *ui.Context, p swarxPalette, selected *int, matchKey any, labels ...string) ui.Element {
+	return swarxSegmentedDisabled(c, p, selected, matchKey, false, labels...)
+}
+
+func swarxSegmentedDisabled(c *ui.Context, p swarxPalette, selected *int, matchKey any, disabled bool, labels ...string) ui.Element {
+	t := c.Theme()
+	seg := ui.SegmentedBase(c, selected, len(labels))
+	if disabled {
+		seg.Track.Disabled(true)
+	}
+	seg.Track.AlignItems(ui.Stretch).
+		Padding(2).
+		Gap(2).
+		Radius(8).
+		Background(p.SurfaceSubtle).
+		Border(1, p.Hairline).
+		Shrink(0)
+	seg.Track.Children(func() {
+		for i, label := range labels {
+			s := seg.Segment(i)
+			active := *selected == i
+			hoverBg := ui.Transparent
+			fg := t.TextMuted
+			switch {
+			case active:
+				fg = p.ActiveSegmentFg
+			case s.Pressed():
+				hoverBg = t.SurfacePressed
+				fg = t.Text
+			case s.Hovered():
+				hoverBg = t.SurfaceHover
+				fg = t.Text
+			}
+			hoverBg = swarxAnimateColor(c, s, "sseg-bg", hoverBg)
+			fg = swarxAnimateColor(c, s, "sseg-fg", fg)
+			s.Padding(4, 10).
+				Radius(6).
+				Justify(ui.Center).
+				AlignItems(ui.Center).
+				Background(hoverBg).
+				Label(label)
+			if active {
+				s.ZIndex(-1)
+			}
+			swarxApplyPressScale(c, s)
+			s.Children(func() {
+				if active {
+					shadowAlpha := float32(0.14)
+					if p.Dark {
+						shadowAlpha = 0.28
+					}
+					ui.Box(c.Key(fmt.Sprintf("seg-pill-%d", i))).
+						Absolute().Left(0).Top(0).Right(0).Bottom(0).
+						ZIndex(-1).
+						Radius(6).
+						Background(p.ActiveSegmentBg).
+						Shadow(0, 1, 4, 0, ui.RGBA(0, 0, 0, shadowAlpha)).
+						PassThrough().
+						Transition(ui.ElementTransition{
+							Animation: &swarxSpringSnap,
+							Match:     matchKey,
+						})
+				}
+				fw := 500
+				if active {
+					fw = 600
+				}
+				ui.Text(c, label).FontSize(11).FontWeight(fw).SingleLine().TextColor(fg)
+			})
+		}
+	})
+	return seg.Track
 }
 
 func swarxKeycap(c *ui.Context, p swarxPalette, text string) ui.Element {
@@ -580,13 +747,25 @@ func swarxGlassSurface(c *ui.Context, e ui.Element, p swarxPalette, radius float
 	return e.Shadow(0, 12, 32, 0, ui.RGBA(0, 0, 0, shadowAlpha))
 }
 
-func swarxGlassModal(c *ui.Context, p swarxPalette, open *bool, width float32, fn func()) ui.Element {
-	return ui.DialogBase(c, open, func(backdrop, panel ui.Element) {
-		dimAlpha := float32(0.08)
-		if p.Dark {
-			dimAlpha = 0.14
-		}
-		backdrop.Background(ui.RGBA(0, 0, 0, dimAlpha))
+func swarxGlassModal(c *ui.Context, key string, p swarxPalette, open *bool, width float32, fn func()) ui.Element {
+	if !*open {
+		return ui.Element{}
+	}
+	if key == "" {
+		key = "swarx-modal"
+	}
+	dimAlpha := float32(0.14)
+	if p.Dark {
+		dimAlpha = 0.28
+	}
+	ui.Overlay(c, func() {
+		ui.Box(c.Key(key+"-scrim")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
+			Background(ui.RGBA(0, 0, 0, dimAlpha)).
+			PassThrough().
+			Transition(swarxModalBackdropTransition())
+	})
+	return ui.DialogBase(c.Key(key+"-dialog"), open, func(backdrop, panel ui.Element) {
+		backdrop.Background(ui.Transparent).Transition(swarxModalPanelTransition(c))
 		cw, ch := c.Size()
 		panel.Width(width).
 			MaxWidth(cw - 40).
@@ -595,6 +774,93 @@ func swarxGlassModal(c *ui.Context, p swarxPalette, open *bool, width float32, f
 		swarxGlassSurface(c, panel, p, 12)
 		panel.Children(fn)
 	})
+}
+
+func swarxGlassPopover(c *ui.Context, p swarxPalette, anchor ui.Element, open *bool, fn func()) ui.Element {
+	return ui.PopoverBase(c, anchor, open, func(panel ui.Element) {
+		panel.Margin(5, 0, 0, 0).Clip()
+		swarxGlassSurface(c, panel, p, 11)
+		panel.Transition(swarxPopoverTransition())
+		panel.Children(fn)
+	})
+}
+
+func swarxGlassAlertDialog(c *ui.Context, key string, p swarxPalette, open *bool, title, message, cancelLabel, confirmLabel string, danger bool) int {
+	if !*open {
+		return -1
+	}
+	if key == "" {
+		key = "swarx-alert"
+	}
+	t := c.Theme()
+	dimAlpha := float32(0.16)
+	if p.Dark {
+		dimAlpha = 0.30
+	}
+	chosen := -1
+	dismissed := false
+	ui.Overlay(c, func() {
+		ui.Box(c.Key(key+"-scrim")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
+			Background(ui.RGBA(0, 0, 0, dimAlpha)).
+			PassThrough().
+			Transition(swarxModalBackdropTransition())
+		back := ui.Box(c.Key(key+"-wrap")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
+			Center().Modal().Background(ui.Transparent).
+			Transition(swarxModalPanelTransition(c))
+		dismissed = back.OverlayShortcut(0, ui.KeyEscape)
+		back.Children(func() {
+			cw, ch := c.Size()
+			panel := ui.Column(c.Key(key+"-panel")).
+				Width(400).
+				MaxWidth(cw - 40).
+				MaxHeight(ch - 40).
+				Clip().
+				Role(ui.RoleAlertDialog).
+				Label(title)
+			swarxGlassSurface(c, panel, p, 12)
+			panel.Children(func() {
+				ui.Column(c.Key("alert-body")).FillWidth().Padding(18, 20).Gap(10).Children(func() {
+					ui.Row(c.Key("alert-hdr")).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
+						if danger {
+							ui.Box(c).Size(26, 26).Radius(7).Background(p.DangerTint).
+								AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
+								ui.Icon(c, iconAlert).FontSize(13.5).TextColor(t.Danger)
+							})
+						}
+						ui.Text(c, title).FontSize(13.5).FontWeight(600).TextColor(t.Text).Wrap().Grow(1)
+					})
+					if message != "" {
+						ui.Text(c, message).FontSize(11.5).TextColor(t.TextMuted).Wrap().FillWidth()
+					}
+					ui.Row(c.Key("alert-actions")).Gap(8).Justify(ui.End).FillWidth().Padding(6, 0, 0, 0).Children(func() {
+						if cancelLabel != "" {
+							if swarxSecondaryButton(c.Key("alert-cancel"), p, cancelLabel).Clicked() {
+								chosen = 0
+							}
+						}
+						if confirmLabel != "" {
+							var confirmBtn ui.Element
+							if danger {
+								confirmBtn = swarxDangerButton(c.Key("alert-confirm"), p, confirmLabel).AutoFocus()
+							} else {
+								confirmBtn = swarxPrimaryButton(c.Key("alert-confirm"), p, confirmLabel).AutoFocus()
+							}
+							if confirmBtn.Clicked() {
+								chosen = 1
+							}
+						}
+					})
+				})
+			})
+		})
+	})
+	if dismissed && chosen < 0 {
+		chosen = ui.AlertDismissed
+	}
+	if chosen != -1 {
+		*open = false
+	}
+	return chosen
 }
 
 func swarxCard(c *ui.Context, p swarxPalette) ui.Element {

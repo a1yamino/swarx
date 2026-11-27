@@ -182,6 +182,8 @@ type Workbench struct {
 	railW                float32
 	splitW               float32
 	sideTab              int
+	prevSideTab          int
+	sideTabDir           float32
 	alwaysAllow          bool
 	focusedWorkerID      string
 
@@ -1678,7 +1680,7 @@ func (w *Workbench) View(c *ui.Context) {
 			ui.Split(c, &w.railW, func() {
 				w.renderLeftRail(c)
 			}, func() {
-				renderCenter := func() {
+				w.renderWorkspaceSplit(c, p, func() {
 					if w.uiTaskID == "" && w.uiActiveTabID == "" {
 						w.renderWelcome(c)
 					} else if focused := w.focusedWorker(); focused != nil && w.page == pageWorkbench {
@@ -1686,17 +1688,7 @@ func (w *Workbench) View(c *ui.Context) {
 					} else {
 						w.renderTerminalPane(c)
 					}
-				}
-				renderCenterOpaque := func() {
-					ui.Column(c).Fill().Background(t.Background).Children(renderCenter)
-				}
-				if w.shouldShowInspector() {
-					ui.Split(c, &w.splitW, renderCenterOpaque, func() {
-						w.renderSidePanel(c)
-					}).SplitReset(defaultSplitWidth).Fill()
-				} else {
-					renderCenterOpaque()
-				}
+				})
 			}).SplitReset(defaultRailWidth).Grow(1).FillWidth()
 
 			if w.page != pageWorkbench {
@@ -1705,7 +1697,7 @@ func (w *Workbench) View(c *ui.Context) {
 				if w.page == pageProfiles {
 					modalW = 660
 				}
-				swarxGlassModal(c.Key("page-modal"), p, &pageOpen, modalW, func() {
+				swarxGlassModal(c, "page-modal", p, &pageOpen, modalW, func() {
 					ui.Column(c.Key(fmt.Sprintf("page-modal-box-%d", w.page))).FillWidth().MaxHeight(680).Children(func() {
 						switch w.page {
 						case pageNewTask:
@@ -1732,6 +1724,89 @@ func (w *Workbench) View(c *ui.Context) {
 	})
 }
 
+func (w *Workbench) renderWorkspaceSplit(c *ui.Context, p swarxPalette, renderCenter func()) {
+	t := c.Theme()
+	showInspector := w.shouldShowInspector()
+	const minPane = float32(40)
+
+	splitRow := ui.Row(c.Key("workspace-split")).Fill().AlignItems(ui.Stretch).Clip()
+	splitRow.Children(func() {
+		center := ui.Column(c.Key("center-pane")).FillHeight().Background(t.Background).Clip()
+		if showInspector {
+			center.Width(w.splitW).Shrink(1).MinWidth(min(w.splitW, minPane))
+		} else {
+			center.Grow(1).Shrink(1).MinWidth(0)
+		}
+		center.Children(renderCenter)
+
+		if showInspector {
+			totalW := splitRow.LayoutBounds().W
+			clampSplit := func(v float32) float32 {
+				if totalW > 0 {
+					v = min(v, totalW-1-minPane)
+				}
+				return max(v, minPane)
+			}
+			div := ui.Box(c.Key("workspace-split-div")).
+				Width(1).FillHeight().Shrink(0).
+				Focusable().Role(ui.RoleSplitter).Label("调整侧栏宽度").
+				ZIndex(2)
+			var handleHovered, handleHeld bool
+			div.Children(func() {
+				handle := ui.Box(c.Key("workspace-split-handle")).
+					Absolute().Top(0).Bottom(0).Left(-3).Width(7).
+					Cursor(ui.CursorResizeEW)
+				dx, _, held := handle.Dragged()
+				handleHeld = held
+				handleHovered = handle.Hovered()
+				if handle.DoubleClicked() {
+					if w.splitW != defaultSplitWidth {
+						w.splitW = defaultSplitWidth
+						center.Width(w.splitW).MinWidth(min(w.splitW, minPane))
+						w.requestRedraw()
+					}
+				} else if held && dx != 0 {
+					cur := w.splitW
+					if totalW > 0 && cur > minPane {
+						cur = clampSplit(cur)
+					}
+					next := clampSplit(cur + dx)
+					if next != w.splitW {
+						w.splitW = next
+						center.Width(w.splitW).MinWidth(min(w.splitW, minPane))
+						w.requestRedraw()
+					}
+				}
+			})
+			if div.Focused() {
+				if div.Shortcut(0, ui.KeyLeft) {
+					w.splitW = clampSplit(w.splitW - 10)
+					center.Width(w.splitW).MinWidth(min(w.splitW, minPane))
+					w.requestRedraw()
+				}
+				if div.Shortcut(0, ui.KeyRight) {
+					w.splitW = clampSplit(w.splitW + 10)
+					center.Width(w.splitW).MinWidth(min(w.splitW, minPane))
+					w.requestRedraw()
+				}
+			}
+			divCol := p.Hairline
+			if handleHeld || handleHovered || div.Focused() {
+				divCol = t.Accent
+			}
+			div.Background(swarxAnimateColor(c, div, "split-div-col", divCol))
+
+			ui.Column(c.Key("side-panel-slot")).
+				Grow(1).Shrink(1).MinWidth(minPane).FillHeight().Clip().
+				ZIndex(1).
+				Transition(swarxInspectorSlideTransition()).
+				Children(func() {
+					w.renderSidePanel(c)
+				})
+		}
+	})
+}
+
 func (w *Workbench) renderToastViewport(c *ui.Context) {
 	t := c.Theme()
 	p := swarxPaletteOf(c)
@@ -1744,8 +1819,10 @@ func (w *Workbench) renderToastViewport(c *ui.Context) {
 		for _, ts := range toasts {
 			tp := ui.ToastBase(c, ts)
 			box := tp.Root.Row().AlignItems(ui.Center).Gap(10).Padding(10, 14).Radius(10).
-				MaxWidth(420).Background(p.CardBg).Border(1, p.Hairline)
-			box.Shadow(0, 8, 24, 0, ui.RGBA(0, 0, 0, shadowAlpha))
+				MaxWidth(420).Background(p.CardBg)
+			swarxSpecularBorder(box, p)
+			box.Shadow(0, 10, 28, 0, ui.RGBA(0, 0, 0, shadowAlpha))
+			box.Transition(swarxToastTransition())
 			box.Children(func() {
 				if ts.Description == "" {
 					ui.Text(c, ts.Title).FontSize(12).TextColor(t.Text).Wrap()
@@ -1756,14 +1833,33 @@ func (w *Workbench) renderToastViewport(c *ui.Context) {
 					})
 				}
 				if ts.Action != "" {
-					actBtn := tp.ActionButton().Padding(4, 10).Radius(6).Background(p.AccentTint)
+					actBtn := tp.ActionButton().Padding(4, 10).Radius(6)
+					actBg := p.AccentTint
+					if actBtn.Pressed() {
+						actBg = t.Accent.Alpha(0.26)
+					} else if actBtn.Hovered() {
+						actBg = t.Accent.Alpha(0.20)
+					}
+					actBtn.Background(swarxAnimateColor(c, actBtn, "toast-act-bg", actBg))
+					swarxApplyPressScale(c, actBtn)
 					actBtn.Children(func() {
 						ui.Text(c, ts.Action).FontSize(11).FontWeight(500).TextColor(t.Accent).SingleLine()
 					})
 				}
 				closeBtn := tp.CloseButton().Label("关闭提示").Size(24, 24).Justify(ui.Center).AlignItems(ui.Center).Radius(6)
+				closeBg := ui.Transparent
+				closeFg := t.TextMuted
+				if closeBtn.Pressed() {
+					closeBg = t.SurfacePressed
+					closeFg = t.Text
+				} else if closeBtn.Hovered() {
+					closeBg = t.SurfaceHover
+					closeFg = t.Text
+				}
+				closeBtn.Background(swarxAnimateColor(c, closeBtn, "toast-close-bg", closeBg))
+				swarxApplyPressScale(c, closeBtn)
 				closeBtn.Children(func() {
-					ui.Icon(c, iconClose).FontSize(13).TextColor(t.TextMuted)
+					ui.Icon(c, iconClose).FontSize(13).TextColor(swarxAnimateColor(c, closeBtn, "toast-close-fg", closeFg))
 				})
 			})
 		}
@@ -1782,7 +1878,8 @@ func (w *Workbench) renderReconnectBanner(c *ui.Context) {
 		leftPad = bar.Left
 	}
 	ui.Row(c.Key("reconnect-banner")).Padding(7, 12, 7, leftPad).Gap(8).AlignItems(ui.Center).
-		Background(p.DangerTint).BorderWidth(0, 0, 1, 0).BorderColor(t.Danger.Alpha(0.25)).FillWidth().Children(func() {
+		Background(p.DangerTint).BorderWidth(0, 0, 1, 0).BorderColor(t.Danger.Alpha(0.25)).FillWidth().
+		Transition(swarxBannerTransition()).Children(func() {
 		ui.Icon(c, iconAlert).FontSize(14).TextColor(t.Danger).Shrink(0)
 		ui.Text(c, msg).FontSize(12).TextColor(t.Text).SingleLine().Grow(1)
 		btn := ui.ButtonBase(c.Key("reconnect-btn")).
@@ -1791,13 +1888,14 @@ func (w *Workbench) renderReconnectBanner(c *ui.Context) {
 			Radius(6).
 			Border(1, p.Hairline).
 			Shrink(0)
+		btnBg := p.CardBg
 		if btn.Pressed() {
-			btn.Background(t.SurfacePressed)
+			btnBg = t.SurfacePressed
 		} else if btn.Hovered() {
-			btn.Background(t.SurfaceHover)
-		} else {
-			btn.Background(p.CardBg)
+			btnBg = t.SurfaceHover
 		}
+		btn.Background(swarxAnimateColor(c, btn, "reconnect-bg", btnBg))
+		swarxApplyPressScale(c, btn)
 		btn.Children(func() {
 			ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
 				ui.Icon(c, iconRefresh).FontSize(12).TextColor(t.Danger)
@@ -1956,24 +2054,33 @@ func (w *Workbench) renderLeftRail(c *ui.Context) {
 			topItem := w.uiAttentionQueue[0]
 			led := ledAttention
 			tint := p.WarningTint
+			hoverTint := t.Warning.Alpha(0.22)
 			keyFg := t.Warning
 			if topItem.Severity == SeverityDanger {
 				led = ledRedline
 				tint = p.DangerTint
+				hoverTint = t.Danger.Alpha(0.22)
 				keyFg = t.Danger
 			}
-			ui.Column(c.Key("global-jump-wrap")).Padding(4, 8, 2, 8).FillWidth().Children(func() {
+			ui.Column(c.Key("global-jump-wrap")).Padding(4, 8, 2, 8).FillWidth().
+				Transition(swarxBannerTransition()).Children(func() {
 				jump := ui.ButtonBase(c.Key("global-jump")).
 					Label("跳至下一个阻塞项").
 					Padding(5, 8).
 					Radius(7).
-					Background(tint).
 					FillWidth()
+				jBg := tint
+				if jump.Pressed() || jump.Hovered() {
+					jBg = hoverTint
+				}
+				jump.Background(swarxAnimateColor(c, jump, "jump-bg", jBg)).Border(1, keyFg.Alpha(0.18))
+				swarxApplyPressScale(c, jump)
 				jump.Children(func() {
 					ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
 						swarxLED(c, p, led)
 						ui.Text(c, fmt.Sprintf("%d 个待处理", len(w.uiAttentionQueue))).
-							FontSize(11).FontWeight(500).TextColor(t.Text).SingleLine().Grow(1)
+							FontSize(11).FontWeight(500).TextColor(t.Text).SingleLine().Grow(1).
+							ContentTransition(swarxNumericTransition())
 						ui.Text(c, "⌘J").Font("monospace").FontSize(10.5).TextColor(keyFg).SingleLine().Shrink(0)
 					})
 				})
@@ -1990,10 +2097,8 @@ func (w *Workbench) renderLeftRail(c *ui.Context) {
 					collapsed := w.collapsedProjects[g.Key]
 					ui.Column(c.Key("project-" + g.Key)).FillWidth().Gap(1).Children(func() {
 						ui.Row(c.Key("header")).FillWidth().Gap(2).AlignItems(ui.Center).Margin(4, 0, 1, 0).Children(func() {
-							chevron := iconChevronDown
 							action := "折叠项目 "
 							if collapsed {
-								chevron = iconChevronRight
 								action = "展开项目 "
 							}
 							folder := ui.ButtonBase(c.Key("fold")).
@@ -2005,15 +2110,22 @@ func (w *Workbench) renderLeftRail(c *ui.Context) {
 								Radius(6).
 								Label(action + g.locationLabel()).
 								Expanded(!collapsed)
+							fBg := ui.Transparent
+							fFg := t.TextMuted
 							if folder.Pressed() {
-								folder.Background(t.SurfacePressed)
+								fBg = t.SurfacePressed
+								fFg = t.Text
 							} else if folder.Hovered() {
-								folder.Background(t.SurfaceHover)
+								fBg = t.SurfaceHover
+								fFg = t.Text
 							}
+							folder.Background(swarxAnimateColor(c, folder, "fold-bg", fBg))
+							fFg = swarxAnimateColor(c, folder, "fold-fg", fFg)
 							folder.Children(func() {
-								ui.Icon(c, chevron).FontSize(10.5).TextColor(t.TextMuted).Shrink(0)
-								ui.Icon(c, iconFolder).FontSize(11.5).TextColor(t.TextMuted).Shrink(0)
-								ui.Text(c, g.Label).SingleLine().FontWeight(600).FontSize(11).TextColor(t.TextMuted).Grow(1)
+								chev := ui.Icon(c.Key("fold-chev"), iconChevronRight).FontSize(10.5).TextColor(fFg).Shrink(0)
+								swarxRotateChevron(c, chev, !collapsed)
+								ui.Icon(c, iconFolder).FontSize(11.5).TextColor(fFg).Shrink(0)
+								ui.Text(c, g.Label).SingleLine().FontWeight(600).FontSize(11).TextColor(fFg).Grow(1)
 							})
 							if folder.Clicked() {
 								w.collapsedProjects[g.Key] = !collapsed
@@ -2035,12 +2147,15 @@ func (w *Workbench) renderLeftRail(c *ui.Context) {
 							}
 						})
 						if !collapsed {
-							for _, vm := range g.Tasks {
-								w.renderConversationRow(c, p, vm)
-							}
-							if len(g.Archived) > 0 {
-								w.renderArchivedConversations(c, p, g)
-							}
+							ui.Column(c.Key("project-items-" + g.Key)).FillWidth().Gap(1).
+								Transition(swarxAccordionTransition()).Children(func() {
+								for _, vm := range g.Tasks {
+									w.renderConversationRow(c, p, vm)
+								}
+								if len(g.Archived) > 0 {
+									w.renderArchivedConversations(c, p, g)
+								}
+							})
 						}
 					})
 				}
@@ -2068,7 +2183,9 @@ func (w *Workbench) renderLeftRail(c *ui.Context) {
 					swarxLED(c, p, connLED)
 					ui.Text(c, connLabel).FontSize(10.5).TextColor(connTextCol).SingleLine()
 					if len(w.uiAttentionQueue) > 0 {
-						ui.Text(c, fmt.Sprintf("%d", len(w.uiAttentionQueue))).Font("monospace").FontSize(10.5).TextColor(p.LEDAttention).SingleLine()
+						ui.Text(c, fmt.Sprintf("%d", len(w.uiAttentionQueue))).
+							Font("monospace").FontSize(10.5).TextColor(p.LEDAttention).SingleLine().
+							ContentTransition(swarxNumericTransition())
 					}
 				})
 				if swarxIconButton(c.Key("rail-settings"), p, iconSettings, 22, "设置", false).Clicked() {
@@ -2088,10 +2205,8 @@ func (g railWorkspaceGroup) locationLabel() string {
 func (w *Workbench) renderArchivedConversations(c *ui.Context, p swarxPalette, g railWorkspaceGroup) {
 	t := c.Theme()
 	expanded := w.openArchivedProjects[g.Key]
-	chevron := iconChevronRight
 	action := "展开归档对话 "
 	if expanded {
-		chevron = iconChevronDown
 		action = "收起归档对话 "
 	}
 	archive := ui.ButtonBase(c.Key("archive")).
@@ -2103,22 +2218,33 @@ func (w *Workbench) renderArchivedConversations(c *ui.Context, p swarxPalette, g
 		Radius(6).
 		Label(action + g.locationLabel()).
 		Expanded(expanded)
+	archBg := ui.Transparent
+	archFg := t.TextMuted
 	if archive.Pressed() {
-		archive.Background(t.SurfacePressed)
+		archBg = t.SurfacePressed
+		archFg = t.Text
 	} else if archive.Hovered() {
-		archive.Background(t.SurfaceHover)
+		archBg = t.SurfaceHover
+		archFg = t.Text
 	}
+	archive.Background(swarxAnimateColor(c, archive, "arch-bg", archBg))
+	archFg = swarxAnimateColor(c, archive, "arch-fg", archFg)
 	archive.Children(func() {
-		ui.Icon(c, chevron).FontSize(12).TextColor(t.TextMuted).Shrink(0)
-		ui.Text(c, fmt.Sprintf("已归档 (%d)", len(g.Archived))).SingleLine().FontSize(11).TextColor(t.TextMuted)
+		chev := ui.Icon(c.Key("arch-chev"), iconChevronRight).FontSize(11).TextColor(archFg).Shrink(0)
+		swarxRotateChevron(c, chev, expanded)
+		ui.Text(c, fmt.Sprintf("已归档 (%d)", len(g.Archived))).SingleLine().FontSize(11).TextColor(archFg).
+			ContentTransition(swarxNumericTransition())
 	})
 	if archive.Clicked() {
 		w.openArchivedProjects[g.Key] = !expanded
 	}
 	if expanded {
-		for _, vm := range g.Archived {
-			w.renderConversationRow(c, p, vm)
-		}
+		ui.Column(c.Key("archive-items-" + g.Key)).FillWidth().Gap(1).
+			Transition(swarxAccordionTransition()).Children(func() {
+			for _, vm := range g.Archived {
+				w.renderConversationRow(c, p, vm)
+			}
+		})
 	}
 }
 
@@ -2131,12 +2257,20 @@ func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm rail
 	vis := w.railEntryVisual(vm)
 	offlineIdle := vis.Status == protocol.AgentTabIdle && vis.Offline
 
-	ui.Row(c.Key("conversation-" + rowKey)).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+	ui.Row(c.Key("conversation-" + rowKey)).FillWidth().Gap(4).AlignItems(ui.Center).
+		Transition(ui.ElementTransition{
+			Colors:       true,
+			Animation:    &swarxSpringSmooth,
+			ExitDuration: 130 * time.Millisecond,
+			ExitEase:     ui.EaseOut,
+			Enter:        &ui.Motion{Opacity: 0, X: -6},
+			Exit:         &ui.Motion{Opacity: 0, X: -6},
+		}).Children(func() {
 		row := ui.ButtonBase(c.Key("select")).
 			Grow(1).
 			Justify(ui.Start).
 			AlignItems(ui.Center).
-			Padding(5, 8).
+			Padding(5, 8, 5, 10).
 			Gap(6).
 			Radius(6).
 			Label(title)
@@ -2156,14 +2290,29 @@ func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm rail
 		default:
 			fg = t.TextMuted
 		}
+		bg = swarxAnimateColor(c, row, "rail-bg", bg)
+		fg = swarxAnimateColor(c, row, "rail-fg", fg)
 		row.Background(bg)
+		swarxApplyRowPress(c, row)
 		row.Children(func() {
+			if selected {
+				ui.Box(c.Key("rail-accent-" + rowKey)).
+					Absolute().Left(2).Top(5).Bottom(5).Width(2.5).
+					Radius(999).
+					Background(t.Accent).
+					PassThrough().
+					Transition(ui.ElementTransition{
+						Animation: &swarxSpringSnap,
+						Match:     railSelectionMatch{},
+					})
+			}
 			iconCol := t.TextMuted
 			if selected {
 				iconCol = t.Text
 			} else if offlineIdle {
 				iconCol = t.TextMuted.Alpha(0.60)
 			}
+			iconCol = swarxAnimateColor(c, row, "rail-ico", iconCol)
 			ui.Icon(c, agentIcon).FontSize(12.5).TextColor(iconCol).Shrink(0)
 			swarxTabLED(c, p, vis.Status, vis.Offline)
 			ui.Text(c, title).SingleLine().FontSize(11).FontWeight(fw).TextColor(fg).Grow(1)
@@ -2225,8 +2374,12 @@ func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm rail
 				Label("跳转处理 "+vm.Task.ID).
 				Padding(2, 7).
 				Radius(999).
-				Background(attnBg).
 				Shrink(0)
+			if attnBtn.Pressed() || attnBtn.Hovered() {
+				attnBg = attnFg.Alpha(0.22)
+			}
+			attnBtn.Background(swarxAnimateColor(c, attnBtn, "attn-bg", attnBg))
+			swarxApplyPressScale(c, attnBtn)
 			attnBtn.Children(func() {
 				ui.Text(c, a.ActionLabel).FontSize(10.5).FontWeight(500).SingleLine().TextColor(attnFg)
 			})
@@ -2260,18 +2413,23 @@ func (w *Workbench) renderInspectorToggleButton(c *ui.Context, p swarxPalette, k
 		Padding(3, 8).
 		Gap(5).
 		Radius(999).
-		Border(1, p.Hairline).
 		Shrink(0)
 	fg := t.TextMuted
 	bg := p.SurfaceSubtle
+	border := p.Hairline
 	if btn.Pressed() {
 		bg = t.SurfacePressed
 		fg = t.Text
+		border = p.BorderStrong
 	} else if btn.Hovered() {
 		bg = t.SurfaceHover
 		fg = t.Text
+		border = p.BorderStrong
 	}
-	btn.Background(bg).TextColor(fg)
+	bg = swarxAnimateColor(c, btn, "insp-bg", bg)
+	fg = swarxAnimateColor(c, btn, "insp-fg", fg)
+	border = swarxAnimateColor(c, btn, "insp-border", border)
+	btn.Background(bg).Border(1, border).TextColor(fg)
 	swarxApplyPressScale(c, btn)
 	btn.Children(func() {
 		ui.Icon(c, iconPanelRight).FontSize(12.5).TextColor(fg)
@@ -2282,9 +2440,11 @@ func (w *Workbench) renderInspectorToggleButton(c *ui.Context, p swarxPalette, k
 		}
 		ui.Text(c, "Swarm").FontSize(10.5).FontWeight(500).SingleLine().TextColor(fg)
 		if hasAttn {
-			ui.Text(c, fmt.Sprintf("%d", triageTotal)).Font("monospace").FontSize(10.5).FontWeight(600).SingleLine().TextColor(p.LEDAttention)
+			ui.Text(c, fmt.Sprintf("%d", triageTotal)).Font("monospace").FontSize(10.5).FontWeight(600).SingleLine().TextColor(p.LEDAttention).
+				ContentTransition(swarxNumericTransition())
 		} else if w.uiSnap != nil && len(w.uiSnap.Workers) > 0 {
-			ui.Text(c, fmt.Sprintf("%d", len(w.uiSnap.Workers))).Font("monospace").FontSize(10.5).SingleLine().TextColor(t.TextMuted)
+			ui.Text(c, fmt.Sprintf("%d", len(w.uiSnap.Workers))).Font("monospace").FontSize(10.5).SingleLine().TextColor(t.TextMuted).
+				ContentTransition(swarxNumericTransition())
 		}
 	})
 	if btn.Clicked() && inspectKey != "" {
@@ -2330,7 +2490,8 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 		owner := w.uiSnap.Task.LeadOwner
 		launchLead = func() { w.requestLeadLaunch(taskID, owner, leadAction, leadLabel) }
 	}
-	ui.Column(c).Fill().Children(func() {
+	ui.Column(c.Key("term-pane-root")).Fill().
+		Transition(swarxPanelSlideInTransition(-10)).Children(func() {
 		swarxHeaderBar(c, p, func() {
 			title := "终端"
 			agentLabel := ""
@@ -2383,11 +2544,13 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 				}
 			}
 			ui.Row(c.Key("term-hdr-title")).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
-				ui.Icon(c, leadIcon).FontSize(12.5).TextColor(t.TextMuted).Shrink(0)
+				ui.Icon(c.Key("term-hdr-ico"), leadIcon).FontSize(12.5).TextColor(t.TextMuted).Shrink(0).
+					ContentTransition(ui.ContentTransition{Animation: &swarxSpringSnap})
 				if wsName != "" {
-					ui.Text(c, wsName+" /").FontSize(11).TextColor(t.TextMuted).SingleLine()
+					ui.Text(c.Key("term-hdr-ws"), wsName+" /").FontSize(11).TextColor(t.TextMuted).SingleLine()
 				}
-				ui.Text(c, title).FontSize(11).FontWeight(600).TextColor(t.Text).SingleLine()
+				ui.Text(c.Key("term-hdr-name"), title).FontSize(11).FontWeight(600).TextColor(t.Text).SingleLine().
+					ContentTransition(ui.ContentTransition{Animation: &swarxSpringSnap})
 				if agentLabel != "" {
 					swarxPill(c.Key("term-hdr-agent"), agentLabel, t.TextMuted, p.SurfaceSubtle)
 				}
@@ -2446,7 +2609,8 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 		})
 
 		if notice, warn := w.terminalRecoveryNotice(); warn {
-			ui.Column(c.Key("term-recovery-notice")).FillWidth().Padding(8, 12).Background(p.WarningTint).Children(func() {
+			ui.Column(c.Key("term-recovery-notice")).FillWidth().Padding(8, 12).Background(p.WarningTint).
+				Transition(swarxBannerTransition()).Children(func() {
 				ui.Text(c, notice).FontSize(12).TextColor(t.Text).FillWidth().Wrap().Selectable()
 			})
 		}
@@ -2520,16 +2684,16 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 						if w.uiResumeIssue != "" {
 							label = "重试恢复"
 						}
-						if ui.PrimaryButton(c.Key("center-resume-bound"), label).Padding(6, 16).Clicked() {
+						if swarxPrimaryButton(c.Key("center-resume-bound"), p, label).Padding(6, 16).Clicked() {
 							w.resumeBoundSession(taskID)
 						}
-						if canOpen && ui.Button(c.Key("center-open-shell"), "打开空 Shell").Padding(6, 14).Clicked() {
+						if canOpen && swarxSecondaryButton(c.Key("center-open-shell"), p, "打开空 Shell").Padding(6, 14).Clicked() {
 							w.openTerminal(taskID, openShellTerminal)
 						}
-					} else if canOpen && ui.PrimaryButton(c.Key("center-open-shell"), "打开终端").Padding(6, 16).Clicked() {
+					} else if canOpen && swarxPrimaryButton(c.Key("center-open-shell"), p, "打开终端").Padding(6, 16).Clicked() {
 						w.openTerminal(taskID, startTerminal)
 					}
-					if launchLead != nil && ui.Button(c.Key("center-launch-lead"), leadLabel).Padding(6, 14).Clicked() {
+					if launchLead != nil && swarxSecondaryButton(c.Key("center-launch-lead"), p, leadLabel).Padding(6, 14).Clicked() {
 						launchLead()
 					}
 				}
@@ -2551,7 +2715,7 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 				if len(tabCopy.ResumeArgv) > 0 {
 					label = "恢复会话"
 				}
-				if ui.PrimaryButton(c.Key("center-start-tab-pty"), label).Padding(6, 16).Clicked() {
+				if swarxPrimaryButton(c.Key("center-start-tab-pty"), p, label).Padding(6, 16).Clicked() {
 					w.runAction(func(ctx context.Context) {
 						if err := w.startTabPTY(ctx, tabCopy, nil); err != nil {
 							w.setNotice(fmt.Sprintf("启动终端失败：%v", err))
@@ -2592,15 +2756,26 @@ func (w *Workbench) renderWorkerConsolePane(c *ui.Context, wk protocol.Worker) {
 	stFg, stBg := memberStatusPillColors(t, p, wk.Status)
 	driverIcon := agentIconFor(wk.Driver)
 
-	ui.Column(c.Key("worker-console-" + wk.ID)).Fill().Children(func() {
+	consoleRoot := ui.Column(c.Key("worker-console-" + wk.ID)).Fill().
+		ZIndex(1).
+		Transition(swarxWorkerConsoleTransition())
+	consoleRoot.Children(func() {
 		swarxHeaderBar(c.Key("console-hdr"), p, func() {
 			backBtn := swarxGhostButton(c.Key("console-back"), p, "", false).Label("回到主终端").Padding(3, 6)
 			backFg := t.TextMuted
 			if backBtn.Pressed() || backBtn.Hovered() {
 				backFg = t.Text
 			}
+			backFg = swarxAnimateColor(c, backBtn, "back-fg", backFg)
 			backBtn.Children(func() {
-				ui.Icon(c, iconArrowLeft).FontSize(13).TextColor(backFg)
+				arr := ui.Icon(c.Key("back-arr"), iconArrowLeft).FontSize(13).TextColor(backFg)
+				if !c.Preferences().ReduceMotion {
+					nudge := float32(0)
+					if backBtn.Hovered() {
+						nudge = -2
+					}
+					arr.AnimatePose(ui.Pose{X: nudge}, swarxSpringPress)
+				}
 				ui.Text(c, "回到主终端").FontSize(11).FontWeight(500).SingleLine().TextColor(backFg)
 			})
 			if backBtn.Clicked() {
@@ -2629,8 +2804,10 @@ func (w *Workbench) renderWorkerConsolePane(c *ui.Context, wk protocol.Worker) {
 			if !stats.Empty() {
 				ui.Row(c.Key("console-diffstat")).AlignItems(ui.Center).Padding(2, 7).Radius(999).
 					Background(p.SurfaceSubtle).Gap(4).Shrink(0).Children(func() {
-					ui.Text(c, fmt.Sprintf("+%d", stats.Added)).Font("monospace").FontSize(10.5).FontWeight(500).SingleLine().TextColor(p.AddedColor)
-					ui.Text(c, fmt.Sprintf("-%d", stats.Deleted)).Font("monospace").FontSize(10.5).FontWeight(500).SingleLine().TextColor(p.DeletedColor)
+					ui.Text(c, fmt.Sprintf("+%d", stats.Added)).Font("monospace").FontSize(10.5).FontWeight(500).SingleLine().TextColor(p.AddedColor).
+						ContentTransition(swarxNumericTransition())
+					ui.Text(c, fmt.Sprintf("-%d", stats.Deleted)).Font("monospace").FontSize(10.5).FontWeight(500).SingleLine().TextColor(p.DeletedColor).
+						ContentTransition(swarxNumericTransition())
 				})
 			}
 			w.renderInspectorToggleButton(c, p, "console-toggle-insp", taskID)
@@ -2667,8 +2844,13 @@ func (w *Workbench) renderWorkerConsolePane(c *ui.Context, wk protocol.Worker) {
 							subBtn := ui.ButtonBase(c.Key("console-unverified-submit")).
 								Padding(2, 7).
 								Radius(999).
-								Background(p.AccentTint).
 								Shrink(0)
+							subBg := p.AccentTint
+							if subBtn.Pressed() || subBtn.Hovered() {
+								subBg = t.Accent.Alpha(0.22)
+							}
+							subBtn.Background(swarxAnimateColor(c, subBtn, "sub-bg", subBg))
+							swarxApplyPressScale(c, subBtn)
 							subBtn.Children(func() {
 								ui.Text(c, fmt.Sprintf("待验收送验 #%d", rtState.UnverifiedSubmitSeq)).
 									FontSize(10.5).FontWeight(500).SingleLine().TextColor(t.Accent)

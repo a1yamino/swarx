@@ -434,7 +434,7 @@ func (w *Workbench) renderGraphFullscreenModal(c *ui.Context) {
 	if p.Dark {
 		modalBg = ui.RGBA(18, 20, 24, 0.92)
 	}
-	swarxGlassModal(c.Key("graph-modal"), p, &w.graphFullscreen, modalW, func() {
+	swarxGlassModal(c, "graph-modal", p, &w.graphFullscreen, modalW, func() {
 		ui.Column(c.Key("graph-modal-col")).FillWidth().Height(modalH).Background(modalBg).Children(func() {
 			swarxHeaderBar(c.Key("graph-modal-hdr"), p, func() {
 				ui.Icon(c, iconTabGraph).FontSize(13).TextColor(p.GraphActive)
@@ -488,22 +488,23 @@ func (w *Workbench) renderGraphToolbar(c *ui.Context, p swarxPalette, model swar
 		}
 
 		if w.graphFocusNode != "" {
-			chip := swarxGhostButton(c.Key("clear-focus"), p, "聚焦 @"+w.graphFocusNode+" ×", true).
-				Label("取消节点聚焦").
-				Padding(2, 7).
-				Tooltip("点击取消聚焦 @" + w.graphFocusNode)
-			if chip.Clicked() {
-				w.graphFocusNode = ""
-				w.requestRedraw()
-			}
+			ui.Box(c.Key("clear-focus-wrap")).Shrink(0).Transition(swarxBannerTransition()).Children(func() {
+				chip := swarxGhostButton(c.Key("clear-focus"), p, "聚焦 @"+w.graphFocusNode+" ×", true).
+					Label("取消节点聚焦").
+					Padding(2, 7).
+					Tooltip("点击取消聚焦 @" + w.graphFocusNode)
+				if chip.Clicked() {
+					w.graphFocusNode = ""
+					w.requestRedraw()
+				}
+			})
 		}
 
 		ui.Spacer(c)
 
-		zoomOutBtn := swarxGhostButton(c.Key("zoom-out"), p, "−", false).
+		zoomOutBtn := swarxGhostButton(c.Key("zoom-out"), p, "−", false, !w.graphFitMode && curZoom <= graphMinZoom+0.01).
 			Label("缩小拓扑").
-			Padding(2, 6).
-			Disabled(!w.graphFitMode && curZoom <= graphMinZoom+0.01)
+			Padding(2, 6)
 		if zoomOutBtn.Clicked() {
 			w.graphFitMode = false
 			w.graphZoom = clampFloat32(curZoom-graphZoomStep, graphMinZoom, graphMaxZoom)
@@ -514,20 +515,28 @@ func (w *Workbench) renderGraphToolbar(c *ui.Context, p swarxPalette, model swar
 		if w.graphFitMode {
 			zoomPctText = fmt.Sprintf("适配 %.0f%%", curZoom*100)
 		}
-		resetBtn := swarxGhostButton(c.Key("zoom-reset"), p, zoomPctText, false).
+		resetBtn := swarxGhostButton(c.Key("zoom-reset"), p, "", false).
 			Label("重置缩放").
 			Padding(2, 6).
 			Tooltip("恢复 100% 默认缩放")
+		resetFg := t.TextMuted
+		if resetBtn.Pressed() || resetBtn.Hovered() {
+			resetFg = t.Text
+		}
+		resetFg = swarxAnimateColor(c, resetBtn, "zoom-reset-fg", resetFg)
+		resetBtn.Children(func() {
+			ui.Text(c.Key("zoom-pct"), zoomPctText).Font("monospace").FontSize(10.5).FontWeight(500).SingleLine().TextColor(resetFg).
+				ContentTransition(swarxNumericTransition())
+		})
 		if resetBtn.Clicked() {
 			w.graphFitMode = false
 			w.graphZoom = 0
 			w.requestRedraw()
 		}
 
-		zoomInBtn := swarxGhostButton(c.Key("zoom-in"), p, "+", false).
+		zoomInBtn := swarxGhostButton(c.Key("zoom-in"), p, "+", false, !w.graphFitMode && curZoom >= graphMaxZoom-0.01).
 			Label("放大拓扑").
-			Padding(2, 6).
-			Disabled(!w.graphFitMode && curZoom >= graphMaxZoom-0.01)
+			Padding(2, 6)
 		if zoomInBtn.Clicked() {
 			w.graphFitMode = false
 			w.graphZoom = clampFloat32(curZoom+graphZoomStep, graphMinZoom, graphMaxZoom)
@@ -1075,7 +1084,14 @@ func (w *Workbench) renderGraphCanvas(c *ui.Context, p swarxPalette, model swarm
 			return
 		}
 
-		zoom := w.graphEffectiveZoom(model, vpW, vpH)
+		targetZoom := w.graphEffectiveZoom(model, vpW, vpH)
+		zoom := targetZoom
+		if !c.Preferences().ReduceMotion {
+			zoom = scroller.AnimateTo("graph-zoom", targetZoom, swarxSpringSmooth)
+			if zoom <= 0.1 {
+				zoom = targetZoom
+			}
+		}
 		worldW := max(float32(1), model.WorldW*zoom)
 		worldH := max(float32(1), model.WorldH*zoom)
 		canvasW := max(vpW, worldW)
@@ -1255,18 +1271,46 @@ func (w *Workbench) renderGraphCanvas(c *ui.Context, p swarxPalette, model swarm
 				borderW := float32(1)
 				bg := p.CardBg
 				textCol := t.Text
+				opacity := float32(1)
 				if isDimNode {
 					border = p.Hairline
 					textCol = t.TextMuted
+					opacity = 0.48
 				} else if activeEndpoints[n.ID] || isFocusedNode {
 					border = p.GraphActive
 					borderW = 1.5
 				}
 				if hovered {
 					bg = t.SurfaceHover
+					opacity = 1
 				}
+				bg = swarxAnimateColor(c, capsule, "node-bg", bg)
+				border = swarxAnimateColor(c, capsule, "node-border", border)
+				textCol = swarxAnimateColor(c, capsule, "node-fg", textCol)
 				capsule.Background(bg).Border(borderW, border)
-				swarxApplyPressScale(c, capsule)
+				shadowCol := ui.Transparent
+				if hovered || isFocusedNode {
+					capsule.ZIndex(1)
+					shadowAlpha := float32(0.14)
+					if p.Dark {
+						shadowAlpha = 0.36
+					}
+					shadowCol = ui.RGBA(0, 0, 0, shadowAlpha)
+				}
+				if sh := swarxAnimateColor(c, capsule, "node-shadow", shadowCol); sh.A > 0 {
+					capsule.Shadow(0, 4, 14, 0, sh)
+				}
+				fade := 1 - opacity
+				pose := ui.Pose{Scale: 1, Fade: fade}
+				if !c.Preferences().ReduceMotion {
+					switch {
+					case capsule.Pressed():
+						pose = ui.Pose{Y: 0.5, Scale: 0.97, Fade: fade}
+					case hovered:
+						pose = ui.Pose{Y: -1.5, Scale: 1.02, Fade: fade}
+					}
+				}
+				capsule.AnimatePose(pose, swarxSpringPress)
 				capsule.Children(func() {
 					ui.Row(c).Gap(gap).AlignItems(ui.Center).Fill().Children(func() {
 						ui.Text(c, n.Label).FontSize(fontSz).FontWeight(600).TextColor(textCol).
@@ -1364,19 +1408,20 @@ func (w *Workbench) renderGraphReplayBar(c *ui.Context, p swarxPalette, model sw
 		canPrev := model.StepIndex > 1
 		canNext := model.StepIndex > 0 && model.StepIndex < model.TotalSteps
 
-		prevBtn := swarxIconButton(c.Key("prev"), p, iconChevronLeft, 22, "拓扑上一步", false).Disabled(!canPrev)
+		prevBtn := swarxIconButton(c.Key("prev"), p, iconChevronLeft, 22, "拓扑上一步", false, !canPrev)
 		if prevBtn.Clicked() && canPrev {
 			w.graphStep = model.StepIndex - 1
 			w.requestRedraw()
 		}
-		nextBtn := swarxIconButton(c.Key("next"), p, iconChevronRight, 22, "拓扑下一步", false).Disabled(!canNext)
+		nextBtn := swarxIconButton(c.Key("next"), p, iconChevronRight, 22, "拓扑下一步", false, !canNext)
 		if nextBtn.Clicked() && canNext {
 			w.graphStep = model.StepIndex + 1
 			w.requestRedraw()
 		}
 
 		ui.Text(c, fmt.Sprintf("%d / %d", model.StepIndex, model.TotalSteps)).
-			Font("monospace").FontSize(10.5).FontWeight(600).TextColor(t.TextMuted).SingleLine().Shrink(0)
+			Font("monospace").FontSize(10.5).FontWeight(600).TextColor(t.TextMuted).SingleLine().Shrink(0).
+			ContentTransition(swarxNumericTransition())
 
 		ui.Box(c).Width(1).Height(12).Background(p.Hairline).Shrink(0)
 
@@ -1398,9 +1443,14 @@ func (w *Workbench) renderGraphReplayBar(c *ui.Context, p swarxPalette, model sw
 			jump := ui.ButtonBase(c.Key("jump-post")).
 				Label("跳转拓扑对应消息 #"+fmt.Sprintf("%d", ap.Seq)).
 				Padding(2, 6).Radius(5).Grow(1)
-			if jump.Hovered() {
-				jump.Background(t.SurfaceHover)
+			jBg := ui.Transparent
+			if jump.Pressed() {
+				jBg = t.SurfacePressed
+			} else if jump.Hovered() {
+				jBg = t.SurfaceHover
 			}
+			jump.Background(swarxAnimateColor(c, jump, "jump-bg", jBg))
+			swarxApplyRowPress(c, jump)
 			jump.Children(func() {
 				ui.Text(c, summary).FontSize(10.5).TextColor(t.Text).SingleLine().TruncateMiddle().Grow(1)
 			})

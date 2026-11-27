@@ -63,7 +63,7 @@ func (w *Workbench) renderConversationComposer(c *ui.Context) {
 				if pathInput.Submitted() {
 					w.submitConversationComposer()
 				}
-				if swarxSecondaryButton(c.Key("choose"), p, "选择目录").Disabled(draft.busy || w.projectPickerOpen).Clicked() {
+				if swarxSecondaryButton(c.Key("choose"), p, "选择目录", draft.busy || w.projectPickerOpen).Clicked() {
 					w.pickProjectDir(draft.workspace, func(path string, err error) {
 						if err != nil {
 							draft.issue = fmt.Sprintf("选择项目目录失败：%v", err)
@@ -78,15 +78,9 @@ func (w *Workbench) renderConversationComposer(c *ui.Context) {
 				ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
 					ui.Text(c, "最近目录").FontSize(11).TextColor(t.TextMuted)
 					for i, dir := range w.uiRecentWorkspaces {
-						chip := ui.ButtonBase(c.Key(fmt.Sprintf("recent-%d", i))).
-							Label("使用目录 "+dir).Padding(3, 8).Radius(999).
-							Background(p.SurfaceSubtle).Border(1, p.Hairline).
-							Disabled(draft.busy)
-						if chip.Hovered() && !draft.busy {
-							chip.Background(t.SurfaceHover)
-						}
+						chip, fg := swarxInteractiveChip(c.Key(fmt.Sprintf("recent-%d", i)), p, "使用目录 "+dir, draft.workspace == dir, draft.busy)
 						chip.Children(func() {
-							ui.Text(c, filepath.Base(dir)).FontSize(11).SingleLine().TextColor(t.Text)
+							ui.Text(c, filepath.Base(dir)).FontSize(11).SingleLine().TextColor(fg)
 						})
 						if chip.Clicked() {
 							draft.workspace = dir
@@ -127,11 +121,17 @@ func (w *Workbench) renderConversationComposer(c *ui.Context) {
 					if qt.isCur {
 						bg = p.SelectionBg
 						border = t.Accent
+					} else if btn.Pressed() && !draft.busy {
+						bg = t.SurfacePressed
+						border = p.BorderStrong
 					} else if btn.Hovered() && !draft.busy {
 						bg = t.SurfaceHover
+						border = p.BorderStrong
 					}
 					bg = swarxAnimateColor(c, btn, "ql-bg", bg)
+					border = swarxAnimateColor(c, btn, "ql-bd", border)
 					btn.Background(bg).Border(1, border)
+					swarxApplyTilePose(c, btn, !draft.busy)
 					btn.Children(func() {
 						ui.Column(c).Gap(3).FillWidth().AlignItems(ui.Center).Children(func() {
 							ui.Icon(c, qt.icon).FontSize(14).TextColor(t.Text)
@@ -313,7 +313,7 @@ func (w *Workbench) renderMemberComposer(c *ui.Context) {
 		ui.Column(c).Gap(6).FillWidth().Children(func() {
 			ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
 				swarxSectionLabel(c, "成员预设").Grow(1)
-				if swarxGhostButton(c.Key("settings"), p, "管理预设", false).Disabled(draft.busy).Clicked() {
+				if swarxGhostButton(c.Key("settings"), p, "管理预设", false, draft.busy).Clicked() {
 					w.showProfiles(snap.Workspace.RootPath, snap.Task.LeadAgent)
 				}
 			})
@@ -322,7 +322,7 @@ func (w *Workbench) renderMemberComposer(c *ui.Context) {
 			if w.uiProfilesError != "" {
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 					ui.Text(c, "加载成员预设失败："+w.uiProfilesError).TextColor(t.Danger).FontSize(12).Wrap().Grow(1)
-					if ui.Button(c.Key("reload-profiles"), "重试").Disabled(draft.busy).Clicked() {
+					if swarxSecondaryButton(c.Key("reload-profiles"), p, "重试", draft.busy).Clicked() {
 						w.refreshMemberProfiles(draft.taskID)
 					}
 				})
@@ -505,16 +505,18 @@ func (w *Workbench) renderComposerActions(c *ui.Context, label, busyLabel string
 	draft := &w.taskComposer
 	p := swarxPaletteOf(c)
 	if draft.issue != "" {
-		ui.Text(c, draft.issue).FontSize(12).TextColor(c.Theme().Danger).Wrap()
+		ui.Row(c.Key("composer-issue")).FillWidth().Transition(swarxBannerTransition()).Children(func() {
+			ui.Text(c, draft.issue).FontSize(12).TextColor(c.Theme().Danger).Wrap().Grow(1)
+		})
 	}
 	if draft.busy {
 		label = busyLabel
 	}
 	ui.Row(c).Gap(10).Justify(ui.End).FillWidth().Padding(6, 0, 0, 0).Children(func() {
-		if swarxSecondaryButton(c.Key("cancel"), p, "返回").Disabled(draft.busy).Clicked() {
+		if swarxSecondaryButton(c.Key("cancel"), p, "返回", draft.busy).Clicked() {
 			w.closePage()
 		}
-		if swarxPrimaryButton(c.Key("submit"), p, label).Disabled(draft.busy || blocked).Clicked() {
+		if swarxPrimaryButton(c.Key("submit"), p, label, draft.busy || blocked).Clicked() {
 			submit()
 		}
 	})

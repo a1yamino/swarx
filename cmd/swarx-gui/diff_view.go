@@ -372,25 +372,8 @@ func (w *Workbench) renderDiffTab(c *ui.Context) {
 							label = "@" + diff.WorkerName + " · " + diff.BranchName
 						}
 						active := selectedBranch && preview.branch == diff.BranchName
-						btn := ui.ButtonBase(c.Key(fmt.Sprintf("pill-%d-%s", i, diff.BranchName))).
-							Label("切换分支 Diff "+diff.BranchName).Padding(2, 8).Radius(999)
-						bg := p.SurfaceSubtle
-						fg := t.TextMuted
-						border := p.Hairline
-						switch {
-						case active:
-							bg = p.SelectionBg
-							fg = t.Text
-							border = p.BorderStrong
-						case btn.Pressed():
-							bg = t.SurfacePressed
-							fg = t.Text
-						case btn.Hovered():
-							bg = t.SurfaceHover
-							fg = t.Text
-						}
-						btn.Background(bg).Border(1, border).TextColor(fg)
-						btn.Children(func() {
+						btn, fg := swarxInteractiveChip(c.Key(fmt.Sprintf("pill-%d-%s", i, diff.BranchName)), p, "切换分支 Diff "+diff.BranchName, active)
+						btn.Padding(2, 8).Children(func() {
 							ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
 								ui.Icon(c, agentIconFor(w.workerDriverByIDOrName(diff.WorkerID, diff.WorkerName))).FontSize(11).TextColor(fg)
 								ui.Text(c, label).FontSize(10.5).FontWeight(500).SingleLine().TextColor(fg)
@@ -479,11 +462,19 @@ func (w *Workbench) renderDiffTab(c *ui.Context) {
 										}
 										chip := ui.ButtonBase(dc.Key(fmt.Sprintf("chip-%d", fi))).
 											Label(chipLabel).
-											Padding(2, 7).Radius(5).
-											Background(p.SurfaceSubtle).Border(1, p.Hairline)
-										if chip.Hovered() {
-											chip.Background(t.SurfaceHover)
+											Padding(2, 7).Radius(5)
+										chipBg := p.SurfaceSubtle
+										chipBorder := p.Hairline
+										if chip.Pressed() {
+											chipBg = t.SurfacePressed
+											chipBorder = p.BorderStrong
+										} else if chip.Hovered() {
+											chipBg = t.SurfaceHover
+											chipBorder = p.BorderStrong
 										}
+										chip.Background(swarxAnimateColor(dc, chip, "chip-bg", chipBg)).
+											Border(1, swarxAnimateColor(dc, chip, "chip-bd", chipBorder))
+										swarxApplyPressScale(dc, chip)
 										chip.Children(func() {
 											ui.Text(dc, chipLabel).Font("monospace").FontSize(10.5).SingleLine().TextColor(t.Text)
 										})
@@ -506,7 +497,12 @@ func (w *Workbench) renderDiffTab(c *ui.Context) {
 							for fi, f := range files {
 								file := f
 								fc := dc.Key(fmt.Sprintf("file-%d-%s", fi, file.Path))
-								card := ui.Column(fc).FillWidth().Radius(8).Background(p.CardBg).Border(1, p.Hairline).Padding(6, 8).Gap(4)
+								card := ui.Column(fc).FillWidth().Radius(8).Background(p.CardBg).Padding(6, 8).Gap(4)
+								cardBorder := p.Hairline
+								if card.Hovered() {
+									cardBorder = p.BorderStrong
+								}
+								card.Border(1, swarxAnimateColor(fc, card, "file-bd", cardBorder))
 								if revealFile == fi {
 									card.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollStart})
 								}
@@ -546,15 +542,15 @@ func (w *Workbench) renderDiffTab(c *ui.Context) {
 		// Bottom docked Merge & Reject bar.
 		if w.uiSnap != nil && !w.uiSnap.Task.Status.Terminal() && isSingleScope && (matchedMerge != nil || targetWorker != "") {
 			ui.Column(c.Key("diff-bottom-dock")).Padding(8, 10).Gap(6).FillWidth().
-				BorderWidth(1, 0, 0, 0).BorderColor(p.Hairline).Children(func() {
+				BorderWidth(1, 0, 0, 0).BorderColor(p.Hairline).
+				Transition(swarxDockSlideUpTransition()).Children(func() {
 				if matchedMerge != nil {
 					m := *matchedMerge
 					mergeKey := w.uiTaskID + "|" + m.WorkerID + "|" + m.BranchName
 					merging := w.review.mergesPending[mergeKey]
 					ui.Row(c.Key("diff-merge-row")).Gap(6).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
-						mergeBtn := swarxPrimaryButton(c.Key("diff-merge-once"), p, "").
-							Label("Diff 仅本次合入 " + m.BranchName).
-							Disabled(merging)
+						mergeBtn := swarxPrimaryButton(c.Key("diff-merge-once"), p, "", merging).
+							Label("Diff 仅本次合入 " + m.BranchName)
 						mergeBtn.Children(func() {
 							ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
 								ui.Icon(c, iconGitMerge).FontSize(12).TextColor(p.PrimaryBtnFg)
@@ -566,9 +562,8 @@ func (w *Workbench) renderDiffTab(c *ui.Context) {
 							w.mergeBranch(w.uiTaskID, m, false)
 						}
 						if !w.uiSnap.Task.AllowLeadMerge {
-							allowBtn := swarxSecondaryButton(c.Key("diff-merge-allow"), p, "合入并开启持续代合入").
-								Label("Diff 合入并开启持续代合入 " + m.BranchName).
-								Disabled(merging)
+							allowBtn := swarxSecondaryButton(c.Key("diff-merge-allow"), p, "合入并开启持续代合入", merging).
+								Label("Diff 合入并开启持续代合入 " + m.BranchName)
 							if allowBtn.Clicked() {
 								w.mergeBranch(w.uiTaskID, m, true)
 							}
@@ -588,21 +583,27 @@ func (w *Workbench) renderDiffTab(c *ui.Context) {
 							Label("发送打回意见").
 							Padding(5, 9).Radius(7).
 							Disabled(rejectDisabled)
-						if rejectDisabled {
-							rejectBtn.Background(p.SurfaceSubtle).Border(1, p.Hairline)
-							rejectBtn.Children(func() {
-								ui.Text(c, "打回修改").FontSize(11).FontWeight(500).SingleLine().TextColor(t.TextMuted)
-							})
-						} else {
-							bg := p.DangerTint
-							if rejectBtn.Hovered() {
-								bg = t.Danger.Alpha(0.22)
-							}
-							rejectBtn.Background(bg).Border(1, t.Danger.Alpha(0.28))
-							rejectBtn.Children(func() {
-								ui.Text(c, "打回修改").FontSize(11).FontWeight(500).SingleLine().TextColor(t.Danger)
-							})
+						rejBg := p.DangerTint
+						rejBorder := t.Danger.Alpha(0.28)
+						rejFg := t.Danger
+						switch {
+						case rejectDisabled:
+							rejBg = p.SurfaceSubtle
+							rejBorder = p.Hairline
+							rejFg = t.TextMuted
+						case rejectBtn.Pressed():
+							rejBg = t.Danger.Alpha(0.28)
+						case rejectBtn.Hovered():
+							rejBg = t.Danger.Alpha(0.22)
 						}
+						rejBg = swarxAnimateColor(c, rejectBtn, "rej-bg", rejBg)
+						rejBorder = swarxAnimateColor(c, rejectBtn, "rej-bd", rejBorder)
+						rejFg = swarxAnimateColor(c, rejectBtn, "rej-fg", rejFg)
+						rejectBtn.Background(rejBg).Border(1, rejBorder)
+						swarxApplyPressScale(c, rejectBtn)
+						rejectBtn.Children(func() {
+							ui.Text(c, "打回修改").FontSize(11).FontWeight(500).SingleLine().TextColor(rejFg)
+						})
 						if rejectBtn.Clicked() || in.Submitted() {
 							w.sendDiffRejection(w.uiTaskID, targetWorker, branchName, headSHA, w.diffRejectDraft)
 						}
@@ -666,7 +667,7 @@ func (w *Workbench) renderFullDiff(c *ui.Context) {
 	}
 	p := swarxPaletteOf(c)
 	open := true
-	swarxGlassModal(c.Key("full-diff"), p, &open, 840, func() {
+	swarxGlassModal(c, "full-diff", p, &open, 840, func() {
 		ui.Column(c.Key("full-diff-body")).FillWidth().MaxHeight(640).Children(func() {
 			swarxHeaderBar(c, p, func() {
 				ui.Text(c, "完整 Diff").FontSize(12.5).FontWeight(600).Grow(1)

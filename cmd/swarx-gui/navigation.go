@@ -155,10 +155,13 @@ func (w *Workbench) renderWelcome(c *ui.Context) {
 	bar := c.TitleBar()
 	ui.Column(c).Fill().Children(func() {
 		ui.Box(c).Height(max(bar.Height, swarxHeaderHeight)).FillWidth().DragWindow()
-		ui.Column(c).Grow(1).FillWidth().Padding(32).AlignItems(ui.Center).Justify(ui.Center).Gap(16).Children(func() {
-			squircle := ui.Box(c).Size(68, 68).Radius(18).
+		hero := ui.Column(c.Key("welcome-hero")).Grow(1).FillWidth().Padding(32).AlignItems(ui.Center).Justify(ui.Center).Gap(16)
+		swarxApplyEnterPose(c, hero, ui.Pose{Y: 10, Fade: 1}, swarxSpringSmooth)
+		hero.Children(func() {
+			squircle := ui.Box(c.Key("welcome-mark")).Size(68, 68).Radius(18).
 				AlignItems(ui.Center).Justify(ui.Center)
 			swarxGlassSurface(c, squircle, p, 18)
+			swarxApplyTilePose(c, squircle, true)
 			squircle.Children(func() {
 				ui.Icon(c, iconSwarxConstellation).FontSize(30).TextColor(t.Text)
 			})
@@ -171,16 +174,11 @@ func (w *Workbench) renderWelcome(c *ui.Context) {
 					limit := min(len(w.uiRecentWorkspaces), 4)
 					for i := 0; i < limit; i++ {
 						dir := w.uiRecentWorkspaces[i]
-						chip := ui.ButtonBase(c.Key(fmt.Sprintf("welcome-ws-%d", i))).
-							Label("打开目录 " + dir).
-							Padding(4, 10).Gap(5).Radius(999).
-							Background(p.SurfaceSubtle).Border(1, p.Hairline)
-						if chip.Hovered() {
-							chip.Background(t.SurfaceHover)
-						}
+						chip, fg := swarxInteractiveChip(c.Key(fmt.Sprintf("welcome-ws-%d", i)), p, "打开目录 "+dir, false)
+						chip.Padding(4, 10)
 						chip.Children(func() {
 							ui.Icon(c, iconFolder).FontSize(11).TextColor(t.TextMuted)
-							ui.Text(c, filepath.Base(dir)).FontSize(11).SingleLine().TextColor(t.Text)
+							ui.Text(c, filepath.Base(dir)).FontSize(11).SingleLine().TextColor(fg)
 						})
 						if chip.Clicked() {
 							w.openConversationComposer(dir)

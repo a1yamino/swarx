@@ -256,14 +256,23 @@ func (w *Workbench) TrayView(c *ui.Context) {
 					badgeFg = p.LEDRedline
 					badgeBg = p.DangerTint
 				}
-				swarxPill(c, fmt.Sprintf("%d 阻塞", triage.Total), badgeFg, badgeBg)
+				ui.Row(c.Key("tray-block-pill")).AlignItems(ui.Center).Padding(2, 7).Radius(999).Background(badgeBg).Shrink(0).
+					Transition(swarxBannerTransition()).Children(func() {
+					ui.Text(c, fmt.Sprintf("%d 阻塞", triage.Total)).FontSize(10.5).FontWeight(500).SingleLine().TextColor(badgeFg).
+						ContentTransition(swarxNumericTransition())
+				})
 			}
 			ui.Spacer(c)
 			escBtn := ui.ButtonBase(c.Key("tray-esc")).Label("关闭菜单栏浮层").
-				Padding(2, 6).Radius(5).Background(p.SurfaceSubtle).Border(1, p.Hairline)
-			if escBtn.Hovered() {
-				escBtn.Background(t.SurfaceHover)
+				Padding(2, 6).Radius(5).Border(1, p.Hairline)
+			escBg := p.SurfaceSubtle
+			if escBtn.Pressed() {
+				escBg = t.SurfacePressed
+			} else if escBtn.Hovered() {
+				escBg = t.SurfaceHover
 			}
+			escBtn.Background(swarxAnimateColor(c, escBtn, "esc-bg", escBg))
+			swarxApplyPressScale(c, escBtn)
 			escBtn.Children(func() {
 				ui.Text(c, "Esc").Font("monospace").FontSize(10.5).TextColor(t.TextMuted).SingleLine()
 			})
@@ -316,9 +325,14 @@ func (w *Workbench) TrayView(c *ui.Context) {
 			ui.Text(c, connText).FontSize(10.5).TextColor(t.TextMuted).SingleLine().Grow(1)
 			openBtn := ui.ButtonBase(c.Key("tray-open-workbench")).Label("打开工作台").
 				Padding(2, 7).Gap(4).Radius(5)
-			if openBtn.Hovered() {
-				openBtn.Background(t.SurfaceHover)
+			openBg := ui.Transparent
+			if openBtn.Pressed() {
+				openBg = t.SurfacePressed
+			} else if openBtn.Hovered() {
+				openBg = t.SurfaceHover
 			}
+			openBtn.Background(swarxAnimateColor(c, openBtn, "open-wb-bg", openBg))
+			swarxApplyPressScale(c, openBtn)
 			openBtn.Children(func() {
 				ui.Icon(c, iconExternal).FontSize(11).TextColor(t.TextMuted)
 				ui.Text(c, "打开工作台").FontSize(11).FontWeight(500).TextColor(t.Text).SingleLine()
@@ -332,7 +346,7 @@ func (w *Workbench) TrayView(c *ui.Context) {
 
 func (w *Workbench) renderTrayPermCard(c *ui.Context, p swarxPalette, item trayPermItem) {
 	t := c.Theme()
-	ui.Row(c).FillWidth().BorderWidth(0, 0, 1, 0).BorderColor(p.Hairline).Children(func() {
+	ui.Row(c).FillWidth().BorderWidth(0, 0, 1, 0).BorderColor(p.Hairline).Transition(swarxCardTransition()).Children(func() {
 		ui.Box(c).Width(2.5).FillHeight().Background(p.LEDAttention).Shrink(0)
 		ui.Column(c).Grow(1).Padding(10, 12).Gap(6).Children(func() {
 			ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
@@ -380,7 +394,7 @@ func (w *Workbench) renderTrayPermCard(c *ui.Context, p swarxPalette, item trayP
 
 func (w *Workbench) renderTrayClarifyCard(c *ui.Context, p swarxPalette, item trayClarifyItem) {
 	t := c.Theme()
-	ui.Row(c).FillWidth().BorderWidth(0, 0, 1, 0).BorderColor(p.Hairline).Children(func() {
+	ui.Row(c).FillWidth().BorderWidth(0, 0, 1, 0).BorderColor(p.Hairline).Transition(swarxCardTransition()).Children(func() {
 		ui.Box(c).Width(2.5).FillHeight().Background(t.Warning).Shrink(0)
 		ui.Column(c).Grow(1).Padding(10, 12).Gap(6).Children(func() {
 			ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
@@ -436,7 +450,7 @@ func (w *Workbench) renderTrayMergeCard(c *ui.Context, p swarxPalette, item tray
 	if branchText == "" {
 		branchText = item.Merge.WorkerName
 	}
-	ui.Row(c).FillWidth().BorderWidth(0, 0, 1, 0).BorderColor(p.Hairline).Children(func() {
+	ui.Row(c).FillWidth().BorderWidth(0, 0, 1, 0).BorderColor(p.Hairline).Transition(swarxCardTransition()).Children(func() {
 		ui.Box(c).Width(2.5).FillHeight().Background(stripe).Shrink(0)
 		ui.Column(c).Grow(1).Padding(10, 12).Gap(6).Children(func() {
 			ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
@@ -474,7 +488,7 @@ func (w *Workbench) renderTrayMergeCard(c *ui.Context, p swarxPalette, item tray
 
 func (w *Workbench) renderTrayWorkerCard(c *ui.Context, p swarxPalette, item trayWorkerItem) {
 	t := c.Theme()
-	ui.Row(c).FillWidth().BorderWidth(0, 0, 1, 0).BorderColor(p.Hairline).Children(func() {
+	ui.Row(c).FillWidth().BorderWidth(0, 0, 1, 0).BorderColor(p.Hairline).Transition(swarxCardTransition()).Children(func() {
 		ui.Box(c).Width(2.5).FillHeight().Background(p.LEDRedline).Shrink(0)
 		ui.Column(c).Grow(1).Padding(10, 12).Gap(6).Children(func() {
 			ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {

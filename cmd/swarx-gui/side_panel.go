@@ -120,8 +120,16 @@ func (w *Workbench) renderSidePanel(c *ui.Context) {
 	t := c.Theme()
 	p := swarxPaletteOf(c)
 	triage := w.collectTriageData(nil)
+	if w.sideTab != w.prevSideTab {
+		if w.sideTab > w.prevSideTab {
+			w.sideTabDir = 1
+		} else {
+			w.sideTabDir = -1
+		}
+		w.prevSideTab = w.sideTab
+	}
 
-	ui.Column(c).Fill().Background(p.InspectorBg).Children(func() {
+	ui.Column(c.Key("side-panel-root")).Fill().Background(p.InspectorBg).Children(func() {
 		swarxHeaderBar(c.Key("side-tabs"), p, func() {
 			tabs := []struct {
 				label   string
@@ -145,25 +153,47 @@ func (w *Workbench) renderSidePanel(c *ui.Context) {
 				for i, tab := range tabs {
 					s := seg.Segment(i)
 					active := w.sideTab == i
-					bg := ui.Transparent
+					hoverBg := ui.Transparent
 					fg := t.TextMuted
 					switch {
 					case active:
-						bg = p.ActiveSegmentBg
 						fg = p.ActiveSegmentFg
 					case s.Pressed():
-						bg = t.SurfacePressed
+						hoverBg = t.SurfacePressed
 						fg = t.Text
 					case s.Hovered():
-						bg = t.SurfaceHover
+						hoverBg = t.SurfaceHover
 						fg = t.Text
 					}
+					hoverBg = swarxAnimateColor(c, s, "seg-bg", hoverBg)
+					fg = swarxAnimateColor(c, s, "seg-fg", fg)
 					s.Size(26, 20).
 						Radius(5).
-						Background(bg).
+						Background(hoverBg).
 						Label(tab.label).
 						Tooltip(tab.tooltip)
+					if active {
+						s.ZIndex(-1)
+					}
+					swarxApplyPressScale(c, s)
 					s.Children(func() {
+						if active {
+							shadowAlpha := float32(0.14)
+							if p.Dark {
+								shadowAlpha = 0.28
+							}
+							ui.Box(c.Key(fmt.Sprintf("side-tab-pill-%d", i))).
+								Absolute().Left(0).Top(0).Right(0).Bottom(0).
+								ZIndex(-1).
+								Radius(5).
+								Background(p.ActiveSegmentBg).
+								Shadow(0, 1, 4, 0, ui.RGBA(0, 0, 0, shadowAlpha)).
+								PassThrough().
+								Transition(ui.ElementTransition{
+									Animation: &swarxSpringSnap,
+									Match:     sideTabIndicatorMatch{},
+								})
+						}
 						ui.Icon(c, tab.icon).FontSize(12.5).TextColor(fg)
 					})
 				}
@@ -171,24 +201,29 @@ func (w *Workbench) renderSidePanel(c *ui.Context) {
 
 			if triage.total > 0 && w.sideTab != sideTabBoard {
 				label := fmt.Sprintf("待办 %d", triage.total)
-				btn := ui.ButtonBase(c.Key("side-tasks")).
-					Label(label).
-					Padding(2, 7).
-					Radius(999).
-					Shrink(0)
-				bg := p.WarningTint
-				if btn.Pressed() || btn.Hovered() {
-					bg = t.Warning.Alpha(0.22)
-				}
-				btn.Background(bg).Children(func() {
-					ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-						swarxLED(c, p, ledAttention)
-						ui.Text(c, label).FontSize(10.5).FontWeight(600).SingleLine().TextColor(t.Warning)
+				ui.Box(c.Key("side-tasks-wrap")).Shrink(0).Transition(swarxBannerTransition()).Children(func() {
+					btn := ui.ButtonBase(c.Key("side-tasks")).
+						Label(label).
+						Padding(2, 7).
+						Radius(999).
+						Shrink(0)
+					bg := p.WarningTint
+					if btn.Pressed() || btn.Hovered() {
+						bg = t.Warning.Alpha(0.22)
+					}
+					btn.Background(swarxAnimateColor(c, btn, "triage-pill-bg", bg))
+					swarxApplyPressScale(c, btn)
+					btn.Children(func() {
+						ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+							swarxLED(c, p, ledAttention)
+							ui.Text(c, label).FontSize(10.5).FontWeight(600).SingleLine().TextColor(t.Warning).
+								ContentTransition(swarxNumericTransition())
+						})
 					})
+					if btn.Clicked() {
+						w.openBoardTriage()
+					}
 				})
-				if btn.Clicked() {
-					w.openBoardTriage()
-				}
 			}
 
 			ui.Spacer(c)
@@ -212,15 +247,17 @@ func (w *Workbench) renderSidePanel(c *ui.Context) {
 				stats := ComputeDiffStats(w.uiDiffs)
 				if !stats.Empty() {
 					ui.Row(c.Key("side-diff-stats")).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-						ui.Text(c, fmt.Sprintf("+%d", stats.Added)).Font("monospace").FontSize(10.5).FontWeight(600).TextColor(p.AddedColor).SingleLine()
-						ui.Text(c, fmt.Sprintf("-%d", stats.Deleted)).Font("monospace").FontSize(10.5).FontWeight(600).TextColor(p.DeletedColor).SingleLine()
+						ui.Text(c, fmt.Sprintf("+%d", stats.Added)).Font("monospace").FontSize(10.5).FontWeight(600).TextColor(p.AddedColor).SingleLine().
+							ContentTransition(swarxNumericTransition())
+						ui.Text(c, fmt.Sprintf("-%d", stats.Deleted)).Font("monospace").FontSize(10.5).FontWeight(600).TextColor(p.DeletedColor).SingleLine().
+							ContentTransition(swarxNumericTransition())
 					})
 				}
 			}
 
 			if w.uiSnap != nil && w.uiSnap.Task.Status == protocol.TaskCompleted {
 				busy := w.review.taskLifecyclePending[w.uiSnap.Task.ID]
-				if swarxSecondaryButton(c.Key("reopen-task"), p, "重开协作").Disabled(busy).Clicked() {
+				if swarxSecondaryButton(c.Key("reopen-task"), p, "重开协作", busy).Clicked() {
 					w.reopenTaskAction(w.uiSnap.Task.ID)
 				}
 			}
@@ -231,21 +268,26 @@ func (w *Workbench) renderSidePanel(c *ui.Context) {
 
 		w.renderWorkspaceSwarmSwitcher(c, p)
 
-		ui.Column(c).Grow(1).FillWidth().Children(func() {
+		ui.Column(c).Grow(1).FillWidth().Clip().
+			ChildExit(ui.Motion{Opacity: 0, X: -w.sideTabDir * 10}).Children(func() {
 			if w.uiSnap == nil {
 				w.renderDetachedInspectorEmpty(c, p)
 				return
 			}
-			switch w.sideTab {
-			case sideTabGraph:
-				w.renderGraphTab(c)
-			case sideTabMembers:
-				w.renderMembersTab(c)
-			case sideTabDiff:
-				w.renderDiffTab(c)
-			default:
-				w.renderBoardTab(c, triage)
-			}
+			paneKey := fmt.Sprintf("side-pane-%d", w.sideTab)
+			ui.Column(c.Key(paneKey)).Fill().
+				Transition(swarxTabPaneTransition(w.sideTabDir)).Children(func() {
+				switch w.sideTab {
+				case sideTabGraph:
+					w.renderGraphTab(c)
+				case sideTabMembers:
+					w.renderMembersTab(c)
+				case sideTabDiff:
+					w.renderDiffTab(c)
+				default:
+					w.renderBoardTab(c, triage)
+				}
+			})
 		})
 	})
 }
@@ -264,7 +306,6 @@ func (w *Workbench) renderWorkspaceSwarmSwitcher(c *ui.Context, p swarxPalette) 
 	if len(wsTasks) == 0 || (tab.ActiveTaskID != "" && len(wsTasks) <= 1) {
 		return
 	}
-	t := c.Theme()
 	ui.Column(c.Key("swarm-switcher")).
 		FillWidth().
 		Padding(6, 10).
@@ -283,20 +324,8 @@ func (w *Workbench) renderWorkspaceSwarmSwitcher(c *ui.Context, p swarxPalette) 
 				for _, tk := range wsTasks {
 					task := tk
 					active := w.uiTaskID == task.ID
-					btn := ui.ButtonBase(c.Key("inspect-task-" + task.ID)).
-						Label("查看协作 " + task.Title).
-						Padding(2, 8).
-						Radius(999).
-						Shrink(0)
-					bg := p.CardBg
-					fg := t.TextMuted
-					border := p.Hairline
-					if active {
-						bg = p.SelectionBg
-						fg = t.Text
-						border = t.Accent
-					}
-					btn.Background(bg).Border(1, border).Children(func() {
+					btn, fg := swarxInteractiveChip(c.Key("inspect-task-"+task.ID), p, "查看协作 "+task.Title, active)
+					btn.Padding(2, 8).Children(func() {
 						ui.Text(c, firstLineClipped(task.Title, 24)).FontSize(10.5).FontWeight(500).SingleLine().TextColor(fg)
 					})
 					if btn.Clicked() {
@@ -391,7 +420,7 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, triage tri
 				if pr.NonDelegable {
 					stripe = p.LEDRedline
 				}
-				card := swarxCard(pc, p).BorderWidth(1, 1, 1, 2.5).BorderColor(stripe)
+				card := swarxCard(pc, p).BorderWidth(1, 1, 1, 2.5).BorderColor(stripe).Transition(swarxCardTransition())
 				card.Children(func() {
 					ui.Row(pc.Key("hdr")).Gap(6).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
 						drv := w.workerDriverByIDOrName(pr.WorkerID, "")
@@ -440,9 +469,8 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, triage tri
 						})
 					}
 					ui.Row(pc.Key("actions")).Gap(6).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
-						allowBtn := swarxPrimaryButton(pc.Key("allow"), p, "").
-							Label("允许一次 " + pr.ID).
-							Disabled(permBusy)
+						allowBtn := swarxPrimaryButton(pc.Key("allow"), p, "", permBusy).
+							Label("允许一次 " + pr.ID)
 						allowBtn.Children(func() {
 							ui.Row(pc).Gap(4).AlignItems(ui.Center).Children(func() {
 								ui.Icon(pc, iconCheck).FontSize(12).TextColor(p.PrimaryBtnFg)
@@ -456,16 +484,14 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, triage tri
 							w.approvePermissionOnce(taskID, pr)
 						}
 						if !pr.NonDelegable && curMode != protocol.ApprovalAlwaysAllow {
-							alwaysBtn := swarxSecondaryButton(pc.Key("allow-always"), p, "允许并持续同意").
-								Label("允许并持续同意 " + pr.ID).
-								Disabled(permBusy)
+							alwaysBtn := swarxSecondaryButton(pc.Key("allow-always"), p, "允许并持续同意", permBusy).
+								Label("允许并持续同意 " + pr.ID)
 							if alwaysBtn.Clicked() {
 								w.approvePermissionAndAlwaysAllow(taskID, pr)
 							}
 						}
-						denyBtn := swarxSecondaryButton(pc.Key("deny"), p, "").
-							Label("拒绝 " + pr.ID).
-							Disabled(permBusy)
+						denyBtn := swarxSecondaryButton(pc.Key("deny"), p, "", permBusy).
+							Label("拒绝 " + pr.ID)
 						denyBtn.Children(func() {
 							ui.Row(pc).Gap(4).AlignItems(ui.Center).Children(func() {
 								ui.Icon(pc, iconClose).FontSize(11.5).TextColor(t.TextMuted)
@@ -487,7 +513,7 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, triage tri
 				postItem := post
 				pc := c.Key("triage-clarify-" + postItem.ID)
 				draft := w.replyDrafts[postItem.ID]
-				swarxCard(pc, p).BorderWidth(1, 1, 1, 2.5).BorderColor(p.LEDAttention).Children(func() {
+				swarxCard(pc, p).BorderWidth(1, 1, 1, 2.5).BorderColor(p.LEDAttention).Transition(swarxCardTransition()).Children(func() {
 					ui.Row(pc.Key("hdr")).Gap(6).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
 						ui.Icon(pc, agentIconFor(w.workerDriverByIDOrName("", postItem.AuthorID))).FontSize(12).TextColor(t.Text).Shrink(0)
 						ui.Text(pc.Key("author"), fmt.Sprintf("#%d @%s", postItem.Seq, postItem.AuthorID)).FontSize(11.5).FontWeight(600).TextColor(t.Text)
@@ -503,9 +529,8 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, triage tri
 							Disabled(sending).
 							Grow(1)
 						w.replyDrafts[postItem.ID] = draft
-						sendBtn := swarxPrimaryButton(pc.Key("send"), p, "发送答复").
-							Label("发送答复 " + postItem.ID).
-							Disabled(sending || strings.TrimSpace(draft) == "")
+						sendBtn := swarxPrimaryButton(pc.Key("send"), p, "发送答复", sending || strings.TrimSpace(draft) == "").
+							Label("发送答复 " + postItem.ID)
 						if sendBtn.Clicked() || in.Submitted() {
 							w.sendClarificationReply(taskID, postItem, draft)
 						}
@@ -527,7 +552,7 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, triage tri
 				if hasConflict {
 					stripe = p.LEDRedline
 				}
-				card := swarxCard(mc, p).BorderWidth(1, 1, 1, 2.5).BorderColor(stripe)
+				card := swarxCard(mc, p).BorderWidth(1, 1, 1, 2.5).BorderColor(stripe).Transition(swarxCardTransition())
 				card.Children(func() {
 					ui.Row(mc.Key("hdr")).Gap(6).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
 						ui.Icon(mc.Key("icon"), iconGitBranch).FontSize(12.5).TextColor(t.TextMuted)
@@ -548,11 +573,11 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, triage tri
 						ui.Text(mc.Key("conflicts"), "冲突文件: "+strings.Join(m.ConflictedFiles, ", ")).FontSize(11).TextColor(t.Danger).Wrap()
 					}
 					ui.Row(mc.Key("actions")).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-						if swarxPrimaryButton(mc.Key("merge"), p, "仅本次合入").Label("仅本次合入 "+m.BranchName).Disabled(merging).Clicked() {
+						if swarxPrimaryButton(mc.Key("merge"), p, "仅本次合入", merging).Label("仅本次合入 "+m.BranchName).Clicked() {
 							w.mergeBranch(taskID, m, false)
 						}
 						if !w.uiSnap.Task.AllowLeadMerge {
-							if swarxSecondaryButton(mc.Key("merge-allow"), p, "合入并开启持续代合入").Label("合入并开启持续代合入 "+m.BranchName).Disabled(merging).Clicked() {
+							if swarxSecondaryButton(mc.Key("merge-allow"), p, "合入并开启持续代合入", merging).Label("合入并开启持续代合入 "+m.BranchName).Clicked() {
 								w.mergeBranch(taskID, m, true)
 							}
 						}
@@ -570,7 +595,7 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, triage tri
 			for _, wk := range triage.interventions {
 				witem := wk
 				ic := c.Key("triage-wk-" + witem.ID)
-				swarxCard(ic, p).BorderWidth(1, 1, 1, 2.5).BorderColor(p.LEDRedline).Children(func() {
+				swarxCard(ic, p).BorderWidth(1, 1, 1, 2.5).BorderColor(p.LEDRedline).Transition(swarxCardTransition()).Children(func() {
 					ui.Row(ic.Key("hdr")).Gap(6).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
 						ui.Icon(ic, agentIconFor(witem.Driver)).FontSize(12).TextColor(t.Text).Shrink(0)
 						ui.Text(ic.Key("name"), "@"+witem.Name).FontSize(11.5).FontWeight(600).TextColor(t.Text)
@@ -622,7 +647,7 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, triage tri
 				})
 			}
 			if triage.escalationAlert != "" {
-				swarxCard(c.Key("triage-esc-alert"), p).BorderWidth(1, 1, 1, 2.5).BorderColor(p.LEDRedline).Children(func() {
+				swarxCard(c.Key("triage-esc-alert"), p).BorderWidth(1, 1, 1, 2.5).BorderColor(p.LEDRedline).Transition(swarxCardTransition()).Children(func() {
 					ui.Row(c.Key("esc-hdr")).Gap(6).AlignItems(ui.Center).Children(func() {
 						ui.Icon(c.Key("esc-icon"), iconAlert).FontSize(12.5).TextColor(t.Danger)
 						ui.Text(c, "返工熔断升级").FontSize(11.5).FontWeight(600).TextColor(t.Danger)
@@ -849,40 +874,46 @@ func (w *Workbench) renderMembersTab(c *ui.Context) {
 		}
 		visibleWorkers = append(visibleWorkers, wk)
 	}
-	ui.Scroll(c.Key("members-scroll-" + task.ID)).Grow(1).FillWidth().Padding(8, 10).Children(func() {
-		ui.Column(c.Key("members-list")).Gap(4).FillWidth().Children(func() {
-			if task.Round > 1 {
-				ui.Row(c.Key("round-filter")).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
-					label := fmt.Sprintf("第 %d 轮成员", task.Round)
-					if w.showHistoryRounds {
-						label = fmt.Sprintf("全部轮次成员（共 %d 轮）", task.Round)
-					}
-					ui.Text(c.Key("round-label"), label).FontSize(10.5).TextColor(t.TextMuted).Grow(1).SingleLine()
-					toggleLabel := "显示历史轮次"
-					if w.showHistoryRounds {
-						toggleLabel = "仅看本轮"
-					}
-					if swarxGhostButton(c.Key("toggle-history-rounds"), p, toggleLabel, w.showHistoryRounds).Padding(2, 7).Clicked() {
-						w.showHistoryRounds = !w.showHistoryRounds
-						w.requestRedraw()
-					}
-				})
-			}
-			if len(visibleWorkers) == 0 {
-				var emptyActions func()
-				if !task.Status.Terminal() {
-					emptyActions = func() {
-						if swarxPrimaryButton(c.Key("empty-add-member"), p, "派出成员").Clicked() {
-							w.openMemberComposer()
+	ui.Box(c).Grow(1).FillWidth().Clip().Children(func() {
+		ui.Scroll(c.Key("members-scroll-" + task.ID)).Fill().Padding(8, 10).Children(func() {
+			ui.Column(c.Key("members-list")).Gap(4).FillWidth().Children(func() {
+				if task.Round > 1 {
+					ui.Row(c.Key("round-filter")).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
+						label := fmt.Sprintf("第 %d 轮成员", task.Round)
+						if w.showHistoryRounds {
+							label = fmt.Sprintf("全部轮次成员（共 %d 轮）", task.Round)
+						}
+						ui.Text(c.Key("round-label"), label).FontSize(10.5).TextColor(t.TextMuted).Grow(1).SingleLine()
+						toggleLabel := "显示历史轮次"
+						if w.showHistoryRounds {
+							toggleLabel = "仅看本轮"
+						}
+						if swarxGhostButton(c.Key("toggle-history-rounds"), p, toggleLabel, w.showHistoryRounds).Padding(2, 7).Clicked() {
+							w.showHistoryRounds = !w.showHistoryRounds
+							w.requestRedraw()
+						}
+					})
+				}
+				if len(visibleWorkers) == 0 {
+					var emptyActions func()
+					if !task.Status.Terminal() {
+						emptyActions = func() {
+							if swarxPrimaryButton(c.Key("empty-add-member"), p, "派出成员").Clicked() {
+								w.openMemberComposer()
+							}
 						}
 					}
+					swarxEmptyState(c, p, iconTabMembers, "尚未派出成员", "点击右上角 + 派出协作角色。", emptyActions)
 				}
-				swarxEmptyState(c, p, iconTabMembers, "尚未派出成员", "点击右上角 + 派出协作角色。", emptyActions)
-			}
-			for _, wk := range visibleWorkers {
-				w.renderMemberRow(c.Key("member-"+wk.ID), task, wk)
-			}
+				for _, wk := range visibleWorkers {
+					w.renderMemberRow(c.Key("member-"+wk.ID), task, wk)
+				}
+			})
 		})
+		ui.Box(c).Absolute().Top(0).Left(0).Right(0).Height(10).PassThrough().
+			Material(glass.ScrollEdge{Background: p.InspectorBg})
+		ui.Box(c).Absolute().Bottom(0).Left(0).Right(0).Height(10).PassThrough().
+			Material(glass.ScrollEdge{Bottom: true, Background: p.InspectorBg})
 	})
 }
 
@@ -940,7 +971,7 @@ func (w *Workbench) renderMemberRow(c *ui.Context, task protocol.Task, wk protoc
 
 	row := ui.ButtonBase(c).
 		Label("成员 @"+wk.Name+" "+task.ID).
-		Padding(7, 9).
+		Padding(7, 9, 7, 11).
 		Radius(7).
 		FillWidth()
 	bg := ui.Transparent
@@ -952,8 +983,20 @@ func (w *Workbench) renderMemberRow(c *ui.Context, task protocol.Task, wk protoc
 	case row.Hovered():
 		bg = t.SurfaceHover
 	}
-	row.Background(bg)
+	row.Background(swarxAnimateColor(c, row, "member-bg", bg))
+	swarxApplyRowPress(c, row)
 	row.Children(func() {
+		if selected {
+			ui.Box(c.Key("member-accent-" + wk.ID)).
+				Absolute().Left(2).Top(6).Bottom(6).Width(2.5).
+				Radius(999).
+				Background(t.Accent).
+				PassThrough().
+				Transition(ui.ElementTransition{
+					Animation: &swarxSpringSnap,
+					Match:     memberSelectionMatch{},
+				})
+		}
 		ui.Row(c).Gap(7).AlignItems(ui.Center).FillWidth().Children(func() {
 			ui.Icon(c, agentIconFor(wk.Driver)).FontSize(13).TextColor(t.Text).Shrink(0)
 			if wk.Status == protocol.WorkerStarting || wk.Status == protocol.WorkerRunning {
@@ -981,8 +1024,10 @@ func (w *Workbench) renderMemberRow(c *ui.Context, task protocol.Task, wk protoc
 			}
 			if !stats.Empty() {
 				ui.Row(c.Key("stats")).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
-					ui.Text(c, fmt.Sprintf("+%d", stats.Added)).Font("monospace").FontSize(10.5).TextColor(p.AddedColor).SingleLine()
-					ui.Text(c, fmt.Sprintf("-%d", stats.Deleted)).Font("monospace").FontSize(10.5).TextColor(p.DeletedColor).SingleLine()
+					ui.Text(c, fmt.Sprintf("+%d", stats.Added)).Font("monospace").FontSize(10.5).TextColor(p.AddedColor).SingleLine().
+						ContentTransition(swarxNumericTransition())
+					ui.Text(c, fmt.Sprintf("-%d", stats.Deleted)).Font("monospace").FontSize(10.5).TextColor(p.DeletedColor).SingleLine().
+						ContentTransition(swarxNumericTransition())
 				})
 			}
 			fg, bgPill := memberStatusPillColors(t, p, wk.Status)
@@ -1016,7 +1061,8 @@ func (w *Workbench) renderMemberActions(c *ui.Context, task protocol.Task, wk pr
 		}
 	}
 
-	ui.Column(c.Key("actions")).Padding(6, 9).Radius(7).Background(p.SurfaceSubtle).Border(1, p.Hairline).Gap(6).FillWidth().Children(func() {
+	ui.Column(c.Key("actions-"+wk.ID)).Padding(6, 9).Radius(7).Background(p.SurfaceSubtle).Border(1, p.Hairline).Gap(6).FillWidth().
+		Transition(swarxAccordionTransition()).Children(func() {
 		if hasTriage || hasDiff || active {
 			ui.Row(c.Key("primary-actions")).Gap(6).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
 				if hasTriage {
@@ -1039,7 +1085,7 @@ func (w *Workbench) renderMemberActions(c *ui.Context, task protocol.Task, wk pr
 				if !active {
 					return
 				}
-				stopBtn := swarxGhostButton(c.Key("stop"), p, "", false).Label("停止 " + wk.Name).Padding(3, 7).Disabled(busy)
+				stopBtn := swarxGhostButton(c.Key("stop"), p, "", false, busy).Label("停止 " + wk.Name).Padding(3, 7)
 				stopBtn.Children(func() {
 					ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
 						ui.Icon(c, iconStopSquare).FontSize(11.5).TextColor(t.TextMuted)
@@ -1049,7 +1095,7 @@ func (w *Workbench) renderMemberActions(c *ui.Context, task protocol.Task, wk pr
 				if stopBtn.Clicked() {
 					w.requestStopWorker(task.ID, wk)
 				}
-				retryBtn := swarxGhostButton(c.Key("retry"), p, "", false).Label("重试 " + wk.Name).Padding(3, 7).Disabled(busy)
+				retryBtn := swarxGhostButton(c.Key("retry"), p, "", false, busy).Label("重试 " + wk.Name).Padding(3, 7)
 				retryBtn.Children(func() {
 					ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
 						ui.Icon(c, iconRefresh).FontSize(11.5).TextColor(t.TextMuted)
@@ -1068,7 +1114,7 @@ func (w *Workbench) renderMemberActions(c *ui.Context, task protocol.Task, wk pr
 				chosen := w.selectSwitchTarget(wk, profileIDs)
 				ui.Select(c.Key("profile"), &chosen, profileIDs).Label("目标预设 " + wk.Name)
 				w.switchChoice[wk.ID] = chosen
-				swBtn := swarxSecondaryButton(c.Key("switch"), p, "").Label("换预设续跑 " + wk.Name).Disabled(busy)
+				swBtn := swarxSecondaryButton(c.Key("switch"), p, "", busy).Label("换预设续跑 " + wk.Name)
 				swBtn.Children(func() {
 					ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
 						ui.Icon(c, iconSwitch).FontSize(11.5).TextColor(t.TextMuted)
@@ -1107,10 +1153,9 @@ func (w *Workbench) renderBoardComposer(c *ui.Context, taskID string) {
 			Disabled(w.boardSending).
 			Grow(1)
 		w.boardDrafts[taskID] = draft
-		sendBtn := swarxPrimaryButton(c.Key("board-send"), p, "").
+		sendBtn := swarxPrimaryButton(c.Key("board-send"), p, "", w.boardSending || strings.TrimSpace(draft) == "").
 			Label("发送消息板指令").
-			Padding(5, 9).
-			Disabled(w.boardSending || strings.TrimSpace(draft) == "")
+			Padding(5, 9)
 		sendBtn.Children(func() {
 			ui.Icon(c, iconSend).FontSize(12).TextColor(p.PrimaryBtnFg)
 		})
@@ -1175,10 +1220,18 @@ func (w *Workbench) renderBoardPosts(c *ui.Context, pending []protocol.BoardPost
 			}
 			pc := c.Key(fmt.Sprintf("post-%d-%s", post.Seq, post.ID))
 			highlighted := post.Seq > 0 && post.Seq == w.highlightedBoardSeq
-			row := ui.Row(pc).FillWidth().Gap(8).Padding(6, 4).Radius(6)
+			row := ui.Row(pc).FillWidth().Gap(8).Padding(6, 4).Radius(6).
+				Transition(ui.ElementTransition{
+					Colors:    true,
+					Animation: &swarxSpringSmooth,
+					Enter:     &ui.Motion{Opacity: 0, Y: -6},
+				})
+			rowBg := ui.Transparent
 			if highlighted {
-				row.Background(p.AccentTint).BorderWidth(0, 0, 0, 2).BorderColor(p.GraphActive)
+				rowBg = p.AccentTint
+				row.BorderWidth(0, 0, 0, 2).BorderColor(p.GraphActive)
 			}
+			row.Background(rowBg)
 			if post.Seq > 0 && post.Seq == w.jumpBoardSeq {
 				row.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollStart})
 				w.jumpBoardSeq = 0

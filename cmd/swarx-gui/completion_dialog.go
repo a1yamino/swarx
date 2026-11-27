@@ -56,10 +56,11 @@ func (w *Workbench) renderCompletionDialog(c *ui.Context) {
 	if !d.open {
 		return
 	}
+	p := swarxPaletteOf(c)
 	busy := w.review.taskLifecyclePending[d.taskID]
 	acceptable := d.acceptableSubmissions()
-	ui.Modal(c.Key("completion-modal"), &d.open, func() {
-		ui.Column(c).MaxWidth(540).MinWidth(420).Padding(18, 20).Gap(12).Children(func() {
+	swarxGlassModal(c, "completion-modal", p, &d.open, 520, func() {
+		ui.Column(c).FillWidth().Padding(18, 20).Gap(12).Children(func() {
 			ui.Text(c, "还有事项待处理").FontSize(15).FontWeight(600)
 			if len(d.blockers.Active) > 0 {
 				ui.Text(c, "仍在执行或等待的成员　"+strings.Join(d.blockers.Active, "、")).Wrap()
@@ -74,7 +75,7 @@ func (w *Workbench) renderCompletionDialog(c *ui.Context) {
 					state = "等待 @" + sub.Verifier + " 验收"
 				}
 				label := fmt.Sprintf("#%d @%s · %s", sub.Seq, sub.Author, state)
-				if ui.Button(c.Key(fmt.Sprintf("completion-post-%d", sub.Seq)), label).Disabled(busy).Clicked() {
+				if swarxSecondaryButton(c.Key(fmt.Sprintf("completion-post-%d", sub.Seq)), p, label, busy).Clicked() {
 					d.open = false
 					w.jumpToBoardPost(sub.Seq)
 				}
@@ -83,15 +84,15 @@ func (w *Workbench) renderCompletionDialog(c *ui.Context) {
 				Label("结单理由").Placeholder("接受送验或中断协作时填写理由").Disabled(busy).FillWidth()
 			reason := strings.TrimSpace(d.reason)
 			ui.Row(c).Gap(8).Justify(ui.End).FillWidth().Children(func() {
-				if ui.Button(c.Key("completion-wait"), "继续协作").Clicked() {
+				if swarxSecondaryButton(c.Key("completion-wait"), p, "继续协作").Clicked() {
 					d.open = false
 				}
-				if ui.Button(c.Key("completion-interrupt"), "中断并结单").Disabled(busy || reason == "").Clicked() {
+				if swarxDangerButton(c.Key("completion-interrupt"), p, "中断并结单", busy || reason == "").Clicked() {
 					w.completeTaskAction(d.taskID, protocol.CompleteTaskRequest{
 						Summary: d.summary, Interrupt: true, Reason: reason,
 					})
 				}
-				if len(acceptable) > 0 && ui.PrimaryButton(c.Key("completion-accept"), "接受送验并完工").Disabled(busy || reason == "").Clicked() {
+				if len(acceptable) > 0 && swarxPrimaryButton(c.Key("completion-accept"), p, "接受送验并完工", busy || reason == "").Clicked() {
 					w.completeTaskAction(d.taskID, protocol.CompleteTaskRequest{
 						Summary: d.summary, AcceptSubmits: acceptable, Reason: reason,
 					})

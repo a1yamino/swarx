@@ -97,10 +97,11 @@ func (w *Workbench) maybeSavePrefs() {
 }
 
 type cmdPaletteState struct {
-	open      bool
-	query     string
-	selected  int
-	needFocus bool
+	open        bool
+	query       string
+	selected    int
+	needFocus   bool
+	scrollToSel bool
 }
 
 type paletteEntry struct {
@@ -556,7 +557,7 @@ func (w *Workbench) renderCommandPalette(c *ui.Context) {
 	}
 	t := c.Theme()
 	p := swarxPaletteOf(c)
-	swarxGlassModal(c.Key("cmd-palette-modal"), p, &w.cmdPalette.open, 540, func() {
+	swarxGlassModal(c, "cmd-palette-modal", p, &w.cmdPalette.open, 540, func() {
 		entries := w.buildCommandPaletteEntries(w.cmdPalette.query)
 		if len(entries) == 0 {
 			w.cmdPalette.selected = 0
@@ -577,11 +578,13 @@ func (w *Workbench) renderCommandPalette(c *ui.Context) {
 		c.OnWindowShortcut(0, ui.KeyDown, func() {
 			if len(entries) > 0 {
 				w.cmdPalette.selected = (w.cmdPalette.selected + 1) % len(entries)
+				w.cmdPalette.scrollToSel = true
 			}
 		})
 		c.OnWindowShortcut(0, ui.KeyUp, func() {
 			if len(entries) > 0 {
 				w.cmdPalette.selected = (w.cmdPalette.selected - 1 + len(entries)) % len(entries)
+				w.cmdPalette.scrollToSel = true
 			}
 		})
 		c.OnWindowShortcut(0, ui.KeyEnter, func() {
@@ -599,26 +602,40 @@ func (w *Workbench) renderCommandPalette(c *ui.Context) {
 			})
 			ui.Column(c).Padding(4, 14, 10, 14).FillWidth().
 				BorderWidth(0, 0, 1, 0).BorderColor(p.Hairline).Children(func() {
-				ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().
-					Padding(7, 12).Radius(8).Background(p.SurfaceSubtle).Border(1, p.Hairline).Children(func() {
-					ui.Icon(c, iconSearch).FontSize(14).TextColor(t.TextMuted).Shrink(0)
+				searchBox := ui.Row(c.Key("cmd-palette-search-box")).Gap(8).AlignItems(ui.Center).FillWidth().
+					Padding(7, 12).Radius(8).Background(p.SurfaceSubtle)
+				var inputFocused bool
+				searchBox.Children(func() {
+					ico := ui.Icon(c.Key("cmd-palette-search-ico"), iconSearch).FontSize(14).Shrink(0)
 					in := ui.TextInputBase(c.Key("cmd-palette-input"), &w.cmdPalette.query).
 						Label("搜索对话或命令").
 						Placeholder("搜索对话、原生历史、项目或命令…").
 						FontSize(13).
 						Grow(1)
+					inputFocused = in.Focused()
+					icoCol := t.TextMuted
+					if inputFocused {
+						icoCol = t.Accent
+					}
+					ico.TextColor(swarxAnimateColor(c, searchBox, "search-ico", icoCol))
 					if w.cmdPalette.needFocus {
 						in.Focus()
 						w.cmdPalette.needFocus = false
 					}
 					if in.Changed() {
 						w.cmdPalette.selected = 0
+						w.cmdPalette.scrollToSel = true
 					}
 					if in.Submitted() && len(entries) > 0 && w.cmdPalette.selected >= 0 && w.cmdPalette.selected < len(entries) {
 						execEntry(entries[w.cmdPalette.selected])
 						return
 					}
 				})
+				searchBorder := p.Hairline
+				if inputFocused {
+					searchBorder = t.Accent.Alpha(0.55)
+				}
+				searchBox.Border(1, swarxAnimateColor(c, searchBox, "search-bd", searchBorder))
 			})
 
 			ui.Scroll(c.Key("cmd-palette-list")).MaxHeight(400).FillWidth().Padding(6, 10).Children(func() {
@@ -640,15 +657,42 @@ func (w *Workbench) renderCommandPalette(c *ui.Context) {
 						row := ui.ButtonBase(c.Key("pal-"+e.id)).
 							Label("执行 "+e.title).
 							Padding(6, 10).Radius(8).FillWidth()
-						if isSel {
-							row.Background(p.SelectionBg)
-						} else if row.Hovered() {
-							row.Background(p.SurfaceSubtle)
+						if isSel && w.cmdPalette.scrollToSel {
+							row.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollNearest})
+							w.cmdPalette.scrollToSel = false
 						}
+						hoverBg := ui.Transparent
+						if !isSel && row.Pressed() {
+							hoverBg = t.SurfacePressed
+						} else if !isSel && row.Hovered() {
+							hoverBg = p.SurfaceSubtle
+						}
+						if isSel {
+							row.ZIndex(-1)
+						}
+						row.Background(swarxAnimateColor(c, row, "pal-bg", hoverBg))
+						swarxApplyRowPress(c, row)
 						row.Children(func() {
+							if isSel {
+								ui.Box(c.Key("pal-sel-"+e.id)).
+									Absolute().Left(0).Top(0).Right(0).Bottom(0).
+									ZIndex(-1).
+									Radius(8).
+									Background(p.SelectionBg).
+									Border(1, p.Hairline).
+									PassThrough().
+									Transition(ui.ElementTransition{
+										Animation: &swarxSpringSnap,
+										Match:     cmdPaletteSelectionMatch{},
+									})
+							}
 							ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
 								if e.icon != nil {
-									ui.Icon(c, e.icon).FontSize(13).TextColor(t.TextMuted).Shrink(0)
+									iconCol := t.TextMuted
+									if isSel {
+										iconCol = t.Text
+									}
+									ui.Icon(c, e.icon).FontSize(13).TextColor(swarxAnimateColor(c, row, "pal-ico", iconCol)).Shrink(0)
 									if e.led != nil {
 										swarxLED(c, p, *e.led)
 									}
@@ -669,7 +713,7 @@ func (w *Workbench) renderCommandPalette(c *ui.Context) {
 									if isSel {
 										titleColor = t.Accent
 									}
-									ui.Text(c, e.title).FontSize(12).FontWeight(600).TextColor(titleColor).SingleLine().TruncateMiddle()
+									ui.Text(c, e.title).FontSize(12).FontWeight(600).TextColor(swarxAnimateColor(c, row, "pal-title", titleColor)).SingleLine().TruncateMiddle()
 									if e.subtitle != "" {
 										ui.Text(c, e.subtitle).FontSize(10.5).TextColor(t.TextMuted).SingleLine().TruncateMiddle()
 									}
@@ -691,7 +735,10 @@ func (w *Workbench) renderCommandPalette(c *ui.Context) {
 
 			ui.Row(c).Padding(8, 14).AlignItems(ui.Center).FillWidth().
 				BorderWidth(1, 0, 0, 0).BorderColor(p.Hairline).Children(func() {
-				ui.Text(c, "↑↓ 选择 · ↵ 执行 · Esc 关闭").FontSize(11).TextColor(t.TextMuted)
+				ui.Text(c, "↑↓ 选择 · ↵ 执行 · Esc 关闭").FontSize(11).TextColor(t.TextMuted).Grow(1)
+				ui.Text(c.Key("cmd-palette-count"), fmt.Sprintf("%d 项", len(entries))).
+					Font("monospace").FontSize(10.5).TextColor(t.TextMuted).SingleLine().Shrink(0).
+					ContentTransition(swarxNumericTransition())
 			})
 		})
 	})

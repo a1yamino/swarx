@@ -379,7 +379,7 @@ func (w *Workbench) renderProfileEditor(c *ui.Context) {
 			}
 			ui.Text(c, "成员预设").FontSize(13).FontWeight(600).Grow(1)
 			scope := e.scope
-			if ui.Segmented(c.Key("profile-scope"), &scope, "全局", "项目").Label("预设作用域").Disabled(e.busy).Changed() {
+			if swarxSegmentedDisabled(c.Key("profile-scope"), p, &scope, profileScopeMatch{}, e.busy, "全局", "项目").Label("预设作用域").Changed() {
 				e.scope, e.editing, e.notice = scope, "", ""
 				if e.scope == profileScopeProject && e.workspace == "" {
 					e.workspace = w.activeWorkspacePath()
@@ -401,7 +401,7 @@ func (w *Workbench) renderProfileEditor(c *ui.Context) {
 							}
 							ui.Text(c, dirText).Font("monospace").FontSize(11).TextColor(t.TextMuted).
 								SingleLine().TruncateMiddle().Grow(1).Tooltip(e.workspace)
-							if swarxGhostButton(c.Key("profile-pick"), p, "选择项目目录", false).Padding(3, 8).Disabled(e.busy || w.projectPickerOpen).Clicked() {
+							if swarxGhostButton(c.Key("profile-pick"), p, "选择项目目录", false, e.busy || w.projectPickerOpen).Padding(3, 8).Clicked() {
 								w.pickProjectDir(e.workspace, func(dir string, err error) {
 									if err != nil {
 										e.problem = fmt.Sprintf("选择项目目录失败：%v", err)
@@ -418,17 +418,19 @@ func (w *Workbench) renderProfileEditor(c *ui.Context) {
 						ui.Text(c, "正在处理预设…").FontSize(11).TextColor(t.TextMuted)
 					}
 					if e.notice != "" {
-						ui.Row(c).Padding(6, 10).Radius(8).Background(p.SuccessTint).FillWidth().Children(func() {
+						ui.Row(c.Key("profile-notice")).Padding(6, 10).Radius(8).Background(p.SuccessTint).FillWidth().
+							Transition(swarxBannerTransition()).Children(func() {
 							ui.Text(c, e.notice).FontSize(12).TextColor(t.Success).Wrap()
 						})
 					}
 					if e.problem != "" {
-						ui.Row(c).Padding(6, 10).Radius(8).Background(p.DangerTint).FillWidth().Children(func() {
+						ui.Row(c.Key("profile-problem")).Padding(6, 10).Radius(8).Background(p.DangerTint).FillWidth().
+							Transition(swarxBannerTransition()).Children(func() {
 							ui.Text(c, e.problem).FontSize(12).TextColor(t.Danger).Wrap()
 						})
 					}
 					if !e.loaded {
-						if e.problem != "" && ui.Button(c.Key("profile-reload"), "重新读取").Disabled(e.busy).Clicked() {
+						if e.problem != "" && swarxSecondaryButton(c.Key("profile-reload"), p, "重新读取", e.busy).Clicked() {
 							w.loadProfileEditor()
 						}
 						return
@@ -449,11 +451,21 @@ func (w *Workbench) renderProfileEditor(c *ui.Context) {
 									authBtn := ui.ButtonBase(c.Key("auth-"+r.ID)).
 										Label(r.Title).
 										Padding(4, 10).Radius(6).
-										Background(p.AccentTint).Border(1, t.Accent.Alpha(0.25)).
 										Disabled(e.busy)
-									if authBtn.Hovered() && !e.busy {
-										authBtn.Background(t.Accent.Alpha(0.22))
+									authBg := p.AccentTint
+									authBorder := t.Accent.Alpha(0.25)
+									if !e.busy {
+										if authBtn.Pressed() {
+											authBg = t.Accent.Alpha(0.28)
+											authBorder = t.Accent.Alpha(0.45)
+										} else if authBtn.Hovered() {
+											authBg = t.Accent.Alpha(0.22)
+											authBorder = t.Accent.Alpha(0.38)
+										}
 									}
+									authBtn.Background(swarxAnimateColor(c, authBtn, "auth-bg", authBg)).
+										Border(1, swarxAnimateColor(c, authBtn, "auth-bd", authBorder))
+									swarxApplyPressScale(c, authBtn)
 									authBtn.Children(func() {
 										ui.Text(c, r.Title).FontSize(11).FontWeight(500).SingleLine().TextColor(t.Accent)
 									})
@@ -523,11 +535,17 @@ func (w *Workbench) renderDriverTileStrip(c *ui.Context) {
 			if active {
 				bg = p.SelectionBg
 				border = t.Accent
+			} else if btn.Pressed() && !e.busy {
+				bg = t.SurfacePressed
+				border = p.BorderStrong
 			} else if btn.Hovered() && !e.busy {
 				bg = t.SurfaceHover
+				border = p.BorderStrong
 			}
 			bg = swarxAnimateColor(c, btn, "tile-bg", bg)
+			border = swarxAnimateColor(c, btn, "tile-bd", border)
 			btn.Background(bg).Border(1, border)
+			swarxApplyTilePose(c, btn, !e.busy && dt.selectAgent != "")
 			btn.Children(func() {
 				ui.Column(c).Gap(4).FillWidth().Children(func() {
 					ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
@@ -573,7 +591,11 @@ func (w *Workbench) renderProfileDefinitions(c *ui.Context) {
 			case btn.Hovered() && !e.busy:
 				bg = t.SurfaceHover
 			}
+			bg = swarxAnimateColor(c, btn, "prof-bg", bg)
+			fg = swarxAnimateColor(c, btn, "prof-fg", fg)
+			border = swarxAnimateColor(c, btn, "prof-bd", border)
 			btn.Background(bg).Border(1, border).TextColor(fg)
+			swarxApplyPressScale(c, btn)
 			btn.Children(func() {
 				ui.Text(c, prof.ID).FontSize(12).FontWeight(500).SingleLine().TextColor(fg)
 			})
@@ -585,7 +607,7 @@ func (w *Workbench) renderProfileDefinitions(c *ui.Context) {
 				}
 			}
 		}
-		if e.editing != "" && swarxGhostButton(c.Key("profile-new"), p, "新增预设", false).Disabled(e.busy).Clicked() {
+		if e.editing != "" && swarxGhostButton(c.Key("profile-new"), p, "新增预设", false, e.busy).Clicked() {
 			e.editing, e.notice, e.problem = "", "", ""
 			e.draft = protocol.SetProfileRequest{}
 		}
@@ -642,7 +664,7 @@ func (w *Workbench) renderProjectProfileGrant(c *ui.Context, p protocol.ProfileV
 			if profileEditorCanAuthorize(e.checked, p) {
 				draftChanged := e.draft.Agent != p.Agent || strings.TrimSpace(e.draft.Model) != p.Model ||
 					strings.TrimSpace(e.draft.Thinking) != p.Thinking || strings.TrimSpace(e.draft.BestFor) != p.BestFor
-				if swarxGhostButton(c.Key("grant"), pal, "加入项目派工白名单", true).Padding(3, 8).Disabled(e.busy || draftChanged).Clicked() {
+				if swarxGhostButton(c.Key("grant"), pal, "加入项目派工白名单", true, e.busy || draftChanged).Padding(3, 8).Clicked() {
 					w.allowSelectedProjectProfile()
 				}
 			}
@@ -718,7 +740,7 @@ func (w *Workbench) renderProfileForm(c *ui.Context) {
 				}
 				ui.Text(c, scopeText).FontSize(11).TextColor(t.TextMuted).SingleLine()
 			})
-			if swarxPrimaryButton(c.Key("profile-save"), p, "保存并校验").Disabled(e.busy).Clicked() {
+			if swarxPrimaryButton(c.Key("profile-save"), p, "保存并校验", e.busy).Clicked() {
 				w.saveProfileEditor()
 			}
 		})
