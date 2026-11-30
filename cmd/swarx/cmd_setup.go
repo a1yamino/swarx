@@ -67,7 +67,7 @@ Connect an external CLI or launch companion to Swarx on demand (idempotent, pres
   tray    Install or manage user LaunchAgent (~/Library/LaunchAgents/io.swarx.tray.plist) with --enable|--disable|--status
 
 Flags:
-  --skill-dir <path>   Override the Swarx skill source directory (default: repo ./skills/swarx or ~/.local/share/swarx/skills/swarx)
+  --skill-dir <path>   Override the Swarx skill source directory (default: packaged skill, repo ./skills/swarx, then ~/.local/share/swarx/skills/swarx)
   --no-hook            Skip installing the SessionStart hook (codex/claude)
   --no-skill           Skip linking the Swarx skill (claude)
   --enable|--disable|--status   Manage menu bar tray LaunchAgent (tray)
@@ -234,14 +234,19 @@ func resolveTrayBinaryForPlist(goos, exePath string, lookPath func(string) (stri
 
 func (a *App) resolveSkillSourceDir(explicit string) (string, error) {
 	candidates := make([]string, 0, 3)
-	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
-		candidates = append(candidates, trimmed)
-	}
-	if wd, err := a.Getwd(); err == nil && wd != "" {
-		candidates = append(candidates, filepath.Join(wd, "skills", "swarx"))
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		candidates = append(candidates, filepath.Join(home, ".local", "share", "swarx", "skills", "swarx"))
+	explicit = strings.TrimSpace(explicit)
+	if explicit != "" {
+		candidates = append(candidates, explicit)
+	} else {
+		if dir, _ := executableResourceDir(); dir != "" {
+			candidates = append(candidates, filepath.Join(dir, "skills", "swarx"))
+		}
+		if wd, err := a.Getwd(); err == nil && wd != "" {
+			candidates = append(candidates, filepath.Join(wd, "skills", "swarx"))
+		}
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			candidates = append(candidates, filepath.Join(home, ".local", "share", "swarx", "skills", "swarx"))
+		}
 	}
 	for _, cand := range candidates {
 		abs, err := filepath.Abs(cand)
@@ -255,7 +260,10 @@ func (a *App) resolveSkillSourceDir(explicit string) (string, error) {
 			return abs, nil
 		}
 	}
-	return "", protocol.NewError(protocol.ErrNotFound, "could not locate skills/swarx (pass --skill-dir or run ./install.sh from the Swarx repo)")
+	if explicit != "" {
+		return "", protocol.Errorf(protocol.ErrNotFound, "could not read SKILL.md in --skill-dir %q", explicit)
+	}
+	return "", protocol.NewError(protocol.ErrNotFound, "could not locate skills/swarx (keep the complete release package or pass --skill-dir)")
 }
 
 func ensureSkillSymlink(linkPath, skillDir string) (string, error) {

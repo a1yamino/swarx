@@ -8,6 +8,7 @@ import (
 	"image/color"
 	"image/png"
 	"log"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -104,9 +105,10 @@ func main() {
 	trayTargetFlag := flag.String("tray-target", "", "focus the workbench target selected in the tray")
 	trayFlag := flag.Bool("tray", false, "start in silent menu bar companion mode without opening the main workbench window")
 	openWindowFlag := flag.Bool("open-window", false, "explicitly open the main workbench window even if --tray was also passed")
-	verifyStartup := flag.Bool("verify-startup", false, "verify libghostty-vt loading and notification capability inside App.WhenReady, then exit")
+	verifyStartup := flag.Bool("verify-startup", false, "verify libghostty-vt loading, application version and notification capability, then exit")
 	bundleOut := flag.String("bundle-app", "", "build the macOS workbench bundle with its menu bar companion and exit")
 	bundleID := flag.String("bundle-id", defaultBundleID, "CFBundleIdentifier used with --bundle-app")
+	bundleVersion := flag.String("bundle-version", defaultAppVersion, "application version used with --bundle-app")
 	flag.Parse()
 
 	exe, _ := os.Executable()
@@ -141,6 +143,7 @@ func main() {
 			OutputDir:      *bundleOut,
 			GhosttyLibPath: libPath,
 			BundleID:       *bundleID,
+			Version:        *bundleVersion,
 		})
 		if err != nil {
 			log.Fatalf("BuildAppBundle failed: %v", err)
@@ -152,6 +155,7 @@ func main() {
 	if *verifyStartup {
 		fmt.Printf("libghostty-vt loaded: %s\n", libPath)
 		mygo.App.WhenReady(func() {
+			fmt.Printf("ApplicationVersion: %s\n", workbenchVersion())
 			fmt.Printf("NotificationsSupported: %v\n", mygo.NotificationsSupported())
 			mygo.App.Quit()
 		})
@@ -274,6 +278,9 @@ func main() {
 		notifySupported := hasTray && mygo.NotificationsSupported()
 
 		if !independentTray {
+			if runtime.GOOS == "darwin" {
+				wb.enableUpdateChecks(ctx, workbenchVersion(), http.DefaultClient)
+			}
 			mygo.App.SetMenu(buildAppMenu(wb, func() { shell.ensureWindow(ctx) }, mygo.App.Quit))
 		}
 
@@ -518,6 +525,7 @@ func (s *guiShell) ensureWindow(ctx context.Context) {
 	})
 	win.OnClosed(func() {
 		// Detach GUI terminal view only — hosted daemon PTY stays alive.
+		s.wb.updates.open = false
 		s.wb.mu.Lock()
 		s.wb.store.windowClosed = true
 		s.wb.mu.Unlock()
@@ -533,6 +541,7 @@ func (s *guiShell) ensureWindow(ctx context.Context) {
 	s.wb.mu.Lock()
 	s.wb.store.windowClosed = false
 	s.wb.mu.Unlock()
+	s.wb.beginUpdateCheck(startupUpdateCheck)
 
 	// Reattach to hosted PTY and refresh task state whenever window opens.
 	go func() {

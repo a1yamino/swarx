@@ -11,14 +11,17 @@ import (
 
 func init() {
 	DefaultDaemonRunner = func(ctx context.Context, cfg DaemonConfig) error {
-		// A CLI-started daemon can later serve the desktop in a fresh account
-		// without a Ghostty download. The packaged daemon uses its own bundle.
+		// Prefer the matching library from this release. Source installs can
+		// share the workbench library even when the CLI lives in GOBIN.
 		if runtime.GOOS == "darwin" && os.Getenv("MYGO_GHOSTTY_VT") == "" {
-			contents := "/Applications/Swarx.app/Contents"
-			if exe, err := os.Executable(); err == nil && filepath.Base(filepath.Dir(exe)) == "MacOS" {
-				contents = filepath.Dir(filepath.Dir(exe))
+			resources, inApp := executableResourceDir()
+			library := ""
+			if resources != "" {
+				library = filepath.Join(resources, "libghostty-vt.dylib")
 			}
-			library := filepath.Join(contents, "Resources", "libghostty-vt.dylib")
+			if !inApp && !fileExists(library) {
+				library = filepath.Join(macOSAppBundlePath, "Contents", "Resources", "libghostty-vt.dylib")
+			}
 			if info, err := os.Stat(library); err == nil && info.Mode().IsRegular() {
 				if err := os.Setenv("MYGO_GHOSTTY_VT", library); err != nil {
 					return err

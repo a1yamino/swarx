@@ -754,6 +754,15 @@ func buildAppMenu(wb *Workbench, onOpenWindow func(), onQuit func()) *mygo.Menu 
 			Label: "Swarx",
 			Submenu: []*mygo.MenuItem{
 				{Role: mygo.RoleAbout},
+				{
+					ID:     "check-for-updates",
+					Label:  "检查更新…",
+					Hidden: wb.updates.lookup == nil,
+					Click: func(*mygo.MenuItem, *mygo.Window) {
+						onOpenWindow()
+						wb.beginUpdateCheck(manualUpdateCheck)
+					},
+				},
 				mygo.Separator(),
 				{
 					Label:       "设置…",

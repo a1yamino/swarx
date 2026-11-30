@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # Install Swarx standalone binaries (and Swarx.app on macOS).
-# Client integrations (MCP / skills / hooks) are configured on demand via
-# `swarx setup <codex|agy|claude>` or lazily on first desktop terminal launch.
+# Configure client integrations with `swarx setup <codex|agy|claude>`.
+# The first desktop terminal can also register supported SessionStart hooks.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

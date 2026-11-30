@@ -208,6 +208,7 @@ type Workbench struct {
 	trayReplyDrafts   map[string]string
 	trayFocusTaskID   string
 	notifiedKeys      map[string]bool
+	updates           desktopUpdates
 
 	boardScroll         ui.ScrollState
 	highlightedBoardSeq int64
@@ -1720,6 +1721,7 @@ func (w *Workbench) View(c *ui.Context) {
 		w.renderRenameDialog(c)
 		w.renderCompletionDialog(c)
 		w.renderConfirmDialog(c)
+		w.renderUpdateDialog(c)
 		w.renderToastViewport(c)
 	})
 }

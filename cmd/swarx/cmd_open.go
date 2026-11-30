@@ -189,12 +189,36 @@ func resolveGUILaunchCommandWithFlags(
 	return "", nil, protocol.Errorf(protocol.ErrNotFound, "could not locate %s or %s", guiBinName, macOSAppBundlePath)
 }
 
-func packagedTrayExecutable(exePath string, statFn func(string) (os.FileInfo, error)) string {
-	bundles := []string{macOSAppBundlePath}
+func enclosingAppBundle(exePath string) string {
 	macOSDir := filepath.Dir(exePath)
 	contentsDir := filepath.Dir(macOSDir)
-	callerBundle := filepath.Dir(contentsDir)
-	if filepath.Base(macOSDir) == "MacOS" && filepath.Base(contentsDir) == "Contents" && filepath.Ext(callerBundle) == ".app" && callerBundle != macOSAppBundlePath {
+	bundle := filepath.Dir(contentsDir)
+	if filepath.Base(macOSDir) == "MacOS" && filepath.Base(contentsDir) == "Contents" && filepath.Ext(bundle) == ".app" {
+		return bundle
+	}
+	return ""
+}
+
+// A release keeps its resources next to the CLI, or in Contents/Resources
+// when running the copy inside the macOS app. Follow a user's PATH symlink.
+func executableResourceDir() (dir string, inApp bool) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", false
+	}
+	exe, err = filepath.EvalSymlinks(exe)
+	if err != nil {
+		return "", false
+	}
+	if bundle := enclosingAppBundle(exe); bundle != "" {
+		return filepath.Join(bundle, "Contents", "Resources"), true
+	}
+	return filepath.Dir(exe), false
+}
+
+func packagedTrayExecutable(exePath string, statFn func(string) (os.FileInfo, error)) string {
+	bundles := []string{macOSAppBundlePath}
+	if callerBundle := enclosingAppBundle(exePath); callerBundle != "" && callerBundle != macOSAppBundlePath {
 		bundles = append([]string{callerBundle}, bundles...)
 	}
 	for _, bundle := range bundles {
