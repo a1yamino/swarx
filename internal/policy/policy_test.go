@@ -719,3 +719,78 @@ rules:
 		t.Fatalf("expected ErrInvalidArgument for invalid default_approval_mode, got %v", err)
 	}
 }
+
+func TestBroadMCPAllowCannotBypassForbiddenWorkerToolsAndRecordsRuleSource(t *testing.T) {
+	tmp := t.TempDir()
+	fakeHome := filepath.Join(tmp, "home")
+	ws := filepath.Join(tmp, "repo")
+	globalPath := filepath.Join(tmp, "global", "policy.yaml")
+	repoPath := RepoConfigPath(ws)
+
+	_ = os.MkdirAll(filepath.Dir(globalPath), 0o755)
+	_ = os.MkdirAll(filepath.Dir(repoPath), 0o755)
+
+	globalYAML := `rules:
+  - id: allow-all-mcp
+    action: mcp_tool
+    tool: "*"
+    verdict: allow
+  - id: allow-sandbox
+    tool: request_permissions
+    verdict: allow
+`
+	repoYAML := `rules:
+  - id: allow-repo-mcp
+    action: mcp_tool
+    tool: mcp.repo.read
+    verdict: allow
+`
+	if err := os.WriteFile(globalPath, []byte(globalYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(repoPath, []byte(repoYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := Load(LoadOptions{GlobalPath: globalPath, RepoRoot: ws, HomeDir: fakeHome})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	for _, forbidden := range []string{"mcp.swarx.swarm_spawn", "mcp_swarx_swarm_complete", "swarm_create_task"} {
+		ev := eng.EvaluateWithMode(Request{
+			ToolName: forbidden,
+			Action:   ActionMCPTool,
+		}, protocol.ApprovalAlwaysAllow)
+		if ev.Verdict != protocol.VerdictDeny || ev.Decision != protocol.DecisionDeny ||
+			ev.MatchedRule != "baseline:forbidden-worker-tool" || !ev.NonDelegable {
+			t.Fatalf("broad MCP allow bypassed forbidden worker tool %q: %+v", forbidden, ev)
+		}
+	}
+
+	evThirdParty := eng.EvaluateWithMode(Request{
+		ToolName:                  "mcp.thirdparty.search",
+		Action:                    ActionMCPTool,
+		DefaultUserApprovalReason: "external MCP requires user approval when unmatched",
+	}, protocol.ApprovalManual)
+	if evThirdParty.Decision != protocol.DecisionAllow || evThirdParty.DecidedBy != protocol.DecidedByPolicyAuto ||
+		evThirdParty.MatchedRule != "global:allow-all-mcp" || evThirdParty.RuleSource != "global" {
+		t.Fatalf("expected global MCP allow rule to match external MCP, got %+v", evThirdParty)
+	}
+
+	evRepo := eng.EvaluateWithMode(Request{
+		ToolName: "mcp.repo.read",
+		Action:   ActionMCPTool,
+	}, protocol.ApprovalManual)
+	if evRepo.Decision != protocol.DecisionAllow || evRepo.MatchedRule != "repo:allow-repo-mcp" || evRepo.RuleSource != "repo" {
+		t.Fatalf("expected repo MCP rule source='repo', got %+v", evRepo)
+	}
+
+	evSandbox := eng.EvaluateWithMode(Request{
+		ToolName: "request_permissions",
+		Action:   ActionUnknown,
+	}, protocol.ApprovalManual)
+	if evSandbox.Decision != protocol.DecisionAllow || evSandbox.MatchedRule != "global:allow-sandbox" || evSandbox.RuleSource != "global" {
+		t.Fatalf("expected global request_permissions rule source='global', got %+v", evSandbox)
+	}
+}

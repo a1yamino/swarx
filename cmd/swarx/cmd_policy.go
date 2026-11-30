@@ -27,6 +27,15 @@ func (a *App) printPolicyUsage(w io.Writer) {
 
 Subcommands:
   show    Show effective default approval and merge policy for a workspace (repo > global > baseline)
+
+Config files (precedence: repo > global > baseline):
+  Global: ~/.config/swarx/policy.yaml (or $SWARX_CONFIG_DIR/policy.yaml)
+  Repo:   <repo>/.swarx/policy.yaml
+
+Keys:
+  default_approval_mode:    manual | lead_delegated | always_allow
+  default_allow_lead_merge: true | false
+  rules:                    custom allow / ask / deny rules (see docs/policy.md)
 `)
 }
 

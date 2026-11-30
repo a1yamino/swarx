@@ -94,7 +94,8 @@ func (c *Coordinator) EvaluateWorkerPermission(
 	}
 
 	ev := eng.EvaluateWithMode(policyReq, task.LeadApprovalMode)
-	if prompt.UserApprovalReason != "" && ev.Decision != protocol.DecisionDeny {
+	if prompt.UserApprovalReason != "" && ev.Decision != protocol.DecisionDeny &&
+		!(ev.RuleSource == "global" && ev.Verdict == protocol.VerdictAllow) {
 		ev.Decision = protocol.DecisionPending
 		ev.DecidedBy = ""
 		ev.NonDelegable = true

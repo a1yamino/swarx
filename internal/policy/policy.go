@@ -54,6 +54,7 @@ type Evaluation struct {
 	Decision     protocol.Decision
 	DecidedBy    protocol.DecidedBy
 	MatchedRule  string
+	RuleSource   string
 	Reason       string
 	NonDelegable bool
 	ResolvedPath string
@@ -295,6 +296,14 @@ func (e *Engine) Evaluate(req Request) Evaluation {
 
 	allowedRoots := e.resolveAllowedRoots(req.WorkspaceRoot, req.WorktreePath)
 
+	// Invariant: background workers may never invoke foreground swarm_* tools,
+	// even when repo or global policy.yaml defines broad MCP allow rules.
+	if req.Action == ActionMCPTool {
+		if ev, forbidden := checkForbiddenWorkerMCPTool(req.ToolName); forbidden {
+			return ev
+		}
+	}
+
 	// 1) Repo rules (highest priority).
 	if ev, ok := e.matchRules(e.repoRules, req, baseDir); ok {
 		return ev
@@ -388,6 +397,7 @@ func (e *Engine) matchRules(rules []Rule, req Request, baseDir string) (Evaluati
 		return Evaluation{
 			Verdict:      r.Verdict,
 			MatchedRule:  ruleName,
+			RuleSource:   r.source,
 			Reason:       reason,
 			NonDelegable: nonDelegable,
 			ResolvedPath: resolvedPath,
@@ -558,7 +568,7 @@ var allowedWorkerMCPTools = map[string]bool{
 	"worker_diff":                 true,
 }
 
-func evaluateBaselineMCPTool(toolName string) Evaluation {
+func checkForbiddenWorkerMCPTool(toolName string) (Evaluation, bool) {
 	name := strings.ToLower(strings.TrimSpace(toolName))
 	if strings.HasPrefix(name, "swarm_") || strings.Contains(name, "_swarm_") || strings.Contains(name, ".swarm_") {
 		return Evaluation{
@@ -566,8 +576,16 @@ func evaluateBaselineMCPTool(toolName string) Evaluation {
 			MatchedRule:  "baseline:forbidden-worker-tool",
 			Reason:       fmt.Sprintf("background workers are not allowed to invoke %q", toolName),
 			NonDelegable: true,
-		}
+		}, true
 	}
+	return Evaluation{}, false
+}
+
+func evaluateBaselineMCPTool(toolName string) Evaluation {
+	if ev, forbidden := checkForbiddenWorkerMCPTool(toolName); forbidden {
+		return ev
+	}
+	name := strings.ToLower(strings.TrimSpace(toolName))
 	for _, prefix := range []string{"mcp_swarx_", "mcp.swarx."} {
 		if tool, ok := strings.CutPrefix(name, prefix); ok {
 			name = tool

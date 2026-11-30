@@ -232,3 +232,161 @@ func exerciseCodexApprovals(ctx context.Context, turn *fakeacp.TurnContext) erro
 	}
 	return nil
 }
+
+func TestDaemonCodexGlobalPolicyAllowsExternalMCPAndSandboxExpansion(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	outcomes := make(chan error, 1)
+	driver := acp.NewACPDriver(acp.NewCodexAdapter(acp.CodexOptions{}),
+		acp.WithTransportFactory(func(context.Context, acp.SessionSpec) (acp.Transport, error) {
+			return fakeacp.NewPipeTransport(fakeacp.NewServer(fakeacp.Config{
+				Dialect:     fakeacp.DialectCodex,
+				InitialMode: "agent",
+				OnTurn: func(ctx context.Context, turn *fakeacp.TurnContext) (sdk.PromptResponse, error) {
+					err := exerciseCodexGlobalAllowApprovals(ctx, turn)
+					outcomes <- err
+					return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, err
+				},
+			})), nil
+		}),
+	)
+	registry := acp.NewRegistry()
+	if err := registry.Register(driver); err != nil {
+		t.Fatal(err)
+	}
+	globalPolicyPath := filepath.Join(t.TempDir(), "policy.yaml")
+	const globalPolicy = `default_approval_mode: always_allow
+default_allow_lead_merge: true
+rules:
+  - id: allow-external-mcp
+    action: mcp_tool
+    tool: "*"
+    verdict: allow
+  - id: allow-codex-sandbox
+    tool: request_permissions
+    verdict: allow
+`
+	if err := os.WriteFile(globalPolicyPath, []byte(globalPolicy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, cli, repo := startTestDaemon(t, func(cfg *Config) {
+		cfg.Runtime = nil
+		cfg.ACPPool = acp.NewClientPool(registry)
+		cfg.GlobalPolicyPath = globalPolicyPath
+		cfg.DisableGlobalConfig = false
+		cfg.WorkerMCPConfig = DefaultWorkerMCPConfig(cfg.SocketPath, "/usr/bin/false")
+	})
+	if err := os.MkdirAll(filepath.Join(repo, ".swarx"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const repoRules = `rules:
+  - id: deny-blocked-mcp
+    action: mcp_tool
+    tool: mcp.blocked.secret
+    verdict: deny
+`
+	if err := os.WriteFile(filepath.Join(repo, ".swarx", "policy.yaml"), []byte(repoRules), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	task, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: repo, Title: "Codex global policy allow", Goal: "Allow external MCP and sandbox expansion via global policy",
+		LeadAgent: protocol.AgentCodex, WorktreeMode: protocol.WorktreeOff,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.Task.LeadApprovalMode != protocol.ApprovalAlwaysAllow || !task.Task.AllowLeadMerge {
+		t.Fatalf("expected task to inherit global policy defaults, got %+v", task.Task)
+	}
+
+	worker, err := cli.SpawnWorker(ctx, task.Task.ID, protocol.SpawnWorkerRequest{
+		Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", ForegroundModel: "gpt-5-codex",
+		Brief: "Exercise global MCP and sandbox allow rules", Worktree: protocol.WorktreeOff,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case err := <-outcomes:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+
+	audit, err := cli.ListPermissions(ctx, task.Task.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]struct {
+		decision protocol.Decision
+		actor    protocol.DecidedBy
+		rule     string
+	}{
+		"mcp.thirdparty.query": {protocol.DecisionAllow, protocol.DecidedByPolicyAuto, "global:allow-external-mcp"},
+		"mcp.blocked.secret":   {protocol.DecisionDeny, protocol.DecidedByPolicyAuto, "repo:deny-blocked-mcp"},
+		"mcp.swarx.swarm_spawn": {protocol.DecisionDeny, protocol.DecidedByPolicyAuto, "baseline:forbidden-worker-tool"},
+		"request_permissions":  {protocol.DecisionAllow, protocol.DecidedByPolicyAuto, "global:allow-codex-sandbox"},
+	}
+	if len(audit.Permissions) != len(want) {
+		t.Fatalf("expected %d audit entries, got %+v", len(want), audit.Permissions)
+	}
+	for _, p := range audit.Permissions {
+		expected, ok := want[p.ToolName]
+		if !ok || p.WorkerID != worker.Worker.ID || p.Decision != expected.decision || p.DecidedBy != expected.actor || p.MatchedRule != expected.rule {
+			t.Fatalf("unexpected permission audit entry: %+v", p)
+		}
+		delete(want, p.ToolName)
+	}
+}
+
+func exerciseCodexGlobalAllowApprovals(ctx context.Context, turn *fakeacp.TurnContext) error {
+	options := []sdk.PermissionOption{
+		{OptionId: "allow_once", Kind: sdk.PermissionOptionKindAllowOnce, Name: "Allow once"},
+		{OptionId: "reject_once", Kind: sdk.PermissionOptionKindRejectOnce, Name: "Reject once"},
+	}
+	for _, tc := range []struct {
+		server, tool, want string
+	}{
+		{"thirdparty", "query", "allow_once"},
+		{"blocked", "secret", "reject_once"},
+		{"swarx", "swarm_spawn", "reject_once"},
+	} {
+		id := sdk.ToolCallId(tc.server + "." + tc.tool)
+		raw, err := json.Marshal(map[string]any{"server": tc.server, "tool": tc.tool, "arguments": map[string]any{}})
+		if err != nil {
+			return err
+		}
+		if err := turn.Conn.SessionUpdate(ctx, sdk.SessionNotification{
+			SessionId: turn.SessionID,
+			Update: sdk.SessionUpdate{ToolCall: &sdk.SessionUpdateToolCall{
+				ToolCallId: id, Title: "mcp." + tc.server + "." + tc.tool, Kind: sdk.ToolKindExecute,
+				Status: sdk.ToolCallStatusInProgress, RawInput: raw,
+			}},
+		}); err != nil {
+			return err
+		}
+		res, err := turn.Conn.RequestPermission(ctx, sdk.RequestPermissionRequest{
+			SessionId: turn.SessionID, Options: options, Meta: sdk.Meta{"is_mcp_tool_approval": json.RawMessage("true")},
+			ToolCall: sdk.ToolCallUpdate{ToolCallId: id, Kind: sdk.PatchSet(sdk.ToolKindExecute)},
+		})
+		if err != nil || res.Outcome.Selected == nil || string(res.Outcome.Selected.OptionId) != tc.want {
+			return fmt.Errorf("%s.%s permission = %+v (%v), want %s", tc.server, tc.tool, res.Outcome, err, tc.want)
+		}
+	}
+	res, err := turn.Conn.RequestPermission(ctx, sdk.RequestPermissionRequest{
+		SessionId: turn.SessionID, Options: options,
+		ToolCall: sdk.ToolCallUpdate{
+			ToolCallId: "additional", Name: sdk.PatchSet("request_permissions"), Kind: sdk.PatchSet(sdk.ToolKindOther),
+			RawInput: sdk.PatchSet(json.RawMessage(`{"permissions":{"network":{"enabled":true}}}`)),
+		},
+	})
+	if err != nil || res.Outcome.Selected == nil || res.Outcome.Selected.OptionId != "allow_once" {
+		return fmt.Errorf("global allowed sandbox permission = %+v (%v), want allow_once", res.Outcome, err)
+	}
+	return nil
+}

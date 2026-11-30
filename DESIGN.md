@@ -1,6 +1,6 @@
 # Swarx 设计方案
 
-Swarx 是一个本地多智能体协作运行时与工作台。核心采用 **Skill-first + 本地守护进程（`swarxd`）** 架构。用户可以直接在顺手的 Agent 客户端里安装 Skill 来启动后台协作，也可以启用独立的 **MyGo 原生桌面工作台**（内嵌 Ghostty 终端、实时活动流、审批卡片与系统通知）管理多项任务。分工与返工机制参考 Google Antigravity 的做法。[Swarm 工作原理](docs/google-swarm.md) · [实施计划](docs/implementation-plan.md) · [交互演进需求](docs/interaction-evolution.md)
+Swarx 是一个本地多智能体协作运行时与工作台。核心采用 **Skill-first + 本地守护进程（`swarxd`）** 架构。用户可以直接在顺手的 Agent 客户端里安装 Skill 来启动后台协作，也可以启用独立的 **MyGo 原生桌面工作台**（内嵌 Ghostty 终端、实时活动流、审批卡片与系统通知）管理多项任务。分工与返工机制参考 Google Antigravity 的做法。[Swarm 工作原理](docs/google-swarm.md) · [审批与权限配置](docs/policy.md) · [实施计划](docs/implementation-plan.md) · [交互演进需求](docs/interaction-evolution.md)
 
 ## 使用形态（渐进式分层）
 
@@ -67,6 +67,8 @@ Swarx 是一个本地多智能体协作运行时与工作台。核心采用 **Sk
 | --- | --- | --- |
 | 权限类阻塞 | 后台成员经 ACP 发起 `session/request_permission`，由驱动层提取可信操作参数（命令、路径、范围），不采信成员自述。 | 直接进入 `swarxd` 确定性规则引擎（`allow` / `deny` / `ask`，规则位于 `~/.config/swarx/policy.yaml` 与 `<repo>/.swarx/policy.yaml`）。默认基线：工作区/worktree 内文件读写、本地测试/构建命令与只读 Git 命令默认 `allow`；越界路径（含符号链接逃逸）、敏感凭证目录（如 `~/.ssh`、`~/.aws`）、`git push`、大范围破坏性删除及其他未知高危命令默认 `ask` 或 `deny`。命中 `ask` 或不可委托红线时挂起，待确认事件同时经 `swarm_wait` 与任务收件箱上报；除用户经 CLI 或桌面端审批卡片手动处理外，支持用户显式授权前台负责人 LLM 代为同意（`swarm_approve`），且为保障任务流畅支持随时开启/关闭**“持续同意（always-allow）”模式**。所有放行/拒绝均留存审计记录（标注来源：规则自动 / 用户本人 / 授权前台 / 持续同意模式）。若未来接入非挂起式 CLI 且原回合已结束，获批后续接原会话重试被阻塞步骤。 |
 | 设计/业务类问题 | 后台成员缺少需求依据或面临设计取舍，在消息板 `@lead` 向上抛出，优先检索任务记录。 | 前台若正处于 `swarm_wait` 主动等待态，问题作为工具结果直接回流给前台负责人，由其自行决定拍板或停下来问用户；若前台已空闲停在提示符，事件进入任务收件箱并触发通知（桌面端可在侧栏直接答复或交回前台拉取 `swarm_inbox`；纯 Skill 模式下由负责人收件后向用户确认并回填）。 |
+
+默认审批模式（`default_approval_mode`）、自动合入开关（`default_allow_lead_merge`）与自定义放行/拦截规则在 `~/.config/swarx/policy.yaml`（全局）或 `<repo>/.swarx/policy.yaml`（项目覆盖）中配置，可用 `swarx policy show` 检查实际生效结果；完整字段说明与高流畅/严格模式模板见 [审批与权限配置](docs/policy.md)。
 
 ## 持久化与首版技术实现
 
