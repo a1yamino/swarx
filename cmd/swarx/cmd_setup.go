@@ -63,12 +63,13 @@ func (a *App) printSetupUsage(w io.Writer) {
 Connect an external CLI or launch companion to Swarx on demand (idempotent, preserves existing user configs):
   codex   Link Swarx skill (~/.agents/skills/swarx), register global Codex MCP server, and install SessionStart hook
   agy     Link Swarx skill (~/.gemini/config/skills/swarx)
-  claude  Install Claude Code SessionStart hook (and optionally link skill)
+  claude  Link Swarx skill (~/.claude/skills/swarx) and install Claude Code SessionStart hook
   tray    Install or manage user LaunchAgent (~/Library/LaunchAgents/io.swarx.tray.plist) with --enable|--disable|--status
 
 Flags:
   --skill-dir <path>   Override the Swarx skill source directory (default: repo ./skills/swarx or ~/.local/share/swarx/skills/swarx)
   --no-hook            Skip installing the SessionStart hook (codex/claude)
+  --no-skill           Skip linking the Swarx skill (claude)
   --enable|--disable|--status   Manage menu bar tray LaunchAgent (tray)
 `)
 }
@@ -307,31 +308,84 @@ func (a *App) cmdSetupAgy(g *globalOpts, args []string) int {
 
 func (a *App) cmdSetupClaude(g *globalOpts, args []string) int {
 	var (
-		noHook     bool
-		binaryPath string
+		skillDirFlag string
+		noHook       bool
+		noSkill      bool
+		binaryPath   string
 	)
 	fs := a.newFlagSet("setup claude", g)
+	fs.StringVar(&skillDirFlag, "skill-dir", "", "Override Swarx skill source directory")
 	fs.BoolVar(&noHook, "no-hook", false, "Skip installing the SessionStart hook")
+	fs.BoolVar(&noSkill, "no-skill", false, "Skip linking the Swarx skill into ~/.claude/skills/swarx")
 	fs.StringVar(&binaryPath, "binary", "", "Override swarx binary path written into hook config")
 	if code, ok := a.parseFlags(fs, args, g); !ok {
 		return code
 	}
-	if noHook {
-		return a.succeed(*g, map[string]any{"target": "claude", "hook": "skipped"}, func(w io.Writer) {
-			fmt.Fprintln(w, "Claude Code setup skipped (--no-hook).")
+	if noHook && noSkill {
+		return a.succeed(*g, map[string]any{"target": "claude", "hook": "skipped", "skill_action": "skipped"}, func(w io.Writer) {
+			fmt.Fprintln(w, "Claude Code setup skipped (--no-hook --no-skill).")
 		})
 	}
-	results, err := sessionhook.Install(sessionhook.Options{
-		BinaryPath: binaryPath,
-		LookPath:   a.LookPath,
-	}, "claude")
-	if err != nil {
-		return a.fail(*g, err)
+
+	var (
+		skillDir  string
+		skillLink string
+		err       error
+	)
+	if !noSkill {
+		skillDir, err = a.resolveSkillSourceDir(skillDirFlag)
+		if err != nil {
+			return a.fail(*g, err)
+		}
+		home, herr := os.UserHomeDir()
+		if herr != nil {
+			return a.fail(*g, herr)
+		}
+		skillLink = filepath.Join(home, ".claude", "skills", "swarx")
+		if _, statErr := os.Lstat(skillLink); statErr == nil {
+			if resolved, rerr := filepath.EvalSymlinks(skillLink); rerr != nil || resolved != skillDir {
+				return a.fail(*g, protocol.Errorf(protocol.ErrConflict, "existing skill at %s points elsewhere; preserved", skillLink))
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return a.fail(*g, statErr)
+		}
 	}
-	return a.succeed(*g, map[string]any{
-		"target": "claude",
-		"hooks":  results,
-	}, func(w io.Writer) {
+
+	var results []sessionhook.Result
+	if !noHook {
+		results, err = sessionhook.Install(sessionhook.Options{
+			BinaryPath: binaryPath,
+			LookPath:   a.LookPath,
+		}, "claude")
+		if err != nil {
+			return a.fail(*g, err)
+		}
+	}
+
+	skillAction := "skipped"
+	if !noSkill {
+		skillAction, err = ensureSkillSymlink(skillLink, skillDir)
+		if err != nil {
+			return a.fail(*g, err)
+		}
+	}
+
+	payload := map[string]any{
+		"target":       "claude",
+		"skill_action": skillAction,
+	}
+	if skillLink != "" {
+		payload["skill_link"] = skillLink
+	}
+	if !noHook {
+		payload["hooks"] = results
+	} else {
+		payload["hook"] = "skipped"
+	}
+	return a.succeed(*g, payload, func(w io.Writer) {
+		if skillLink != "" {
+			fmt.Fprintf(w, "Claude Code skill %s: %s\n", skillAction, skillLink)
+		}
 		for _, r := range results {
 			fmt.Fprintf(w, "Claude Code SessionStart hook %s: %s\n", r.Action, r.ConfigPath)
 		}

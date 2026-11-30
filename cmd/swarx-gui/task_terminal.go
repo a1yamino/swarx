@@ -757,12 +757,12 @@ func (w *Workbench) leadTerminalRequest(snap protocol.TaskSnapshot, action termi
 	case protocol.AgentCodex, "codex-acp":
 		agent = protocol.AgentCodex
 		if prompt != "" {
-			req.Args = []string{prompt}
+			req.Args = []string{"$swarx " + prompt}
 		}
 	case "antigravity", protocol.AgentAntigravity:
 		agent = protocol.AgentAntigravity
 		if prompt != "" {
-			req.Args = []string{"--prompt-interactive", prompt}
+			req.Args = []string{"--prompt-interactive", "/swarx " + prompt}
 		}
 	default:
 		fields := strings.Fields(rawLead)
@@ -781,7 +781,11 @@ func (w *Workbench) leadTerminalRequest(snap protocol.TaskSnapshot, action termi
 			req.Args = append(req.Args, fields[1:]...)
 		}
 		if prompt != "" {
-			req.Args = append(req.Args, prompt)
+			if strings.EqualFold(filepath.Base(fields[0]), "claude") {
+				req.Args = append(req.Args, "/swarx "+prompt)
+			} else {
+				req.Args = append(req.Args, prompt)
+			}
 		}
 		req.Cwd = pickExistingDir(req.Cwd, w.workspaceDir)
 		return req, nil

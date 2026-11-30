@@ -8,7 +8,7 @@ Swarx 是一个本地多智能体协作运行时与工作台。核心采用 **Sk
 
 | 层级 | 入口 | 定位与能力 |
 | --- | --- | --- |
-| 基础层（必选） | `SKILL.md` + `swarx` 单二进制（内置 `swarxd`、CLI 与 MCP Server） | Codex CLI 使用 `$swarx` 或在 `/skills` 菜单中选择 `swarx`。支持技能斜杠命令的客户端可使用 `/swarx`，也可通过自然语言触发协作。前台客户端通过 MCP 或 JSON 输出的 CLI 子命令驱动后台，首次调用自动懒启动 `swarxd`。 |
+| 基础层（必选） | `SKILL.md` + `swarx` 单二进制（内置 `swarxd`、CLI 与 MCP Server） | 技能默认设为显式触发（`SKILL.md` 配置 `disable-model-invocation: true`，Codex 配套 `agents/openai.yaml` 配置 `policy.allow_implicit_invocation: false`），避免全局注册在普通对话中误触发。Codex CLI 使用 `$swarx` 或 `/skills` 菜单显式调用；Antigravity、Claude Code、Cursor、GitHub Copilot 等客户端使用 `/swarx` 显式调用；Pi 使用 `/skill:swarx`。前台客户端通过 MCP 或 JSON 输出的 CLI 子命令驱动后台，首次调用自动懒启动 `swarxd`。 |
 | 命令行层（内置） | `swarx` CLI | 查看进度（`status` / `board`）、审批待确认项、查看 Diff、或重新附着到由守护进程托管的前台终端（`attach`）。 |
 | 工作台层（扩展） | MyGo Native 桌面应用 | 在可折叠的项目列表中切换对话。主视图通过 Ghostty 运行官方 CLI 或本地 Shell。Swarm 面板提供 Board、Members 和 Diff；对话需要处理审批、澄清或合入时，可从侧栏或系统通知直接进入。 |
 
@@ -31,7 +31,7 @@ Swarx 是一个本地多智能体协作运行时与工作台。核心采用 **Sk
 - **按需接入客户端技能与 MCP**：
   - Codex：运行 `swarx setup codex`（链接技能、在项目目录外校验并注册全局 MCP 服务并安装会话 hook；若已有冲突的同名配置则提示并保留，可用 `codex mcp get swarx` 检查）。随后在 Codex 中输入 `$swarx 帮我拆分这个任务` 或在 `/skills` 选择 `swarx`。
   - Antigravity CLI：运行 `swarx setup agy` 链接同一份技能，随后在前台输入 `/swarx` 和任务。
-  - Claude Code：运行 `swarx setup claude` 注册会话恢复 hook。
+  - Claude Code：运行 `swarx setup claude` 链接 `~/.claude/skills/swarx` 并注册会话恢复 hook，随后在前台输入 `/swarx` 和任务。
 
 ## 前台对话与后台成员
 

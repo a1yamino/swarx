@@ -1,6 +1,7 @@
 ---
 name: swarx
-description: 在当前对话中按需使用 Swarx 派出后台成员、收回结果或接续已有协作任务。适用于用户调用 Swarx，或要求后台并行工作、分工或独立复核。
+description: 使用 Swarx 派出后台成员、收回结果或接续已有协作任务。仅在用户显式调用本技能（如 /swarx、$swarx）或工作台显式发起任务接续时启用，未明确要求使用 Swarx 时不要自动触发。
+disable-model-invocation: true
 ---
 
 # Swarx

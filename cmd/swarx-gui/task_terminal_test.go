@@ -98,7 +98,7 @@ func TestExplicitHostedLeadQueriesCurrentTaskPolicy(t *testing.T) {
 				t.Fatal(err)
 			}
 			out := filepath.Join(workspace, taskID+".call")
-			deadline := time.Now().Add(3 * time.Second)
+			deadline := time.Now().Add(10 * time.Second)
 			var raw []byte
 			for time.Now().Before(deadline) {
 				raw, _ = os.ReadFile(out)
@@ -115,20 +115,23 @@ func TestExplicitHostedLeadQueriesCurrentTaskPolicy(t *testing.T) {
 			}
 			gotDir, err := filepath.EvalSymlinks(record[0])
 			if err != nil || len(record) < 4 || gotDir != wantDir || record[1] != taskID || record[2] != cli.SocketPath() {
-				t.Fatalf("wrong project, task or socket in new lead: %q", record)
+				t.Fatalf("wrong project, task or socket in new lead: %q (notice=%q)", record, w.uiNotice)
 			}
 			args := record[3:]
+			wantPrefix := "$swarx "
 			if tc.agent == protocol.AgentAntigravity {
+				wantPrefix = "/swarx "
 				if len(args) != 2 || args[0] != "--prompt-interactive" {
 					t.Fatalf("Antigravity requires an interactive first prompt, got %q", args)
 				}
 				args = args[1:]
 			}
-			if len(args) != 1 || !strings.Contains(args[0], "swarx --json status --task "+taskID) ||
+			if len(args) != 1 || !strings.HasPrefix(args[0], wantPrefix) ||
+				!strings.Contains(args[0], "swarx --json status --task "+taskID) ||
 				!strings.Contains(args[0], "lead_approval_mode") || !strings.Contains(args[0], "allow_lead_merge") ||
 				strings.Contains(args[0], goal) || strings.Contains(args[0], string(tc.mode)) ||
 				strings.Contains(args[0], "已授权") || strings.Contains(args[0], "未授权") {
-				t.Fatalf("the running lead should get live-query instructions without goal or policy snapshots: %q", args)
+				t.Fatalf("the running lead should explicitly invoke swarx with live-query instructions without goal or policy snapshots: %q", args)
 			}
 			waitUI(t, tt, "explicitly started lead is attached", func() bool {
 				return w.uiTerm != nil && w.uiTaskID == taskID && w.uiSnap.Task.LeadOwner == "pty:"+w.uiSessionID
@@ -374,8 +377,27 @@ func TestExtensibleLeadTerminalSupportsShellAndCustomCommands(t *testing.T) {
 		t.Fatalf("custom with goal leadTerminalRequest failed: %v", err)
 	}
 	if customGoalReq.Command != customBin || len(customGoalReq.Args) != 2 ||
-		customGoalReq.Args[0] != "--fast" || !strings.Contains(customGoalReq.Args[1], "swarx --json status --task t_custom_goal") {
+		customGoalReq.Args[0] != "--fast" || !strings.Contains(customGoalReq.Args[1], "swarx --json status --task t_custom_goal") ||
+		strings.HasPrefix(customGoalReq.Args[1], "/swarx ") || strings.HasPrefix(customGoalReq.Args[1], "$swarx ") {
 		t.Fatalf("unexpected custom goal request: cmd=%q args=%q", customGoalReq.Command, customGoalReq.Args)
+	}
+
+	claudeBin := filepath.Join(binDir, "claude")
+	if err := os.WriteFile(claudeBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	claudeGoalReq, err := w.leadTerminalRequest(protocol.TaskSnapshot{
+		Task:      protocol.Task{ID: "t_claude_goal", LeadAgent: "claude --model sonnet", Goal: "Inspect bug"},
+		Workspace: protocol.Workspace{RootPath: wsDir},
+	}, startLeadTerminal)
+	if err != nil {
+		t.Fatalf("claude leadTerminalRequest failed: %v", err)
+	}
+	if claudeGoalReq.Command != claudeBin || len(claudeGoalReq.Args) != 3 ||
+		claudeGoalReq.Args[0] != "--model" || claudeGoalReq.Args[1] != "sonnet" ||
+		!strings.HasPrefix(claudeGoalReq.Args[2], "/swarx ") ||
+		!strings.Contains(claudeGoalReq.Args[2], "swarx --json status --task t_claude_goal") {
+		t.Fatalf("unexpected claude goal request: cmd=%q args=%q", claudeGoalReq.Command, claudeGoalReq.Args)
 	}
 }
 

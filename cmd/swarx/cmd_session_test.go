@@ -17,6 +17,7 @@ import (
 	"github.com/a1yamino/swarx/internal/mcp"
 	"github.com/a1yamino/swarx/internal/protocol"
 	"github.com/a1yamino/swarx/tests/fakeacp"
+	"gopkg.in/yaml.v3"
 )
 
 func startSessionTestDaemon(t *testing.T, options ...func(*daemon.Config)) (string, *client.Client, string) {
@@ -373,6 +374,136 @@ exit 1
 	}
 	if code, _, _ := runCLI(t, "", "--json", "setup", "codex", "--skill-dir", skillDir, "--binary", fakeSwarx); code == 0 {
 		t.Fatal("expected setup codex to fail on conflicting disabled swarx MCP server")
+	}
+}
+
+func TestSetupClaudeLinksSkillAndPreservesConflicts(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("SWARX_SOCKET", filepath.Join(t.TempDir(), "unused.sock"))
+
+	skillDir := filepath.Join(t.TempDir(), "skills", "swarx")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("# Swarx\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	fakeSwarx := filepath.Join(binDir, "swarx")
+	if err := os.WriteFile(fakeSwarx, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	code, out, errOut := runCLI(t, "", "--json", "setup", "claude", "--skill-dir", skillDir, "--binary", fakeSwarx)
+	if code != 0 {
+		t.Fatalf("setup claude failed: out=%s err=%s", out, errOut)
+	}
+	claudeLink := filepath.Join(fakeHome, ".claude", "skills", "swarx")
+	resolved, err := filepath.EvalSymlinks(claudeLink)
+	wantSkill, _ := filepath.EvalSymlinks(skillDir)
+	if err != nil || resolved != wantSkill {
+		t.Fatalf("expected claude skill symlink -> %s, got %s (%v)", wantSkill, resolved, err)
+	}
+	settingsPath := filepath.Join(fakeHome, ".claude", "settings.json")
+	if _, err := os.Stat(settingsPath); err != nil {
+		t.Fatalf("expected claude settings.json written: %v", err)
+	}
+
+	// Idempotent second run keeps existing link unchanged.
+	code, out, errOut = runCLI(t, "", "--json", "setup", "claude", "--skill-dir", skillDir, "--binary", fakeSwarx)
+	if code != 0 || !strings.Contains(out, `"skill_action":"unchanged"`) {
+		t.Fatalf("expected idempotent setup claude, got code=%d out=%s err=%s", code, out, errOut)
+	}
+
+	// Conflicting existing skill must fail before touching settings.json.
+	conflictHome := t.TempDir()
+	t.Setenv("HOME", conflictHome)
+	otherDir := filepath.Join(t.TempDir(), "other-skill")
+	if err := os.MkdirAll(otherDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	conflictLink := filepath.Join(conflictHome, ".claude", "skills", "swarx")
+	if err := os.MkdirAll(filepath.Dir(conflictLink), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(otherDir, conflictLink); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, _ := runCLI(t, "", "--json", "setup", "claude", "--skill-dir", skillDir, "--binary", fakeSwarx); code == 0 {
+		t.Fatal("expected setup claude to fail on conflicting skill symlink")
+	}
+	if _, err := os.Stat(filepath.Join(conflictHome, ".claude", "settings.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected settings.json untouched on skill conflict, err=%v", err)
+	}
+	// --no-skill still installs the hook without touching the conflicting link.
+	code, out, errOut = runCLI(t, "", "--json", "setup", "claude", "--no-skill", "--binary", fakeSwarx)
+	if code != 0 || !strings.Contains(out, `"skill_action":"skipped"`) {
+		t.Fatalf("expected setup claude --no-skill to succeed, got code=%d out=%s err=%s", code, out, errOut)
+	}
+}
+
+func TestSwarxSkillExplicitInvocationConfig(t *testing.T) {
+	skillPath := filepath.Join("..", "..", "skills", "swarx", "SKILL.md")
+	rawSkill, err := os.ReadFile(skillPath)
+	if err != nil {
+		t.Fatalf("read SKILL.md: %v", err)
+	}
+	text := string(rawSkill)
+	if !strings.HasPrefix(text, "---\n") {
+		t.Fatalf("SKILL.md must start with YAML frontmatter")
+	}
+	rest := strings.TrimPrefix(text, "---\n")
+	frontmatterRaw, _, ok := strings.Cut(rest, "\n---\n")
+	if !ok {
+		t.Fatalf("SKILL.md frontmatter closing delimiter not found")
+	}
+	var fm struct {
+		Name                   string `yaml:"name"`
+		Description            string `yaml:"description"`
+		DisableModelInvocation bool   `yaml:"disable-model-invocation"`
+	}
+	if err := yaml.Unmarshal([]byte(frontmatterRaw), &fm); err != nil {
+		t.Fatalf("parse SKILL.md frontmatter: %v", err)
+	}
+	if fm.Name != "swarx" {
+		t.Fatalf("frontmatter name = %q, want swarx", fm.Name)
+	}
+	if !fm.DisableModelInvocation {
+		t.Fatalf("SKILL.md must set disable-model-invocation: true")
+	}
+	if strings.TrimSpace(fm.Description) == "" {
+		t.Fatalf("SKILL.md description must be non-empty")
+	}
+	for _, broad := range []string{"或要求后台并行工作", "分工或独立复核"} {
+		if strings.Contains(fm.Description, broad) {
+			t.Fatalf("SKILL.md description must not contain broad implicit trigger %q: %s", broad, fm.Description)
+		}
+	}
+
+	openAIPath := filepath.Join("..", "..", "skills", "swarx", "agents", "openai.yaml")
+	rawOpenAI, err := os.ReadFile(openAIPath)
+	if err != nil {
+		t.Fatalf("read agents/openai.yaml: %v", err)
+	}
+	var oa struct {
+		Interface struct {
+			DisplayName      string `yaml:"display_name"`
+			ShortDescription string `yaml:"short_description"`
+			DefaultPrompt    string `yaml:"default_prompt"`
+		} `yaml:"interface"`
+		Policy struct {
+			AllowImplicitInvocation *bool `yaml:"allow_implicit_invocation"`
+		} `yaml:"policy"`
+	}
+	if err := yaml.Unmarshal(rawOpenAI, &oa); err != nil {
+		t.Fatalf("parse agents/openai.yaml: %v", err)
+	}
+	if oa.Policy.AllowImplicitInvocation == nil || *oa.Policy.AllowImplicitInvocation {
+		t.Fatalf("agents/openai.yaml must explicitly set policy.allow_implicit_invocation: false")
+	}
+	if strings.TrimSpace(oa.Interface.DisplayName) == "" || strings.TrimSpace(oa.Interface.ShortDescription) == "" {
+		t.Fatalf("agents/openai.yaml interface fields must be populated: %+v", oa.Interface)
 	}
 }
 

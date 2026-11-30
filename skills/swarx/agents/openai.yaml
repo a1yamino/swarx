@@ -1,0 +1,6 @@
+interface:
+  display_name: "Swarx"
+  short_description: "显式调用 Swarx 派出后台成员、收回结果或接续协作任务"
+  default_prompt: "使用 $swarx 协调后台成员完成当前任务。"
+policy:
+  allow_implicit_invocation: false
