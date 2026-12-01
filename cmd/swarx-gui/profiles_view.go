@@ -48,8 +48,10 @@ func (e *profileEditor) validationRequest() protocol.ValidateProfilesRequest {
 	return req
 }
 
+var memberAgents = []string{protocol.AgentAntigravity, protocol.AgentCodex, protocol.AgentPi}
+
 func supportedMemberAgent(agent string) bool {
-	return agent == protocol.AgentAntigravity || agent == protocol.AgentCodex
+	return slices.Contains(memberAgents, agent)
 }
 
 func profileEditorCanAuthorize(checked protocol.ValidateProfilesResponse, p protocol.ProfileView) bool {
@@ -297,6 +299,16 @@ func (w *Workbench) recommendedDriverPresets() []recommendedDriverPreset {
 				Title:   "授权添加 agy-worker",
 				Detail:  "检测到本机已可用 Antigravity ACP 驱动，点击即显式授权添加执行预设。",
 			})
+		case protocol.AgentPi:
+			if !cand.Installed || hasIDInScope("pi-worker") {
+				continue
+			}
+			out = append(out, recommendedDriverPreset{
+				ID:     "pi-worker",
+				Agent:  protocol.AgentPi,
+				Title:  "授权添加 pi-worker",
+				Detail: "点击授权使用本机 Pi 驱动，沿用 Pi 默认模型。",
+			})
 		}
 	}
 	return out
@@ -516,6 +528,7 @@ func (w *Workbench) renderDriverTileStrip(c *ui.Context) {
 	tiles := []driverTileSpec{
 		{id: "agy", label: "AGY", agent: protocol.AgentAntigravity, selectAgent: protocol.AgentAntigravity},
 		{id: "codex", label: "Codex", agent: protocol.AgentCodex, selectAgent: protocol.AgentCodex},
+		{id: "pi", label: "Pi", agent: protocol.AgentPi, selectAgent: protocol.AgentPi},
 		{id: "claude", label: "Claude", agent: "claude", selectAgent: ""},
 		{id: "shell", label: "Shell", agent: "shell", selectAgent: ""},
 		{id: "default", label: "Default", agent: "default", selectAgent: ""},
@@ -695,7 +708,7 @@ func (w *Workbench) renderProfileForm(c *ui.Context) {
 			ui.Column(c).Gap(4).Grow(1).Children(func() {
 				swarxSectionLabel(c, "驱动")
 				const chooseAgent = "选择驱动"
-				agents := []string{chooseAgent, protocol.AgentAntigravity, protocol.AgentCodex}
+				agents := append([]string{chooseAgent}, memberAgents...)
 				if e.draft.Agent != "" && !slices.Contains(agents, e.draft.Agent) {
 					agents = append(agents, e.draft.Agent)
 				}

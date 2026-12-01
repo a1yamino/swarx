@@ -22,20 +22,24 @@ import (
 type acpRuntimeAdapter struct {
 	pool                  *acp.ClientPool
 	workerCodexHomeConfig string
+	piSessionDir          string
 }
 
 // NewACPRuntime wraps an *acp.ClientPool to satisfy swarm.Runtime.
-// If pool is nil, a new ClientPool with the default compliant registry
-// (antigravity + codex only; never pi or claude) is constructed.
+// If pool is nil, a new ClientPool with the default registry is constructed.
 func NewACPRuntime(pool *acp.ClientPool) swarm.Runtime {
-	return newACPRuntime(pool, "")
+	return newACPRuntime(pool, "", "")
 }
 
-func newACPRuntime(pool *acp.ClientPool, workerCodexHomeConfig string) *acpRuntimeAdapter {
+func newACPRuntime(pool *acp.ClientPool, workerCodexHomeConfig, piSessionDir string) *acpRuntimeAdapter {
 	if pool == nil {
 		pool = acp.NewClientPool(nil)
 	}
-	return &acpRuntimeAdapter{pool: pool, workerCodexHomeConfig: workerCodexHomeConfig}
+	return &acpRuntimeAdapter{
+		pool:                  pool,
+		workerCodexHomeConfig: workerCodexHomeConfig,
+		piSessionDir:          strings.TrimSpace(piSessionDir),
+	}
 }
 
 func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionConfig) (swarm.WorkerSession, error) {
@@ -53,7 +57,15 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 		})
 	}
 
-	scopedWorkerMCP := hasScopedCodexWorkerMCP(cfg, mcpServers)
+	scopedWorkerMCP := hasScopedWorkerMCP(cfg, mcpServers)
+	if cfg.Profile.Agent == protocol.AgentPi && a.piSessionDir != "" {
+		nextEnv := make(map[string]string, len(env)+1)
+		maps.Copy(nextEnv, env)
+		if strings.TrimSpace(nextEnv["SWARX_PI_SESSION_DIR"]) == "" {
+			nextEnv["SWARX_PI_SESSION_DIR"] = a.piSessionDir
+		}
+		env = nextEnv
+	}
 	spec := acp.SessionSpec{
 		WorkerID:        cfg.WorkerID,
 		Cwd:             cfg.Cwd,
@@ -73,7 +85,7 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 	}
 	if cfg.OnPermission != nil {
 		spec.OnPermission = func(pctx context.Context, req acp.PermissionPrompt) (acp.PermissionResolution, error) {
-			userApprovalReason, defaultUserApprovalReason := codexUserApprovalReasons(req, scopedWorkerMCP)
+			userApprovalReason, defaultUserApprovalReason := workerUserApprovalReasons(req, scopedWorkerMCP)
 			prompt := swarm.PermissionPrompt{
 				ToolName:                  req.Normalized.ToolName,
 				Action:                    classifyNormalizedAction(req.Normalized),
@@ -106,11 +118,12 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 			return cfg.OnCatalog(catalogFromOptions(cfg.Profile.Agent, options))
 		}
 	}
-	spec.VerifySelection = cfg.Profile.Source == "catalog"
+	spec.VerifySelection = cfg.Profile.Source == "catalog" ||
+		(cfg.Profile.Agent == protocol.AgentPi && (strings.TrimSpace(cfg.Profile.Model) != "" || strings.TrimSpace(cfg.Profile.Thinking) != ""))
 	// Codex ACP otherwise discards the restricted worker server when Codex
 	// already has a server with the same name. Scope the override to the
 	// worker subprocess and its single Swarx injection.
-	if scopedWorkerMCP {
+	if cfg.Profile.Agent == protocol.AgentCodex && scopedWorkerMCP {
 		spec.Env = make(map[string]string, len(env)+1)
 		maps.Copy(spec.Env, env)
 		spec.Env["DISABLE_MCP_CONFIG_FILTERING"] = "true"
@@ -123,8 +136,8 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 	return &acpSessionAdapter{sess: sess}, nil
 }
 
-func hasScopedCodexWorkerMCP(cfg swarm.SessionConfig, servers []acp.MCPServerConfig) bool {
-	if cfg.Profile.Agent != protocol.AgentCodex || len(servers) != 1 {
+func hasScopedWorkerMCP(cfg swarm.SessionConfig, servers []acp.MCPServerConfig) bool {
+	if (cfg.Profile.Agent != protocol.AgentCodex && cfg.Profile.Agent != protocol.AgentPi) || len(servers) != 1 {
 		return false
 	}
 	server := servers[0]
@@ -133,11 +146,11 @@ func hasScopedCodexWorkerMCP(cfg swarm.SessionConfig, servers []acp.MCPServerCon
 		slices.Equal(server.Args, swarxWorkerMCPArgs(socketPath, cfg.TaskID, cfg.WorkerID))
 }
 
-func codexUserApprovalReasons(req acp.PermissionPrompt, scopedWorkerMCP bool) (required, fallback string) {
-	if req.Driver != protocol.AgentCodex {
+func workerUserApprovalReasons(req acp.PermissionPrompt, scopedWorkerMCP bool) (required, fallback string) {
+	if req.Driver != protocol.AgentCodex && req.Driver != protocol.AgentPi {
 		return "", ""
 	}
-	if req.Normalized.ToolName == "request_permissions" {
+	if req.Driver == protocol.AgentCodex && req.Normalized.ToolName == "request_permissions" {
 		return "Additional sandbox access requires user approval. Review the requested scopes in the permission details.", ""
 	}
 	if server := req.Normalized.MCPServer; server != "" && !(scopedWorkerMCP && server == "swarx") {

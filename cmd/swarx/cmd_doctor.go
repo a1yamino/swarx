@@ -133,20 +133,23 @@ func (a *App) cmdDoctor(ctx context.Context, g *globalOpts, args []string) int {
 		}
 		fmt.Fprintln(w, "  CLIs (PATH lookup only, never auto-executed):")
 		for _, c := range report.DetectedCLIs {
-			acp := "no"
-			if c.ACPAvailable {
-				acp = c.ACPBinary
-				if c.ViaFallback {
-					acp += " (via npx fallback)"
-				}
-			}
-			fmt.Fprintf(w, "    %-8s installed=%-5v path=%-28s acp=%s authorized=%v\n", c.Agent, c.Installed, c.Path, acp, c.Authorized)
+			fmt.Fprintf(w, "    %-8s installed=%-5v path=%-28s driver=%s authorized=%v\n", c.Agent, c.Installed, c.Path, detectedDriverLabel(c), c.Authorized)
 		}
 		if report.Validation != nil {
 			fmt.Fprintf(w, "  Profiles: valid=%v (%d profile(s), %d issue(s))\n",
 				report.Validation.Valid, len(report.Validation.Profiles), len(report.Validation.Issues))
 		}
 	})
+}
+
+func detectedDriverLabel(c protocol.DetectedCLI) string {
+	if !c.ACPAvailable {
+		return "unavailable"
+	}
+	if c.ViaFallback {
+		return c.ACPBinary + " (via npx fallback)"
+	}
+	return c.ACPBinary
 }
 
 func fileExists(path string) bool {

@@ -44,7 +44,11 @@ func catalogFromOptions(agent string, options []acp.ConfigOption) protocol.Model
 			continue
 		}
 		for _, ch := range opt.Choices {
-			*choices = append(*choices, protocol.CatalogChoice{ID: ch.Value, Name: ch.Name})
+			*choices = append(*choices, protocol.CatalogChoice{
+				ID:             ch.Value,
+				Name:           ch.Name,
+				ThinkingLevels: append([]string(nil), ch.ThinkingLevels...),
+			})
 		}
 	}
 	return result

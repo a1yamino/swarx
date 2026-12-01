@@ -206,10 +206,20 @@ func TestValidateWarningsAndErrors(t *testing.T) {
 				Thinking: "high",
 				BestFor:  "Verification via npx fallback",
 			},
+			"claude-thinking": {
+				Agent:    "claude",
+				Thinking: "high", // claude does not support thinking -> warning!
+				BestFor:  "Experiment",
+			},
 			"pi-thinking": {
 				Agent:    "pi",
-				Thinking: "high", // pi does not support thinking -> warning!
-				BestFor:  "Experiment",
+				Thinking: "high", // native pi supports thinking!
+				BestFor:  "Pi native RPC",
+			},
+			"pi-bad-thinking": {
+				Agent:    "pi",
+				Thinking: "galaxy-brain", // invalid thinking level -> warning!
+				BestFor:  "Pi invalid thinking",
 			},
 			"bad-fallback": {
 				Agent:    "agy",
@@ -221,9 +231,10 @@ func TestValidateWarningsAndErrors(t *testing.T) {
 	}
 
 	lp := fakeLookPath(map[string]string{
-		"agy":    "/opt/homebrew/bin/agy",
-		"npx":    "/opt/homebrew/bin/npx",
-		"pi-acp": "/opt/homebrew/bin/pi-acp",
+		"agy":             "/opt/homebrew/bin/agy",
+		"npx":             "/opt/homebrew/bin/npx",
+		"pi":              "/Users/pluto/.local/bin/pi",
+		"claude-code-acp": "/opt/homebrew/bin/claude-code-acp",
 	})
 
 	res, err := Resolve(ResolveOptions{
@@ -244,8 +255,14 @@ func TestValidateWarningsAndErrors(t *testing.T) {
 	for _, iss := range report.Issues {
 		codes[iss.ProfileID+":"+iss.Code] = iss.Severity
 	}
-	if codes["pi-thinking:thinking_unsupported"] != "warning" {
-		t.Fatalf("expected warning for unsupported thinking on pi, got issues=%+v", report.Issues)
+	if codes["claude-thinking:thinking_unsupported"] != "warning" {
+		t.Fatalf("expected warning for unsupported thinking on claude, got issues=%+v", report.Issues)
+	}
+	if codes["pi-thinking:thinking_unsupported"] != "" || codes["pi-thinking:driver_unavailable"] != "" {
+		t.Fatalf("expected no issues for valid native pi profile, got issues=%+v", report.Issues)
+	}
+	if codes["pi-bad-thinking:thinking_unknown_level"] != "warning" {
+		t.Fatalf("expected warning for unrecognized thinking on pi, got issues=%+v", report.Issues)
 	}
 	if codes["codex-fb:driver_npx_fallback"] != "warning" {
 		t.Fatalf("expected warning for codex npx fallback, got issues=%+v", report.Issues)
@@ -343,5 +360,32 @@ func TestShellLeadDoesNotSynthesizeBrokenSelfProfile(t *testing.T) {
 	report := res.Validate()
 	if !report.Valid || len(report.Issues) != 0 {
 		t.Fatalf("shell lead validation should be clean, got valid=%v issues=%+v", report.Valid, report.Issues)
+	}
+}
+
+func TestPiSelfHiddenWhenExplicitPresetExcludedFromTask(t *testing.T) {
+	tmp := t.TempDir()
+	globalPath := filepath.Join(tmp, "profiles.yaml")
+	if err := SetProfile(globalPath, Profile{
+		ID:      "pi-worker",
+		Agent:   protocol.AgentPi,
+		BestFor: "Pi worker",
+	}); err != nil {
+		t.Fatalf("SetProfile: %v", err)
+	}
+	res, err := Resolve(ResolveOptions{
+		GlobalPath:    globalPath,
+		LeadAgent:     protocol.AgentPi,
+		TaskAllowlist: []string{"self"},
+		LookPath:      fakeLookPath(map[string]string{"pi": "/Users/pluto/.local/bin/pi"}),
+	})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if res.AgentAuthorized(protocol.AgentPi) {
+		t.Fatalf("expected pi NOT authorized when task allowlist excluded pi-worker")
+	}
+	if _, ok := res.ByID["self"]; ok {
+		t.Fatalf("expected synthesized pi self removed from ByID when explicit pi preset was narrowed out, got %+v", res.Profiles)
 	}
 }

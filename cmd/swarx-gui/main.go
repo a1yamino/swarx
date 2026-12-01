@@ -36,6 +36,26 @@ func newDaemonClient(socketPath string) *client.Client {
 	})
 }
 
+func macOSStartupPath(path, cli, home string) string {
+	paths := filepath.SplitList(path)
+	if cli != "" {
+		dir := filepath.Dir(cli)
+		if !slices.Contains(paths, dir) {
+			paths = append([]string{dir}, paths...)
+		}
+	}
+	dirs := []string{"/opt/homebrew/bin", "/usr/local/bin"}
+	if home != "" {
+		dirs = append(dirs, filepath.Join(home, ".local", "bin"))
+	}
+	for _, dir := range dirs {
+		if !slices.Contains(paths, dir) {
+			paths = append(paths, dir)
+		}
+	}
+	return strings.Join(paths, string(os.PathListSeparator))
+}
+
 type guiShell struct {
 	mu              sync.Mutex
 	wb              *Workbench
@@ -166,21 +186,10 @@ func main() {
 	}
 
 	if runtime.GOOS == "darwin" {
-		// Finder launches bundles without the login shell's Homebrew paths.
+		// Finder launches bundles without the login shell's extra PATH entries.
 		// The hosted lead must also be able to find the matching bundled CLI.
-		paths := filepath.SplitList(os.Getenv("PATH"))
-		if cli := findSwarxBinary(); cli != "" {
-			dir := filepath.Dir(cli)
-			if !slices.Contains(paths, dir) {
-				paths = append([]string{dir}, paths...)
-			}
-		}
-		for _, dir := range []string{"/opt/homebrew/bin", "/usr/local/bin"} {
-			if !slices.Contains(paths, dir) {
-				paths = append(paths, dir)
-			}
-		}
-		if err := os.Setenv("PATH", strings.Join(paths, string(os.PathListSeparator))); err != nil {
+		home, _ := os.UserHomeDir()
+		if err := os.Setenv("PATH", macOSStartupPath(os.Getenv("PATH"), findSwarxBinary(), home)); err != nil {
 			log.Fatal(err)
 		}
 	}

@@ -149,7 +149,7 @@ func TestProfileEditorQuickAuthorizeDetectedDrivers(t *testing.T) {
 		StateDir:        filepath.Join(root, "state"),
 		MonitorInterval: -1,
 		LookPath: func(name string) (string, error) {
-			if name == "codex-acp" || name == "agy" {
+			if name == "codex-acp" || name == "agy" || name == "pi" {
 				return "/test/" + name, nil
 			}
 			return "", exec.ErrNotFound
@@ -174,29 +174,81 @@ func TestProfileEditorQuickAuthorizeDetectedDrivers(t *testing.T) {
 	waitUI(t, tt, "detected driver recommendation cards rendered", func() bool {
 		return tt.HasText("本机已探测可用驱动（需显式授权添加）") &&
 			tt.HasText("授权添加 codex-verify") &&
-			tt.HasText("授权添加 agy-worker")
+			tt.HasText("授权添加 agy-worker") &&
+			tt.HasText("授权添加 pi-worker")
 	})
 
-	// Explicit-authorization policy: no global preset is created until user clicks.
-	if _, err := os.Stat(filepath.Join(configDir, "profiles.yaml")); err == nil {
-		globalBefore, loadErr := profile.LoadFile(filepath.Join(configDir, "profiles.yaml"))
-		if loadErr == nil && len(globalBefore.Profiles) > 0 {
-			t.Fatalf("expected 0 presets before explicit authorization click, got %+v", globalBefore.Profiles)
-		}
+	if err := tt.Click("驱动 Pi"); err != nil || wb.profileEditor.draft.Agent != protocol.AgentPi {
+		t.Fatalf("select Pi driver tile: agent=%q, err=%v", wb.profileEditor.draft.Agent, err)
+	}
+	if global, err := profile.LoadFile(filepath.Join(configDir, "profiles.yaml")); err != nil || len(global.Profiles) != 0 {
+		t.Fatalf("choosing a driver tile must not save a preset: %+v, %v", global.Profiles, err)
 	}
 
-	if err := tt.Click("授权添加 codex-verify"); err != nil {
-		t.Fatalf("click 授权添加 codex-verify: %v", err)
+	if err := tt.Click("授权添加 pi-worker"); err != nil {
+		t.Fatalf("click 授权添加 pi-worker: %v", err)
 	}
-	waitUI(t, tt, "codex-verify explicitly authorized and saved", func() bool {
-		return tt.HasText("已授权添加预设 codex-verify") && tt.HasText("编辑预设 codex-verify")
+	waitUI(t, tt, "pi-worker explicitly authorized and saved", func() bool {
+		return tt.HasText("已授权添加预设 pi-worker") && tt.HasText("编辑预设 pi-worker")
 	})
 
 	globalAfter, err := profile.LoadFile(filepath.Join(configDir, "profiles.yaml"))
 	if err != nil {
 		t.Fatalf("load global profiles.yaml: %v", err)
 	}
-	if p, ok := globalAfter.Profiles["codex-verify"]; !ok || p.Agent != protocol.AgentCodex {
-		t.Fatalf("expected explicitly authorized codex-verify preset in global config, got %+v", globalAfter.Profiles)
+	if p := globalAfter.Profiles["pi-worker"]; len(globalAfter.Profiles) != 1 || p.Agent != protocol.AgentPi || p.Model != "" || p.Thinking != "" {
+		t.Fatalf("expected only the explicitly authorized Pi preset with driver defaults, got %+v", globalAfter.Profiles)
+	}
+	if tt.HasText("授权添加 pi-worker") || !tt.HasText("授权添加 codex-verify") {
+		t.Fatalf("saving the Pi preset must remove only its recommendation: %q", tt.Texts())
+	}
+	if err := tt.Click("授权添加 codex-verify"); err != nil {
+		t.Fatalf("click 授权添加 codex-verify: %v", err)
+	}
+	waitUI(t, tt, "codex-verify explicitly authorized and saved", func() bool {
+		return tt.HasText("已授权添加预设 codex-verify") && tt.HasText("编辑预设 codex-verify")
+	})
+	globalAfter, err = profile.LoadFile(filepath.Join(configDir, "profiles.yaml"))
+	if err != nil || len(globalAfter.Profiles) != 2 || globalAfter.Profiles["codex-verify"].Agent != protocol.AgentCodex || globalAfter.Profiles["pi-worker"].Agent != protocol.AgentPi {
+		t.Fatalf("expected both explicitly authorized presets, got %+v, %v", globalAfter.Profiles, err)
+	}
+}
+
+func TestPiAgentIcon(t *testing.T) {
+	for _, name := range []string{"pi", "pi-acp", "/opt/bin/pi --mode rpc"} {
+		if agentIconFor(name) != iconAgentPi {
+			t.Errorf("agentIconFor(%q) did not select the Pi icon", name)
+		}
+	}
+	if agentIconFor("pip") == iconAgentPi {
+		t.Error("an unrelated command selected the Pi icon")
+	}
+}
+
+func TestMacOSStartupPathFindsUserPi(t *testing.T) {
+	home := t.TempDir()
+	userBin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(userBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pi := filepath.Join(userBin, "pi")
+	if err := os.WriteFile(pi, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cli := "/Applications/Swarx.app/Contents/MacOS/swarx"
+	path := macOSStartupPath("/usr/bin", cli, home)
+	t.Setenv("PATH", path)
+	if got, err := exec.LookPath("pi"); err != nil || got != pi {
+		t.Fatalf("Finder-style PATH must discover the user Pi binary: path=%q, got=%q, err=%v", path, got, err)
+	}
+	want := []string{filepath.Dir(cli), "/usr/bin", "/opt/homebrew/bin", "/usr/local/bin", userBin}
+	if got := filepath.SplitList(path); !slices.Equal(got, want) {
+		t.Fatalf("unexpected PATH order: got %q, want %q", got, want)
+	}
+	if repeated := macOSStartupPath(path, cli, home); repeated != path {
+		t.Fatalf("startup PATH should not duplicate entries: %q", repeated)
+	}
+	if got := filepath.SplitList(macOSStartupPath("/usr/bin", cli, "")); !slices.Equal(got, want[:len(want)-1]) {
+		t.Fatalf("unavailable home should add no user bin directory: %q", got)
 	}
 }

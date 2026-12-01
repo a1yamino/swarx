@@ -369,7 +369,7 @@ func (c *Coordinator) SwitchWorkerProfile(ctx context.Context, taskID, workerID 
 	if err != nil {
 		return protocol.WorkerActionResponse{}, err
 	}
-	newProf, err := resolved.Get(req.ProfileID)
+	newProf, err := getAuthorizedProfile(resolved, req.ProfileID)
 	if err != nil {
 		return protocol.WorkerActionResponse{}, err
 	}
@@ -394,10 +394,11 @@ func (c *Coordinator) resumeOrSwitchWorker(
 	if clearBinding {
 		worker.ForegroundModel = ""
 	}
-	// A restored session can retain its last model. Clear a foreground binding
-	// in a fresh session when the target preset requests the driver default.
-	needsDefaultModel := targetProf.Model == "" && (clearBinding || (targetProf.Agent == protocol.AgentCodex && profileChanged))
-	canLoad := targetProf.Agent == worker.Driver && worker.NativeSessionID != "" && !needsDefaultModel && !(profileChanged && worker.Model != "")
+	// A restored session can retain its last model or thinking level. Clear
+	// explicit bindings in a fresh session when switching to a driver default.
+	needsDefaultModel := targetProf.Model == "" && (clearBinding || ((targetProf.Agent == protocol.AgentCodex || targetProf.Agent == protocol.AgentPi) && profileChanged))
+	needsDefaultThinking := targetProf.Agent == protocol.AgentPi && profileChanged && targetProf.Thinking == ""
+	canLoad := targetProf.Agent == worker.Driver && worker.NativeSessionID != "" && !needsDefaultModel && !needsDefaultThinking && !(profileChanged && worker.Model != "")
 	handoff := "context_injection"
 
 	c.mu.Lock()
@@ -1626,7 +1627,7 @@ func buildInitialWorkerPrompt(task protocol.Task, worker protocol.Worker, brief 
 		}
 	}
 
-	b.WriteString("\nWorker MCP Tools (do NOT spawn private subagents):\n")
+	b.WriteString("\nWorker MCP Tools (do NOT spawn private subagents; some runtimes expose these with a server prefix such as mcp__swarx__worker_*):\n")
 	b.WriteString("- worker_post: post coordination messages or replies (set recipients only for the next actor who must act).\n")
 	b.WriteString("- worker_submit_verify: commit/anchor your work and request verification (include sample_paths and verify_commands when applicable).\n")
 	b.WriteString("- worker_report_verify: (verifier role only) report pass or fail for an individual submission or an integration snapshot.\n")

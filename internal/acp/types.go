@@ -24,7 +24,8 @@ import (
 type DriverKind string
 
 const (
-	DriverKindACP DriverKind = "acp"
+	DriverKindACP   DriverKind = "acp"
+	DriverKindPiRPC DriverKind = "pi_rpc"
 )
 
 // Driver opens worker sessions for a specific agent runtime.
@@ -100,10 +101,11 @@ type SessionCapabilities struct {
 
 // ConfigChoice is one selectable value inside a SessionConfigOption.
 type ConfigChoice struct {
-	Value       string `json:"value"`
-	Name        string `json:"name,omitempty"`
-	Description string `json:"description,omitempty"`
-	Group       string `json:"group,omitempty"`
+	Value          string   `json:"value"`
+	Name           string   `json:"name,omitempty"`
+	Description    string   `json:"description,omitempty"`
+	Group          string   `json:"group,omitempty"`
+	ThinkingLevels []string `json:"thinking_levels,omitempty"`
 }
 
 // ConfigOption is a driver-agnostic view of an ACP SessionConfigOption.

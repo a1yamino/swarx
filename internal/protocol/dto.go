@@ -76,8 +76,9 @@ type ModelCatalog struct {
 }
 
 type CatalogChoice struct {
-	ID   string `json:"id"`
-	Name string `json:"name,omitempty"`
+	ID             string   `json:"id"`
+	Name           string   `json:"name,omitempty"`
+	ThinkingLevels []string `json:"thinking_levels,omitempty"`
 }
 
 // SetProfileRequest adds or updates a profile in global or repo profiles.yaml.

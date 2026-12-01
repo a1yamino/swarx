@@ -66,7 +66,7 @@ func (a *App) cmdProfilesList(ctx context.Context, g *globalOpts, args []string)
 	fs.StringVar(&taskID, "task", "", "Task ID (defaults to $SWARX_TASK_ID)")
 	fs.StringVar(&leadAgent, "lead-agent", "", "Foreground client identifier for the self profile (defaults to the task's lead)")
 	fs.Var(&allowlist, "allow", "Task-level allowlist profile IDs (repeatable or comma-separated)")
-	fs.BoolVar(&refresh, "refresh", false, "Force authorized ACP drivers to refresh their model choices")
+	fs.BoolVar(&refresh, "refresh", false, "Force authorized drivers to refresh their model choices")
 	fs.BoolVar(&includeDetect, "detect", false, "Include locally installed unauthorized CLI candidates")
 
 	if code, ok := a.parseFlags(fs, args, g); !ok {
@@ -157,7 +157,7 @@ func (a *App) cmdProfilesList(ctx context.Context, g *globalOpts, args []string)
 				if c.Installed {
 					status = "installed"
 				}
-				fmt.Fprintf(w, "  %-10s binary=%-8s status=%-13s acp=%v authorized=%v\n", c.Agent, c.Binary, status, c.ACPAvailable, c.Authorized)
+				fmt.Fprintf(w, "  %-10s binary=%-8s status=%-13s driver=%s authorized=%v\n", c.Agent, c.Binary, status, detectedDriverLabel(c), c.Authorized)
 			}
 		}
 	})

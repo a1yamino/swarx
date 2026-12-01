@@ -77,8 +77,13 @@ var knownDrivers = map[string]DriverCapability{
 	protocol.AgentPi: {
 		Agent:            protocol.AgentPi,
 		CLIBinary:        "pi",
-		ACPBinary:        "pi-acp",
-		SupportsThinking: false,
+		ACPBinary:        "pi",
+		ACPArgs:          []string{"--mode", "rpc"},
+		DefaultCatalog:   false,
+		SupportsThinking: true,
+		ThinkingLevels: map[string]bool{
+			"off": true, "minimal": true, "low": true, "medium": true, "high": true, "xhigh": true, "max": true,
+		},
 	},
 	protocol.AgentClaude: {
 		Agent:            protocol.AgentClaude,
@@ -160,20 +165,7 @@ func Resolve(opts ResolveOptions) (*ResolvedSet, error) {
 
 	defined := make(map[string]Profile)
 
-	// 1) Synthesize default `self` profile matching foreground lead CLI with
-	// empty model/thinking so official CLI defaults are inherited automatically.
-	// Plain shell sessions ("shell") are interactive terminals rather than ACP
-	// background drivers, so skip synthesizing `self` for them.
-	if lead := normalizeAgent(opts.LeadAgent); lead != "" && lead != "shell" && lead != "终端" && !strings.ContainsAny(lead, " \t") {
-		defined["self"] = Profile{
-			ID:      "self",
-			Agent:   lead,
-			BestFor: fmt.Sprintf("Default profile matching foreground lead CLI (%s)", lead),
-			Source:  "synthesized",
-		}
-	}
-
-	// 2) Layer 1: Global ~/.config/swarx/profiles.yaml
+	// 1) Load Layer 1: Global ~/.config/swarx/profiles.yaml
 	if !opts.DisableGlobal {
 		globalPath := opts.GlobalPath
 		if globalPath == "" {
@@ -195,7 +187,7 @@ func Resolve(opts ResolveOptions) (*ResolvedSet, error) {
 		}
 	}
 
-	// 3) Layer 2: Repo <repo>/.swarx/profiles.yaml (override + optional allow_profiles narrowing)
+	// 2) Layer 2: Repo <repo>/.swarx/profiles.yaml (override + optional allow_profiles narrowing)
 	var repoAllow []string
 	repoPath := opts.RepoPath
 	if repoPath == "" && strings.TrimSpace(opts.RepoRoot) != "" {
@@ -213,6 +205,35 @@ func Resolve(opts ResolveOptions) (*ResolvedSet, error) {
 			defined[id] = p
 		}
 		repoAllow = normalizeIDList(rCfg.AllowProfiles)
+	}
+
+	// 3) Synthesize default `self` profile matching foreground lead CLI with
+	// empty model/thinking so official CLI defaults are inherited automatically.
+	// Plain shell sessions ("shell") are interactive terminals rather than
+	// background drivers, and opt-in drivers (DefaultCatalog=false, e.g. pi or
+	// claude) are only synthesized when an explicit user profile already
+	// authorizes that agent.
+	if lead := normalizeAgent(opts.LeadAgent); lead != "" && lead != "shell" && lead != "终端" && !strings.ContainsAny(lead, " \t") {
+		if _, explicitSelf := defined["self"]; !explicitSelf {
+			spec, known := knownDrivers[lead]
+			allowSelf := !known || spec.DefaultCatalog
+			if !allowSelf {
+				for _, p := range defined {
+					if p.Agent == lead && p.Source != "synthesized" {
+						allowSelf = true
+						break
+					}
+				}
+			}
+			if allowSelf {
+				defined["self"] = Profile{
+					ID:      "self",
+					Agent:   lead,
+					BestFor: fmt.Sprintf("Default profile matching foreground lead CLI (%s)", lead),
+					Source:  "synthesized",
+				}
+			}
+		}
 	}
 
 	// Narrow Layer 1+2 by repo allow_profiles (if specified).
@@ -243,13 +264,36 @@ func Resolve(opts ResolveOptions) (*ResolvedSet, error) {
 		effective = narrowed
 	}
 
+	// If narrowing excluded every explicit profile for an opt-in driver
+	// (DefaultCatalog=false), remove any synthesized `self` for that driver so
+	// Profiles and AgentAuthorized stay strictly aligned.
+	if selfProf, ok := effective["self"]; ok && selfProf.Source == "synthesized" {
+		if spec, known := knownDrivers[selfProf.Agent]; known && !spec.DefaultCatalog {
+			hasExplicit := false
+			for _, p := range effective {
+				if p.Agent == selfProf.Agent && p.Source != "synthesized" {
+					hasExplicit = true
+					break
+				}
+			}
+			if !hasExplicit {
+				delete(effective, "self")
+			}
+		}
+	}
+
 	// Compute authorized agents so candidate discovery accurately flags which
-	// installed CLIs are authorized vs unauthorized.
+	// installed CLIs are authorized vs unauthorized. A synthesized `self`
+	// profile does not authorize non-default drivers such as `pi` or `claude`.
 	authAgents := make(map[string]bool)
 	for _, p := range effective {
-		if p.Agent != "" {
-			authAgents[p.Agent] = true
+		if p.Agent == "" {
+			continue
 		}
+		if p.Source == "synthesized" && !knownDrivers[p.Agent].DefaultCatalog {
+			continue
+		}
+		authAgents[p.Agent] = true
 	}
 
 	if len(repoAllow) == 0 && len(taskAllow) == 0 {
@@ -271,6 +315,41 @@ func Resolve(opts ResolveOptions) (*ResolvedSet, error) {
 		TaskAllowlist: taskAllow,
 		lookPath:      lookPath,
 	}, nil
+}
+
+// AgentAuthorized reports whether the resolved profile set authorizes running
+// the given agent driver. DefaultCatalog drivers (`agy`, `codex`) are authorized
+// unless narrowed out of ByID; opt-in drivers (`pi`, `claude`) require an
+// explicit non-synthesized profile in ByID.
+func (r *ResolvedSet) AgentAuthorized(agent string) bool {
+	norm := normalizeAgent(agent)
+	spec, known := knownDrivers[norm]
+	if !known {
+		for _, p := range r.ByID {
+			if p.Agent == norm {
+				return true
+			}
+		}
+		return false
+	}
+	if spec.DefaultCatalog {
+		restricted := len(r.RepoAllowlist) > 0 || len(r.TaskAllowlist) > 0
+		if !restricted {
+			return true
+		}
+		for _, p := range r.ByID {
+			if p.Agent == norm {
+				return true
+			}
+		}
+		return false
+	}
+	for _, p := range r.ByID {
+		if p.Agent == norm && p.Source != "synthesized" {
+			return true
+		}
+	}
+	return false
 }
 
 // CatalogDriverAllowed enforces runtime driver authorization and both allowlists

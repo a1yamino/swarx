@@ -794,3 +794,40 @@ func TestBroadMCPAllowCannotBypassForbiddenWorkerToolsAndRecordsRuleSource(t *te
 		t.Fatalf("expected global request_permissions rule source='global', got %+v", evSandbox)
 	}
 }
+
+func TestDoubleUnderscoreMCPWorkerPolicy(t *testing.T) {
+	tmp := t.TempDir()
+	eng, err := Load(LoadOptions{
+		GlobalPath: filepath.Join(tmp, "global.yaml"),
+		RepoRoot:   tmp,
+		HomeDir:    tmp,
+	})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	evAllow := eng.EvaluateWithMode(Request{
+		ToolName: "mcp__swarx__worker_post",
+		Action:   ActionMCPTool,
+	}, protocol.ApprovalManual)
+	if evAllow.Verdict != protocol.VerdictAllow || evAllow.MatchedRule != "baseline:worker-mcp-tool" {
+		t.Fatalf("expected mcp__swarx__worker_post allowed, got %+v", evAllow)
+	}
+
+	evForbidden := eng.EvaluateWithMode(Request{
+		ToolName: "mcp__swarx__swarm_spawn",
+		Action:   ActionMCPTool,
+	}, protocol.ApprovalAlwaysAllow)
+	if evForbidden.Verdict != protocol.VerdictDeny || evForbidden.Decision != protocol.DecisionDeny ||
+		evForbidden.MatchedRule != "baseline:forbidden-worker-tool" || !evForbidden.NonDelegable {
+		t.Fatalf("expected mcp__swarx__swarm_spawn hard-denied even under always_allow, got %+v", evForbidden)
+	}
+
+	evSpoof := eng.EvaluateWithMode(Request{
+		ToolName: "mcp__evil__worker_post",
+		Action:   ActionMCPTool,
+	}, protocol.ApprovalManual)
+	if evSpoof.Verdict != protocol.VerdictAsk || evSpoof.MatchedRule != "baseline:unknown-mcp-tool" {
+		t.Fatalf("expected non-swarx mcp__evil__worker_post NOT to match worker allow rule, got %+v", evSpoof)
+	}
+}

@@ -94,7 +94,7 @@ func TestAdaptersCommandResolution(t *testing.T) {
 		}
 	})
 
-	t.Run("default registry includes only antigravity and codex", func(t *testing.T) {
+	t.Run("default registry includes built-in antigravity, codex, and native pi RPC", func(t *testing.T) {
 		reg := acp.NewDefaultRegistry()
 		if _, err := reg.Resolve("agy"); err != nil {
 			t.Fatalf("resolve agy: %v", err)
@@ -108,10 +108,14 @@ func TestAdaptersCommandResolution(t *testing.T) {
 		if _, err := reg.Resolve("codex-acp"); err != nil {
 			t.Fatalf("resolve codex-acp: %v", err)
 		}
-		// Never auto-registers unauthorized local CLIs.
-		if _, err := reg.Resolve("pi"); !protocol.IsCode(err, protocol.ErrDriverUnavailable) {
-			t.Fatalf("expected pi not registered by default, got %v", err)
+		piDrv, err := reg.Resolve("pi")
+		if err != nil {
+			t.Fatalf("resolve pi: %v", err)
 		}
+		if piDrv.Kind() != acp.DriverKindPiRPC {
+			t.Fatalf("expected pi driver kind %q, got %q", acp.DriverKindPiRPC, piDrv.Kind())
+		}
+		// Never auto-registers unauthorized claude driver.
 		if _, err := reg.Resolve("claude"); !protocol.IsCode(err, protocol.ErrDriverUnavailable) {
 			t.Fatalf("expected claude not registered by default, got %v", err)
 		}

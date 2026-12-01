@@ -167,10 +167,19 @@ func (c *Coordinator) listCatalogs(ctx context.Context, cwd string, set *profile
 				if entry.DefaultModel == p.Model {
 					selected.DefaultModel = p.Model
 				}
-				if effort, ok := findChoice(entry.Thinking, p.Thinking); ok {
-					selected.Thinking = []protocol.CatalogChoice{effort}
-					if entry.DefaultThinking == p.Thinking {
-						selected.DefaultThinking = p.Thinking
+				if p.Thinking != "" {
+					if len(model.ThinkingLevels) > 0 {
+						if slices.Contains(model.ThinkingLevels, p.Thinking) {
+							selected.Thinking = []protocol.CatalogChoice{{ID: p.Thinking, Name: p.Thinking}}
+							if entry.DefaultModel == p.Model && entry.DefaultThinking == p.Thinking {
+								selected.DefaultThinking = p.Thinking
+							}
+						}
+					} else if effort, ok := findChoice(entry.Thinking, p.Thinking); ok {
+						selected.Thinking = []protocol.CatalogChoice{effort}
+						if entry.DefaultThinking == p.Thinking {
+							selected.DefaultThinking = p.Thinking
+						}
 					}
 				}
 			}
@@ -180,10 +189,21 @@ func (c *Coordinator) listCatalogs(ctx context.Context, cwd string, set *profile
 	return scoped, nil
 }
 
+func getAuthorizedProfile(set *profile.ResolvedSet, id string) (profile.Profile, error) {
+	prof, err := set.Get(id)
+	if err != nil {
+		return profile.Profile{}, err
+	}
+	if prof.Source == "synthesized" && !set.AgentAuthorized(prof.Agent) {
+		return profile.Profile{}, protocol.Errorf(protocol.ErrProfileNotAllowed, "driver %q requires explicit profile authorization in profiles.yaml", prof.Agent)
+	}
+	return prof, nil
+}
+
 func (c *Coordinator) resolveSelection(ctx context.Context, cwd string, set *profile.ResolvedSet, req protocol.SpawnWorkerRequest) (profile.Profile, error) {
 	agent, model, thinking := strings.TrimSpace(req.Agent), strings.TrimSpace(req.Model), strings.TrimSpace(req.Thinking)
 	if agent == "" && model == "" && thinking == "" {
-		return set.Get(req.ProfileID)
+		return getAuthorizedProfile(set, req.ProfileID)
 	}
 	if req.ProfileID != "" || req.ForegroundModel != "" || agent == "" || model == "" {
 		return profile.Profile{}, protocol.NewError(protocol.ErrInvalidArgument, "choose profile_id or provide agent and model with optional thinking")
@@ -211,13 +231,20 @@ func (c *Coordinator) resolveSelection(ctx context.Context, cwd string, set *pro
 		if entry.Error != "" {
 			return profile.Profile{}, protocol.NewError(protocol.ErrDriverUnavailable, entry.Error)
 		}
-		if _, ok := findChoice(entry.Models, model); !ok {
+		chosenModel, ok := findChoice(entry.Models, model)
+		if !ok {
 			return profile.Profile{}, protocol.Errorf(protocol.ErrInvalidArgument, "unknown model %q for %s; refresh the catalog with profiles list --refresh", model, agent)
 		}
-		// Thought options describe the current model; other models can offer different levels.
-		if thinking != "" && model == entry.DefaultModel {
-			if _, ok := findChoice(entry.Thinking, thinking); !ok {
-				return profile.Profile{}, protocol.Errorf(protocol.ErrInvalidArgument, "unknown thinking level %q for %s", thinking, model)
+		if thinking != "" {
+			if len(chosenModel.ThinkingLevels) > 0 {
+				if !slices.Contains(chosenModel.ThinkingLevels, thinking) {
+					return profile.Profile{}, protocol.Errorf(protocol.ErrInvalidArgument, "unknown thinking level %q for %s", thinking, model)
+				}
+			} else if model == entry.DefaultModel {
+				// Thought options describe the current model when per-model levels are absent.
+				if _, ok := findChoice(entry.Thinking, thinking); !ok {
+					return profile.Profile{}, protocol.Errorf(protocol.ErrInvalidArgument, "unknown thinking level %q for %s", thinking, model)
+				}
 			}
 		}
 		return prof, nil
@@ -227,7 +254,7 @@ func (c *Coordinator) resolveSelection(ctx context.Context, cwd string, set *pro
 
 func (c *Coordinator) storedSelection(ctx context.Context, cwd string, set *profile.ResolvedSet, w protocol.Worker) (profile.Profile, error) {
 	if w.ProfileID != "" || w.Model == "" {
-		return set.Get(w.ProfileID)
+		return getAuthorizedProfile(set, w.ProfileID)
 	}
 	return c.resolveSelection(ctx, cwd, set, protocol.SpawnWorkerRequest{Agent: w.Driver, Model: w.Model, Thinking: w.Thinking})
 }

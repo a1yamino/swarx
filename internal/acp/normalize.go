@@ -2,10 +2,13 @@ package acp
 
 import (
 	"encoding/json"
+	"net/url"
 	"slices"
 	"strings"
 
 	sdk "github.com/coder/acp-go-sdk"
+
+	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 // NormalizeToolCallUpdate extracts trusted, structured tool call parameters
@@ -223,6 +226,14 @@ func extractPaths(m map[string]any, addPath func(string)) {
 }
 
 func extractMCPServerPrefix(toolName string) string {
+	if strings.HasPrefix(toolName, "mcp__") {
+		rest := strings.TrimPrefix(toolName, "mcp__")
+		idx := strings.Index(rest, "__")
+		if idx <= 0 {
+			return ""
+		}
+		return rest[:idx]
+	}
 	if !strings.HasPrefix(toolName, "mcp_") {
 		return ""
 	}
@@ -232,6 +243,143 @@ func extractMCPServerPrefix(toolName string) string {
 		return ""
 	}
 	return rest[:idx]
+}
+
+// normalizePiPath mirrors Pi 1.5.2's dist/utils/paths.js normalizePath rules:
+// normalize Pi's exact UNICODE_SPACES set to ASCII spaces without trimming,
+// strip a single leading `@`, and decode local `file://` URLs exactly once
+// (rejecting encoded path separators %2f/%2F and non-local hosts to match
+// Node's fileURLToPath). Returns ok=false for rejected file:// URLs so callers
+// fail closed.
+func normalizePiPath(raw string) (string, bool) {
+	if raw == "" {
+		return "", true
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		switch r {
+		case '\u00A0', '\u2000', '\u2001', '\u2002', '\u2003',
+			'\u2004', '\u2005', '\u2006', '\u2007', '\u2008', '\u2009',
+			'\u200A', '\u202F', '\u205F', '\u3000':
+			b.WriteByte(' ')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	s := b.String()
+	s = strings.TrimPrefix(s, "@")
+	if strings.HasPrefix(s, "file://") {
+		rawAfterScheme := strings.TrimPrefix(s, "file://")
+		if slashIdx := strings.IndexByte(rawAfterScheme, '/'); slashIdx >= 0 {
+			rawPath := rawAfterScheme[slashIdx:]
+			if q := strings.IndexAny(rawPath, "?#"); q >= 0 {
+				rawPath = rawPath[:q]
+			}
+			lowerRaw := strings.ToLower(rawPath)
+			if strings.Contains(lowerRaw, "%2f") {
+				return "", false
+			}
+		}
+		u, err := url.Parse(s)
+		if err != nil || u.Scheme != "file" {
+			return "", false
+		}
+		if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+			return "", false
+		}
+		if u.Path == "" {
+			return "", false
+		}
+		// url.Parse already percent-decodes u.Path exactly once (matching fileURLToPath).
+		return u.Path, true
+	}
+	return s, true
+}
+
+// NormalizePiToolCall maps a native Pi RPC tool call into NormalizedToolCall
+// so Pi tool executions pass through the same Swarx policy/audit pipeline as
+// ACP drivers.
+func NormalizePiToolCall(toolCallID, toolName string, input map[string]any, cwd string) NormalizedToolCall {
+	norm, _ := normalizePiToolCallStrict(toolCallID, toolName, input, cwd)
+	return norm
+}
+
+func normalizePiToolCallStrict(toolCallID, toolName string, input map[string]any, cwd string) (NormalizedToolCall, bool) {
+	normCwd, cwdOK := normalizePiPath(cwd)
+	out := NormalizedToolCall{
+		ToolCallID: strings.TrimSpace(toolCallID),
+		ToolName:   strings.TrimSpace(toolName),
+		Cwd:        normCwd,
+	}
+	valid := cwdOK
+	if len(input) > 0 {
+		if raw, err := json.Marshal(input); err == nil {
+			out.RawParams = raw
+		}
+	}
+
+	lower := strings.ToLower(out.ToolName)
+	seenPaths := make(map[string]bool)
+	addPath := func(p string) {
+		np, ok := normalizePiPath(p)
+		if !ok {
+			valid = false
+			return
+		}
+		if np == "" || seenPaths[np] {
+			return
+		}
+		seenPaths[np] = true
+		out.Paths = append(out.Paths, np)
+	}
+
+	if server := extractMCPServerPrefix(out.ToolName); server != "" {
+		out.MCPServer = server
+		out.ToolKind = "mcp"
+	} else {
+		switch lower {
+		case "bash", "powershell":
+			out.ToolKind = "execute"
+			extractCommandAndCwd(protocol.AgentPi, input, &out)
+		case "read":
+			out.ToolKind = "read"
+			extractPaths(input, addPath)
+		case "edit", "write":
+			out.ToolKind = lower
+			extractPaths(input, addPath)
+		case "grep", "find", "ls":
+			out.ToolKind = "search"
+			extractPaths(input, addPath)
+			if len(out.Paths) == 0 && out.Cwd != "" {
+				addPath(out.Cwd)
+			}
+		case "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource":
+			out.ToolKind = "mcp"
+			if srv, ok := asNonEmptyString(input["server"]); ok {
+				out.MCPServer = srv
+			} else {
+				out.MCPServer = "__mcp_resource__"
+			}
+		case "codemode":
+			out.ToolKind = "execute"
+			if code, ok := asNonEmptyString(input["code"]); ok {
+				out.Command = code
+			}
+		default:
+			extractCommandAndCwd(protocol.AgentPi, input, &out)
+			extractPaths(input, addPath)
+		}
+	}
+
+	if out.Command != "" {
+		out.CommandOrPath = out.Command
+	} else if len(out.Paths) > 0 {
+		out.CommandOrPath = out.Paths[0]
+	} else {
+		out.CommandOrPath = out.ToolName
+	}
+	return out, valid
 }
 
 func asNonEmptyString(v any) (string, bool) {

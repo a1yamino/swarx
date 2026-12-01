@@ -26,12 +26,14 @@ func NewRegistry() *Registry {
 }
 
 // NewDefaultRegistry creates a Registry pre-populated with the built-in
-// compliant ACP adapters (`antigravity` and `codex`). It never auto-registers
-// or invokes unauthorized local CLIs such as `pi` or `claude`.
+// drivers (`antigravity`, `codex`, and native `pi` RPC). Registering a driver
+// here does not authorize executing or probing it; authorization is enforced
+// separately by profile.Resolve and Coordinator.
 func NewDefaultRegistry(opts ...ACPDriverOption) *Registry {
 	r := NewRegistry()
 	_ = r.Register(NewACPDriver(NewAntigravityAdapter(AntigravityOptions{}), opts...))
 	_ = r.Register(NewACPDriver(NewCodexAdapter(CodexOptions{}), opts...))
+	_ = r.Register(newPiDriverFromACPOptions(opts...))
 	return r
 }
 

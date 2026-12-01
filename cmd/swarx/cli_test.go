@@ -524,6 +524,32 @@ func TestAttachSubcommandPropagatesRemoteExitCode(t *testing.T) {
 	}
 }
 
+func TestNativeDriverInDoctorAndProfiles(t *testing.T) {
+	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		switch r.URL.Path {
+		case protocol.PathHealth:
+			writeJSONResp(w, http.StatusOK, protocol.HealthResponse{Status: "ok"})
+		case protocol.PathProfiles:
+			writeJSONResp(w, http.StatusOK, protocol.ListProfilesResponse{Candidates: []protocol.DetectedCLI{{
+				Agent: protocol.AgentPi, Binary: "pi", Installed: true, ACPBinary: "pi", ACPAvailable: true,
+			}}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	for _, args := range [][]string{{"doctor"}, {"profiles", "list", "--detect"}} {
+		app, stdout, stderr := newTestApp(md.sock, nil)
+		if code := app.Run(context.Background(), args); code != 0 || !strings.Contains(stdout.String(), "driver=pi authorized=false") {
+			t.Fatalf("%v did not report the available, unauthorized Pi driver: code=%d stdout=%q stderr=%q", args, code, stdout, stderr)
+		}
+		stdout.Reset()
+		if code := app.Run(context.Background(), append([]string{"--json"}, args...)); code != 0 ||
+			!strings.Contains(stdout.String(), `"acp_binary":"pi"`) || !strings.Contains(stdout.String(), `"acp_available":true`) {
+			t.Fatalf("%v lost existing JSON driver fields: code=%d stdout=%q", args, code, stdout)
+		}
+	}
+}
+
 func TestDoctorSubcommandRunningAndStoppedDaemon(t *testing.T) {
 	// 1. Stopped daemon: must NOT auto-start, reports daemon_running=false and detected CLIs via LookPath only.
 	appStopped, stdoutStopped, _ := newTestApp("/tmp/definitely-missing-osw.sock", nil)

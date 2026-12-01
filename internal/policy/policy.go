@@ -586,7 +586,7 @@ func evaluateBaselineMCPTool(toolName string) Evaluation {
 		return ev
 	}
 	name := strings.ToLower(strings.TrimSpace(toolName))
-	for _, prefix := range []string{"mcp_swarx_", "mcp.swarx."} {
+	for _, prefix := range []string{"mcp__swarx__", "mcp_swarx_", "mcp.swarx."} {
 		if tool, ok := strings.CutPrefix(name, prefix); ok {
 			name = tool
 			break

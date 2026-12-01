@@ -234,7 +234,7 @@ func NewServer(cfg Config) (*Server, error) {
 				s.ownsPool = true
 			}
 			s.acpPool = pool
-			rt = newACPRuntime(pool, workerCodexHomeConfig)
+			rt = newACPRuntime(pool, workerCodexHomeConfig, filepath.Join(stateDir, "pi-sessions"))
 		}
 		wt := cfg.Worktree
 		if wt == nil {
