@@ -1064,3 +1064,37 @@ func TestTrayLaunchCommandAndSetupTrayPlist(t *testing.T) {
 		t.Fatalf("expected plist removed after disable, stat err=%v", statErr)
 	}
 }
+
+func TestPostRoutesOnlyExplicitCLIRecipients(t *testing.T) {
+	ctx := context.Background()
+	sock, cli, repo := startSessionTestDaemon(t)
+	t.Setenv("SWARX_SOCKET", sock)
+	task, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: repo, Title: "CLI routing", LeadAgent: "shell"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := "@oai/sky @codex @lead @all"
+	post := func(to ...string) (int, string, string) {
+		return runCLI(t, "", append([]string{"--json", "--no-auto-start", "post", "--task", task.Task.ID, "--body", body}, to...)...)
+	}
+	for _, args := range [][]string{nil, {"--to", " @user ,lead", "--to", "user"}} {
+		if code, out, stderr := post(args...); code != 0 {
+			t.Fatalf("post %v: %d %s %s", args, code, out, stderr)
+		}
+	}
+	code, out, _ := post("--to", "user,oai")
+	if code == 0 {
+		t.Fatalf("invalid recipient accepted: %s", out)
+	}
+	env := decodeCLIEnvelope(t, []byte(out))
+	if env.Error == nil || env.Error.Code != protocol.ErrInvalidArgument || !strings.Contains(env.Error.Message, "oai") || !strings.Contains(env.Error.Message, "available recipients") {
+		t.Fatalf("invalid recipient response: %s", out)
+	}
+	board, err := cli.ListBoard(ctx, task.Task.ID, client.ListBoardOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if board.LatestSeq != 2 || len(board.Posts) != 2 || board.Posts[0].Body != body || len(board.Posts[0].Recipients) != 0 || strings.Join(board.Posts[1].Recipients, ",") != "user,lead" {
+		t.Fatalf("unexpected persisted board: %+v", board)
+	}
+}

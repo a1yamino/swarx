@@ -1036,7 +1036,9 @@ func (w *Workbench) renderMemberRow(c *ui.Context, task protocol.Task, wk protoc
 	})
 	if row.Clicked() {
 		w.focusedWorkerID = wk.ID
-		w.boardRecipient = wk.Name
+		if wk.Round <= 0 || task.Round <= 0 || wk.Round == task.Round {
+			w.boardRecipient = wk.Name
+		}
 		w.requestRedraw()
 	}
 	if selected {
@@ -1133,7 +1135,7 @@ func (w *Workbench) renderBoardComposer(c *ui.Context, taskID string) {
 	t := c.Theme()
 	p := swarxPaletteOf(c)
 	recipients := []string{protocol.MemberLead, protocol.MemberAll}
-	for _, wk := range w.uiSnap.Workers {
+	for _, wk := range activeRoundWorkers(w.uiSnap) {
 		if wk.Name != "" && !slices.Contains(recipients, wk.Name) {
 			recipients = append(recipients, wk.Name)
 		}

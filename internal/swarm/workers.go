@@ -515,6 +515,63 @@ func (c *Coordinator) SubmitVerify(ctx context.Context, taskID string, req proto
 		return protocol.SubmitVerifyResponse{}, err
 	}
 
+	// Determine target verifier recipients (normalizing worker IDs -> names and expanding role groups).
+	workers, err := c.store.ListWorkers(ctx, taskID)
+	if err != nil {
+		return protocol.SubmitVerifyResponse{}, err
+	}
+	workers = currentRoundWorkers(task.Round, workers)
+	recipients, err := canonicalizeRecipients(workers, worker.Name, req.Verifiers)
+	if err != nil {
+		return protocol.SubmitVerifyResponse{}, err
+	}
+	hasVerifier := len(recipients) > 0
+	if !hasVerifier {
+		var activeVerifiers []protocol.Worker
+		var nonVerifiers []protocol.Worker
+		for _, w := range workers {
+			if w.Role == protocol.RoleVerifier {
+				if w.ID != worker.ID && workerStatusRoutable(w.Status) {
+					activeVerifiers = append(activeVerifiers, w)
+				}
+			} else {
+				nonVerifiers = append(nonVerifiers, w)
+			}
+		}
+
+		// 1) Prefer worker's assigned_verifier if present and not stopped.
+		if assigned := strings.TrimPrefix(strings.TrimSpace(worker.AssignedVerifier), "@"); assigned != "" {
+			for _, v := range activeVerifiers {
+				if v.Name == assigned || v.ID == assigned {
+					recipients = []string{v.Name}
+					hasVerifier = true
+					break
+				}
+			}
+		}
+		// 2) Single active verifier -> route directly to it.
+		if !hasVerifier && len(activeVerifiers) == 1 {
+			recipients = []string{activeVerifiers[0].Name}
+			hasVerifier = true
+		}
+		// 3) Multiple active verifiers -> deterministically pick 1 by worker index in non-verifiers.
+		if !hasVerifier && len(activeVerifiers) > 1 {
+			idx := 0
+			for i, nw := range nonVerifiers {
+				if nw.ID == worker.ID {
+					idx = i
+					break
+				}
+			}
+			chosen := activeVerifiers[idx%len(activeVerifiers)]
+			recipients = []string{chosen.Name}
+			hasVerifier = true
+		}
+	}
+	if len(recipients) == 0 {
+		recipients = []string{protocol.MemberLead}
+	}
+
 	handle, err := c.verificationHandle(ctx, worker, ws.RootPath)
 	if err != nil {
 		return protocol.SubmitVerifyResponse{}, err
@@ -563,56 +620,6 @@ func (c *Coordinator) SubmitVerify(ctx context.Context, taskID string, req proto
 	}
 	c.mu.Unlock()
 	_ = c.store.DeleteWaitingMerge(ctx, taskID, worker.ID)
-
-	// Determine target verifier recipients (normalizing worker IDs -> names and expanding role groups).
-	recipients := c.canonicalizeRecipients(ctx, taskID, worker.Name, mergeRecipients(req.Verifiers, nil))
-	hasVerifier := len(recipients) > 0
-	if !hasVerifier {
-		workers, _ := c.store.ListWorkers(ctx, taskID)
-		var activeVerifiers []protocol.Worker
-		var nonVerifiers []protocol.Worker
-		for _, w := range workers {
-			if w.Role == protocol.RoleVerifier {
-				if w.ID != worker.ID && workerStatusRoutable(w.Status) {
-					activeVerifiers = append(activeVerifiers, w)
-				}
-			} else {
-				nonVerifiers = append(nonVerifiers, w)
-			}
-		}
-
-		// 1) Prefer worker's assigned_verifier if present and not stopped.
-		if assigned := strings.TrimPrefix(strings.TrimSpace(worker.AssignedVerifier), "@"); assigned != "" {
-			for _, v := range activeVerifiers {
-				if v.Name == assigned || v.ID == assigned {
-					recipients = []string{v.Name}
-					hasVerifier = true
-					break
-				}
-			}
-		}
-		// 2) Single active verifier -> route directly to it.
-		if !hasVerifier && len(activeVerifiers) == 1 {
-			recipients = []string{activeVerifiers[0].Name}
-			hasVerifier = true
-		}
-		// 3) Multiple active verifiers -> deterministically pick 1 by worker index in non-verifiers.
-		if !hasVerifier && len(activeVerifiers) > 1 {
-			idx := 0
-			for i, nw := range nonVerifiers {
-				if nw.ID == worker.ID {
-					idx = i
-					break
-				}
-			}
-			chosen := activeVerifiers[idx%len(activeVerifiers)]
-			recipients = []string{chosen.Name}
-			hasVerifier = true
-		}
-	}
-	if len(recipients) == 0 {
-		recipients = []string{protocol.MemberLead}
-	}
 
 	meta := map[string]any{
 		"author_worker_id":   worker.ID,
@@ -1459,6 +1466,9 @@ func (r *workerRunner) handleTurnError(err error) {
 // idle/running on any addressed post (waiting_clarification resumes only via
 // ReplyClarification once all pending clarifications are answered).
 func (c *Coordinator) wakeAddressedWorkers(ctx context.Context, taskID string, post protocol.BoardPost) {
+	if len(post.Recipients) == 0 {
+		return
+	}
 	task, err := c.store.GetTask(ctx, taskID)
 	if err != nil || task.Status.Closed() {
 		return
@@ -1467,8 +1477,8 @@ func (c *Coordinator) wakeAddressedWorkers(ctx context.Context, taskID string, p
 	if err != nil {
 		return
 	}
-	for _, w := range workers {
-		if w.Round > 0 && task.Round > 0 && w.Round < task.Round {
+	for _, w := range currentRoundWorkers(task.Round, workers) {
+		if !hasDirectRecipient(post.Recipients, protocol.MemberAll) && !hasDirectRecipient(post.Recipients, w.Name) {
 			continue
 		}
 		if w.Name == post.AuthorID || w.ID == post.AuthorID {
@@ -1617,7 +1627,7 @@ func buildInitialWorkerPrompt(task protocol.Task, worker protocol.Worker, brief 
 	}
 
 	b.WriteString("\nWorker MCP Tools (do NOT spawn private subagents):\n")
-	b.WriteString("- worker_post: post coordination messages or replies (use @name only when waking the next actor).\n")
+	b.WriteString("- worker_post: post coordination messages or replies (set recipients only for the next actor who must act).\n")
 	b.WriteString("- worker_submit_verify: commit/anchor your work and request verification (include sample_paths and verify_commands when applicable).\n")
 	b.WriteString("- worker_report_verify: (verifier role only) report pass or fail for an individual submission or an integration snapshot.\n")
 	b.WriteString("- worker_ask_lead: ask @lead for clarification when blocked on requirements or design.\n")
@@ -1625,7 +1635,7 @@ func buildInitialWorkerPrompt(task protocol.Task, worker protocol.Worker, brief 
 	b.WriteString("- worker_diff: inspect branch/worktree diffs.\n")
 
 	b.WriteString("\nMessaging & Cost Discipline:\n")
-	b.WriteString("- Every @mention wakes the recipient and costs them a full model turn. Treat @name as a wakeup doorbell, never a CC.\n")
+	b.WriteString("- Only worker_post recipients route a message. Body @names are plain text. Omit recipients for a board-only note.\n")
 	b.WriteString("- When another actor must finish work first, agree who will address you on completion and return from this turn. An addressed board post wakes you; do not sleep or poll the workspace for a handoff.\n")
 	b.WriteString("- Do NOT use @all for progress updates or routine chatter.\n")
 	b.WriteString("- Do NOT send greetings, acknowledgements, or \"on it\" replies; post only actionable results or blockers.\n")
@@ -1682,6 +1692,8 @@ func (c *Coordinator) buildHandoffPrompt(
 	} else if worker.Role == protocol.RoleVerifier {
 		b.WriteString(integrationHandoff)
 	}
+
+	b.WriteString("Use worker_post recipients to wake only the next actor. Body @names are plain text.\n")
 
 	// Include key board posts (brief, failures, replies, escalations).
 	if posts, err := c.store.ListBoardPosts(ctx, task.ID, 0, 50); err == nil && len(posts) > 0 {

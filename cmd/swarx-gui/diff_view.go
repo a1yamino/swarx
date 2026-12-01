@@ -313,9 +313,11 @@ func (w *Workbench) renderDiffTab(c *ui.Context) {
 				break
 			}
 		}
-		targetWorker = d.WorkerName
-		if targetWorker == "" && d.WorkerID != "" {
-			targetWorker = w.workerNameByID(d.WorkerID)
+		for _, wk := range activeRoundWorkers(w.uiSnap) {
+			if wk.ID == d.WorkerID || (d.WorkerID == "" && wk.Name == d.WorkerName) {
+				targetWorker = wk.Name
+				break
+			}
 		}
 		branchName = d.BranchName
 		if branchName == "" {

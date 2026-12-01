@@ -51,6 +51,7 @@ Codex 驱动支持时，Swarx 将默认自动复核模式切至同等沙箱的�
 
 ## 等待事件
 
+- `swarm_post` 和 `worker_post` 仅按 `recipients` 投递，CLI 对应 `swarx post --to`。支持本轮成员名或 ID、`lead`、`user`、`all` 及角色组。省略或传空列表仅留记录，正文中的 `@name` 不会唤醒成员。
 - `board_message`：收到直接发给 `@lead` 的消息板新帖，核对发件人、内容和关联 SHA，按需回复、调度成员或直接采纳结果。
 - `monitor_ping`：来自 `@monitor` 的静默提醒，通常提示全队长时间无进展或某成员可能卡住；先用 `swarm_status` 和 `swarm_board` 检查现场，再决定催办，或通过 `swarm_worker` 执行 `stop`、`retry` 或 `switch_profile`。
 - `clarification_requested`：依据已有约定用 `swarm_reply` 回复；需要用户取舍时再询问。

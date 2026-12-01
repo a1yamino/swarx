@@ -2176,8 +2176,9 @@ func TestE2EMemberStallMonitorAndActivityIsolation(t *testing.T) {
 
 		var followPost protocol.PostMessageResponse
 		lead.callTool("swarm_post", map[string]any{
-			"task_id": taskID,
-			"body":    "@tool-worker run second tool check",
+			"task_id":    taskID,
+			"recipients": []string{"tool-worker"},
+			"body":       "@tool-worker run second tool check",
 		}, &followPost)
 		waitUntilE2E(t, 5*time.Second, "tool-worker processed follow-up post", func() bool {
 			snap, err := rig.cli.GetTask(ctx, taskID)
@@ -2347,7 +2348,7 @@ func TestE2EKernelSafetyAndRoutingBoundaries(t *testing.T) {
 		}
 	})
 
-	t.Run("foo@all and user@example.com do not wake workers", func(t *testing.T) {
+	t.Run("only explicit recipients wake workers", func(t *testing.T) {
 		var aliceTurns, bobTurns atomic.Int32
 		rig := newE2ERig(t, e2eRigOptions{
 			MonitorInterval: -1,
@@ -2368,8 +2369,8 @@ func TestE2EKernelSafetyAndRoutingBoundaries(t *testing.T) {
 		var createResp protocol.CreateTaskResponse
 		lead.callTool("swarm_create_task", map[string]any{
 			"workspace_path": rig.repoDir,
-			"title":          "Mention Boundary Guard",
-			"goal":           "Ignore non-boundary @ mentions such as emails",
+			"title":          "Explicit board recipients",
+			"goal":           "Route posts using only explicit recipients",
 			"lead_agent":     "agy",
 			"worktree_mode":  "off",
 		}, &createResp)
@@ -2391,7 +2392,42 @@ func TestE2EKernelSafetyAndRoutingBoundaries(t *testing.T) {
 				workerStatusByID(snap.Workers, bobSpawn.Worker.ID) == protocol.WorkerIdle
 		})
 
+		token, ok := rig.srv.Coordinator().WorkerToken(aliceSpawn.Worker.ID)
+		if !ok {
+			t.Fatal("missing worker token")
+		}
+		worker := startWorkerMCP(t, rig.sockPath, taskID, aliceSpawn.Worker.ID, token)
+		defer worker.close()
+		var note protocol.PostMessageResponse
+		worker.callTool("worker_post", map[string]any{"body": "@all @lead @bob @oai/sky @codex"}, &note)
+		if len(note.Post.Recipients) != 0 {
+			t.Fatalf("worker body routed: %+v", note.Post)
+		}
+		for _, tc := range []struct {
+			session *mcpSession
+			tool    string
+		}{{lead, "swarm_post"}, {worker, "worker_post"}} {
+			args := map[string]any{"body": "invalid", "recipients": []string{"bob", "oai"}}
+			if tc.tool == "swarm_post" {
+				args["task_id"] = taskID
+			}
+			raw := tc.session.callRaw(tc.tool, args)
+			result, ok := raw["result"].(map[string]any)
+			if !ok || result["isError"] != true || !strings.Contains(fmt.Sprint(result["content"]), "oai") || !strings.Contains(fmt.Sprint(result["content"]), "available recipients") {
+				t.Fatalf("%s error: %+v", tc.tool, raw)
+			}
+		}
+		snap, err := rig.cli.GetTask(ctx, taskID)
+		if err != nil || snap.LatestBoardSeq != note.Post.Seq {
+			t.Fatalf("rejected posts advanced board: %+v (%v)", snap, err)
+		}
+		// Unprocessed history for Alice must not wake her when a new post only targets Bob.
+		_, err = rig.srv.Coordinator().Store().AppendBoardPost(ctx, protocol.BoardPost{TaskID: taskID, Kind: protocol.PostProgress, AuthorID: "lead", Recipients: []string{"alice"}, Body: "older inbox item"})
+		if err != nil {
+			t.Fatal(err)
+		}
 		for _, msg := range []string{
+			"@oai/sky @codex @lead @all @alice @bob",
 			"contact user@example.com or foo@all or pkg@bob without waking anyone",
 			"email a.b@alice and test@all should also stay silent",
 		} {
@@ -2411,11 +2447,12 @@ func TestE2EKernelSafetyAndRoutingBoundaries(t *testing.T) {
 			t.Fatalf("expected non-boundary @ mentions not to wake workers, got alice=%d bob=%d", aliceTurns.Load(), bobTurns.Load())
 		}
 
-		// Positive control: valid @bob mention wakes ONLY bob.
+		// Positive control: the explicit ID, group and name resolve to Bob once.
 		var wakeBob protocol.PostMessageResponse
 		lead.callTool("swarm_post", map[string]any{
-			"task_id": taskID,
-			"body":    "please check @bob now",
+			"task_id":    taskID,
+			"recipients": []string{bobSpawn.Worker.ID, " @GENERALS ", "@bob"},
+			"body":       "please check @alice @all now",
 		}, &wakeBob)
 		if !slices.Equal(wakeBob.Post.Recipients, []string{"bob"}) {
 			t.Fatalf("expected recipient [bob], got %v", wakeBob.Post.Recipients)
@@ -2460,8 +2497,9 @@ func TestE2EKernelSafetyAndRoutingBoundaries(t *testing.T) {
 		// Broadcast @all BEFORE spawning latecomer.
 		var preAll protocol.PostMessageResponse
 		lead.callTool("swarm_post", map[string]any{
-			"task_id": taskID,
-			"body":    "@all PRE_SPAWN_ALL_BROADCAST_MARKER historical announcement",
+			"task_id":    taskID,
+			"recipients": []string{"all"},
+			"body":       "@all PRE_SPAWN_ALL_BROADCAST_MARKER historical announcement",
 		}, &preAll)
 		if !slices.Contains(preAll.Post.Recipients, protocol.MemberAll) {
 			t.Fatalf("expected @all recipient on pre-spawn broadcast, got %v", preAll.Post.Recipients)
@@ -2511,8 +2549,9 @@ func TestE2EKernelSafetyAndRoutingBoundaries(t *testing.T) {
 		// Positive control: a new @all broadcast AFTER spawn DOES wake latecomer on turn 2.
 		var postAll protocol.PostMessageResponse
 		lead.callTool("swarm_post", map[string]any{
-			"task_id": taskID,
-			"body":    "@all POST_SPAWN_ALL_BROADCAST_MARKER live update",
+			"task_id":    taskID,
+			"recipients": []string{"all"},
+			"body":       "@all POST_SPAWN_ALL_BROADCAST_MARKER live update",
 		}, &postAll)
 		waitUntilE2E(t, 5*time.Second, "latecomer woken by post-spawn @all", func() bool {
 			mu.Lock()

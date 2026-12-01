@@ -15,7 +15,7 @@ func (s *Server) registerWorkerTools() {
 		Description: "Append a progress or coordination update to the current task's message board.",
 		InputSchema: objectSchema(map[string]any{
 			"body":       strProp("Message body."),
-			"recipients": strArrayProp("Optional recipient member names."),
+			"recipients": strArrayProp("Only recipients control routing and wakeups. Use current worker names/IDs, lead, user, all, verifiers, fixers or generals. Omit or pass [] for a board-only note. Body @names are plain text."),
 			"kind":       enumProp("Post kind (defaults to 'progress').", "progress", "reply"),
 			"ref_sha":    strProp("Optional git commit SHA reference."),
 			"metadata":   map[string]any{"type": "object", "description": "Optional structured metadata."},
@@ -28,7 +28,7 @@ func (s *Server) registerWorkerTools() {
 		InputSchema: objectSchema(map[string]any{
 			"summary":         strProp("Summary of changes made and tests run."),
 			"commit_message":  strProp("Optional commit message for the worker's branch."),
-			"verifiers":       strArrayProp("Optional specific verifier names to notify."),
+			"verifiers":       strArrayProp("Optional explicit submission recipients (such as verifier names/IDs, verifiers, or lead). Omit to use automatic verifier selection."),
 			"ref_sha":         strProp("Optional pre-committed HEAD SHA anchor."),
 			"patch_summary":   strProp("Optional patch summary when running in shared workspace."),
 			"sample_paths":    strArrayProp("Optional key file paths for verifiers to inspect."),

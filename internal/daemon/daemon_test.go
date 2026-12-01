@@ -1098,7 +1098,7 @@ func TestDaemonRestartRecoveryPersistsMergePauseVerifiedSHAAndWaitCursor(t *test
 
 	// Post and consume one worker->@lead message before restart.
 	if _, err := cli1.PostMessage(ctx, taskID, protocol.PostMessageRequest{
-		AuthorID: fixer.Worker.Name, Kind: protocol.PostProgress, Body: "early note @lead",
+		AuthorID: fixer.Worker.Name, Kind: protocol.PostProgress, Recipients: []string{"lead"}, Body: "early note @lead",
 	}); err != nil {
 		_ = cli1.Close()
 		_ = srv1.Shutdown(ctx)
@@ -1176,7 +1176,7 @@ func TestDaemonRestartRecoveryPersistsMergePauseVerifiedSHAAndWaitCursor(t *test
 
 	// Mentioning stopped @fixer revives it over HTTP PostMessage!
 	if _, err := cli2.PostMessage(ctx, taskID, protocol.PostMessageRequest{
-		AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Body: "@fixer confirm post-restart",
+		AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Recipients: []string{"fixer"}, Body: "@fixer confirm post-restart",
 	}); err != nil {
 		t.Fatalf("PostMessage @fixer: %v", err)
 	}

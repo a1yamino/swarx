@@ -1,6 +1,6 @@
 // Package swarm implements the Swarx multi-agent coordination engine:
 // workspace/task/profile management, background worker lifecycle & profile
-// switching, append-only message board with @mention routing and anti-duplicate
+// switching, append-only message board with explicit recipient routing and anti-duplicate
 // cursors, rework circuit-breaker state machine, @monitor stall detection,
 // deterministic permission blocking & dynamic approval mode switching,
 // clarification routing, authorized worktree merges, and swarm_wait / SSE

@@ -363,7 +363,7 @@ func (a *App) cmdPost(ctx context.Context, g *globalOpts, args []string) int {
 	fs.StringVar(&taskID, "task", "", "Task ID (required)")
 	fs.StringVar(&author, "author", author, "Author ID (default lead)")
 	fs.StringVar(&kindStr, "kind", kindStr, "Post kind")
-	fs.Var(&recipients, "to", "Recipient member IDs/names (repeatable or comma-separated)")
+	fs.Var(&recipients, "to", "Only --to routes a post (repeatable or comma-separated). Omit for a board-only note. @names in --body are plain text.")
 	fs.StringVar(&refSHA, "ref-sha", "", "Optional commit SHA reference")
 	fs.StringVar(&body, "body", "", "Message body (or positional args)")
 

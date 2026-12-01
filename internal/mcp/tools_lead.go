@@ -111,7 +111,7 @@ func (s *Server) registerLeadTools() {
 		InputSchema: objectSchema(map[string]any{
 			"task_id":    strProp("Task ID."),
 			"body":       strProp("Message body."),
-			"recipients": strArrayProp("Optional recipient worker names or 'all'."),
+			"recipients": strArrayProp("Only recipients control routing and wakeups. Use current worker names/IDs, lead, user, all, verifiers, fixers or generals. Omit or pass [] for a board-only note. Body @names are plain text."),
 			"kind":       enumProp("Board post kind (defaults to 'progress').", "brief", "progress", "submit_verify", "verify_pass", "verify_fail", "clarification", "reply", "escalation", "monitor_ping"),
 			"ref_sha":    strProp("Optional git commit SHA reference."),
 			"metadata":   map[string]any{"type": "object", "description": "Optional structured metadata."},

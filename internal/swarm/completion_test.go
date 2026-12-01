@@ -241,6 +241,18 @@ func TestReopenCompletedTaskIsolatesRoundsAndSameNameMembersAcrossRestart(t *tes
 		t.Fatalf("complete round 1: %v", err)
 	}
 
+	before, err := coord.GetTaskSnapshot(ctx, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{Body: "follow up", Recipients: []string{"fixer"}}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
+		t.Fatalf("automatic reopen addressed to prior-round worker: %v", err)
+	}
+	after, err := coord.GetTaskSnapshot(ctx, taskID)
+	if err != nil || after.Task.Status != protocol.TaskCompleted || after.Task.Round != 1 || after.LatestBoardSeq != before.LatestBoardSeq {
+		t.Fatalf("invalid post reopened task: %+v (%v)", after, err)
+	}
+
 	// Reopen in-place for Round 2 with a new goal.
 	snap2, err := coord.ReopenTask(ctx, taskID, protocol.ReopenTaskRequest{Reason: "follow-up polish", Goal: "Round 2 goal"})
 	if err != nil {
@@ -273,6 +285,9 @@ func TestReopenCompletedTaskIsolatesRoundsAndSameNameMembersAcrossRestart(t *tes
 		return a.Status == protocol.WorkerIdle && b.Status == protocol.WorkerIdle
 	})
 
+	if _, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{Recipients: []string{f1.Worker.ID}, Body: "stale ID"}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
+		t.Fatalf("stale worker ID routed to same-name worker: %v", err)
+	}
 	// @all broadcast in Round 2 must never wake Round 1 stopped workers.
 	if _, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
 		AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Recipients: []string{"all"}, Body: "round 2 check-in",

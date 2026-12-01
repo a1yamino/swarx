@@ -291,8 +291,9 @@ type WorkerActionResponse struct {
 
 // PostMessageRequest appends a new message to a task's board.
 type PostMessageRequest struct {
-	AuthorID   string         `json:"author_id"`
-	Kind       PostKind       `json:"kind"`
+	AuthorID string   `json:"author_id"`
+	Kind     PostKind `json:"kind"`
+	// Recipients alone controls routing. An omitted or empty list records a board-only post.
 	Recipients []string       `json:"recipients,omitempty"`
 	RefSHA     string         `json:"ref_sha,omitempty"`
 	Body       string         `json:"body"`

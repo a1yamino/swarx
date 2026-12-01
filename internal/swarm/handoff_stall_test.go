@@ -817,7 +817,7 @@ func TestMonitorPingsIdleVerifierWhilePeerBusyAndRevivesStoppedVerifier(t *testi
 	})
 }
 
-func TestMentionBoundaryInitialPromptCostDisciplineAndUserOnlyApproval(t *testing.T) {
+func TestExplicitRecipientsInitialPromptCostDisciplineAndUserOnlyApproval(t *testing.T) {
 	ctx := context.Background()
 	prompts := make(map[string]string)
 	var pmu sync.Mutex
@@ -873,7 +873,7 @@ func TestMentionBoundaryInitialPromptCostDisciplineAndUserOnlyApproval(t *testin
 			t.Fatalf("initial prompt missing tool %q", tool)
 		}
 	}
-	for _, want := range []string{"Team Roster:", "@verifier", "@fixer", "paired_verifier: @verifier", "@all", "#seq"} {
+	for _, want := range []string{"Team Roster:", "@verifier", "@fixer", "paired_verifier: @verifier", "Body @names are plain text", "#seq"} {
 		if !strings.Contains(fixerInit, want) {
 			t.Fatalf("fixer initial prompt missing %q:\n%s", want, fixerInit)
 		}
@@ -882,25 +882,22 @@ func TestMentionBoundaryInitialPromptCostDisciplineAndUserOnlyApproval(t *testin
 		t.Fatalf("verifier initial prompt missing verifier handoff workflow:\n%s", verifierInit)
 	}
 
-	// Mention boundary: emails/scoped packages must NOT match, while leading/punct/Chinese mentions DO match.
-	postResp, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
-		AuthorID: protocol.MemberLead,
-		Kind:     protocol.PostProgress,
-		Body:     "ignore foo@all user@example.com pkg@fixer foo.bar@lead, but wake @fixer and 请@verifier、(@lead)。",
-	})
-	if err != nil {
-		t.Fatalf("PostMessage mention boundary: %v", err)
-	}
-	if len(postResp.Post.Recipients) != 3 ||
-		postResp.Post.Recipients[0] != "fixer" ||
-		postResp.Post.Recipients[1] != "verifier" ||
-		postResp.Post.Recipients[2] != "lead" {
-		t.Fatalf("unexpected extracted recipients: %+v", postResp.Post.Recipients)
+	// Text that resembles a worker, a broadcast or a scoped package stays in the body.
+	body := "@all @oai/sky @codex @lead @fixer 请@verifier"
+	postResp, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{Body: body})
+	if err != nil || postResp.Post.Body != body || len(postResp.Post.Recipients) != 0 {
+		t.Fatalf("board-only post: %+v (%v)", postResp, err)
 	}
 
-	startMention := extractMentions("@all start of line")
-	if len(startMention) != 1 || startMention[0] != "all" {
-		t.Fatalf("expected @all at line start to match, got %+v", startMention)
+	before := postResp.Post.Seq
+	for _, bad := range []string{"oai", "@", "monitor"} {
+		_, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{Recipients: []string{"fixer", bad}, Body: "reject whole post"})
+		if !protocol.IsCode(err, protocol.ErrInvalidArgument) || !strings.Contains(err.Error(), bad) || !strings.Contains(err.Error(), "fixer") || !strings.Contains(err.Error(), "verifiers") {
+			t.Fatalf("invalid recipient %q: %v", bad, err)
+		}
+	}
+	if seq, err := coord.Store().LatestBoardSeq(ctx, taskID); err != nil || seq != before {
+		t.Fatalf("invalid posts advanced board from %d to %d (%v)", before, seq, err)
 	}
 
 	// SetApprovalMode strict user check.

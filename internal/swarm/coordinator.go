@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -26,8 +25,6 @@ const (
 	maxActivityChunkTextBytes     = 512
 	workerActivityPersistThrottle = 2 * time.Second
 )
-
-var mentionRe = regexp.MustCompile(`(?:^|[^a-zA-Z0-9._-])@([a-zA-Z0-9][a-zA-Z0-9._-]*)`)
 
 type recordedActivity struct {
 	ev  protocol.WorkerActivityEvent
@@ -1414,12 +1411,27 @@ func (c *Coordinator) PostMessage(ctx context.Context, taskID string, req protoc
 	case protocol.PostSubmitVerify, protocol.PostIntegrationSnapshot, protocol.PostVerifyPass, protocol.PostVerifyFail, protocol.PostTaskCompleted, protocol.PostTaskReopened:
 		return protocol.PostMessageResponse{}, protocol.Errorf(protocol.ErrForbidden, "post kind %q must be created by its dedicated task action", kind)
 	}
-	if task.Status == protocol.TaskCompleted && (author == protocol.MemberLead || author == protocol.MemberUser) {
-		if _, rerr := c.ReopenTask(ctx, taskID, protocol.ReopenTaskRequest{Reason: "board_post"}); rerr != nil {
-			return protocol.PostMessageResponse{}, rerr
+	reopen := task.Status == protocol.TaskCompleted && (author == protocol.MemberLead || author == protocol.MemberUser)
+	round := task.Round
+	if reopen {
+		round = max(round, 1) + 1
+	}
+	var recipients []string
+	if len(req.Recipients) > 0 {
+		workers, err := c.store.ListWorkers(ctx, taskID)
+		if err != nil {
+			return protocol.PostMessageResponse{}, err
+		}
+		recipients, err = canonicalizeRecipients(currentRoundWorkers(round, workers), author, req.Recipients)
+		if err != nil {
+			return protocol.PostMessageResponse{}, err
 		}
 	}
-	recipients := c.canonicalizeRecipients(ctx, taskID, author, mergeRecipients(req.Recipients, extractMentions(req.Body)))
+	if reopen {
+		if _, err := c.ReopenTask(ctx, taskID, protocol.ReopenTaskRequest{Reason: "board_post"}); err != nil {
+			return protocol.PostMessageResponse{}, err
+		}
+	}
 
 	post, err := c.store.AppendBoardPost(ctx, protocol.BoardPost{
 		TaskID:     taskID,
@@ -2131,11 +2143,7 @@ func (c *Coordinator) publishWaitEvent(ctx context.Context, ev protocol.WaitEven
 	return c.events.PublishWaitEvent(ev)
 }
 
-func (c *Coordinator) canonicalizeRecipients(ctx context.Context, taskID, author string, recipients []string) []string {
-	if len(recipients) == 0 {
-		return nil
-	}
-	workers, _ := c.store.ListWorkers(ctx, taskID)
+func canonicalizeRecipients(workers []protocol.Worker, author string, recipients []string) ([]string, error) {
 	byID := make(map[string]protocol.Worker, len(workers))
 	byName := make(map[string]protocol.Worker, len(workers))
 	for _, w := range workers {
@@ -2153,11 +2161,13 @@ func (c *Coordinator) canonicalizeRecipients(ctx context.Context, taskID, author
 		out = append(out, name)
 	}
 
+	var invalid []string
 	for _, r := range recipients {
-		trimmed := strings.TrimPrefix(strings.TrimSpace(r), "@")
-		if trimmed == "" {
+		raw := strings.TrimSpace(r)
+		if raw == "" {
 			continue
 		}
+		trimmed := strings.TrimPrefix(raw, "@")
 		if w, ok := byID[trimmed]; ok {
 			add(w.Name)
 			continue
@@ -2183,9 +2193,21 @@ func (c *Coordinator) canonicalizeRecipients(ctx context.Context, taskID, author
 			}
 			continue
 		}
-		add(trimmed)
+		switch trimmed {
+		case protocol.MemberLead, protocol.MemberAll, protocol.MemberUser:
+			add(trimmed)
+		default:
+			invalid = append(invalid, raw)
+		}
 	}
-	return out
+	if len(invalid) > 0 {
+		targets := []string{protocol.MemberLead, protocol.MemberAll, protocol.MemberUser, "verifiers", "fixers", "generals"}
+		for _, w := range workers {
+			targets = append(targets, w.Name)
+		}
+		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "invalid recipients %q; available recipients: %s", invalid, strings.Join(targets, ", "))
+	}
+	return out, nil
 }
 
 func workerStatusRoutable(status protocol.WorkerStatus) bool {
@@ -2553,38 +2575,6 @@ func worktreeHandleFromWorker(w protocol.Worker, repoRoot string) WorktreeHandle
 		BaseSHA:    w.BaseSHA,
 		HeadSHA:    w.HeadSHA,
 	}
-}
-
-func extractMentions(body string) []string {
-	matches := mentionRe.FindAllStringSubmatch(body, -1)
-	if len(matches) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(matches))
-	for _, m := range matches {
-		if len(m) >= 2 {
-			out = append(out, m[1])
-		}
-	}
-	return out
-}
-
-func mergeRecipients(explicit, mentioned []string) []string {
-	seen := make(map[string]bool)
-	var out []string
-	add := func(list []string) {
-		for _, r := range list {
-			r = strings.TrimPrefix(strings.TrimSpace(r), "@")
-			if r == "" || seen[r] {
-				continue
-			}
-			seen[r] = true
-			out = append(out, r)
-		}
-	}
-	add(explicit)
-	add(mentioned)
-	return out
 }
 
 func generateSecret() string {

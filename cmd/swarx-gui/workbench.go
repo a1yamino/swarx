@@ -2975,7 +2975,7 @@ func (w *Workbench) renderWorkerConsolePane(c *ui.Context, wk protocol.Worker) {
 		})
 
 		// Bottom direct command bar for this worker.
-		if !w.uiSnap.Task.Status.Closed() {
+		if !w.uiSnap.Task.Status.Closed() && (wk.Round == 0 || w.uiSnap.Task.Round == 0 || wk.Round == w.uiSnap.Task.Round) {
 			ui.Row(c.Key("console-compose")).Padding(8, 12).Gap(8).AlignItems(ui.Center).
 				BorderWidth(1, 0, 0, 0).BorderColor(p.Hairline).FillWidth().Children(func() {
 				ui.Icon(c, iconTerminal).FontSize(13).TextColor(t.TextMuted).Shrink(0)

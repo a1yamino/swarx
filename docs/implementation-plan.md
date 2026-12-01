@@ -204,7 +204,7 @@ stateDiagram-v2
   - **独立分支提交与版本锚定**：worktree 成员提交改动到各自独立分支（`swarm/<task>/<worker>`），记录不可变 commit SHA 并校验验证期间是否漂移；
   - **授权合入**：验证通过后若已获用户授权（`allow_lead_merge=true`），前台/调度器尝试无冲突合入主分支/主工作区；若未授权、存在合并冲突或主工作区有脏改动冲突，立即安全中止并置 `waiting_merge` 保留 worktree 与分支。
 - 实现 `internal/swarm`：
-  - 追加式消息板 + `@mention` 路由 + `member_cursors` 已读/已处理推进；
+  - 追加式消息板 + 显式 `recipients` 路由 + `member_cursors` 已读/已处理推进；
   - 修复 → 验证 → 失败唤回原作者 → 3 轮熔断升级状态机；
   - `@monitor` 静默巡检定时器（任务未完成且无活跃成员时触发提醒）；
   - 换预设续跑（优先同驱动 `session/load`；跨预设或驱动变更时将目标、约定、关键消息板历史与最新失败/Diff 摘要注入新成员会话接力）。

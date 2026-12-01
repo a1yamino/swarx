@@ -17,7 +17,7 @@
 - **同一版本的验收结论可以被推翻。** 独立工作树的同一 SHA 先通过、后被打回，即使随后取得用户授权，负责人也不能沿用早先的通过记录合入。回归测试核对合入结果和主仓的实际 HEAD，还覆盖了重启后读取旧记录的情形。同一 SHA 重新通过验收后，可以按授权正常合入。[真实 Git 合入测试](../internal/daemon/verification_merge_test.go)
 - **待澄清成员可以收帖，答完问题后再行动。** 直接点名一个仍有未答问题的成员，或在两个问题只答了一个时发送广播，都会把帖子留在板上。回归测试记录在线成员收到的模型输入。最后一个问题答完，下一回合应同时收到答案和积压的普通帖子。[在线成员回合测试](../internal/swarm/live_clarification_test.go)
 
-CSV 端到端测试也已移除 `fixerWorktree` 测试进程共享变量捷径，改为仅凭送验帖元数据独立定位作者工作副本并复验；同时补齐了非 Git 共享目录、成员级静默催办、活动缓冲隔离、保留成员名、词首 `@mention` 边界与建人前历史广播隔离等回归。[交接与停滞回归](../internal/swarm/handoff_stall_test.go) · [CSV 端到端测试](../tests/e2e/csv_export_e2e_test.go)
+CSV 端到端测试也已移除 `fixerWorktree` 测试进程共享变量捷径，改为仅凭送验帖元数据独立定位作者工作副本并复验；同时补齐了非 Git 共享目录、成员级静默催办、活动缓冲隔离、保留成员名、正文与结构化收件人隔离与建人前历史广播隔离等回归。[交接与停滞回归](../internal/swarm/handoff_stall_test.go) · [CSV 端到端测试](../tests/e2e/csv_export_e2e_test.go)
 
 在仓库根目录运行核心边界回归测试：
 
@@ -31,7 +31,7 @@ CGO_ENABLED=0 go test -count=1 -run '^(TestDaemonLatestVerificationControlsLeadM
 
 1. **独立复验交接闭环**：`SubmitVerify` 补充 `worktree_path`、`sample_paths` 与 `verify_commands`；`formatPostsForPrompt` 带出结构化送验元数据；新增 `worker_diff` 与 `worker_read_board(seqs)` / `swarm_board(seqs)`；`worker_report_verify` 放开非 Git 共享目录空 `ref_sha` 并支持关联 `submit_post_seq`；桌面消息板显示 `#seq` 楼层且 Diff 验证记录支持点击跳回对应楼层；移除 CSV 端到端测试中的 `fixerWorktree` 共享变量捷径。[验收处理](../internal/swarm/workers.go) · [成员工具](../internal/mcp/tools_worker.go) · [验证展示](../cmd/swarx-gui/review_actions.go)
 2. **成员级停滞可见性与巡检修复**：持久化成员 `last_activity_at`（SQLite migration v4），按成员隔离内存活动缓冲并折叠高频流式文本块，在 `TaskSnapshot` 中暴露 `WorkerStates` 与 `MemberCursors`；修复 `checkIdleTasks` 因其他成员忙碌而跳过未验收 `submit_verify` 催办的盲区。[迁移脚本](../internal/store/migrations.go) · [协议类型](../internal/protocol/types.go) · [任务快照与巡检](../internal/swarm/coordinator.go)
-3. **成本纪律与内核安全边界**：`buildInitialWorkerPrompt` 补齐防 `@all` 报进度、禁止客套确认、按 `fixer`/`verifier` 区分的交接规范及初始团队名册；`mentionRe` 增加词首/非标识字符边界；`SpawnWorker` 拦截保留成员名；新成员 `member_cursors` 默认从建人时的板头起步；`SetApprovalMode` 严格限制仅 `user` 可切换。[首轮提示拼装](../internal/swarm/workers.go) · [提及解析与游标](../internal/swarm/coordinator.go) · [审批模式](../internal/swarm/permissions.go)
+3. **成本纪律与内核安全边界**：`buildInitialWorkerPrompt` 补齐防 `@all` 报进度、禁止客套确认、按 `fixer`/`verifier` 区分的交接规范及初始团队名册；发帖仅按 `recipients` 路由，并按当前轮次校验收件人；`SpawnWorker` 拦截保留成员名；新成员 `member_cursors` 默认从建人时的板头起步；`SetApprovalMode` 严格限制仅 `user` 可切换。[首轮提示拼装](../internal/swarm/workers.go) · [收件人校验与游标](../internal/swarm/coordinator.go) · [审批模式](../internal/swarm/permissions.go)
 4. **客户端合并与减法清理**：删除桌面端重复的 HTTP/SSE 客户端并统一迁移至 `internal/client`（启用 `Last-Event-ID` 断点续传）；清理精简侧栏后残留的 `sideTab*` 别名、`wait-*` 通知前缀与未用汇总辅助；移除无消费的 `/workspaces`、`/cursor`、旧 `GET /v1/profiles` 分支与废弃 store 方法；移除 ACP 层未使用的 `DriverKindNonACP` 与空 `EventUsageUpdate`；Lead MCP 工具面由 16 个收口为 13 个（移除 `swarm_set_approval_mode`，将 `stop`/`retry`/`switch_profile` 合并为 `swarm_worker`，新增 `swarm_board(seqs)`）。[标准客户端](../internal/client/client.go) · [服务端路由](../internal/daemon/routes.go) · [负责人工具](../internal/mcp/tools_lead.go)
 
 ## 明确延后或不做（不照搬 Antigravity）

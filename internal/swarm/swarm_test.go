@@ -1457,9 +1457,16 @@ func TestWaitDefaultCursorNoDuplicateAndPreservesUnreadInbox(t *testing.T) {
 		t.Fatalf("expected explicit Wait(since_seq=1) to return event seq=%d, got %+v (%v)", ev1.Seq, evExplicit, err)
 	}
 
-	// A new worker post mentioning @lead wakes Wait(0) immediately with EventBoardMessage.
+	if _, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{AuthorID: w.Worker.ID, Body: "text @lead @all"}); err != nil {
+		t.Fatal(err)
+	}
+	if ev, err := coord.Wait(ctx, taskID, 0, 80*time.Millisecond); err != nil || ev.Type != protocol.EventHeartbeat {
+		t.Fatalf("body-only post woke lead: %+v (%v)", ev, err)
+	}
+
+	// A new worker post explicitly addressing lead wakes Wait(0) immediately with EventBoardMessage.
 	msgResp, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
-		AuthorID: w.Worker.ID, Kind: protocol.PostProgress, Body: "Ready for review @lead",
+		AuthorID: w.Worker.ID, Kind: protocol.PostProgress, Recipients: []string{"lead"}, Body: "Ready for review @lead",
 	})
 	if err != nil {
 		t.Fatalf("PostMessage: %v", err)
@@ -1552,7 +1559,7 @@ func TestRestartRehydrationRecoveryAndRevival(t *testing.T) {
 
 	// 1) Consumed event before restart: should NOT be replayed after restart.
 	if _, err := coord1.PostMessage(ctx, taskID, protocol.PostMessageRequest{
-		AuthorID: fixerResp.Worker.Name, Kind: protocol.PostProgress, Body: "consumed before restart @lead",
+		AuthorID: fixerResp.Worker.Name, Kind: protocol.PostProgress, Recipients: []string{"lead"}, Body: "consumed before restart @lead",
 	}); err != nil {
 		t.Fatalf("PostMessage consumed: %v", err)
 	}
@@ -1563,7 +1570,7 @@ func TestRestartRehydrationRecoveryAndRevival(t *testing.T) {
 
 	// 2) Unconsumed board event before restart: SHOULD be replayed after restart.
 	unconsumedPost, err := coord1.PostMessage(ctx, taskID, protocol.PostMessageRequest{
-		AuthorID: fixerResp.Worker.Name, Kind: protocol.PostProgress, Body: "unconsumed before restart @lead",
+		AuthorID: fixerResp.Worker.Name, Kind: protocol.PostProgress, Recipients: []string{"lead"}, Body: "unconsumed before restart @lead",
 	})
 	if err != nil {
 		t.Fatalf("PostMessage unconsumed: %v", err)
@@ -1728,7 +1735,7 @@ func TestRestartRehydrationRecoveryAndRevival(t *testing.T) {
 
 	// Directly mentioning @fixer on board revives stopped fixer via session_load!
 	if _, err := coord2.PostMessage(ctx, taskID, protocol.PostMessageRequest{
-		AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Body: "@fixer please check formatting",
+		AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Recipients: []string{"fixer"}, Body: "@fixer please check formatting",
 	}); err != nil {
 		t.Fatalf("PostMessage @fixer: %v", err)
 	}
@@ -1988,7 +1995,7 @@ func TestStoppedAndQuotaExhaustedReviveOnDirectMentionOnly(t *testing.T) {
 
 	// Direct @w-stopped revives w-stopped!
 	_, _ = coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
-		AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Body: "@w-stopped please resume",
+		AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Recipients: []string{"w-stopped"}, Body: "@w-stopped please resume",
 	})
 	waitUntil(t, 2*time.Second, "w-stopped revived", func() bool {
 		return stoppedTurns.Load() == 2
@@ -1996,7 +2003,7 @@ func TestStoppedAndQuotaExhaustedReviveOnDirectMentionOnly(t *testing.T) {
 
 	// Direct @w-quota revives w-quota!
 	_, _ = coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
-		AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Body: "@w-quota quota refreshed, continue",
+		AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Recipients: []string{"w-quota"}, Body: "@w-quota quota refreshed, continue",
 	})
 	waitUntil(t, 2*time.Second, "w-quota revived", func() bool {
 		return quotaTurns.Load() == 2
@@ -2007,7 +2014,7 @@ func TestStoppedAndQuotaExhaustedReviveOnDirectMentionOnly(t *testing.T) {
 		t.Fatalf("CompleteTask: %v", err)
 	}
 	_, _ = coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
-		AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Body: "@w-stopped post after completion",
+		AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Recipients: []string{"w-stopped"}, Body: "@w-stopped post after completion",
 	})
 	time.Sleep(100 * time.Millisecond)
 	if stoppedTurns.Load() != 2 {
@@ -2061,6 +2068,26 @@ func TestMergeRequiresVerifiedSHAAndSubmitClearsOldVerifiedSHA(t *testing.T) {
 	gw, _ := coord.Store().GetWorker(ctx, fixer.Worker.ID)
 	if gw.VerifiedSHA != sub1.RefSHA {
 		t.Fatalf("expected verified_sha=%q, got %q", sub1.RefSHA, gw.VerifiedSHA)
+	}
+
+	// An invalid explicit reviewer must fail before a new anchor replaces the verified SHA.
+	beforeSeq, err := coord.Store().LatestBoardSeq(ctx, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = coord.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{WorkerID: fixer.Worker.ID, Verifiers: []string{"verifier", "oai"}, Summary: "invalid destination"})
+	if !protocol.IsCode(err, protocol.ErrInvalidArgument) || !strings.Contains(err.Error(), "oai") {
+		t.Fatalf("unknown verifier: %v", err)
+	}
+	after, err := coord.Store().GetWorker(ctx, fixer.Worker.ID)
+	if err != nil || after.VerifiedSHA != sub1.RefSHA || after.HeadSHA != sub1.RefSHA {
+		t.Fatalf("invalid submission changed git state: %+v (%v)", after, err)
+	}
+	if err := wt.VerifyAnchor(ctx, repoDir, worktreeHandleFromWorker(after, repoDir), sub1.RefSHA); err != nil {
+		t.Fatal(err)
+	}
+	if seq, err := coord.Store().LatestBoardSeq(ctx, taskID); err != nil || seq != beforeSeq {
+		t.Fatalf("invalid submission advanced board: %d (%v)", seq, err)
 	}
 
 	// Mismatched expected_sha -> ErrSHADrift.
@@ -2168,7 +2195,7 @@ func TestVerifierRoleCheckPairingRoleGroupMentionsAndLeadWakeup(t *testing.T) {
 
 	// 4) @verifiers group mention expands to active (non-stopped) verifiers only.
 	groupPost, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
-		AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Body: "Check test matrix @verifiers",
+		AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Recipients: []string{"verifiers"}, Body: "Check test matrix @verifiers",
 	})
 	if err != nil {
 		t.Fatalf("PostMessage @verifiers: %v", err)
@@ -2179,7 +2206,7 @@ func TestVerifierRoleCheckPairingRoleGroupMentionsAndLeadWakeup(t *testing.T) {
 
 	// 5) Ordinary worker post directly mentioning @lead immediately wakes Wait(0) with EventBoardMessage.
 	leadMsg, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
-		AuthorID: fixerA.Worker.ID, Kind: protocol.PostProgress, Body: "Heads up @lead, schema ready",
+		AuthorID: fixerA.Worker.ID, Kind: protocol.PostProgress, Recipients: []string{"lead"}, Body: "Heads up @lead, schema ready",
 	})
 	if err != nil {
 		t.Fatalf("PostMessage @lead: %v", err)
@@ -2350,7 +2377,7 @@ func TestRoleGroupExcludesFailedAndQuotaAndRespectsLiteralMemberName(t *testing.
 
 	// 1) @fixers authored by fixer-active excludes author itself, fixer-failed, AND fixer-quota (must NOT revive fixer-quota!).
 	postFixers, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
-		AuthorID: fActive.Worker.Name, Kind: protocol.PostProgress, Body: "ping @fixers",
+		AuthorID: fActive.Worker.Name, Kind: protocol.PostProgress, Recipients: []string{"fixers"}, Body: "ping @fixers",
 	})
 	if err != nil {
 		t.Fatalf("PostMessage @fixers: %v", err)
@@ -2386,7 +2413,7 @@ func TestRoleGroupExcludesFailedAndQuotaAndRespectsLiteralMemberName(t *testing.
 		t.Fatalf("expected singular 'verifier' to be allowed, got %v", err)
 	}
 	literalPost, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
-		AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Body: "hello @verifier",
+		AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Recipients: []string{"verifier"}, Body: "hello @verifier",
 	})
 	if err != nil {
 		t.Fatalf("PostMessage @verifier: %v", err)
@@ -2425,14 +2452,14 @@ func TestRehydrateHonorsLeadAckCursorLastProcessedSeq(t *testing.T) {
 		Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "work",
 	})
 	pAcked, _ := coord1.PostMessage(ctx, taskID, protocol.PostMessageRequest{
-		AuthorID: w.Worker.Name, Kind: protocol.PostProgress, Body: "acked via cursor @lead",
+		AuthorID: w.Worker.Name, Kind: protocol.PostProgress, Recipients: []string{"lead"}, Body: "acked via cursor @lead",
 	})
 	// Lead acks via MarkProcessed(LastProcessedSeq) WITHOUT calling Wait(0), so task.LeadWaitSeq remains 0.
 	if _, err := st1.MarkProcessed(ctx, taskID, protocol.MemberLead, pAcked.Post.Seq); err != nil {
 		t.Fatalf("MarkProcessed: %v", err)
 	}
 	pUnacked, _ := coord1.PostMessage(ctx, taskID, protocol.PostMessageRequest{
-		AuthorID: w.Worker.Name, Kind: protocol.PostProgress, Body: "unacked after cursor @lead",
+		AuthorID: w.Worker.Name, Kind: protocol.PostProgress, Recipients: []string{"lead"}, Body: "unacked after cursor @lead",
 	})
 	_ = coord1.Close()
 	_ = st1.Close()
