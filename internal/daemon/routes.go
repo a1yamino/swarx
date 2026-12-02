@@ -36,6 +36,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc(protocol.PathAgentTabs, s.handleAgentTabs)
 	mux.HandleFunc(protocol.PathAgentTabs+"/", s.handleAgentTabs)
 	mux.HandleFunc(protocol.PathWorkspaces+"/", s.handleWorkspaceDeletion)
+	mux.HandleFunc(protocol.PathProjects+"/", s.handleWorkspaceDeletion)
 	mux.HandleFunc(protocol.PathEvents, s.handleEventsSSE)
 	mux.HandleFunc(protocol.PathPTYSessions, s.handlePTY)
 	mux.HandleFunc(protocol.PathPTYSessions+"/", s.handlePTY)

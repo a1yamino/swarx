@@ -15,6 +15,9 @@ import (
 
 // --- Workspaces ---
 
+const workspaceSelectCols = "id, root_path, project_path, created_at"
+const workspaceByPathQuery = "SELECT " + workspaceSelectCols + " FROM workspaces WHERE root_path = ?"
+
 // EnsureWorkspace returns the existing workspace for rootPath or creates a new
 // one atomically.
 func (s *Store) EnsureWorkspace(ctx context.Context, rootPath string) (protocol.Workspace, error) {
@@ -27,28 +30,29 @@ func (s *Store) EnsureWorkspace(ctx context.Context, rootPath string) (protocol.
 		clean = abs
 	}
 
-	var ws protocol.Workspace
-	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		row := conn.QueryRowContext(ctx, "SELECT id, root_path, created_at FROM workspaces WHERE root_path = ?", clean)
-		var createdRaw string
-		err := row.Scan(&ws.ID, &ws.RootPath, &createdRaw)
-		if err == nil {
-			ws.CreatedAt, err = parseTime(createdRaw)
-			return err
-		}
+	ws, err := scanWorkspace(s.db.QueryRowContext(ctx, workspaceByPathQuery, clean))
+	if !errors.Is(err, sql.ErrNoRows) {
+		return ws, err
+	}
+
+	projectPath := resolveWorkspaceProjectPath(ctx, clean)
+	err = s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		// Another caller may have created this workspace during Git discovery.
+		var err error
+		ws, err = scanWorkspace(conn.QueryRowContext(ctx, workspaceByPathQuery, clean))
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 
-		now := time.Now().UTC()
 		ws = protocol.Workspace{
-			ID:        generateID("ws"),
-			RootPath:  clean,
-			CreatedAt: now,
+			ID:          generateID("ws"),
+			RootPath:    clean,
+			ProjectPath: projectPath,
+			CreatedAt:   time.Now().UTC(),
 		}
 		_, err = conn.ExecContext(ctx,
-			"INSERT INTO workspaces(id, root_path, created_at) VALUES (?, ?, ?)",
-			ws.ID, ws.RootPath, formatTime(ws.CreatedAt),
+			"INSERT INTO workspaces(id, root_path, project_path, created_at) VALUES (?, ?, ?, ?)",
+			ws.ID, ws.RootPath, ws.ProjectPath, formatTime(ws.CreatedAt),
 		)
 		return err
 	})
@@ -56,15 +60,8 @@ func (s *Store) EnsureWorkspace(ctx context.Context, rootPath string) (protocol.
 }
 
 func (s *Store) GetWorkspace(ctx context.Context, id string) (protocol.Workspace, error) {
-	var ws protocol.Workspace
-	var createdRaw string
-	err := s.db.QueryRowContext(ctx, "SELECT id, root_path, created_at FROM workspaces WHERE id = ?", id).
-		Scan(&ws.ID, &ws.RootPath, &createdRaw)
-	if err != nil {
-		return protocol.Workspace{}, mapNotFound(err, "workspace", id)
-	}
-	ws.CreatedAt, err = parseTime(createdRaw)
-	return ws, err
+	ws, err := scanWorkspace(s.db.QueryRowContext(ctx, "SELECT "+workspaceSelectCols+" FROM workspaces WHERE id = ?", id))
+	return ws, mapNotFound(err, "workspace", id)
 }
 
 func (s *Store) GetWorkspaceByPath(ctx context.Context, rootPath string) (protocol.Workspace, error) {
@@ -72,13 +69,17 @@ func (s *Store) GetWorkspaceByPath(ctx context.Context, rootPath string) (protoc
 	if abs, err := filepath.Abs(clean); err == nil {
 		clean = abs
 	}
+	ws, err := scanWorkspace(s.db.QueryRowContext(ctx, workspaceByPathQuery, clean))
+	return ws, mapNotFound(err, "workspace", clean)
+}
+
+func scanWorkspace(sc scanner) (protocol.Workspace, error) {
 	var ws protocol.Workspace
 	var createdRaw string
-	err := s.db.QueryRowContext(ctx, "SELECT id, root_path, created_at FROM workspaces WHERE root_path = ?", clean).
-		Scan(&ws.ID, &ws.RootPath, &createdRaw)
-	if err != nil {
-		return protocol.Workspace{}, mapNotFound(err, "workspace", clean)
+	if err := sc.Scan(&ws.ID, &ws.RootPath, &ws.ProjectPath, &createdRaw); err != nil {
+		return protocol.Workspace{}, err
 	}
+	var err error
 	ws.CreatedAt, err = parseTime(createdRaw)
 	return ws, err
 }

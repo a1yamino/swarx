@@ -540,20 +540,19 @@ func (w *Workbench) launchNativeHistoryEntry(entry nativeSessionEntry) {
 		ResumeArgv:        argv,
 	}
 	w.runAction(func(ctx context.Context) {
-		tab, err := w.client.CreateAgentTab(ctx, req)
-		if err != nil || tab == nil {
+		tab, err := w.createAndOpenAgentTab(ctx, req, argv)
+		if tab == nil {
 			w.postUI(func() {
 				w.setNotice(fmt.Sprintf("恢复原生历史会话失败：%v", err))
 			})
 			return
 		}
-		launchErr := w.startTabPTY(ctx, *tab, argv)
 		w.postUI(func() {
 			w.selectedWorkspace = ws
 			w.focusedWorkerID = ""
 			w.closePage()
-			if launchErr != nil {
-				w.setNotice(fmt.Sprintf("已创建标签，终端打开失败：%v", launchErr))
+			if err != nil {
+				w.setNotice(fmt.Sprintf("已创建标签，%v", err))
 			} else {
 				w.setNotice("已从原生历史载入：" + title)
 			}

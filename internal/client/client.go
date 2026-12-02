@@ -350,12 +350,21 @@ func (c *Client) DeleteTask(ctx context.Context, taskID string) error {
 	return c.doJSON(ctx, http.MethodDelete, taskPath(taskID), nil, nil, nil)
 }
 
-// DeleteWorkspace deletes a project and all its conversations from Swarx.
+// DeleteWorkspace deletes one workspace and its conversations from Swarx.
 func (c *Client) DeleteWorkspace(ctx context.Context, workspaceID string) error {
 	if err := requireID("workspace_id", workspaceID); err != nil {
 		return err
 	}
 	path := protocol.PathWorkspaces + "/" + url.PathEscape(workspaceID)
+	return c.doJSON(ctx, http.MethodDelete, path, nil, nil, nil)
+}
+
+// DeleteProject deletes the Swarx project containing the given workspace.
+func (c *Client) DeleteProject(ctx context.Context, workspaceID string) error {
+	if err := requireID("workspace_id", workspaceID); err != nil {
+		return err
+	}
+	path := protocol.PathProjects + "/" + url.PathEscape(workspaceID)
 	return c.doJSON(ctx, http.MethodDelete, path, nil, nil, nil)
 }
 

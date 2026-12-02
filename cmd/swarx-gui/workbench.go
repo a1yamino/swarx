@@ -39,6 +39,7 @@ type railTaskVM struct {
 	Tab                *protocol.AgentTab
 	Task               protocol.Task
 	WorkspacePath      string
+	ProjectPath        string
 	Branch             string
 	Attention          *AttentionItem
 	Visual             AgentTabVisualState
@@ -64,6 +65,24 @@ func (vm railTaskVM) workspaceID() string {
 		return vm.Tab.WorkspaceID
 	}
 	return vm.Task.WorkspaceID
+}
+
+func railProjectKey(workspaceID, workspacePath, projectPath string) string {
+	if projectPath != "" {
+		return projectPath
+	}
+	if workspaceID != "" {
+		return workspaceID
+	}
+	return workspacePath
+}
+
+func (vm railTaskVM) reveal(w *Workbench) {
+	key := railProjectKey(vm.workspaceID(), vm.WorkspacePath, vm.ProjectPath)
+	delete(w.collapsedProjects, key)
+	if vm.isArchived() {
+		w.openArchivedProjects[key] = true
+	}
 }
 
 func (vm railTaskVM) isArchived() bool {
@@ -1105,8 +1124,11 @@ func (w *Workbench) syncUIState() {
 
 	railDirty := !w.uiRailCacheReady || w.uiRailCacheVer != ver
 	if railDirty {
-		if w.selectedWorkspace != "" && slices.ContainsFunc(w.uiWorkspaces, func(ws protocol.Workspace) bool { return ws.RootPath == w.selectedWorkspace }) &&
-			!slices.ContainsFunc(w.store.workspaces, func(ws protocol.Workspace) bool { return ws.RootPath == w.selectedWorkspace }) {
+		matchesSelection := func(ws protocol.Workspace) bool {
+			return ws.RootPath == w.selectedWorkspace || ws.ProjectPath == w.selectedWorkspace
+		}
+		if w.selectedWorkspace != "" && slices.ContainsFunc(w.uiWorkspaces, matchesSelection) &&
+			!slices.ContainsFunc(w.store.workspaces, matchesSelection) {
 			w.selectedWorkspace = ""
 		}
 		w.uiWorkspaces = slices.Clone(w.store.workspaces)
@@ -1115,9 +1137,9 @@ func (w *Workbench) syncUIState() {
 		w.uiCandidates = slices.Clone(w.store.candidates)
 		w.uiSessions = slices.Clone(w.store.ptySessions)
 
-		workspacePaths := make(map[string]string, len(w.uiWorkspaces))
+		workspacesByID := make(map[string]protocol.Workspace, len(w.uiWorkspaces))
 		for _, ws := range w.uiWorkspaces {
-			workspacePaths[ws.ID] = ws.RootPath
+			workspacesByID[ws.ID] = ws
 		}
 		tasksByID := make(map[string]protocol.Task, len(w.uiTasks))
 		for _, task := range w.uiTasks {
@@ -1155,7 +1177,7 @@ func (w *Workbench) syncUIState() {
 			}
 		}
 
-		buildTaskMeta := func(task protocol.Task) (snapPtr *protocol.TaskSnapshot, inbox protocol.InboxResponse, branch string, attn *AttentionItem, wsPath string) {
+		buildTaskMeta := func(task protocol.Task) (snapPtr *protocol.TaskSnapshot, inbox protocol.InboxResponse, branch string, attn *AttentionItem, ws protocol.Workspace) {
 			if s, ok := w.store.snapshots[task.ID]; ok {
 				sCopy := s
 				sCopy.Workers = slices.Clone(s.Workers)
@@ -1173,11 +1195,11 @@ func (w *Workbench) syncUIState() {
 				seenTaskAttn[task.ID] = true
 				attnQueue = append(attnQueue, *attn)
 			}
-			wsPath = workspacePaths[task.WorkspaceID]
-			if wsPath == "" && snapPtr != nil {
-				wsPath = strings.TrimSpace(snapPtr.Workspace.RootPath)
+			ws = workspacesByID[task.WorkspaceID]
+			if ws.RootPath == "" && snapPtr != nil {
+				ws = snapPtr.Workspace
 			}
-			return snapPtr, inbox, branch, attn, wsPath
+			return snapPtr, inbox, branch, attn, ws
 		}
 
 		resolvePTYAndActivity := func(tab *protocol.AgentTab, taskID string) (*protocol.PTYSession, *protocol.PTYActivity) {
@@ -1226,7 +1248,8 @@ func (w *Workbench) syncUIState() {
 			var inboxPtr *protocol.InboxResponse
 			var branch string
 			var taskAttn *AttentionItem
-			wsPath := workspacePaths[tab.WorkspaceID]
+			ws := workspacesByID[tab.WorkspaceID]
+			wsPath := ws.RootPath
 			if wsPath == "" {
 				wsPath = strings.TrimSpace(tab.Cwd)
 			}
@@ -1235,11 +1258,14 @@ func (w *Workbench) syncUIState() {
 				if t, ok := tasksByID[tab.ActiveTaskID]; ok {
 					task = t
 					tabRepresentedTasks[t.ID] = true
-					var taskWS string
+					var taskWS protocol.Workspace
 					snapPtr, inbox, branch, taskAttn, taskWS = buildTaskMeta(t)
 					inboxPtr = &inbox
+					if ws.RootPath == "" && (tab.WorkspaceID == "" || tab.WorkspaceID == task.WorkspaceID) {
+						ws.ProjectPath = taskWS.ProjectPath
+					}
 					if wsPath == "" {
-						wsPath = taskWS
+						wsPath = taskWS.RootPath
 					}
 				}
 			}
@@ -1249,6 +1275,7 @@ func (w *Workbench) syncUIState() {
 				Tab:                &tabCopy,
 				Task:               task,
 				WorkspacePath:      wsPath,
+				ProjectPath:        ws.ProjectPath,
 				Branch:             branch,
 				Attention:          taskAttn,
 				Visual:             vis,
@@ -1260,12 +1287,13 @@ func (w *Workbench) syncUIState() {
 			if tabRepresentedTasks[task.ID] {
 				continue
 			}
-			snapPtr, inbox, branch, taskAttn, wsPath := buildTaskMeta(task)
+			snapPtr, inbox, branch, taskAttn, ws := buildTaskMeta(task)
 			ptyPtr, actPtr := resolvePTYAndActivity(nil, task.ID)
 			vis := EvaluateAgentTabStatus(nil, ptyPtr, actPtr, snapPtr, &inbox)
 			rail = append(rail, railTaskVM{
 				Task:               task,
-				WorkspacePath:      wsPath,
+				WorkspacePath:      ws.RootPath,
+				ProjectPath:        ws.ProjectPath,
 				Branch:             branch,
 				Attention:          taskAttn,
 				Visual:             vis,
@@ -1289,15 +1317,8 @@ func (w *Workbench) syncUIState() {
 		}
 		for _, row := range w.uiRailTasks {
 			if (activeTabID != "" && row.Tab != nil && row.Tab.ID == activeTabID) ||
-				(activeID != "" && row.Task.ID == activeID) {
-				key := row.workspaceID()
-				if key == "" {
-					key = row.WorkspacePath
-				}
-				delete(w.collapsedProjects, key)
-				if row.isArchived() {
-					w.openArchivedProjects[key] = true
-				}
+				(activeTabID == "" && activeID != "" && row.Task.ID == activeID) {
+				row.reveal(w)
 				break
 			}
 		}
@@ -1382,6 +1403,7 @@ func (w *Workbench) runAction(fn func(ctx context.Context)) {
 }
 
 func (w *Workbench) selectRailEntry(vm railTaskVM) {
+	vm.reveal(w)
 	w.focusedWorkerID = ""
 	w.boardRecipient = ""
 	if vm.Tab != nil && vm.Tab.ID != "" {
@@ -1916,6 +1938,7 @@ type railWorkspaceGroup struct {
 	Key           string
 	WorkspaceID   string
 	WorkspacePath string
+	ProjectPath   string
 	Label         string
 	Tasks         []railTaskVM
 	Archived      []railTaskVM
@@ -1924,11 +1947,8 @@ type railWorkspaceGroup struct {
 func groupRailTasks(tasks []railTaskVM, workspaces []protocol.Workspace) []railWorkspaceGroup {
 	var groups []railWorkspaceGroup
 	indices := make(map[string]int)
-	groupFor := func(workspaceID, path string) *railWorkspaceGroup {
-		key := workspaceID
-		if key == "" {
-			key = path
-		}
+	groupFor := func(workspaceID, workspacePath, projectPath string) *railWorkspaceGroup {
+		key := railProjectKey(workspaceID, workspacePath, projectPath)
 		i, ok := indices[key]
 		if !ok {
 			i = len(groups)
@@ -1940,14 +1960,21 @@ func groupRailTasks(tasks []railTaskVM, workspaces []protocol.Workspace) []railW
 			groups = append(groups, railWorkspaceGroup{Key: key, WorkspaceID: workspaceID, Label: label})
 		}
 		group := &groups[i]
-		if group.WorkspacePath == "" && path != "" {
-			group.WorkspacePath = path
-			group.Label = filepath.Base(path)
+		if group.WorkspaceID == "" {
+			group.WorkspaceID = workspaceID
+		}
+		if group.WorkspacePath == "" && workspacePath != "" {
+			group.WorkspacePath = workspacePath
+			group.Label = filepath.Base(workspacePath)
+		}
+		if projectPath != "" {
+			group.ProjectPath = projectPath
+			group.Label = filepath.Base(projectPath)
 		}
 		return group
 	}
 	for _, vm := range tasks {
-		group := groupFor(vm.workspaceID(), vm.WorkspacePath)
+		group := groupFor(vm.workspaceID(), vm.WorkspacePath, vm.ProjectPath)
 		if vm.isArchived() {
 			group.Archived = append(group.Archived, vm)
 		} else {
@@ -1955,7 +1982,7 @@ func groupRailTasks(tasks []railTaskVM, workspaces []protocol.Workspace) []railW
 		}
 	}
 	for _, workspace := range workspaces {
-		groupFor(workspace.ID, workspace.RootPath)
+		groupFor(workspace.ID, workspace.RootPath, workspace.ProjectPath)
 	}
 	return groups
 }
@@ -2095,7 +2122,7 @@ func (w *Workbench) renderLeftRail(c *ui.Context) {
 		ui.Scroll(c).Grow(1).FillWidth().Padding(4, 6).Children(func() {
 			ui.Column(c).FillWidth().Gap(6).Children(func() {
 				for _, g := range groupRailTasks(w.uiRailTasks, w.uiWorkspaces) {
-					path := g.WorkspacePath
+					path := g.directory()
 					collapsed := w.collapsedProjects[g.Key]
 					ui.Column(c.Key("project-" + g.Key)).FillWidth().Gap(1).Children(func() {
 						ui.Row(c.Key("header")).FillWidth().Gap(2).AlignItems(ui.Center).Margin(4, 0, 1, 0).Children(func() {
@@ -2111,6 +2138,7 @@ func (w *Workbench) renderLeftRail(c *ui.Context) {
 								Padding(3, 6).
 								Radius(6).
 								Label(action + g.locationLabel()).
+								Tooltip(g.locationLabel()).
 								Expanded(!collapsed)
 							fBg := ui.Transparent
 							fFg := t.TextMuted
@@ -2143,7 +2171,7 @@ func (w *Workbench) renderLeftRail(c *ui.Context) {
 							if g.WorkspaceID != "" {
 								folder.ContextMenu(func(m *ui.Menu) {
 									if m.Item("删除项目").Chosen() {
-										w.requestDeleteWorkspace(g.WorkspaceID, path, g.Label)
+										w.requestDeleteRailProject(g)
 									}
 								})
 							}
@@ -2197,9 +2225,16 @@ func (w *Workbench) renderLeftRail(c *ui.Context) {
 	})
 }
 
+func (g railWorkspaceGroup) directory() string {
+	if g.ProjectPath != "" {
+		return g.ProjectPath
+	}
+	return g.WorkspacePath
+}
+
 func (g railWorkspaceGroup) locationLabel() string {
-	if g.WorkspacePath != "" {
-		return g.WorkspacePath
+	if path := g.directory(); path != "" {
+		return path
 	}
 	return g.Key
 }

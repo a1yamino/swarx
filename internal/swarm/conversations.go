@@ -40,50 +40,45 @@ func (c *Coordinator) trackConversationWork(taskID string) func() {
 }
 
 func (c *Coordinator) DeleteTask(ctx context.Context, taskID string, terminalBusy func(string) bool) error {
-	_, err := c.deleteConversations(ctx, taskID, "", terminalBusy)
+	_, err := c.deleteConversations(terminalBusy, func(check func(store.TaskDeletionState) error) ([]string, error) {
+		return []string{taskID}, c.store.DeleteTask(ctx, taskID, check)
+	})
 	return err
 }
 
-func (c *Coordinator) DeleteWorkspace(ctx context.Context, workspaceID string, terminalBusy func(string) bool) ([]string, error) {
-	return c.deleteConversations(ctx, "", workspaceID, terminalBusy)
+func (c *Coordinator) DeleteWorkspaces(ctx context.Context, workspaceID string, wholeProject bool, checkWorkspaces func([]protocol.Workspace) error, terminalBusy func(string) bool) ([]string, error) {
+	return c.deleteConversations(terminalBusy, func(check func(store.TaskDeletionState) error) ([]string, error) {
+		return c.store.DeleteWorkspaces(ctx, workspaceID, wholeProject, checkWorkspaces, check)
+	})
 }
 
-func (c *Coordinator) deleteConversations(ctx context.Context, taskID, workspaceID string, terminalBusy func(string) bool) ([]string, error) {
+func (c *Coordinator) deleteConversations(terminalBusy func(string) bool, deleteRecords func(func(store.TaskDeletionState) error) ([]string, error)) ([]string, error) {
 	c.conversationMu.Lock()
 	defer c.conversationMu.Unlock()
 
-	var workerIDs []string
-	var verifyOutputs []protocol.Worker
-	check := func(task store.TaskDeletionState) error {
+	workersByTask := make(map[string][]protocol.Worker)
+	taskIDs, err := deleteRecords(func(task store.TaskDeletionState) error {
 		if terminalBusy(task.ID) {
 			return protocol.Errorf(protocol.ErrConflict, "对话「%s」有正在使用的终端，请先结束命令或退出终端", task.Title)
 		}
 		if err := c.checkConversationDeletion(task); err != nil {
 			return err
 		}
-		for _, worker := range task.Workers {
-			workerIDs = append(workerIDs, worker.ID)
-			if worker.VerificationOutputDir != "" {
-				verifyOutputs = append(verifyOutputs, worker)
-			}
-		}
+		workersByTask[task.ID] = task.Workers
 		return nil
-	}
-	taskIDs := []string{taskID}
-	if workspaceID != "" {
-		var err error
-		taskIDs, err = c.store.DeleteWorkspace(ctx, workspaceID, check)
-		if err != nil {
-			return nil, err
-		}
-	} else if err := c.store.DeleteTask(ctx, taskID, check); err != nil {
+	})
+	if err != nil {
 		return nil, err
 	}
+	var workerIDs []string
 	for _, id := range taskIDs {
 		c.clearTaskMemory(id)
-	}
-	for _, w := range verifyOutputs {
-		_ = worktree.CleanupVerificationOutput(w.WorktreePath, w.VerificationOutputDir)
+		for _, worker := range workersByTask[id] {
+			workerIDs = append(workerIDs, worker.ID)
+			if worker.VerificationOutputDir != "" {
+				_ = worktree.CleanupVerificationOutput(worker.WorktreePath, worker.VerificationOutputDir)
+			}
+		}
 	}
 	c.mu.Lock()
 	for _, id := range workerIDs {

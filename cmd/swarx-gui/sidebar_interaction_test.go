@@ -2,14 +2,21 @@ package main
 
 import (
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 
+	"github.com/a1yamino/swarx/internal/client"
+	"github.com/a1yamino/swarx/internal/daemon"
 	"github.com/a1yamino/swarx/internal/protocol"
 	"github.com/a1yamino/swarx/internal/ptyhost"
+	"github.com/a1yamino/swarx/internal/store"
+	"github.com/a1yamino/swarx/internal/swarm"
 )
 
 func TestPureAgentTabRailAttachmentAndDecoupledSwarmSwitcher(t *testing.T) {
@@ -119,4 +126,226 @@ func TestPureAgentTabRailAttachmentAndDecoupledSwarmSwitcher(t *testing.T) {
 			wb.uiSessionID == origSession &&
 			wb.uiTerm != nil
 	})
+}
+
+func TestWorktreeProjectRailActions(t *testing.T) {
+	ctx := context.Background()
+	state, err := os.MkdirTemp("/tmp", "swarx-rail-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(state) })
+	dirs, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainPath := filepath.Join(dirs, "canonical-project")
+	worktreePath := filepath.Join(dirs, "first-linked-checkout")
+	secondPath := filepath.Join(dirs, "second-linked-checkout")
+	historyPath := filepath.Join(dirs, "history-linked-checkout")
+	otherPath := filepath.Join(dirs, "unrelated-project")
+	for _, path := range []string{mainPath, otherPath} {
+		if err := os.Mkdir(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = mainPath
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, output)
+		}
+	}
+	git("init", "--quiet")
+	git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "initial")
+	git("worktree", "add", "--quiet", "--detach", worktreePath)
+	git("worktree", "add", "--quiet", "--detach", secondPath)
+	git("worktree", "add", "--quiet", "--detach", historyPath)
+
+	st, err := store.Open(ctx, filepath.Join(state, "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	coord, err := swarm.New(swarm.Config{
+		Store: st, MonitorInterval: -1, DisableGlobalConfig: true,
+		LookPath: func(string) (string, error) { return "", exec.ErrNotFound },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = coord.Close() })
+	srv, err := daemon.NewServer(daemon.Config{SocketPath: filepath.Join(state, "d.sock"), StateDir: state, Coordinator: coord})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Shutdown(ctx) })
+	cli := newDaemonClient(srv.SocketPath())
+	createTask := func(path, title string) protocol.Task {
+		t.Helper()
+		resp, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: path, Title: title, LeadAgent: "shell"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.Task
+	}
+	other := createTask(otherPath, "Unrelated shell task")
+	linked := createTask(worktreePath, "Linked shell task")
+	archived := createTask(secondPath, "Archived linked task")
+	if err := cli.SetTaskArchived(ctx, archived.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	tab, err := cli.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{
+		WorkspacePath: secondPath, Cwd: secondPath, Title: "Linked session tab", Provider: "shell", ResumeArgv: []string{"/bin/sh"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed, err := cli.ListTasks(ctx, client.ListTasksFilter{IncludeWorkspaces: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ws := range listed.Workspaces {
+		if ws.RootPath == mainPath {
+			t.Fatalf("fixture registered a workspace at the main checkout: %+v", ws)
+		}
+	}
+
+	wb := NewWorkbench(cli, otherPath, "/bin/sh")
+	t.Cleanup(wb.DetachPTY)
+	wb.nativeHistLoaded = true
+	wb.nativeHistAt = time.Now()
+	wb.nativeHistory = []nativeSessionEntry{{
+		Source: "shell", SessionID: "linked-history", Title: "Historical worktree tab", WorkspacePath: historyPath, ResumeArgv: []string{"/bin/sh"},
+	}}
+	if err := wb.RefreshAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tester := ui.NewTester(wb.View, 1380, 800)
+	click := func(label string) {
+		t.Helper()
+		if err := tester.Click(label); err != nil {
+			t.Fatalf("click %q: %v (visible %q)", label, err, tester.Texts())
+		}
+	}
+	visible := func(label string) bool {
+		_, ok := tester.AccessByRole(ui.RoleButton, label)
+		return ok
+	}
+	waitUI(t, tester, "canonical project header with worktree rows", func() bool {
+		return visible("折叠项目 "+mainPath) && visible(linked.Title) && visible(tab.Title) && visible(other.Title) &&
+			!visible("折叠项目 "+worktreePath) && !visible("折叠项目 "+secondPath)
+	})
+	click("折叠项目 " + mainPath)
+	waitUI(t, tester, "all linked rows hidden by the project header", func() bool {
+		return visible("展开项目 "+mainPath) && !visible(linked.Title) && !visible(tab.Title) && visible(other.Title)
+	})
+	tester.Key(ui.Cmd, ui.Key1)
+	waitUI(t, tester, "number shortcut skips the folded project", func() bool { return wb.uiTaskID == other.ID })
+	tester.Key(ui.Cmd, ui.KeyK)
+	click("执行 " + archived.Title)
+	waitUI(t, tester, "command palette reveals the archived row in its project", func() bool {
+		return wb.uiTaskID == archived.ID && visible("折叠项目 "+mainPath) && visible(archived.Title)
+	})
+
+	checkTerminalDir := func(want string) {
+		t.Helper()
+		waitUI(t, tester, "attached terminal", func() bool { return wb.uiSessionID != "" && wb.uiTerm != nil })
+		session, err := cli.GetPTYSession(ctx, wb.uiSessionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if session.Cwd != want {
+			t.Fatalf("terminal started in %q, want %q", session.Cwd, want)
+		}
+		if err := cli.DeletePTYSession(ctx, session.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	click(linked.Title)
+	waitUI(t, tester, "worktree conversation selected", func() bool { return wb.uiTaskID == linked.ID })
+	click("打开终端")
+	checkTerminalDir(worktreePath)
+	click(tab.Title)
+	waitUI(t, tester, "worktree tab selected", func() bool { return wb.uiActiveTabID == tab.ID })
+	click("恢复会话")
+	checkTerminalDir(secondPath)
+	tester.Key(ui.Cmd, ui.KeyK)
+	click("执行 Historical worktree tab")
+	waitUI(t, tester, "history creates a tab in a previously unregistered checkout", func() bool {
+		return visible("Historical worktree tab") && wb.uiActiveTabID != "" && wb.uiActiveTabID != tab.ID
+	})
+	checkTerminalDir(historyPath)
+
+	click("在项目新建对话 " + mainPath)
+	waitUI(t, tester, "project plus opens the main checkout in the composer", func() bool {
+		path, ok := tester.Access("项目目录路径")
+		return ok && path.Value == mainPath
+	})
+	click("返回")
+	waitUI(t, tester, "composer closed", func() bool { return wb.page == pageWorkbench })
+	click("在项目新建标签 " + mainPath)
+	waitUI(t, tester, "new Shell tab selected", func() bool { return wb.activeAgentTab() != nil && wb.activeAgentTab().Title == "Shell" })
+	checkTerminalDir(mainPath)
+	click("折叠项目 " + mainPath)
+	waitUI(t, tester, "new tab is already part of the existing group", func() bool {
+		return visible("展开项目 "+mainPath) && !visible("Shell") && !visible(tab.Title) && !visible("Historical worktree tab") && visible(other.Title)
+	})
+	unrelatedTab, err := cli.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{
+		WorkspacePath: otherPath, Cwd: otherPath, Title: "Unrelated tab", Provider: "shell",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	observer := NewWorkbench(cli, otherPath, "/bin/sh")
+	t.Cleanup(observer.DetachPTY)
+	if err := observer.RefreshAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	observerUI := ui.NewTester(observer.View, 1380, 800)
+	if err := observerUI.Click(tab.Title); err != nil {
+		t.Fatal(err)
+	}
+	waitUI(t, observerUI, "observer selected a linked tab before project deletion", func() bool {
+		return observer.uiActiveTabID == tab.ID && observerUI.HasText(unrelatedTab.Title)
+	})
+	eventCtx, cancelEvents := context.WithCancel(ctx)
+	t.Cleanup(cancelEvents)
+	stream, err := cli.SubscribeEvents(eventCtx, client.SubscribeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for ev := range stream.Events() {
+			observer.HandleStreamEvent(eventCtx, ev)
+		}
+	}()
+	if err := tester.RightClick("展开项目 " + mainPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := tester.ChooseMenuItem("删除项目"); err != nil {
+		t.Fatal(err)
+	}
+	waitUI(t, tester, "group-wide deletion confirmation", func() bool {
+		return visible("删除项目") && strings.Contains(wb.confirmDialog.message, "关联工作树")
+	})
+	click("删除项目")
+	waitUI(t, tester, "deleted project's tasks, workspaces and tabs removed without SSE", func() bool {
+		return !visible("展开项目 "+mainPath) && !visible("折叠项目 "+mainPath) && len(wb.uiWorkspaces) == 1 &&
+			len(wb.uiAgentTabs) == 0 && len(wb.uiTasks) == 1 && wb.uiTaskID == other.ID && visible(other.Title)
+	})
+	waitUI(t, observerUI, "observer removes deleted tabs and preserves unrelated tabs after SSE", func() bool {
+		_, groupVisible := observerUI.AccessByRole(ui.RoleButton, "折叠项目 "+mainPath)
+		return !groupVisible && len(observer.uiAgentTabs) == 1 && observer.uiAgentTabs[0].ID == unrelatedTab.ID &&
+			observer.uiActiveTabID == "" && observer.uiTaskID == other.ID && !observerUI.HasText(tab.Title) && observerUI.HasText(unrelatedTab.Title)
+	})
+	for _, path := range []string{mainPath, worktreePath, secondPath, historyPath, otherPath} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("checkout %q after deleting desktop records: %v", path, err)
+		}
+	}
 }

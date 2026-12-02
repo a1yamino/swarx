@@ -200,7 +200,7 @@ func (w *Workbench) conversationTitle(project, agent, profile string) string {
 	}
 	titles := make(map[string]bool)
 	for _, item := range w.uiRailTasks {
-		if item.WorkspacePath == project {
+		if item.WorkspacePath == project || item.ProjectPath == project {
 			titles[item.Task.Title] = true
 		}
 	}

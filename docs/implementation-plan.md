@@ -97,7 +97,7 @@ swarx/
 
 ### 1. SQLite 核心表（`~/.local/state/swarx/state.db`）
 
-- `workspaces (id, root_path, created_at)`：按项目目录唯一映射。
+- `workspaces (id, root_path, project_path, created_at)`：每个执行目录保留独立的 workspace，侧栏按持久化的项目路径归组。
 - `tasks (id, workspace_id, title, goal, conventions_json, lead_agent, lead_profile, lead_approval_mode, allow_lead_merge, status, archived, active_worktree_mode, rework_limit, created_at, updated_at)`
   - `archived` 控制对话在侧栏中的分组，默认为否。
   - 任务状态：`active` / `waiting_confirmation` / `waiting_merge` / `completed` / `failed` / `cancelled`。

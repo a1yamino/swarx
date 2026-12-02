@@ -19,18 +19,17 @@ func (w *Workbench) requestDeleteTask(vm railTaskVM) {
 	})
 }
 
-func (w *Workbench) requestDeleteWorkspace(workspaceID, path, label string) {
-	if workspaceID == "" {
-		w.setNotice("项目标识尚未载入，请刷新后重试")
-		return
+func (w *Workbench) requestDeleteRailProject(group railWorkspaceGroup) {
+	message := fmt.Sprintf("将永久删除「%s」在 Swarx 中的所有对话，包括已归档对话。磁盘上的项目文件和 Git 工作树会保留。此操作无法撤销。", group.locationLabel())
+	if group.ProjectPath != "" {
+		message = fmt.Sprintf("将永久删除「%s」及其关联工作树在 Swarx 中的所有对话和标签，包括已归档对话。磁盘上的项目文件和 Git 工作树会保留。此操作无法撤销。", group.ProjectPath)
 	}
-	if path == "" {
-		path = label
-	}
-	message := fmt.Sprintf("将永久删除「%s」在 Swarx 中的所有对话，包括已归档对话。磁盘上的项目文件和 Git 工作树会保留。此操作无法撤销。", path)
 	w.openConfirmDialog("删除项目？", message, "取消", "删除项目", func() {
 		w.runSidebarAction("删除项目", func(ctx context.Context) error {
-			return w.client.DeleteWorkspace(ctx, workspaceID)
+			if group.ProjectPath != "" {
+				return w.client.DeleteProject(ctx, group.WorkspaceID)
+			}
+			return w.client.DeleteWorkspace(ctx, group.WorkspaceID)
 		})
 	})
 }
@@ -79,6 +78,11 @@ func (w *Workbench) createQuickAgentTab(wsPath, provider string) {
 		w.openConversationComposer("")
 		return
 	}
+	wsPath, err := projectDirectory(wsPath)
+	if err != nil {
+		w.setNotice(err.Error())
+		return
+	}
 	if provider == "" {
 		provider = "shell"
 	}
@@ -95,22 +99,43 @@ func (w *Workbench) createQuickAgentTab(wsPath, provider string) {
 		title = fmt.Sprintf("%s %d", title, count)
 	}
 	w.runAction(func(ctx context.Context) {
-		tab, err := w.client.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{
+		tab, err := w.createAndOpenAgentTab(ctx, protocol.CreateAgentTabRequest{
 			WorkspacePath: wsPath,
 			Title:         title,
 			Provider:      provider,
 			Cwd:           wsPath,
-		})
-		if err != nil || tab == nil {
+		}, nil)
+		if tab == nil {
 			w.setNotice(fmt.Sprintf("创建标签失败：%v", err))
 			return
 		}
-		if err := w.startTabPTY(ctx, *tab, nil); err != nil {
-			w.setNotice(fmt.Sprintf("已创建标签 %s，终端打开失败：%v", tab.Title, err))
+		if err != nil {
+			w.setNotice(fmt.Sprintf("已创建标签 %s，%v", tab.Title, err))
 			return
 		}
 		w.setNotice("已打开标签：" + tab.Title)
 	})
+}
+
+func (w *Workbench) createAndOpenAgentTab(ctx context.Context, req protocol.CreateAgentTabRequest, argv []string) (*protocol.AgentTab, error) {
+	tab, err := w.client.CreateAgentTab(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	w.mu.Lock()
+	workspaceKnown := slices.ContainsFunc(w.store.workspaces, func(ws protocol.Workspace) bool { return ws.ID == tab.WorkspaceID })
+	w.mu.Unlock()
+	var refreshErr error
+	if !workspaceKnown {
+		_, _, _, refreshErr = w.refreshTaskList(ctx)
+	}
+	if err := w.startTabPTY(ctx, *tab, argv); err != nil {
+		return tab, fmt.Errorf("终端打开失败：%w", err)
+	}
+	if refreshErr != nil {
+		return tab, fmt.Errorf("已打开终端，刷新项目列表失败：%w", refreshErr)
+	}
+	return tab, nil
 }
 
 func (w *Workbench) runSidebarAction(action string, write func(context.Context) error) {
@@ -192,12 +217,51 @@ func (w *Workbench) refreshTaskList(ctx context.Context) (tasks []protocol.Task,
 			}
 		}
 	}
+	removedActiveTab := s.forgetTabsInDeletedWorkspaces(resp.Workspaces)
+	if removedActiveTab && selected == "" {
+		for _, tab := range s.agentTabs {
+			if !tab.Archived {
+				s.activeTabID = tab.ID
+				selected = tab.ActiveTaskID
+				break
+			}
+		}
+	}
 	s.tasks = slices.Clone(tasks)
 	s.workspaces = resp.Workspaces
 	s.activeTaskID = selected
 	s.listRevision++
 	s.bump()
-	return tasks, selected, selected != active, nil
+	return tasks, selected, selected != active || removedActiveTab, nil
+}
+
+func (s *workbenchStore) forgetTabsInDeletedWorkspaces(workspaces []protocol.Workspace) bool {
+	if len(s.agentTabs) == 0 || len(s.workspaces) == 0 {
+		return false
+	}
+	removed := make(map[string]bool, len(s.workspaces))
+	for _, ws := range s.workspaces {
+		removed[ws.ID] = true
+	}
+	for _, ws := range workspaces {
+		delete(removed, ws.ID)
+	}
+	if len(removed) == 0 {
+		return false
+	}
+	// Unknown workspaces may belong to tabs received before the next list update.
+	removedActive := false
+	s.agentTabs = slices.DeleteFunc(s.agentTabs, func(tab protocol.AgentTab) bool {
+		if !removed[tab.WorkspaceID] {
+			return false
+		}
+		if s.activeTabID == tab.ID {
+			s.activeTabID = ""
+			removedActive = true
+		}
+		return true
+	})
+	return removedActive
 }
 
 func (s *workbenchStore) forgetTask(id string) {
@@ -221,6 +285,13 @@ func (w *Workbench) refreshSidebar(ctx context.Context) error {
 	if changed && active != "" {
 		if err := w.RefreshTask(ctx, active); err == nil {
 			_ = w.EnsurePTYAttached(ctx, active)
+		}
+	} else if changed {
+		w.mu.Lock()
+		tabID := w.store.activeTabID
+		w.mu.Unlock()
+		if tabID != "" {
+			_ = w.EnsureTabPTYAttached(ctx, tabID)
 		}
 	}
 	return nil

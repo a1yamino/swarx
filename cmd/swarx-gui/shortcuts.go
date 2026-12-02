@@ -402,7 +402,7 @@ func (w *Workbench) buildCommandPaletteEntries(query string) []paletteEntry {
 			group = "已归档对话"
 		}
 		wsBase := filepath.Base(v.WorkspacePath)
-		if matches(title, agent, v.Branch, wsBase, badge) {
+		if matches(title, agent, v.Branch, wsBase, v.ProjectPath, badge) {
 			sub := fmt.Sprintf("%s · %s", formatAgentName(agent), wsBase)
 			if v.Branch != "" {
 				sub += " · " + v.Branch

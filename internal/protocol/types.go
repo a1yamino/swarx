@@ -5,11 +5,13 @@ import (
 	"time"
 )
 
-// Workspace maps uniquely to a project root directory on disk.
+// Workspace maps uniquely to a working directory on disk. Linked worktrees
+// can share a ProjectPath while keeping distinct workspace IDs and RootPaths.
 type Workspace struct {
-	ID        string    `json:"id"`
-	RootPath  string    `json:"root_path"`
-	CreatedAt time.Time `json:"created_at"`
+	ID          string    `json:"id"`
+	RootPath    string    `json:"root_path"`
+	ProjectPath string    `json:"project_path,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 // Task represents a collaborative swarm task inside a workspace.

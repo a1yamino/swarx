@@ -35,7 +35,7 @@ func (s *Store) ListTasksAndWorkspaces(ctx context.Context) ([]protocol.Task, []
 }
 
 func listWorkspaces(ctx context.Context, db rowQuerier) ([]protocol.Workspace, error) {
-	rows, err := db.QueryContext(ctx, "SELECT id, root_path, created_at FROM workspaces ORDER BY created_at DESC, id")
+	rows, err := db.QueryContext(ctx, "SELECT "+workspaceSelectCols+" FROM workspaces ORDER BY created_at DESC, id")
 	if err != nil {
 		return nil, err
 	}
@@ -43,12 +43,8 @@ func listWorkspaces(ctx context.Context, db rowQuerier) ([]protocol.Workspace, e
 
 	var workspaces []protocol.Workspace
 	for rows.Next() {
-		var ws protocol.Workspace
-		var createdRaw string
-		if err := rows.Scan(&ws.ID, &ws.RootPath, &createdRaw); err != nil {
-			return nil, err
-		}
-		if ws.CreatedAt, err = parseTime(createdRaw); err != nil {
+		ws, err := scanWorkspace(rows)
+		if err != nil {
 			return nil, err
 		}
 		workspaces = append(workspaces, ws)
@@ -95,41 +91,72 @@ func (s *Store) DeleteTask(ctx context.Context, taskID string, check func(TaskDe
 	})
 }
 
-// DeleteWorkspace validates every conversation before deleting the workspace
-// and its records. The workspace directory and native sessions live outside
-// SQLite.
-func (s *Store) DeleteWorkspace(ctx context.Context, workspaceID string, check func(TaskDeletionState) error) ([]string, error) {
+// DeleteWorkspaces resolves and checks every target in the same transaction
+// that deletes the records. Workspace directories live outside SQLite.
+func (s *Store) DeleteWorkspaces(ctx context.Context, workspaceID string, wholeProject bool, checkWorkspaces func([]protocol.Workspace) error, checkTask func(TaskDeletionState) error) ([]string, error) {
 	var ids []string
 	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
 		ids = nil
-		var exists bool
-		err := conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM workspaces WHERE id = ?)", workspaceID).Scan(&exists)
+		workspaces, err := workspaceDeletionTargets(ctx, conn, workspaceID, wholeProject)
 		if err != nil {
 			return err
 		}
-		if !exists {
+		if len(workspaces) == 0 {
 			return protocol.NewError(protocol.ErrNotFound, "项目已不存在，请刷新列表")
 		}
-		tasks, err := workspaceDeletionTasks(ctx, conn, workspaceID)
-		if err != nil {
+		if err := checkWorkspaces(workspaces); err != nil {
 			return err
 		}
-		for _, task := range tasks {
-			if err := checkTaskDeletion(ctx, conn, task, check); err != nil {
+		for _, ws := range workspaces {
+			tasks, err := workspaceDeletionTasks(ctx, conn, ws.ID)
+			if err != nil {
 				return err
 			}
-			ids = append(ids, task.ID)
+			for _, task := range tasks {
+				if err := checkTaskDeletion(ctx, conn, task, checkTask); err != nil {
+					return err
+				}
+				ids = append(ids, task.ID)
+			}
 		}
-		if _, err := conn.ExecContext(ctx, "DELETE FROM pty_sessions WHERE task_id IN (SELECT id FROM tasks WHERE workspace_id = ?)", workspaceID); err != nil {
-			return err
+		for _, ws := range workspaces {
+			if _, err := conn.ExecContext(ctx, "DELETE FROM pty_sessions WHERE task_id IN (SELECT id FROM tasks WHERE workspace_id = ?)", ws.ID); err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(ctx, "DELETE FROM workspaces WHERE id = ?", ws.ID); err != nil {
+				return err
+			}
 		}
-		_, err = conn.ExecContext(ctx, "DELETE FROM workspaces WHERE id = ?", workspaceID)
-		return err
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	return ids, nil
+}
+
+func workspaceDeletionTargets(ctx context.Context, conn *sql.Conn, workspaceID string, wholeProject bool) ([]protocol.Workspace, error) {
+	query := "SELECT " + workspaceSelectCols + " FROM workspaces WHERE id = ?"
+	args := []any{workspaceID}
+	if wholeProject {
+		query += " OR project_path = (SELECT NULLIF(project_path, '') FROM workspaces WHERE id = ?)"
+		args = append(args, workspaceID)
+	}
+	rows, err := conn.QueryContext(ctx, query+" ORDER BY id", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var workspaces []protocol.Workspace
+	for rows.Next() {
+		ws, err := scanWorkspace(rows)
+		if err != nil {
+			return nil, err
+		}
+		workspaces = append(workspaces, ws)
+	}
+	return workspaces, rows.Err()
 }
 
 func workspaceDeletionTasks(ctx context.Context, conn *sql.Conn, workspaceID string) ([]TaskDeletionState, error) {

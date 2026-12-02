@@ -64,6 +64,7 @@ func (s *Server) handleAgentTabs(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			s.coord.Events().PublishStream(protocol.StreamTabUpdated, tab.ActiveTaskID, tab)
+			s.coord.Events().PublishStream(protocol.StreamTaskListUpdated, "", nil)
 			writeJSON(w, http.StatusCreated, tab)
 		default:
 			writeMethodNotAllowed(w, http.MethodGet, http.MethodPost)

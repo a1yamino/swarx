@@ -11,6 +11,7 @@ type migration struct {
 	version            int
 	name               string
 	sql                string
+	backfill           func(context.Context, *sql.Conn) error
 	disableForeignKeys bool
 }
 
@@ -290,6 +291,12 @@ WHERE t.archived = 0;
 ALTER TABLE workers ADD COLUMN verification_output_dir TEXT NOT NULL DEFAULT '';
 `,
 	},
+	{
+		version:  14,
+		name:     "workspace_project_path",
+		sql:      "ALTER TABLE workspaces ADD COLUMN project_path TEXT NOT NULL DEFAULT '';",
+		backfill: backfillWorkspaceProjectPaths,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -321,6 +328,11 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 			}
 			if _, err := conn.ExecContext(ctx, m.sql); err != nil {
 				return fmt.Errorf("apply migration %d (%s): %w", m.version, m.name, err)
+			}
+			if m.backfill != nil {
+				if err := m.backfill(ctx, conn); err != nil {
+					return fmt.Errorf("backfill migration %d (%s): %w", m.version, m.name, err)
+				}
 			}
 			if _, err := conn.ExecContext(ctx,
 				"INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",

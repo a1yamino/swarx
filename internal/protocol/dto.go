@@ -15,6 +15,7 @@ const (
 	PathTasks            = "/v1/tasks"
 	PathAgentTabs        = "/v1/tabs"
 	PathWorkspaces       = "/v1/workspaces"
+	PathProjects         = "/v1/projects"
 	PathEvents           = "/v1/events"
 	PathPTYSessions      = "/v1/pty/sessions"
 )
