@@ -12,13 +12,16 @@ import (
 func (s *Server) registerWorkerTools() {
 	s.registerTool(Tool{
 		Name:        "worker_post",
-		Description: "Append a progress or coordination update to the current task's message board.",
+		Description: "Post a coordination update or report the verdict on your review assignment.",
 		InputSchema: objectSchema(map[string]any{
-			"body":       strProp("Message body."),
-			"recipients": strArrayProp("Only recipients control routing and wakeups. Use current worker names/IDs, lead, user, all, verifiers, fixers or generals. Omit or pass [] for a board-only note. Body @names are plain text."),
-			"kind":       enumProp("Post kind (defaults to 'progress').", "progress", "reply"),
-			"ref_sha":    strProp("Optional git commit SHA reference."),
-			"metadata":   map[string]any{"type": "object", "description": "Optional structured metadata."},
+			"body":           strProp("Message body. For a review verdict, summarize findings and any checks you ran."),
+			"recipients":     strArrayProp("For ordinary posts, recipients control routing and wakeups. Use current worker names/IDs, lead, user, all, verifiers, fixers or generals. Omit or pass [] for a board-only note. Body @names are plain text. Review verdicts automatically go to lead."),
+			"kind":           enumProp("Ordinary post kind (defaults to 'progress'). Omit for a review verdict.", "progress", "reply"),
+			"ref_sha":        strProp("Optional Git commit SHA reference for ordinary posts. For a review verdict, use review_seq to identify the version you reviewed."),
+			"metadata":       map[string]any{"type": "object", "description": "Optional structured metadata."},
+			"assignment_seq": intProp("Board sequence of your review assignment. Supply together with result."),
+			"review_seq":     intProp("Board sequence of the review assignment or recheck notice you used. Required after a recheck is requested."),
+			"result":         enumProp("Review verdict. Supply together with assignment_seq.", "pass", "fail"),
 		}, []string{"body"}),
 	}, s.handleWorkerPost)
 
@@ -27,8 +30,9 @@ func (s *Server) registerWorkerTools() {
 		Description: "Commit current worktree changes to this worker's independent branch, anchor HEAD SHA, and submit for independent verification.",
 		InputSchema: objectSchema(map[string]any{
 			"summary":         strProp("Summary of changes made and tests run."),
+			"assignment_seq":  intProp("For a formally assigned implementation, use its board sequence. Reuse that sequence when resubmitting fixes."),
 			"commit_message":  strProp("Optional commit message for the worker's branch."),
-			"verifiers":       strArrayProp("Optional explicit submission recipients (such as verifier names/IDs, verifiers, or lead). Omit to use automatic verifier selection."),
+			"verifiers":       strArrayProp("Optional explicit submission recipients (such as verifier names/IDs, verifiers, or lead). Omit for automatic selection. Formal implementation assignments always use automatic routing."),
 			"ref_sha":         strProp("Optional pre-committed HEAD SHA anchor."),
 			"patch_summary":   strProp("Optional patch summary when running in shared workspace."),
 			"sample_paths":    strArrayProp("Optional key file paths for verifiers to inspect."),
@@ -92,11 +96,14 @@ func (s *Server) registerWorkerTools() {
 
 func (s *Server) handleWorkerPost(ctx context.Context, raw json.RawMessage) (any, error) {
 	var args struct {
-		Body       string            `json:"body"`
-		Recipients []string          `json:"recipients"`
-		Kind       protocol.PostKind `json:"kind"`
-		RefSHA     string            `json:"ref_sha"`
-		Metadata   map[string]any    `json:"metadata"`
+		Body          string                `json:"body"`
+		Recipients    []string              `json:"recipients"`
+		Kind          protocol.PostKind     `json:"kind"`
+		RefSHA        string                `json:"ref_sha"`
+		Metadata      map[string]any        `json:"metadata"`
+		AssignmentSeq int64                 `json:"assignment_seq"`
+		ReviewSeq     int64                 `json:"review_seq"`
+		Result        protocol.VerifyResult `json:"result"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
@@ -112,18 +119,22 @@ func (s *Server) handleWorkerPost(ctx context.Context, raw json.RawMessage) (any
 		return nil, &forbiddenError{msg: "forbidden: worker_post only permits 'progress' or 'reply' post kinds"}
 	}
 	return s.backend.PostMessage(ctx, s.cfg.TaskID, protocol.PostMessageRequest{
-		AuthorID:   s.cfg.WorkerID,
-		Kind:       kind,
-		Recipients: args.Recipients,
-		RefSHA:     args.RefSHA,
-		Body:       args.Body,
-		Metadata:   args.Metadata,
+		AuthorID:      s.cfg.WorkerID,
+		Kind:          kind,
+		Recipients:    args.Recipients,
+		RefSHA:        args.RefSHA,
+		Body:          args.Body,
+		Metadata:      args.Metadata,
+		AssignmentSeq: args.AssignmentSeq,
+		ReviewSeq:     args.ReviewSeq,
+		Result:        args.Result,
 	})
 }
 
 func (s *Server) handleWorkerSubmitVerify(ctx context.Context, raw json.RawMessage) (any, error) {
 	var args struct {
 		Summary        string   `json:"summary"`
+		AssignmentSeq  int64    `json:"assignment_seq"`
 		CommitMessage  string   `json:"commit_message"`
 		Verifiers      []string `json:"verifiers"`
 		RefSHA         string   `json:"ref_sha"`
@@ -140,6 +151,7 @@ func (s *Server) handleWorkerSubmitVerify(ctx context.Context, raw json.RawMessa
 	return s.backend.SubmitVerify(ctx, s.cfg.TaskID, protocol.SubmitVerifyRequest{
 		WorkerID:       s.cfg.WorkerID,
 		Summary:        args.Summary,
+		AssignmentSeq:  args.AssignmentSeq,
 		CommitMessage:  args.CommitMessage,
 		Verifiers:      args.Verifiers,
 		RefSHA:         args.RefSHA,

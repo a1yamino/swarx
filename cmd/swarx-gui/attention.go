@@ -158,7 +158,7 @@ func WorkerDiffStats(worker protocol.Worker, diffs []protocol.BranchDiff) DiffLi
 
 // IsWorktreeWorker reports whether a worker runs in an isolated git worktree.
 func IsWorktreeWorker(w protocol.Worker) bool {
-	return strings.TrimSpace(w.WorktreePath) != "" || strings.TrimSpace(w.BranchName) != ""
+	return w.WorkspaceScope() == protocol.WorktreeIsolated
 }
 
 // TaskWorkspaceEnv returns the environment badge ("worktree" vs "shared") and

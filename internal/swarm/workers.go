@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -143,10 +144,10 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 	// A verifier is a reader/tester rather than a parallel writer: under
 	// WorktreeAuto (when not explicitly forced via req.Worktree), keep it on
 	// the shared workspace so it sees a single shared-workspace fixer's edits.
-	effectiveWriters := activeWriters
-	if role == protocol.RoleVerifier && req.Worktree == "" && wtMode == protocol.WorktreeAuto {
-		wtMode = protocol.WorktreeOff
-		effectiveWriters = 0
+	shareVerifier := role == protocol.RoleVerifier && req.Worktree == "" && wtMode == protocol.WorktreeAuto
+	prepareMode := wtMode
+	if shareVerifier {
+		prepareMode = protocol.WorktreeOff
 	}
 
 	initialStatus := protocol.WorkerIdle
@@ -165,15 +166,17 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 	}
 
 	newWorker := protocol.Worker{
-		TaskID:           taskID,
-		Round:            task.Round,
-		Name:             name,
-		Role:             role,
-		ProfileID:        prof.ID,
-		Driver:           prof.Agent,
-		ForegroundModel:  foregroundModel,
-		AssignedVerifier: assignedVerifier,
-		Status:           initialStatus,
+		TaskID:            taskID,
+		Round:             task.Round,
+		Name:              name,
+		Role:              role,
+		ProfileID:         prof.ID,
+		Driver:            prof.Agent,
+		ForegroundModel:   foregroundModel,
+		AssignedVerifier:  assignedVerifier,
+		WorktreeRequested: req.Worktree,
+		WorktreeMode:      wtMode,
+		Status:            initialStatus,
 	}
 	if prof.ID == "" {
 		newWorker.Model = prof.Model
@@ -188,21 +191,41 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 		TaskID:                taskID,
 		WorkerID:              worker.ID,
 		WorkerName:            worker.Name,
-		Mode:                  wtMode,
-		ExistingActiveWriters: effectiveWriters,
+		Mode:                  prepareMode,
+		ExistingActiveWriters: activeWriters,
 	})
 	if err != nil {
 		_ = c.setWorkerStatus(ctx, taskID, worker.ID, protocol.WorkerFailed, err.Error())
 		return protocol.SpawnWorkerResponse{}, err
 	}
 
-	if err := c.store.UpdateWorkerGitState(ctx, worker.ID, handle.Path, handle.BranchName, handle.BaseSHA, handle.HeadSHA); err != nil {
-		return protocol.SpawnWorkerResponse{}, err
-	}
 	worker.WorktreePath = handle.Path
 	worker.BranchName = handle.BranchName
+	worker.TaskRootGitKind = handle.TaskRootGitKind
+	worker.TaskRootBranch = handle.TaskRootBranch
 	worker.BaseSHA = handle.BaseSHA
 	worker.HeadSHA = handle.HeadSHA
+	worker.WorktreeScope = protocol.WorktreeIsolated
+	if handle.Shared {
+		worker.WorktreeScope = protocol.WorktreeShared
+	}
+	switch {
+	case shareVerifier:
+		worker.WorktreeReason = protocol.WorktreeReasonAutoVerifier
+	case handle.Shared && worktree.ShouldIsolate(prepareMode, activeWriters):
+		worker.WorktreeReason = handle.FallbackReason
+	case wtMode == protocol.WorktreeOn:
+		worker.WorktreeReason = protocol.WorktreeReasonModeOn
+	case wtMode == protocol.WorktreeOff:
+		worker.WorktreeReason = protocol.WorktreeReasonModeOff
+	case handle.Shared:
+		worker.WorktreeReason = protocol.WorktreeReasonAutoNoWriters
+	default:
+		worker.WorktreeReason = protocol.WorktreeReasonAutoOtherWriter
+	}
+	if err := c.store.SetWorkerWorkspace(ctx, worker); err != nil {
+		return protocol.SpawnWorkerResponse{}, err
+	}
 
 	token := generateSecret()
 	c.mu.Lock()
@@ -516,12 +539,29 @@ func (c *Coordinator) SubmitVerify(ctx context.Context, taskID string, req proto
 		return protocol.SubmitVerifyResponse{}, err
 	}
 
+	if worker.Round != task.Round {
+		return protocol.SubmitVerifyResponse{}, protocol.NewError(protocol.ErrConflict, "submission belongs to a previous collaboration round")
+	}
+	posts, err := c.store.ListBoardPosts(ctx, taskID, 0, 0)
+	if err != nil {
+		return protocol.SubmitVerifyResponse{}, err
+	}
+	if err := checkSubmissionAssignment(posts, worker.ID, req.AssignmentSeq); err != nil {
+		return protocol.SubmitVerifyResponse{}, err
+	}
+
+	if req.AssignmentSeq != 0 && len(req.Verifiers) != 0 {
+		return protocol.SubmitVerifyResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "omit verifiers on a formal implementation submission; Swarx routes it to the assigned verifier, an available verifier, or the lead")
+	}
 	// Determine target verifier recipients (normalizing worker IDs -> names and expanding role groups).
 	workers, err := c.store.ListWorkers(ctx, taskID)
 	if err != nil {
 		return protocol.SubmitVerifyResponse{}, err
 	}
 	workers = currentRoundWorkers(task.Round, workers)
+	if err := checkImplementationWorkspace(posts, workers, worker, ws.RootPath, req.AssignmentSeq); err != nil {
+		return protocol.SubmitVerifyResponse{}, err
+	}
 	recipients, err := canonicalizeRecipients(workers, worker.Name, req.Verifiers)
 	if err != nil {
 		return protocol.SubmitVerifyResponse{}, err
@@ -577,6 +617,17 @@ func (c *Coordinator) SubmitVerify(ctx context.Context, taskID string, req proto
 	if err != nil {
 		return protocol.SubmitVerifyResponse{}, err
 	}
+	if req.AssignmentSeq > 0 && handle.Shared {
+		// This deliverable may own different files from the original spawn brief.
+		_, isGit, err := integrationWorkspaceRoot(handle.Path)
+		if err != nil {
+			return protocol.SubmitVerifyResponse{}, err
+		}
+		handle.VerifyPaths = nil
+		if !isGit {
+			handle.VerifyPaths = []string{"."}
+		}
+	}
 	commitMsg := strings.TrimSpace(req.CommitMessage)
 	if commitMsg == "" {
 		commitMsg = fmt.Sprintf("swarm(%s): %s", worker.Name, truncateOneLine(req.Summary, 72))
@@ -603,30 +654,20 @@ func (c *Coordinator) SubmitVerify(ctx context.Context, taskID string, req proto
 		baseSHA = worker.BaseSHA
 	}
 
-	if err := c.store.UpdateWorkerGitState(ctx, worker.ID, handle.Path, branchName, baseSHA, refSHA); err != nil {
-		return protocol.SubmitVerifyResponse{}, err
-	}
-	if err := c.store.UpdateWorkerVerifiedSHA(ctx, worker.ID, ""); err != nil {
-		return protocol.SubmitVerifyResponse{}, err
-	}
+	worker.WorktreePath = handle.Path
 	worker.BranchName = branchName
 	worker.BaseSHA = baseSHA
 	worker.HeadSHA = refSHA
 	worker.VerifiedSHA = ""
-
-	// Clear any prior waiting_merge entry and verified SHA since worker pushed a new commit anchor.
-	c.mu.Lock()
-	if m := c.waitingMerges[taskID]; m != nil {
-		delete(m, worker.ID)
-	}
-	c.mu.Unlock()
-	_ = c.store.DeleteWaitingMerge(ctx, taskID, worker.ID)
 
 	meta := map[string]any{
 		"author_worker_id":   worker.ID,
 		"author_worker_name": worker.Name,
 		"branch_name":        branchName,
 		"worktree_path":      handle.Path,
+	}
+	if req.AssignmentSeq > 0 {
+		meta["assignment_seq"] = req.AssignmentSeq
 	}
 	if len(handle.VerifyPaths) > 0 {
 		meta["verify_paths"] = handle.VerifyPaths
@@ -648,7 +689,7 @@ func (c *Coordinator) SubmitVerify(ctx context.Context, taskID string, req proto
 		meta["patch_summary"] = patchSummary
 	}
 
-	post, err := c.store.AppendOpenTaskBoardPost(ctx, protocol.BoardPost{
+	post, err := c.store.AppendSubmission(ctx, protocol.BoardPost{
 		TaskID:     taskID,
 		AuthorID:   worker.Name,
 		Kind:       protocol.PostSubmitVerify,
@@ -656,10 +697,19 @@ func (c *Coordinator) SubmitVerify(ctx context.Context, taskID string, req proto
 		RefSHA:     refSHA,
 		Body:       strings.TrimSpace(req.Summary),
 		Metadata:   meta,
+	}, worker, func(workers []protocol.Worker, posts []protocol.BoardPost) error {
+		if err := checkSubmissionAssignment(posts, worker.ID, req.AssignmentSeq); err != nil {
+			return err
+		}
+		return checkImplementationWorkspace(posts, currentRoundWorkers(worker.Round, workers), worker, ws.RootPath, req.AssignmentSeq)
 	})
 	if err != nil {
 		return protocol.SubmitVerifyResponse{}, err
 	}
+
+	c.mu.Lock()
+	delete(c.waitingMerges[taskID], worker.ID)
+	c.mu.Unlock()
 
 	c.touchWorkerActivity(taskID, worker.ID, post.CreatedAt, true)
 	c.events.PublishStream(protocol.StreamWorkerUpdated, taskID, worker)
@@ -752,17 +802,8 @@ func (c *Coordinator) ReportVerify(ctx context.Context, taskID string, req proto
 	if target.HeadSHA != "" && refSHA != "" && target.HeadSHA != refSHA {
 		return protocol.ReportVerifyResponse{}, protocol.Errorf(protocol.ErrSHADrift, "verification ref_sha %q does not match worker %q head_sha %q", refSHA, target.Name, target.HeadSHA)
 	}
-	if refSHA != "" {
-		handle, err := c.verificationHandle(ctx, target, ws.RootPath)
-		if err != nil {
-			return protocol.ReportVerifyResponse{}, err
-		}
-		if err := c.worktree.VerifyAnchor(ctx, ws.RootPath, handle, refSHA); err != nil {
-			return protocol.ReportVerifyResponse{}, err
-		}
-	}
-
 	submitSeq := req.SubmitPostSeq
+	var submission protocol.BoardPost
 	if submitSeq > 0 {
 		subPost, err := c.store.GetBoardPost(ctx, taskID, submitSeq)
 		if err != nil {
@@ -778,24 +819,57 @@ func (c *Coordinator) ReportVerify(ctx context.Context, taskID string, req proto
 		if refSHA != "" && subSHA != "" && subSHA != refSHA {
 			return protocol.ReportVerifyResponse{}, protocol.Errorf(protocol.ErrSHADrift, "submit_verify #%d ref_sha %q does not match verification ref_sha %q", subPost.Seq, subSHA, refSHA)
 		}
+		submission = subPost
 	} else {
-		if posts, perr := c.store.ListBoardPosts(ctx, taskID, 0, 0); perr == nil {
-			for i := len(posts) - 1; i >= 0; i-- {
-				p := posts[i]
-				if p.Kind != protocol.PostSubmitVerify || !submitPostMatchesWorker(p, target) {
-					continue
-				}
-				postSHA := strings.TrimSpace(p.RefSHA)
-				if refSHA != "" {
-					if postSHA != refSHA {
-						continue
-					}
-				} else if postSHA != "" {
-					continue
-				}
+		posts, err := c.store.ListBoardPosts(ctx, taskID, 0, 0)
+		if err != nil {
+			return protocol.ReportVerifyResponse{}, err
+		}
+		for _, p := range slices.Backward(currentRoundPosts(posts)) {
+			if p.Kind == protocol.PostSubmitVerify && submitPostMatchesWorker(p, target) && strings.TrimSpace(p.RefSHA) == refSHA {
 				submitSeq = p.Seq
+				submission = p
 				break
 			}
+		}
+	}
+	assignmentSeq := keyForSubmission(submission).assignment
+	var checkReport func(int, []protocol.Worker, []protocol.BoardPost) error
+	if assignmentSeq > 0 {
+		checkReport = func(round int, workers []protocol.Worker, posts []protocol.BoardPost) error {
+			if target.Round != round {
+				return protocol.NewError(protocol.ErrConflict, "submission belongs to a previous collaboration round")
+			}
+			i := slices.IndexFunc(workers, func(w protocol.Worker) bool { return w.ID == target.ID })
+			if i < 0 || !sameWorkerAnchor(target, workers[i]) {
+				return protocol.Errorf(protocol.ErrSHADrift, "worker @%s changed while checking submission #%d; read the board and retry", target.Name, submitSeq)
+			}
+			for _, p := range slices.Backward(currentRoundPosts(posts)) {
+				if p.Kind != protocol.PostSubmitVerify || keyForSubmission(p) != keyForSubmission(submission) {
+					continue
+				}
+				if p.Seq != submitSeq {
+					break
+				}
+				if req.Result == protocol.VerifyFail {
+					return checkImplementationWorkspace(posts, currentRoundWorkers(round, workers), target, ws.RootPath, assignmentSeq)
+				}
+				if latestSubmissionVerdict(posts, submission, target.ID, target.Name).Kind == protocol.PostVerifyFail {
+					return protocol.Errorf(protocol.ErrConflict, "submission #%d was rejected; @%s must resubmit assignment #%d before it can pass", submitSeq, target.Name, assignmentSeq)
+				}
+				return nil
+			}
+			return protocol.Errorf(protocol.ErrConflict, "submission #%d is no longer the current delivery for assignment #%d; read the board and verify its latest submission", submitSeq, assignmentSeq)
+		}
+	}
+
+	if refSHA != "" {
+		handle, err := c.submissionVerificationHandle(ctx, target, ws.RootPath, submitSeq)
+		if err != nil {
+			return protocol.ReportVerifyResponse{}, err
+		}
+		if err := c.worktree.VerifyAnchor(ctx, ws.RootPath, handle, refSHA); err != nil {
+			return protocol.ReportVerifyResponse{}, err
 		}
 	}
 
@@ -828,6 +902,9 @@ func (c *Coordinator) ReportVerify(ctx context.Context, taskID string, req proto
 		if submitSeq > 0 {
 			meta["submit_post_seq"] = submitSeq
 		}
+		if assignmentSeq > 0 {
+			meta["assignment_seq"] = assignmentSeq
+		}
 		if len(req.FailedTests) > 0 {
 			meta["failed_tests"] = req.FailedTests
 		}
@@ -843,7 +920,7 @@ func (c *Coordinator) ReportVerify(ctx context.Context, taskID string, req proto
 			RefSHA:     refSHA,
 			Body:       failBody,
 			Metadata:   meta,
-		})
+		}, checkReport)
 		if err != nil {
 			return protocol.ReportVerifyResponse{}, err
 		}
@@ -927,6 +1004,9 @@ func (c *Coordinator) ReportVerify(ctx context.Context, taskID string, req proto
 	if submitSeq > 0 {
 		passMeta["submit_post_seq"] = submitSeq
 	}
+	if assignmentSeq > 0 {
+		passMeta["assignment_seq"] = assignmentSeq
+	}
 	passPost, _, err := c.store.AppendVerificationReport(ctx, target.ID, protocol.BoardPost{
 		TaskID:     taskID,
 		AuthorID:   verifierAuthor,
@@ -935,7 +1015,7 @@ func (c *Coordinator) ReportVerify(ctx context.Context, taskID string, req proto
 		RefSHA:     refSHA,
 		Body:       strings.TrimSpace(req.Summary),
 		Metadata:   passMeta,
-	})
+	}, checkReport)
 	if err != nil {
 		return protocol.ReportVerifyResponse{}, err
 	}
@@ -1585,6 +1665,8 @@ func submitPostMatchesWorker(post protocol.BoardPost, target protocol.Worker) bo
 
 const integrationHandoff = "- For a shared-workspace integration assignment (Git or non-Git directory), read the named submissions and call worker_integration_snapshot with their covered_submit_seqs before running tests. Include any extra Git-ignored or newly built integration outputs through verify_paths. Run tests against the snapshot's worktree_path, then use worker_report_verify with integration_snapshot_seq, result, and summary. If the snapshot has drifted, take a new snapshot and rerun the tests. This is the entire handoff for an integration assignment.\n"
 
+const reviewAssignmentHandoff = "- For a board post of kind assignment with assignment_type=review, inspect the changes and run the requested checks in its worktree_path, which is the foreground task workspace. Report with worker_post using the assignment's #seq as assignment_seq, result set to pass or fail, and body summarizing your evidence. Swarx routes the verdict to lead. On recheck, keep assignment_seq and use the recheck post's #seq as review_seq. Review the version referenced by the assignment or recheck. If the workspace has changed, ask lead for a new recheck before reporting.\n"
+
 func buildInitialWorkerPrompt(task protocol.Task, worker protocol.Worker, brief protocol.BoardPost, roster []protocol.Worker) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "You are background worker @%s (role: %s) in Swarx task %q.\n", worker.Name, worker.Role, task.Title)
@@ -1628,7 +1710,7 @@ func buildInitialWorkerPrompt(task protocol.Task, worker protocol.Worker, brief 
 	}
 
 	b.WriteString("\nWorker MCP Tools (do NOT spawn private subagents; some runtimes expose these with a server prefix such as mcp__swarx__worker_*):\n")
-	b.WriteString("- worker_post: post coordination messages or replies (set recipients only for the next actor who must act).\n")
+	b.WriteString("- worker_post: post coordination messages, replies, or formal verdicts on review assignments.\n")
 	b.WriteString("- worker_submit_verify: commit/anchor your work and request verification (include sample_paths and verify_commands when applicable).\n")
 	b.WriteString("- worker_report_verify: (verifier role only) report pass or fail for an individual submission or an integration snapshot.\n")
 	b.WriteString("- worker_ask_lead: ask @lead for clarification when blocked on requirements or design.\n")
@@ -1636,7 +1718,7 @@ func buildInitialWorkerPrompt(task protocol.Task, worker protocol.Worker, brief 
 	b.WriteString("- worker_diff: inspect branch/worktree diffs.\n")
 
 	b.WriteString("\nMessaging & Cost Discipline:\n")
-	b.WriteString("- Only worker_post recipients route a message. Body @names are plain text. Omit recipients for a board-only note.\n")
+	b.WriteString("- For ordinary worker_post messages, only recipients controls routing. Body @names are plain text. Omit recipients for a board-only note.\n")
 	b.WriteString("- When another actor must finish work first, agree who will address you on completion and return from this turn. An addressed board post wakes you; do not sleep or poll the workspace for a handoff.\n")
 	b.WriteString("- Do NOT use @all for progress updates or routine chatter.\n")
 	b.WriteString("- Do NOT send greetings, acknowledgements, or \"on it\" replies; post only actionable results or blockers.\n")
@@ -1645,6 +1727,7 @@ func buildInitialWorkerPrompt(task protocol.Task, worker protocol.Worker, brief 
 	b.WriteString("- Refer to earlier posts by #seq (e.g. #4) rather than quoting them; fetch missing old posts with worker_read_board(seqs=[...]).\n")
 
 	b.WriteString("\nHandoff Workflow:\n")
+	b.WriteString(reviewAssignmentHandoff)
 	if worker.Role == protocol.RoleVerifier {
 		if worker.BranchName == "" {
 			b.WriteString(integrationHandoff)
@@ -1654,7 +1737,7 @@ func buildInitialWorkerPrompt(task protocol.Task, worker protocol.Worker, brief 
 		b.WriteString("- Report your verdict via worker_report_verify (passing target_id, ref_sha, submit_post_seq, result, summary, and failed_tests/repro_steps on fail).\n")
 		b.WriteString("- The runtime wakes the author on fail and handles merge/lead notification on pass; do not add extra @ chatter afterwards.\n\n")
 	} else {
-		b.WriteString("- Implement your assignment and run local tests in your workspace.\n")
+		b.WriteString("- For implementation work, make the changes and run local tests in your workspace.\n")
 		b.WriteString("- When ready for review, call worker_submit_verify with summary (and sample_paths / verify_commands when useful for reproduction).\n")
 		b.WriteString("- If verification fails, fix the reported issues and call worker_submit_verify again; if blocked on decisions, call worker_ask_lead.\n")
 		b.WriteString("- Notify @lead directly ONLY if there is no verifier on the team or you hit a blocker.\n\n")
@@ -1694,15 +1777,14 @@ func (c *Coordinator) buildHandoffPrompt(
 		b.WriteString(integrationHandoff)
 	}
 
-	b.WriteString("Use worker_post recipients to wake only the next actor. Body @names are plain text.\n")
+	b.WriteString("For ordinary worker_post messages, set recipients to wake only the next actor. Body @names are plain text.\n")
+	b.WriteString(reviewAssignmentHandoff)
 
-	// Include key board posts (brief, failures, replies, escalations).
-	if posts, err := c.store.ListBoardPosts(ctx, task.ID, 0, 50); err == nil && len(posts) > 0 {
-		b.WriteString("\nKey board history:\n")
-		for _, p := range posts {
-			if p.Kind == protocol.PostBrief || p.Kind == protocol.PostVerifyFail || p.Kind == protocol.PostClarification || p.Kind == protocol.PostReply || p.Kind == protocol.PostSubmitVerify || p.Kind == protocol.PostEscalation || p.Kind == protocol.PostIntegrationSnapshot {
-				fmt.Fprintf(&b, "- #%d [%s] %s -> %v (sha=%s): %s\n", p.Seq, p.Kind, p.AuthorID, p.Recipients, p.RefSHA, p.Body)
-			}
+	if worker.Round == task.Round || worker.Round <= 0 || task.Round <= 0 {
+		if posts, err := c.store.ListBoardPosts(ctx, task.ID, 0, 0); err == nil {
+			writeHandoffBoard(&b, currentRoundPosts(posts), worker)
+		} else {
+			b.WriteString("\nBoard history could not be loaded. Read the board before continuing.\n")
 		}
 	}
 
@@ -1711,14 +1793,10 @@ func (c *Coordinator) buildHandoffPrompt(
 		if diff.Stat != "" || diff.Patch != "" {
 			b.WriteString("\nLatest diff summary:\n")
 			if diff.Stat != "" {
-				b.WriteString(diff.Stat + "\n")
+				b.WriteString(truncatePromptBlock(diff.Stat, 1200) + "\n")
 			}
 			if diff.Patch != "" {
-				patch := diff.Patch
-				if len(patch) > 4000 {
-					patch = patch[:4000] + "\n... (truncated)"
-				}
-				b.WriteString(patch + "\n")
+				b.WriteString(truncatePromptBlock(diff.Patch, 4000) + "\n")
 			}
 		}
 	}
@@ -1739,6 +1817,23 @@ func formatPostsForPrompt(posts []protocol.BoardPost) string {
 			fmt.Fprintf(&b, " (ref_sha=%s)", p.RefSHA)
 		}
 		b.WriteString(":\n")
+		if p.Kind == protocol.PostAssignment {
+			fmt.Fprintf(&b, "  assignment_type: %s\n", metaString(p.Metadata, "assignment_type"))
+			if metaString(p.Metadata, "assignment_type") == string(protocol.AssignmentImplementation) {
+				fmt.Fprintf(&b, "  Deliver this assignment with worker_submit_verify(assignment_seq=%d, summary=...).\n", p.Seq)
+			} else {
+				fmt.Fprintf(&b, "  Report with worker_post(assignment_seq=%d, result=pass|fail, body=...).\n", p.Seq)
+			}
+		}
+		if assignmentSeq := metaInt64(p.Metadata, "assignment_seq"); assignmentSeq > 0 {
+			fmt.Fprintf(&b, "  assignment_seq: #%d\n", assignmentSeq)
+			if p.Kind == protocol.PostMonitorPing && isBoundReviewCheckpoint(p) {
+				fmt.Fprintf(&b, "  Report with worker_post(assignment_seq=%d, review_seq=%d, result=pass|fail, body=...).\n", assignmentSeq, p.Seq)
+			}
+		}
+		if reviewSeq := metaInt64(p.Metadata, "review_seq"); reviewSeq > 0 {
+			fmt.Fprintf(&b, "  review_seq: #%d\n", reviewSeq)
+		}
 		if authorID := metaString(p.Metadata, "author_worker_id"); authorID != "" {
 			fmt.Fprintf(&b, "  author_worker_id: %s\n", authorID)
 		}
@@ -1759,6 +1854,9 @@ func formatPostsForPrompt(posts []protocol.BoardPost) string {
 		}
 		if submitSeq := metaInt64(p.Metadata, "submit_post_seq"); submitSeq > 0 {
 			fmt.Fprintf(&b, "  submit_post_seq: #%d\n", submitSeq)
+		}
+		if assignmentSeq := metaInt64(p.Metadata, "assignment_seq"); p.Kind == protocol.PostVerifyFail && assignmentSeq > 0 {
+			fmt.Fprintf(&b, "  Resubmit this implementation with worker_submit_verify(assignment_seq=%d, summary=...).\n", assignmentSeq)
 		}
 		if replySeq := metaInt64(p.Metadata, "reply_to_seq"); replySeq > 0 {
 			fmt.Fprintf(&b, "  reply_to_seq: #%d\n", replySeq)

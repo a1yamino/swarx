@@ -39,29 +39,50 @@ type Task struct {
 
 // Worker represents a background member spawned for a task.
 type Worker struct {
-	ID               string       `json:"id"`
-	TaskID           string       `json:"task_id"`
-	Round            int          `json:"round,omitempty"`
-	Name             string       `json:"name"`
-	Role             WorkerRole   `json:"role"`
-	ProfileID        string       `json:"profile_id"`
-	Driver           string       `json:"driver"`
-	Model            string       `json:"model,omitempty"` // worker-scoped catalog selection
-	Thinking         string       `json:"thinking,omitempty"`
-	ForegroundModel  string       `json:"foreground_model,omitempty"` // model requested for this worker's synthesized self profile
-	NativeSessionID  string       `json:"native_session_id,omitempty"`
-	WorktreePath     string       `json:"worktree_path,omitempty"`
-	BranchName       string       `json:"branch_name,omitempty"`
-	BaseSHA          string       `json:"base_sha,omitempty"`
-	HeadSHA          string       `json:"head_sha,omitempty"`
-	VerifiedSHA      string       `json:"verified_sha,omitempty"`
-	AssignedVerifier      string       `json:"assigned_verifier,omitempty"`
-	VerificationOutputDir string       `json:"verification_output_dir,omitempty"`
-	Status                WorkerStatus `json:"status"`
-	ReworkCount           int          `json:"rework_count"`
-	LastError             string       `json:"last_error,omitempty"`
-	LastActivityAt        *time.Time   `json:"last_activity_at,omitempty"`
-	UpdatedAt             time.Time    `json:"updated_at"`
+	ID                    string          `json:"id"`
+	TaskID                string          `json:"task_id"`
+	Round                 int             `json:"round,omitempty"`
+	Name                  string          `json:"name"`
+	Role                  WorkerRole      `json:"role"`
+	ProfileID             string          `json:"profile_id"`
+	Driver                string          `json:"driver"`
+	Model                 string          `json:"model,omitempty"` // worker-scoped catalog selection
+	Thinking              string          `json:"thinking,omitempty"`
+	ForegroundModel       string          `json:"foreground_model,omitempty"` // model requested for this worker's synthesized self profile
+	NativeSessionID       string          `json:"native_session_id,omitempty"`
+	WorktreePath          string          `json:"worktree_path,omitempty"`
+	WorktreeRequested     WorktreeMode    `json:"worktree_requested,omitempty"` // explicit member override, if provided
+	WorktreeMode          WorktreeMode    `json:"worktree_mode,omitempty"`      // requested or inherited at spawn
+	WorktreeScope         WorktreeScope   `json:"worktree_scope,omitempty"`
+	WorktreeReason        WorktreeReason  `json:"worktree_reason,omitempty"`
+	TaskRootGitKind       TaskRootGitKind `json:"task_root_git_kind,omitempty"`
+	TaskRootBranch        string          `json:"task_root_branch,omitempty"` // empty with known task_root_git_kind for detached HEAD
+	BranchName            string          `json:"branch_name,omitempty"`
+	BaseSHA               string          `json:"base_sha,omitempty"`
+	HeadSHA               string          `json:"head_sha,omitempty"`
+	VerifiedSHA           string          `json:"verified_sha,omitempty"`
+	AssignedVerifier      string          `json:"assigned_verifier,omitempty"`
+	VerificationOutputDir string          `json:"verification_output_dir,omitempty"`
+	Status                WorkerStatus    `json:"status"`
+	ReworkCount           int             `json:"rework_count"`
+	LastError             string          `json:"last_error,omitempty"`
+	LastActivityAt        *time.Time      `json:"last_activity_at,omitempty"`
+	UpdatedAt             time.Time       `json:"updated_at"`
+}
+
+// WorkspaceScope also recognizes historical records which have a directory or
+// a dedicated member branch but lack an explicit scope.
+func (w Worker) WorkspaceScope() WorktreeScope {
+	if w.WorktreeScope != "" {
+		return w.WorktreeScope
+	}
+	if w.BranchName != "" {
+		return WorktreeIsolated
+	}
+	if w.WorktreePath != "" {
+		return WorktreeShared
+	}
+	return ""
 }
 
 // SelectionLabel identifies both named presets and worker-scoped selections in status views.

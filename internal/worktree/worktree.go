@@ -100,16 +100,18 @@ type PrepareOptions struct {
 // Handle identifies a prepared working directory for a worker (either the
 // shared repository root or an isolated Git worktree on its own branch).
 type Handle struct {
-	VerifyPaths []string              `json:"verify_paths,omitempty"`
-	TaskID      string                `json:"task_id"`
-	WorkerID    string                `json:"worker_id,omitempty"`
-	WorkerName  string                `json:"worker_name"`
-	Mode        protocol.WorktreeMode `json:"mode"`
-	Shared      bool                  `json:"shared"`
-	Path        string                `json:"path"`
-	BranchName  string                `json:"branch_name,omitempty"`
-	BaseSHA     string                `json:"base_sha"`
-	HeadSHA     string                `json:"head_sha"`
+	VerifyPaths     []string                 `json:"verify_paths,omitempty"`
+	TaskID          string                   `json:"task_id"`
+	WorkerID        string                   `json:"worker_id,omitempty"`
+	WorkerName      string                   `json:"worker_name"`
+	Mode            protocol.WorktreeMode    `json:"mode"`
+	Shared          bool                     `json:"shared"`
+	Path            string                   `json:"path"`
+	BranchName      string                   `json:"branch_name,omitempty"`
+	TaskRootGitKind protocol.TaskRootGitKind `json:"task_root_git_kind,omitempty"`
+	TaskRootBranch  string                   `json:"task_root_branch,omitempty"`
+	BaseSHA         string                   `json:"base_sha"`
+	HeadSHA         string                   `json:"head_sha"`
 }
 
 // Anchor is the immutable commit snapshot created when a worker submits work
@@ -268,17 +270,21 @@ func (m *Manager) Prepare(ctx context.Context, opts PrepareOptions) (Handle, err
 	}
 	baseSHA = strings.TrimSpace(baseSHA)
 
+	rootKind, rootBranch := taskRootGitCheckout(ctx, m.repoRoot)
+	h := Handle{
+		TaskID:          opts.TaskID,
+		WorkerID:        opts.WorkerID,
+		WorkerName:      opts.WorkerName,
+		TaskRootGitKind: rootKind,
+		TaskRootBranch:  rootBranch,
+		BaseSHA:         baseSHA,
+		HeadSHA:         baseSHA,
+	}
 	if !ShouldIsolate(mode, opts.ExistingActiveWriters) {
-		return Handle{
-			TaskID:     opts.TaskID,
-			WorkerID:   opts.WorkerID,
-			WorkerName: opts.WorkerName,
-			Mode:       protocol.WorktreeOff,
-			Shared:     true,
-			Path:       m.repoRoot,
-			BaseSHA:    baseSHA,
-			HeadSHA:    baseSHA,
-		}, nil
+		h.Mode = protocol.WorktreeOff
+		h.Shared = true
+		h.Path = m.repoRoot
+		return h, nil
 	}
 
 	branch := BranchName(opts.TaskID, opts.WorkerName)
@@ -287,6 +293,9 @@ func (m *Manager) Prepare(ctx context.Context, opts PrepareOptions) (Handle, err
 		sanitizeRefSegment(opts.TaskID, "task"),
 		sanitizeRefSegment(opts.WorkerName, "worker"),
 	)
+	h.Mode = protocol.WorktreeOn
+	h.Path = wtPath
+	h.BranchName = branch
 	if err := os.MkdirAll(filepath.Dir(wtPath), 0o755); err != nil {
 		return Handle{}, protocol.WrapError(protocol.ErrInternal, "create worktree parent directory", err)
 	}
@@ -296,17 +305,8 @@ func (m *Manager) Prepare(ctx context.Context, opts PrepareOptions) (Handle, err
 		curBranch, brErr := runGit(ctx, wtPath, "rev-parse", "--abbrev-ref", "HEAD")
 		curHead, headErr := runGit(ctx, wtPath, "rev-parse", "HEAD")
 		if brErr == nil && headErr == nil && strings.TrimSpace(curBranch) == branch {
-			return Handle{
-				TaskID:     opts.TaskID,
-				WorkerID:   opts.WorkerID,
-				WorkerName: opts.WorkerName,
-				Mode:       protocol.WorktreeOn,
-				Shared:     false,
-				Path:       wtPath,
-				BranchName: branch,
-				BaseSHA:    baseSHA,
-				HeadSHA:    strings.TrimSpace(curHead),
-			}, nil
+			h.HeadSHA = strings.TrimSpace(curHead)
+			return h, nil
 		}
 		return Handle{}, protocol.Errorf(protocol.ErrConflict, "worktree path %q already exists and does not match branch %q", wtPath, branch)
 	}
@@ -320,34 +320,34 @@ func (m *Manager) Prepare(ctx context.Context, opts PrepareOptions) (Handle, err
 		if err != nil {
 			return Handle{}, protocol.WrapError(protocol.ErrInternal, "read worktree HEAD SHA", err)
 		}
-		return Handle{
-			TaskID:     opts.TaskID,
-			WorkerID:   opts.WorkerID,
-			WorkerName: opts.WorkerName,
-			Mode:       protocol.WorktreeOn,
-			Shared:     false,
-			Path:       wtPath,
-			BranchName: branch,
-			BaseSHA:    baseSHA,
-			HeadSHA:    strings.TrimSpace(curHead),
-		}, nil
+		h.HeadSHA = strings.TrimSpace(curHead)
+		return h, nil
 	}
 
 	if _, err := runGit(ctx, m.repoRoot, "worktree", "add", "-b", branch, wtPath, baseSHA); err != nil {
 		return Handle{}, protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("create worktree for branch %q", branch), err)
 	}
 
-	return Handle{
-		TaskID:     opts.TaskID,
-		WorkerID:   opts.WorkerID,
-		WorkerName: opts.WorkerName,
-		Mode:       protocol.WorktreeOn,
-		Shared:     false,
-		Path:       wtPath,
-		BranchName: branch,
-		BaseSHA:    baseSHA,
-		HeadSHA:    baseSHA,
-	}, nil
+	return h, nil
+}
+
+func taskRootGitCheckout(ctx context.Context, repoRoot string) (protocol.TaskRootGitKind, string) {
+	out, err := runGit(ctx, repoRoot, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--symbolic-full-name", "HEAD")
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	if err != nil || len(lines) != 3 || !filepath.IsAbs(lines[0]) || !filepath.IsAbs(lines[1]) {
+		return "", ""
+	}
+	branch, onBranch := strings.CutPrefix(lines[2], "refs/heads/")
+	if !onBranch {
+		if lines[2] != "HEAD" {
+			return "", ""
+		}
+		branch = ""
+	}
+	if filepath.Clean(lines[0]) != filepath.Clean(lines[1]) {
+		return protocol.TaskRootGitLinkedWorktree, branch
+	}
+	return protocol.TaskRootGitCheckout, branch
 }
 
 // CommitAnchor stages and commits any uncommitted changes in an isolated

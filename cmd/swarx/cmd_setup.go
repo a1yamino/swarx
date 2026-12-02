@@ -15,25 +15,18 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/a1yamino/swarx/internal/mcp"
 	"github.com/a1yamino/swarx/internal/protocol"
 	"github.com/a1yamino/swarx/internal/sessionhook"
 )
 
-var (
-	codexMCPLeadTools = []string{
-		"swarm_list_profiles", "swarm_create_task", "swarm_spawn",
-		"swarm_wait", "swarm_inbox", "swarm_post", "swarm_reply",
-		"swarm_approve", "swarm_set_approval_mode", "swarm_merge",
-		"swarm_switch_profile", "swarm_complete",
-	}
-	swarxContextEnvKeys = map[string]bool{
-		"HOME":             true,
-		"SWARX_SOCKET":     true,
-		"SWARX_STATE_DIR":  true,
-		"SWARX_CONFIG_DIR": true,
-		"SWARX_TASK_ID":    true,
-	}
-)
+var swarxContextEnvKeys = map[string]bool{
+	"HOME":             true,
+	"SWARX_SOCKET":     true,
+	"SWARX_STATE_DIR":  true,
+	"SWARX_CONFIG_DIR": true,
+	"SWARX_TASK_ID":    true,
+}
 
 func (a *App) cmdSetup(ctx context.Context, g *globalOpts, args []string) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
@@ -630,7 +623,7 @@ func hasSwarxContextEnv(env map[string]string) bool {
 
 func missingLeadTools(enabledTools, disabledTools []string) []string {
 	var missing []string
-	for _, tool := range codexMCPLeadTools {
+	for _, tool := range mcp.LeadToolNames() {
 		if slices.Contains(disabledTools, tool) {
 			missing = append(missing, tool)
 			continue

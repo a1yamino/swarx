@@ -107,8 +107,8 @@ INSERT INTO schema_migrations VALUES (1, 'initial_schema', '2026-01-01T00:00:00Z
 INSERT INTO workspaces VALUES ('ws-1', '/legacy', '2026-01-01T00:00:00Z');
 INSERT INTO tasks (id, workspace_id, title, goal, lead_agent, lead_profile, created_at, updated_at)
 VALUES ('task-1', 'ws-1', 'Existing task', 'Existing goal', 'codex', '', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
-INSERT INTO workers (id, task_id, name, role, profile_id, driver, native_session_id, updated_at)
-VALUES ('worker-1', 'task-1', 'Existing worker', 'general', 'self', 'codex', 'session-1', '2026-01-01T00:00:00Z');
+INSERT INTO workers (id, task_id, name, role, profile_id, driver, native_session_id, worktree_path, updated_at)
+VALUES ('worker-1', 'task-1', 'Existing worker', 'general', 'self', 'codex', 'session-1', '/legacy', '2026-01-01T00:00:00Z');
 `); err != nil {
 		t.Fatalf("seed legacy fixture: %v", err)
 	}
@@ -124,6 +124,11 @@ VALUES ('worker-1', 'task-1', 'Existing worker', 'general', 'self', 'codex', 'se
 	worker, err := s.GetWorker(ctx, "worker-1")
 	if err != nil || worker.NativeSessionID != "session-1" || worker.ForegroundModel != "" || worker.VerifiedSHA != "" || worker.AssignedVerifier != "" || worker.LastActivityAt != nil {
 		t.Fatalf("expected legacy worker to keep its session with default recovery columns, got %+v (%v)", worker, err)
+	}
+	if worker.WorktreePath != "/legacy" || worker.WorktreeScope != protocol.WorktreeShared ||
+		worker.WorktreeRequested != "" || worker.WorktreeMode != "" || worker.WorktreeReason != "" ||
+		worker.TaskRootGitKind != "" || worker.TaskRootBranch != "" {
+		t.Fatalf("expected migration to preserve the legacy workspace without inventing provenance, got %+v", worker)
 	}
 	task, err := s.GetTask(ctx, "task-1")
 	if err != nil || task.LeadWaitSeq != 0 || task.Archived {
@@ -200,17 +205,17 @@ func TestMigrationV3RecoveryStateAndWaitingMergesCRUD(t *testing.T) {
 	}
 	if _, c, err := s.AppendVerificationReport(ctx, w1.ID, protocol.BoardPost{
 		TaskID: task.ID, AuthorID: "verifier-1", Kind: protocol.PostVerifyFail, Body: "fail 1", RefSHA: "sha1",
-	}); err != nil || c != 1 {
+	}, nil); err != nil || c != 1 {
 		t.Fatalf("AppendVerificationReport fail 1: count=%d err=%v", c, err)
 	}
 	if _, c, err := s.AppendVerificationReport(ctx, w1.ID, protocol.BoardPost{
 		TaskID: task.ID, AuthorID: "verifier-1", Kind: protocol.PostVerifyFail, Body: "fail 2", RefSHA: "sha2",
-	}); err != nil || c != 2 {
+	}, nil); err != nil || c != 2 {
 		t.Fatalf("AppendVerificationReport fail 2: count=%d err=%v", c, err)
 	}
 	if _, _, err := s.AppendVerificationReport(ctx, w1.ID, protocol.BoardPost{
 		TaskID: task.ID, AuthorID: "verifier-1", Kind: protocol.PostVerifyPass, Body: "pass", RefSHA: "abc123def",
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatalf("AppendVerificationReport pass: %v", err)
 	}
 	gotW1, err := s.GetWorker(ctx, w1.ID)
@@ -375,12 +380,12 @@ func TestWorkspacesTasksWorkersAndPTYCRUD(t *testing.T) {
 	}
 	if _, c1, err := s.AppendVerificationReport(ctx, w.ID, protocol.BoardPost{
 		TaskID: task.ID, AuthorID: "verifier", Kind: protocol.PostVerifyFail, Body: "fail 1", RefSHA: "bbbb",
-	}); err != nil || c1 != 1 {
+	}, nil); err != nil || c1 != 1 {
 		t.Fatalf("expected rework_count=1, got %d (%v)", c1, err)
 	}
 	if _, c2, err := s.AppendVerificationReport(ctx, w.ID, protocol.BoardPost{
 		TaskID: task.ID, AuthorID: "verifier", Kind: protocol.PostVerifyFail, Body: "fail 2", RefSHA: "bbbb",
-	}); err != nil || c2 != 2 {
+	}, nil); err != nil || c2 != 2 {
 		t.Fatalf("expected rework_count=2, got %d (%v)", c2, err)
 	}
 

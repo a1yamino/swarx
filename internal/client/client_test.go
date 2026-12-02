@@ -69,6 +69,76 @@ func TestDefaultSocketPath(t *testing.T) {
 	}
 }
 
+func TestAssignmentWorkflowRejectsOlderDaemonBeforeWriting(t *testing.T) {
+	ctx := context.Background()
+	sock := shortSocketPath(t)
+	var healthChecks, posts, submissions atomic.Int32
+	startUnixServer(t, sock, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == protocol.PathHealth:
+			healthChecks.Add(1)
+			writeJSON(w, http.StatusOK, protocol.HealthResponse{Status: "ok"})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/task-1/board":
+			posts.Add(1)
+			writeJSON(w, http.StatusCreated, protocol.PostMessageResponse{Post: protocol.BoardPost{Seq: 1, Kind: protocol.PostProgress}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/task-1/submit-verify":
+			submissions.Add(1)
+			writeJSON(w, http.StatusCreated, protocol.SubmitVerifyResponse{Post: protocol.BoardPost{Seq: 2, Kind: protocol.PostSubmitVerify}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	cli := New(Options{SocketPath: sock, DisableAutoStart: true})
+	t.Cleanup(func() { _ = cli.Close() })
+	checkConflict := func(err error) {
+		t.Helper()
+		if !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), "restart the updated daemon") {
+			t.Fatalf("expected an actionable incompatible daemon error, got %v", err)
+		}
+	}
+	for _, req := range []protocol.PostMessageRequest{
+		{Kind: protocol.PostAssignment, AssignmentType: protocol.AssignmentReview, Recipients: []string{"reviewer"}, Body: "Review"},
+		{AssignmentSeq: 17, Result: protocol.VerifyPass, Body: "Reviewed"},
+		{Result: protocol.VerifyFail, Body: "Reviewed"},
+	} {
+		_, err := cli.PostMessage(ctx, "task-1", req)
+		checkConflict(err)
+	}
+	_, err := cli.SubmitVerify(ctx, "task-1", protocol.SubmitVerifyRequest{AssignmentSeq: 18, Summary: "Implementation"})
+	checkConflict(err)
+	if posts.Load() != 0 || submissions.Load() != 0 || healthChecks.Load() != 4 {
+		t.Fatalf("incompatible operations reached a write endpoint: health=%d posts=%d submissions=%d", healthChecks.Load(), posts.Load(), submissions.Load())
+	}
+	if _, err := cli.PostMessage(ctx, "task-1", protocol.PostMessageRequest{Body: "Ordinary chat"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cli.SubmitVerify(ctx, "task-1", protocol.SubmitVerifyRequest{Summary: "Unassigned submission"}); err != nil {
+		t.Fatal(err)
+	}
+	if posts.Load() != 1 || submissions.Load() != 1 || healthChecks.Load() != 4 {
+		t.Fatalf("existing operations should skip feature checks: health=%d posts=%d submissions=%d", healthChecks.Load(), posts.Load(), submissions.Load())
+	}
+}
+func TestReviewRequiresCheckpointSupportBeforeWriting(t *testing.T) {
+	sock := shortSocketPath(t)
+	startUnixServer(t, sock, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != protocol.PathHealth {
+			t.Errorf("old daemon received %s %s", r.Method, r.URL.Path)
+		}
+		writeJSON(w, http.StatusOK, protocol.HealthResponse{Status: "ok", AssignmentWorkflowSupported: true})
+	}))
+	c := New(Options{SocketPath: sock, DisableAutoStart: true})
+	defer c.Close()
+	for _, req := range []protocol.PostMessageRequest{
+		{Kind: protocol.PostAssignment, AssignmentType: protocol.AssignmentReview, Recipients: []string{"qa"}, Body: "review candidate"},
+		{AssignmentSeq: 2, ReviewSeq: 4, Result: protocol.VerifyPass, Body: "reviewed"},
+	} {
+		if _, err := c.PostMessage(t.Context(), "task-1", req); !protocol.IsCode(err, protocol.ErrConflict) {
+			t.Fatalf("old assignment daemon accepted versioned review: %v", err)
+		}
+	}
+}
+
 func TestForegroundModelRequiresSupportBeforeSpawn(t *testing.T) {
 	sock := shortSocketPath(t)
 	startUnixServer(t, sock, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

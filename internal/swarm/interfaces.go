@@ -104,16 +104,19 @@ type WorktreePrepareOptions struct {
 // WorktreeHandle identifies a worker's prepared working directory (shared
 // workspace or isolated git worktree on an independent branch).
 type WorktreeHandle struct {
-	VerifyPaths []string
-	TaskID      string                `json:"task_id"`
-	WorkerID    string                `json:"worker_id,omitempty"`
-	WorkerName  string                `json:"worker_name"`
-	Mode        protocol.WorktreeMode `json:"mode"`
-	Shared      bool                  `json:"shared"`
-	Path        string                `json:"path"`
-	BranchName  string                `json:"branch_name,omitempty"`
-	BaseSHA     string                `json:"base_sha,omitempty"`
-	HeadSHA     string                `json:"head_sha,omitempty"`
+	VerifyPaths     []string
+	TaskID          string                   `json:"task_id"`
+	WorkerID        string                   `json:"worker_id,omitempty"`
+	WorkerName      string                   `json:"worker_name"`
+	Mode            protocol.WorktreeMode    `json:"mode"`
+	Shared          bool                     `json:"shared"`
+	FallbackReason  protocol.WorktreeReason  `json:"fallback_reason,omitempty"`
+	Path            string                   `json:"path"`
+	BranchName      string                   `json:"branch_name,omitempty"`
+	TaskRootGitKind protocol.TaskRootGitKind `json:"task_root_git_kind,omitempty"`
+	TaskRootBranch  string                   `json:"task_root_branch,omitempty"`
+	BaseSHA         string                   `json:"base_sha,omitempty"`
+	HeadSHA         string                   `json:"head_sha,omitempty"`
 }
 
 // WorktreeAnchor is the immutable commit snapshot created at submit_verify.
@@ -194,12 +197,13 @@ type sharedOnlyWorktreeManager struct{}
 
 func (sharedOnlyWorktreeManager) Prepare(_ context.Context, repoRoot string, opts WorktreePrepareOptions) (WorktreeHandle, error) {
 	return WorktreeHandle{
-		TaskID:     opts.TaskID,
-		WorkerID:   opts.WorkerID,
-		WorkerName: opts.WorkerName,
-		Mode:       protocol.WorktreeOff,
-		Shared:     true,
-		Path:       filepath.Clean(repoRoot),
+		TaskID:         opts.TaskID,
+		WorkerID:       opts.WorkerID,
+		WorkerName:     opts.WorkerName,
+		Mode:           protocol.WorktreeOff,
+		Shared:         true,
+		FallbackReason: protocol.WorktreeReasonSharedOnly,
+		Path:           filepath.Clean(repoRoot),
 	}, nil
 }
 

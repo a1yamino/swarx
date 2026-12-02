@@ -66,6 +66,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		LeadOwnershipSupported:       true,
 		SidebarLifecycleSupported:    true,
 		TaskReopenSupported:          true,
+		AssignmentWorkflowSupported:  true,
+		ReviewCheckpointSupported:    true,
 	})
 }
 
@@ -521,6 +523,9 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 			return
 		} else if isWorker {
 			req.WorkerID = workerID
+		} else if req.AssignmentSeq != 0 {
+			writeError(w, protocol.NewError(protocol.ErrForbidden, "an assigned submission requires the worker's credentials"))
+			return
 		}
 		resp, err := s.coord.SubmitVerify(r.Context(), taskID, req)
 		if err != nil {
@@ -931,6 +936,9 @@ func (s *Server) handleTaskBoard(w http.ResponseWriter, r *http.Request, taskID 
 				writeError(w, protocol.Errorf(protocol.ErrForbidden, "worker board posts only allow progress or reply kinds, got %q", req.Kind))
 				return
 			}
+		} else if req.AssignmentSeq != 0 || req.Result != "" || req.ReviewSeq != 0 {
+			writeError(w, protocol.NewError(protocol.ErrForbidden, "review verdicts require authenticated worker credentials"))
+			return
 		}
 		resp, err := s.coord.PostMessage(r.Context(), taskID, req)
 		if err != nil {

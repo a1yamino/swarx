@@ -36,3 +36,19 @@ func (c *Coordinator) verificationHandle(ctx context.Context, w protocol.Worker,
 	h.VerifyPaths = paths
 	return h, nil
 }
+
+// Reassigned work uses the scope captured in its own server-authored submission.
+func (c *Coordinator) submissionVerificationHandle(ctx context.Context, w protocol.Worker, root string, submitSeq int64) (WorktreeHandle, error) {
+	if submitSeq > 0 {
+		post, err := c.store.GetBoardPost(ctx, w.TaskID, submitSeq)
+		if err != nil {
+			return WorktreeHandle{}, err
+		}
+		if post.Kind == protocol.PostSubmitVerify && metaInt64(post.Metadata, "assignment_seq") > 0 {
+			handle := worktreeHandleFromWorker(w, root)
+			handle.VerifyPaths = metaStringSlice(post.Metadata, "verify_paths")
+			return handle, nil
+		}
+	}
+	return c.verificationHandle(ctx, w, root)
+}

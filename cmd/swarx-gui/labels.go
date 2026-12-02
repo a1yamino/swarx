@@ -6,6 +6,70 @@ import (
 	"github.com/a1yamino/swarx/internal/protocol"
 )
 
+func workerWorkspaceLabel(worker protocol.Worker) string {
+	switch worker.WorkspaceScope() {
+	case protocol.WorktreeShared:
+		return "共享任务目录"
+	case protocol.WorktreeIsolated:
+		return "成员独立工作树"
+	}
+	if worker.WorktreeMode != "" {
+		return "工作目录尚未准备"
+	}
+	return ""
+}
+
+func workerWorkspaceDecisionLabel(worker protocol.Worker) string {
+	var mode, reason string
+	if worker.WorktreeRequested != "" {
+		mode = "成员指定 " + string(worker.WorktreeRequested)
+	} else if worker.WorktreeMode != "" {
+		mode = "继承任务的 " + string(worker.WorktreeMode)
+	}
+	switch worker.WorktreeReason {
+	case protocol.WorktreeReasonModeOn:
+		reason = "设置为独立工作树"
+	case protocol.WorktreeReasonModeOff:
+		reason = "设置为共享任务目录"
+	case protocol.WorktreeReasonAutoVerifier:
+		reason = "验证员需要查看任务目录中的改动"
+	case protocol.WorktreeReasonAutoNoWriters:
+		reason = "没有其他活跃写入成员"
+	case protocol.WorktreeReasonAutoOtherWriter:
+		reason = "已有其他活跃写入成员"
+	case protocol.WorktreeReasonGitUnavailable:
+		reason = "无法使用 Git 工作树"
+	case protocol.WorktreeReasonSharedOnly:
+		reason = "当前只支持共享目录"
+	}
+	if mode == "" {
+		return reason
+	}
+	if reason == "" {
+		return mode
+	}
+	return mode + " · " + reason
+}
+
+func workerTaskRootLabel(worker protocol.Worker) string {
+	var kind string
+	switch worker.TaskRootGitKind {
+	case protocol.TaskRootGitCheckout:
+		kind = "Git 主工作树"
+	case protocol.TaskRootGitLinkedWorktree:
+		kind = "Git linked worktree"
+	default:
+		return ""
+	}
+	branch := worker.TaskRootBranch
+	if branch == "" {
+		branch = "分离 HEAD"
+	} else {
+		branch = "分支 " + branch
+	}
+	return "派工时的任务根目录 · " + kind + " · " + branch
+}
+
 func workerStatusLabel(s protocol.WorkerStatus) string {
 	switch s {
 	case protocol.WorkerStarting:
@@ -68,6 +132,8 @@ func boardPostKindLabel(k protocol.PostKind) string {
 	switch k {
 	case protocol.PostBrief:
 		return "派工"
+	case protocol.PostAssignment:
+		return "重新派工"
 	case protocol.PostProgress:
 		return "进展"
 	case protocol.PostSubmitVerify:
@@ -76,6 +142,10 @@ func boardPostKindLabel(k protocol.PostKind) string {
 		return "验证通过"
 	case protocol.PostVerifyFail:
 		return "验证失败"
+	case protocol.PostReviewPass:
+		return "复核通过"
+	case protocol.PostReviewFail:
+		return "复核失败"
 	case protocol.PostTaskCompleted:
 		return "完工"
 	case protocol.PostTaskReopened:

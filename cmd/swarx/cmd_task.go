@@ -208,7 +208,7 @@ func (a *App) cmdSpawn(ctx context.Context, g *globalOpts, args []string) int {
 	fs.StringVar(&profileID, "profile-id", "", "Alias for --profile")
 	fs.StringVar(&brief, "brief", "", "Worker assignment brief (required)")
 	fs.StringVar(&foregroundModel, "foreground-model", "", "Model for the synthesized self worker; current reads the active foreground turn")
-	fs.StringVar(&worktreeStr, "worktree", "", "Override worktree mode: auto | on | off")
+	fs.StringVar(&worktreeStr, "worktree", "", "Override worktree mode: auto | on | off (omit to inherit the task mode)")
 	fs.StringVar(&verifier, "verifier", "", "Optional paired verifier worker name")
 
 	if code, ok := a.parseFlags(fs, args, g); !ok {
@@ -270,7 +270,68 @@ func (a *App) cmdSpawn(ctx context.Context, g *globalOpts, args []string) int {
 	return a.succeed(*g, resp, func(w io.Writer) {
 		fmt.Fprintf(w, "Spawned worker %s (%s, role=%s, profile=%s, status=%s)\n",
 			resp.Worker.ID, resp.Worker.Name, resp.Worker.Role, resp.Worker.SelectionLabel(), resp.Worker.Status)
+		printWorkerWorkspace(w, "  ", resp.Worker)
 	})
+}
+
+func printWorkerWorkspace(w io.Writer, indent string, worker protocol.Worker) {
+	var scope, reason string
+	switch worker.WorkspaceScope() {
+	case protocol.WorktreeShared:
+		scope = "shared task directory"
+	case protocol.WorktreeIsolated:
+		scope = "isolated member worktree"
+	case "":
+		if worker.WorktreeMode == "" {
+			return
+		}
+		scope = "directory not prepared"
+	}
+	switch worker.WorktreeReason {
+	case protocol.WorktreeReasonModeOn:
+		reason = "mode on enables isolation"
+	case protocol.WorktreeReasonModeOff:
+		reason = "mode off uses the shared directory"
+	case protocol.WorktreeReasonAutoVerifier:
+		reason = "verifier shares the task directory in inherited auto mode"
+	case protocol.WorktreeReasonAutoNoWriters:
+		reason = "auto mode found no other active writer"
+	case protocol.WorktreeReasonAutoOtherWriter:
+		reason = "auto mode found another active writer"
+	case protocol.WorktreeReasonGitUnavailable:
+		reason = "Git worktree unavailable"
+	case protocol.WorktreeReasonSharedOnly:
+		reason = "only a shared directory is supported"
+	}
+	fmt.Fprintf(w, "%sWorkspace: %s", indent, scope)
+	if worker.WorktreePath != "" {
+		fmt.Fprintf(w, " %q", worker.WorktreePath)
+	}
+	if worker.WorktreeRequested != "" {
+		fmt.Fprintf(w, " · requested %s", worker.WorktreeRequested)
+	} else if worker.WorktreeMode != "" {
+		fmt.Fprintf(w, " · inherited %s", worker.WorktreeMode)
+	}
+	if reason != "" {
+		fmt.Fprintf(w, " · %s", reason)
+	}
+	fmt.Fprintln(w)
+
+	var rootKind string
+	switch worker.TaskRootGitKind {
+	case protocol.TaskRootGitCheckout:
+		rootKind = "Git checkout"
+	case protocol.TaskRootGitLinkedWorktree:
+		rootKind = "linked Git worktree"
+	default:
+		return
+	}
+	fmt.Fprintf(w, "%sTask root at spawn: %s", indent, rootKind)
+	if worker.TaskRootBranch == "" {
+		fmt.Fprintln(w, " · detached HEAD")
+	} else {
+		fmt.Fprintf(w, " · branch=%q\n", worker.TaskRootBranch)
+	}
 }
 
 func (a *App) cmdWait(ctx context.Context, g *globalOpts, args []string) int {
@@ -350,22 +411,70 @@ func (a *App) cmdInbox(ctx context.Context, g *globalOpts, args []string) int {
 	})
 }
 
+func (a *App) cmdAssign(ctx context.Context, g *globalOpts, args []string) int {
+	var taskID, member, assignmentType, refSHA, body string
+	fs := a.newFlagSet("assign", g)
+	fs.StringVar(&taskID, "task", "", "Task ID (defaults to SWARX_TASK_ID)")
+	fs.StringVar(&member, "member", "", "One available member name or ID in the current round (required)")
+	fs.StringVar(&assignmentType, "assignment-type", "", "Type of deliverable. Choose implementation or review (required).")
+	fs.StringVar(&refSHA, "ref-sha", "", "Optional commit SHA reference for implementation. Swarx records the current workspace version for review.")
+	fs.StringVar(&body, "body", "", "Deliverable and acceptance criteria (or positional args)")
+	if code, ok := a.parseFlags(fs, args, g); !ok {
+		return code
+	}
+	if body == "" && fs.NArg() > 0 {
+		body = strings.Join(fs.Args(), " ")
+	}
+	taskID = resolveTaskIDFlag(taskID)
+	if taskID == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--task is required"))
+	}
+	if strings.TrimSpace(member) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--member is required"))
+	}
+	kind := protocol.AssignmentType(assignmentType)
+	if !kind.Valid() {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--assignment-type must be implementation or review"))
+	}
+	if strings.TrimSpace(body) == "" {
+		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--body is required"))
+	}
+	cli := a.newClient(*g)
+	defer cli.Close()
+	return a.postBoardMessage(ctx, g, cli, taskID, protocol.PostMessageRequest{
+		AuthorID:       protocol.MemberLead,
+		Kind:           protocol.PostAssignment,
+		AssignmentType: kind,
+		Recipients:     []string{member},
+		RefSHA:         refSHA,
+		Body:           body,
+	})
+}
+
 func (a *App) cmdPost(ctx context.Context, g *globalOpts, args []string) int {
 	var (
-		taskID     string
-		author     = protocol.MemberLead
-		kindStr    = string(protocol.PostProgress)
-		recipients stringSliceFlag
-		refSHA     string
-		body       string
+		taskID         string
+		author         = protocol.MemberLead
+		kindStr        = string(protocol.PostProgress)
+		assignmentType string
+		recipients     stringSliceFlag
+		refSHA         string
+		body           string
+		assignmentSeq  int64
+		reviewSeq      int64
+		result         string
 	)
 	fs := a.newFlagSet("post", g)
 	fs.StringVar(&taskID, "task", "", "Task ID (required)")
-	fs.StringVar(&author, "author", author, "Author ID (default lead)")
-	fs.StringVar(&kindStr, "kind", kindStr, "Post kind")
-	fs.Var(&recipients, "to", "Only --to routes a post (repeatable or comma-separated). Omit for a board-only note. @names in --body are plain text.")
-	fs.StringVar(&refSHA, "ref-sha", "", "Optional commit SHA reference")
-	fs.StringVar(&body, "body", "", "Message body (or positional args)")
+	fs.StringVar(&author, "author", author, "Author ID (default lead). For review verdicts, use the assigned worker's name or ID and set SWARX_WORKER_TOKEN.")
+	fs.StringVar(&kindStr, "kind", kindStr, "Post kind. Use swarx assign to give an existing member a new deliverable.")
+	fs.StringVar(&assignmentType, "assignment-type", "", "Required with --kind assignment (implementation or review)")
+	fs.Var(&recipients, "to", "An assignment requires one available current worker name or ID. Review verdicts go to lead automatically. For ordinary posts, repeat or comma-separate recipients, or omit for a board-only note. @names in --body are plain text.")
+	fs.StringVar(&refSHA, "ref-sha", "", "Optional commit SHA reference for ordinary posts. For a review verdict, use --review-seq to identify the version you reviewed.")
+	fs.StringVar(&body, "body", "", "Message body or review summary (or positional args)")
+	fs.Int64Var(&assignmentSeq, "assignment-seq", 0, "Review assignment board sequence (requires --result)")
+	fs.Int64Var(&reviewSeq, "review-seq", 0, "Board sequence of the review assignment or recheck notice you used (required after a recheck is requested)")
+	fs.StringVar(&result, "result", "", "Review outcome: pass or fail (requires --assignment-seq)")
 
 	if code, ok := a.parseFlags(fs, args, g); !ok {
 		return code
@@ -385,16 +494,29 @@ func (a *App) cmdPost(ctx context.Context, g *globalOpts, args []string) int {
 		return a.fail(*g, protocol.Errorf(protocol.ErrInvalidArgument, "invalid --kind %q", kindStr))
 	}
 
-	cli := a.newClient(*g)
+	cli := a.newClient(*g, func(opts *client.Options) {
+		if assignmentSeq != 0 || result != "" || reviewSeq != 0 {
+			opts.WorkerID = author
+			opts.WorkerToken = os.Getenv(client.EnvWorkerToken)
+		}
+	})
 	defer cli.Close()
 
-	resp, err := cli.PostMessage(ctx, taskID, protocol.PostMessageRequest{
-		AuthorID:   author,
-		Kind:       kind,
-		Recipients: recipients,
-		RefSHA:     refSHA,
-		Body:       body,
+	return a.postBoardMessage(ctx, g, cli, taskID, protocol.PostMessageRequest{
+		AuthorID:       author,
+		Kind:           kind,
+		AssignmentType: protocol.AssignmentType(assignmentType),
+		Recipients:     recipients,
+		RefSHA:         refSHA,
+		Body:           body,
+		AssignmentSeq:  assignmentSeq,
+		ReviewSeq:      reviewSeq,
+		Result:         protocol.VerifyResult(result),
 	})
+}
+
+func (a *App) postBoardMessage(ctx context.Context, g *globalOpts, cli *client.Client, taskID string, req protocol.PostMessageRequest) int {
+	resp, err := cli.PostMessage(ctx, taskID, req)
 	if err != nil {
 		return a.fail(*g, err)
 	}
@@ -497,6 +619,7 @@ func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) int {
 				for _, wk := range snap.Workers {
 					fmt.Fprintf(w, "    %-14s id=%-10s role=%-8s profile=%-10s status=%-18s branch=%s sha=%s rework=%d\n",
 						wk.Name, wk.ID, wk.Role, wk.SelectionLabel(), wk.Status, wk.BranchName, shortSHA(wk.HeadSHA), wk.ReworkCount)
+					printWorkerWorkspace(w, "      ", wk)
 					if st, ok := stateByWorker[wk.ID]; ok {
 						lastAct := "-"
 						if st.LastActivityAt != nil && !st.LastActivityAt.IsZero() {
@@ -515,6 +638,9 @@ func (a *App) cmdStatus(ctx context.Context, g *globalOpts, args []string) int {
 						fmt.Fprintf(w, "      %s\n", strings.Join(extras, " "))
 					}
 				}
+			}
+			for _, p := range snap.PendingAssignments {
+				fmt.Fprintf(w, "  Outstanding assignment #%d (%v) → %s: %s\n", p.Seq, p.Metadata["assignment_type"], strings.Join(p.Recipients, ", "), p.Body)
 			}
 			if len(snap.PendingPermissions) > 0 {
 				fmt.Fprintf(w, "  Pending permissions: %d\n", len(snap.PendingPermissions))

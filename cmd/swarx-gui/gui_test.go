@@ -2422,14 +2422,23 @@ func TestConversationLaunchProjectGroupingAndWorkerConsole(t *testing.T) {
 	coopWorker := protocol.Worker{
 		ID: "w_coop_fixer", TaskID: "task_coop", Name: "fixer", Role: protocol.RoleFixer,
 		ProfileID: "self", Driver: protocol.AgentAntigravity, BranchName: "swarm/task_coop/fixer",
+		WorktreePath: "/var/swarx/worktrees/fixer", WorktreeScope: protocol.WorktreeIsolated,
+		WorktreeMode: protocol.WorktreeOn, WorktreeRequested: protocol.WorktreeOn, WorktreeReason: protocol.WorktreeReasonModeOn,
 		HeadSHA: "abc1234", Status: protocol.WorkerRunning, UpdatedAt: now,
+	}
+	reviewer := protocol.Worker{
+		ID: "w_coop_reviewer", TaskID: "task_coop", Name: "reviewer", Role: protocol.RoleVerifier,
+		ProfileID: "self", Driver: protocol.AgentAntigravity, Status: protocol.WorkerIdle,
+		WorktreePath: wsDir, WorktreeScope: protocol.WorktreeShared, WorktreeMode: protocol.WorktreeAuto,
+		WorktreeReason:  protocol.WorktreeReasonAutoVerifier,
+		TaskRootGitKind: protocol.TaskRootGitLinkedWorktree, TaskRootBranch: "task-base",
 	}
 	daemon.mu.Lock()
 	daemon.tasks = append([]protocol.Task{coopTask}, daemon.tasks...)
 	daemon.snapshots["task_coop"] = protocol.TaskSnapshot{
 		Task:      coopTask,
 		Workspace: protocol.Workspace{ID: "ws_created", RootPath: wsDir, CreatedAt: now},
-		Workers:   []protocol.Worker{coopWorker},
+		Workers:   []protocol.Worker{coopWorker, reviewer},
 	}
 	daemon.boards["task_coop"] = []protocol.BoardPost{
 		{
@@ -2469,6 +2478,8 @@ func TestConversationLaunchProjectGroupingAndWorkerConsole(t *testing.T) {
 	waitUI(t, tt, "center pane switched to full @fixer execution console", func() bool {
 		return wb.focusedWorkerID == "w_coop_fixer" &&
 			tt.HasText("回到主终端") &&
+			tt.HasText("成员独立工作树") &&
+			tt.HasText("成员指定 on · 设置为独立工作树") &&
 			tt.HasText("完整执行流与工具调用（3 条）") &&
 			tt.HasText("步骤1：读取 auth.go 源码") &&
 			tt.HasText("步骤2：修复并发刷新锁") &&
@@ -2495,6 +2506,22 @@ func TestConversationLaunchProjectGroupingAndWorkerConsole(t *testing.T) {
 		return n == 1 && len(posted.Recipients) == 1 && posted.Recipients[0] == "fixer" &&
 			posted.Body == "顺便检查 refresh token 过期边界" &&
 			tt.HasText("顺便检查 refresh token 过期边界")
+	})
+
+	if err := tt.Click("成员 @reviewer task_coop"); err != nil {
+		t.Fatalf("click @reviewer row: %v", err)
+	}
+	waitUI(t, tt, "shared member shows its own directory and decision", func() bool {
+		return wb.focusedWorkerID == reviewer.ID && tt.HasText("共享任务目录") &&
+			tt.HasText("继承任务的 auto · 验证员需要查看任务目录中的改动") &&
+			tt.HasText("派工时的任务根目录 · Git linked worktree · 分支 task-base") &&
+			!tt.HasText("成员指定 on · 设置为独立工作树")
+	})
+	if err := tt.Click("运行详情"); err != nil {
+		t.Fatalf("open working directory details: %v", err)
+	}
+	waitUI(t, tt, "shared worktree path shown in member details", func() bool {
+		return tt.HasText("工作目录: " + shortenHomePath(wsDir))
 	})
 
 	// Return to foreground lead terminal.

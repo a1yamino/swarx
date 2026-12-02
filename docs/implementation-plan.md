@@ -135,9 +135,10 @@ swarx/
 
 - **前台负责人工具集**（`swarx mcp` 与等价 `swarx --json ...` CLI）：
   - `swarm_list_profiles`：返回当前任务已授权且本机可用的成员名册及描述。
-  - `swarm_create_task` / `swarm_spawn`：仅接受白名单内的 `profile` ID，可选 `worktree: auto|on|off`、`role` 及初始 `lead_approval_mode` / `allow_lead_merge` 授权标志。
+  - `swarm_create_task` 使用 `worktree_mode` 设置任务级工作树策略，审批与合入授权取自用户策略。`swarm_spawn` 通过 `role` 指定成员角色，可用 `worktree` 单独覆盖成员工作树策略。两级策略均支持 `auto|on|off`。
+  - `swarm_status` 与 `swarx status --json` 的成员记录包含实际目录 `worktree_path` 和范围 `worktree_scope`（`shared` 或 `isolated`）。`worktree_requested` 记录成员请求中的显式覆盖，`worktree_mode` 记录派工时采用的成员模式或继承的任务模式。准备成功后，`worktree_reason` 给出选择原因。`task_root_git_kind` 和 `task_root_branch` 记录派工时任务根的 Git 类型和分支，任务根处于分离 HEAD 时仅记录类型。`branch_name` 记录成员专属分支。历史记录可能仅有范围和目录。
   - `swarm_wait`：阻塞等待首个需要前台处理或关注的事件（权限挂起 `permission_requested`、设计澄清 `clarification_requested`、返工熔断 `rework_escalated`、合并冲突 `merge_conflict`、验证完成 `ready_for_lead` 或超时心跳），返回结构化事件，避免前台盲轮询。
-  - `swarm_inbox` / `swarm_post` / `swarm_reply`：拉取未读事件、发指令、回复设计澄清。
+  - `swarm_inbox` / `swarm_post` / `swarm_assign` / `swarm_reply`：拉取未读事件、发送协调消息、给一名成员追加交付、回复设计澄清。
   - `swarm_approve` / CLI `swarx approve-mode`：在用户授权前台或持续同意开关控制下，执行单次权限放行/拒绝或动态开关 `manual` / `lead_delegated` / `always_allow` 模式。
   - `swarm_merge` / `swarm_worker(action=switch_profile)` / `swarm_complete`：在用户授权前提下由前台代为将通过验证的 worktree 分支合入主分支/主工作区（未授权或遇冲突则暂停于 `waiting_merge`）、换预设续跑失败成员、终审完工。
 - **后台成员工具集**（通过 ACP `NewSessionRequest.McpServers` 注入，经 Spike 0.1 实测两个主力驱动均原生支持）：

@@ -314,11 +314,15 @@ func TestNonGitSharedIntegrationVerificationAndVerifyDirCleanup(t *testing.T) {
 	fixerB, _ := spawn("fixer-b", protocol.RoleFixer, "mod_b.js")
 	qa, qaWorker := spawn("qa", protocol.RoleVerifier)
 
-	subA, err := fixerA.SubmitVerify(ctx, id, protocol.SubmitVerifyRequest{Summary: "A ready", Verifiers: []string{protocol.MemberLead}})
+	subB, err := fixerB.SubmitVerify(ctx, id, protocol.SubmitVerifyRequest{Summary: "B ready", Verifiers: []string{protocol.MemberLead}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	subB, err := fixerB.SubmitVerify(ctx, id, protocol.SubmitVerifyRequest{Summary: "B ready", Verifiers: []string{protocol.MemberLead}})
+	assigned, err := lead.PostMessage(ctx, id, protocol.PostMessageRequest{Kind: protocol.PostAssignment, AssignmentType: protocol.AssignmentImplementation, Recipients: []string{"fixer-a"}, Body: "Deliver the integrated module"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subA, err := fixerA.SubmitVerify(ctx, id, protocol.SubmitVerifyRequest{AssignmentSeq: assigned.Post.Seq, Summary: "A ready"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,6 +330,9 @@ func TestNonGitSharedIntegrationVerificationAndVerifyDirCleanup(t *testing.T) {
 	// Built integration artifact outside individual fixer verify_paths.
 	write("bundle.html", "<html>v1</html>\n")
 
+	if _, err := qa.IntegrationSnapshot(ctx, id, protocol.IntegrationSnapshotRequest{CoveredSubmitSeqs: []int64{subA.Post.Seq}, VerifyPaths: []string{"../outside"}}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
+		t.Fatalf("whole-directory submission must still validate request paths: %v", err)
+	}
 	snap, err := qa.IntegrationSnapshot(ctx, id, protocol.IntegrationSnapshotRequest{
 		CoveredSubmitSeqs: []int64{subA.Post.Seq, subB.Post.Seq},
 		VerifyPaths:       []string{"bundle.html"},

@@ -43,6 +43,8 @@ type HealthResponse struct {
 	SidebarLifecycleSupported    bool      `json:"sidebar_lifecycle_supported,omitempty"`
 	WorkerMCPOverridesGlobal     bool      `json:"worker_mcp_overrides_global,omitempty"`
 	TaskReopenSupported          bool      `json:"task_reopen_supported,omitempty"`
+	AssignmentWorkflowSupported  bool      `json:"assignment_workflow_supported,omitempty"`
+	ReviewCheckpointSupported    bool      `json:"review_checkpoint_supported,omitempty"`
 }
 
 // ListProfilesRequest filters authorized profiles for a repo/task context.
@@ -201,6 +203,7 @@ type WorkerRuntimeState struct {
 // TaskSnapshot aggregates a task with its workers, pending permissions, and
 // board metadata for status/dashboard views.
 type TaskSnapshot struct {
+	PendingAssignments []BoardPost           `json:"pending_assignments,omitempty"`
 	Task               Task                  `json:"task"`
 	Workspace          Workspace             `json:"workspace"`
 	SessionBinding     *SessionBinding       `json:"session_binding,omitempty"`
@@ -295,11 +298,20 @@ type WorkerActionResponse struct {
 type PostMessageRequest struct {
 	AuthorID string   `json:"author_id"`
 	Kind     PostKind `json:"kind"`
-	// Recipients alone controls routing. An omitted or empty list records a board-only post.
+	// AssignmentType is required for assignment posts.
+	AssignmentType AssignmentType `json:"assignment_type,omitempty"`
+	// An assignment requires one current worker. Review verdicts go to lead.
+	// For ordinary posts, an omitted or empty list records a board-only post.
 	Recipients []string       `json:"recipients,omitempty"`
 	RefSHA     string         `json:"ref_sha,omitempty"`
 	Body       string         `json:"body"`
 	Metadata   map[string]any `json:"metadata,omitempty"`
+	// AssignmentSeq and Result together record a review verdict. Body supplies the review summary.
+	AssignmentSeq int64        `json:"assignment_seq,omitempty"`
+	Result        VerifyResult `json:"result,omitempty"`
+	// ReviewSeq is the board post that bound the reviewed version. It may be
+	// omitted for the initial assignment and is required for a recheck.
+	ReviewSeq int64 `json:"review_seq,omitempty"`
 }
 
 // PostMessageResponse returns the persisted board post with its assigned seq.
@@ -339,6 +351,7 @@ type ReplyRequest struct {
 // SubmitVerifyRequest is used by a worker (worker_submit_verify) to commit its
 // worktree branch, anchor HEAD SHA, and notify verifier(s).
 type SubmitVerifyRequest struct {
+	AssignmentSeq  int64    `json:"assignment_seq,omitempty"`
 	WorkerID       string   `json:"worker_id"`
 	Summary        string   `json:"summary"`
 	CommitMessage  string   `json:"commit_message,omitempty"`

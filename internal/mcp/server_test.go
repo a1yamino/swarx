@@ -224,6 +224,7 @@ func TestHandshakeAndModeToolLists(t *testing.T) {
 
 	wantLead := []string{
 		"swarm_approve",
+		"swarm_assign",
 		"swarm_board",
 		"swarm_complete",
 		"swarm_create_task",
@@ -238,8 +239,8 @@ func TestHandshakeAndModeToolLists(t *testing.T) {
 		"swarm_wait",
 		"swarm_worker",
 	}
-	if len(listRes.Tools) != 14 {
-		t.Fatalf("expected 14 lead tools, got %d", len(listRes.Tools))
+	if len(listRes.Tools) != len(wantLead) {
+		t.Fatalf("expected %d lead tools, got %d", len(wantLead), len(listRes.Tools))
 	}
 	var gotLead []string
 	for _, tool := range listRes.Tools {
@@ -284,11 +285,11 @@ func TestHandshakeAndModeToolLists(t *testing.T) {
 	}
 }
 
-func TestLeadModeAllThirteenTools(t *testing.T) {
+func TestLeadModeTools(t *testing.T) {
 	md, cli := startMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == protocol.PathHealth:
-			writeJSON(w, http.StatusOK, protocol.HealthResponse{Status: "ok", ForegroundModelForAllDrivers: true})
+			writeJSON(w, http.StatusOK, protocol.HealthResponse{Status: "ok", ForegroundModelForAllDrivers: true, AssignmentWorkflowSupported: true, ReviewCheckpointSupported: true})
 		case r.Method == http.MethodPost && r.URL.Path == protocol.PathProfiles:
 			writeJSON(w, http.StatusOK, protocol.ListProfilesResponse{
 				Profiles: []protocol.ProfileView{{ID: "self", Agent: "agy", Available: true}},
@@ -498,6 +499,12 @@ func TestLeadModeAllThirteenTools(t *testing.T) {
 		t.Fatalf("swarm_worker retry mismatch: %+v", last)
 	}
 
+	call(18, "swarm_assign", map[string]any{"task_id": "t-1", "member": "fixer", "assignment_type": "review", "body": "Review the export"})
+	if last := md.last(); last.Path != "/v1/tasks/t-1/board" || last.Body["author_id"] != "lead" ||
+		last.Body["kind"] != "assignment" || last.Body["assignment_type"] != "review" || fmt.Sprint(last.Body["recipients"]) != "[fixer]" {
+		t.Fatalf("swarm_assign request mismatch: %+v", last)
+	}
+
 	// Removed lead tools must return CodeMethodNotFound without hitting daemon.
 	beforeRemoved := md.count()
 	for idx, removed := range []string{"swarm_set_approval_mode", "swarm_stop", "swarm_retry", "swarm_switch_profile"} {
@@ -524,6 +531,8 @@ func TestLeadModeAllThirteenTools(t *testing.T) {
 	}{
 		{name: "swarm_status", args: map[string]any{}},
 		{name: "swarm_board", args: map[string]any{}},
+		{name: "swarm_assign", args: map[string]any{"task_id": "t-1", "assignment_type": "implementation", "body": "change"}},
+		{name: "swarm_assign", args: map[string]any{"task_id": "t-1", "member": "fixer", "body": "change"}},
 		{name: "swarm_board", args: map[string]any{"task_id": "t-1", "seqs": []int64{0}}},
 		{name: "swarm_board", args: map[string]any{"task_id": "t-1", "seqs": []int64{1}, "since_seq": 2}},
 		{name: "swarm_worker", args: map[string]any{"worker_id": "w-1", "action": "stop"}},
@@ -600,6 +609,7 @@ func TestWorkerModeAllSixToolsAndPrivilegeIsolation(t *testing.T) {
 		"swarm_list_profiles",
 		"swarm_create_task",
 		"swarm_spawn",
+		"swarm_assign",
 		"swarm_wait",
 		"swarm_status",
 		"swarm_board",

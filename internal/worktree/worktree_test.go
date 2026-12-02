@@ -75,6 +75,9 @@ func TestSharedWorkspacePrepareAndCleanupNoop(t *testing.T) {
 	if !h.Shared || h.Path != mgr.RepoRoot() || h.BranchName != "" {
 		t.Fatalf("unexpected shared handle: %+v", h)
 	}
+	if h.TaskRootGitKind != protocol.TaskRootGitCheckout || h.TaskRootBranch != "main" {
+		t.Fatalf("expected the regular Git checkout on main: %+v", h)
+	}
 
 	// Cleanup on shared handle must be a safe no-op and never remove the repo.
 	if err := mgr.Cleanup(ctx, h, CleanupOptions{ExplicitDiscard: true}); err != nil {

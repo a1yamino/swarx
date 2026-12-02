@@ -52,4 +52,4 @@ CGO_ENABLED=0 go test -count=1 -run '^(TestDaemonLatestVerificationControlsLeadM
 ## 当前保留的扩展位
 
 - **`CustomAdapter` 可编程适配位**：[ACP 适配层](../internal/acp/adapters.go) 仍保留 `CustomAdapter` 作为代码级扩展位（目前仅由单元测试覆盖，尚未接出用户级 YAML 配置入口）。
-- **Lead MCP 工具面**：当前向前台暴露 13 个工具（`swarm_list_profiles`、`swarm_create_task`、`swarm_spawn`、`swarm_wait`、`swarm_status`、`swarm_board`、`swarm_inbox`、`swarm_post`、`swarm_reply`、`swarm_approve`、`swarm_merge`、`swarm_worker`、`swarm_complete`），后续可视模型上下文开销再评估是否进一步收口。[负责人工具](../internal/mcp/tools_lead.go)
+- **Lead MCP 工具面**：当前向前台暴露 15 个工具（`swarm_list_profiles`、`swarm_create_task`、`swarm_spawn`、`swarm_assign`、`swarm_wait`、`swarm_status`、`swarm_board`、`swarm_inbox`、`swarm_post`、`swarm_reply`、`swarm_approve`、`swarm_merge`、`swarm_worker`、`swarm_complete`、`swarm_reopen`），后续可视模型上下文开销再评估是否进一步收口。[负责人工具](../internal/mcp/tools_lead.go)

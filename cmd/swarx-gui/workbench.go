@@ -2863,10 +2863,11 @@ func (w *Workbench) renderWorkerConsolePane(c *ui.Context, wk protocol.Worker) {
 							swarxLED(c, p, workerLEDState(wk.Status))
 							ui.Text(c, workerStatusLabel(wk.Status)).FontSize(11).FontWeight(500).TextColor(t.Text).SingleLine()
 						})
+						if scope := workerWorkspaceLabel(wk); scope != "" {
+							ui.Text(c.Key("console-workspace-scope"), scope).FontSize(10.5).TextColor(t.TextMuted).SingleLine()
+						}
 						if wk.BranchName != "" {
 							ui.Text(c.Key("console-wt-short"), wk.BranchName).Font("monospace").FontSize(10.5).TextColor(t.TextMuted).SingleLine()
-						} else {
-							ui.Text(c.Key("console-shared-short"), "shared").Font("monospace").FontSize(10.5).TextColor(t.TextMuted).SingleLine()
 						}
 						if wk.HeadSHA != "" {
 							ui.Text(c.Key("console-sha-short"), "sha "+shortSHA(wk.HeadSHA)).Font("monospace").FontSize(10.5).TextColor(t.TextMuted).SingleLine()
@@ -2897,6 +2898,12 @@ func (w *Workbench) renderWorkerConsolePane(c *ui.Context, wk protocol.Worker) {
 							}
 						}
 					})
+					if decision := workerWorkspaceDecisionLabel(wk); decision != "" {
+						ui.Text(c.Key("console-workspace-decision"), decision).FontSize(10.5).TextColor(t.TextMuted).Wrap()
+					}
+					if taskRoot := workerTaskRootLabel(wk); taskRoot != "" {
+						ui.Text(c.Key("console-task-root"), taskRoot).FontSize(10.5).TextColor(t.TextMuted).Wrap()
+					}
 					if wk.LastError != "" {
 						ui.Row(c.Key("console-err-box")).Padding(6, 9).Radius(6).Background(p.DangerTint).FillWidth().Children(func() {
 							ui.Text(c.Key("console-err"), "最近错误: "+wk.LastError).FontSize(11).TextColor(t.Danger).Wrap()
@@ -2909,8 +2916,6 @@ func (w *Workbench) renderWorkerConsolePane(c *ui.Context, wk protocol.Worker) {
 								swarxPill(c.Key("console-driver"), "驱动: "+wk.Driver, t.TextMuted, p.CardBg)
 								if wk.BranchName != "" {
 									swarxPill(c.Key("console-branch"), "分支: "+wk.BranchName, t.TextMuted, p.CardBg)
-								} else {
-									swarxPill(c.Key("console-shared"), "共享工作区", t.TextMuted, p.CardBg)
 								}
 								if wk.HeadSHA != "" {
 									swarxPill(c.Key("console-sha"), "SHA "+shortSHA(wk.HeadSHA), t.TextMuted, p.CardBg)

@@ -500,7 +500,8 @@ func scanTask(sc scanner) (protocol.Task, error) {
 
 const workerSelectCols = `id, task_id, round, name, role, profile_id, driver, model, thinking, foreground_model, native_session_id,
        worktree_path, branch_name, base_sha, head_sha, verified_sha, assigned_verifier, verification_output_dir,
-       status, rework_count, last_error, last_activity_at, updated_at`
+       status, rework_count, last_error, last_activity_at, updated_at,
+       worktree_requested, worktree_mode, worktree_scope, worktree_reason, task_root_git_kind, task_root_branch`
 
 func (s *Store) CreateWorker(ctx context.Context, w protocol.Worker) (protocol.Worker, error) {
 	if strings.TrimSpace(w.TaskID) == "" {
@@ -553,11 +554,13 @@ func (s *Store) CreateWorker(ctx context.Context, w protocol.Worker) (protocol.W
 INSERT INTO workers(
 	id, task_id, round, name, role, profile_id, driver, model, thinking, foreground_model, native_session_id,
 	worktree_path, branch_name, base_sha, head_sha, verified_sha, assigned_verifier, verification_output_dir,
-	status, rework_count, last_error, last_activity_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	status, rework_count, last_error, last_activity_at, updated_at,
+	worktree_requested, worktree_mode, worktree_scope, worktree_reason, task_root_git_kind, task_root_branch
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			w.ID, w.TaskID, w.Round, w.Name, string(w.Role), w.ProfileID, w.Driver, w.Model, w.Thinking, w.ForegroundModel, w.NativeSessionID,
 			w.WorktreePath, w.BranchName, w.BaseSHA, w.HeadSHA, w.VerifiedSHA, w.AssignedVerifier, w.VerificationOutputDir,
 			string(w.Status), w.ReworkCount, w.LastError, lastActivityRaw, formatTime(w.UpdatedAt),
+			w.WorktreeRequested, w.WorktreeMode, w.WorktreeScope, w.WorktreeReason, w.TaskRootGitKind, w.TaskRootBranch,
 		)
 		if isSQLiteConstraint(err) && strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return protocol.Errorf(protocol.ErrConflict, "worker %q already exists in task %q round %d", w.Name, w.TaskID, w.Round)
@@ -669,6 +672,28 @@ func (s *Store) UpdateWorkerGitState(ctx context.Context, workerID, worktreePath
 	})
 }
 
+// SetWorkerWorkspace records the prepared directory and its selection together.
+func (s *Store) SetWorkerWorkspace(ctx context.Context, worker protocol.Worker) error {
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx, `
+UPDATE workers SET worktree_path = ?, branch_name = ?, base_sha = ?, head_sha = ?,
+                   worktree_scope = ?, worktree_reason = ?, task_root_git_kind = ?, task_root_branch = ?,
+                   updated_at = ? WHERE id = ?`,
+			worker.WorktreePath, worker.BranchName, worker.BaseSHA, worker.HeadSHA,
+			worker.WorktreeScope, worker.WorktreeReason, worker.TaskRootGitKind, worker.TaskRootBranch,
+			formatTime(time.Now().UTC()), worker.ID,
+		)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return protocol.Errorf(protocol.ErrNotFound, "worker %q not found", worker.ID)
+		}
+		return nil
+	})
+}
+
 // UpdateWorkerVerifiedSHA records or clears the last verified commit SHA for workerID.
 func (s *Store) UpdateWorkerVerifiedSHA(ctx context.Context, workerID, sha string) error {
 	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
@@ -761,9 +786,11 @@ func scanWorker(sc scanner) (protocol.Worker, error) {
 		&w.ID, &w.TaskID, &w.Round, &w.Name, &roleRaw, &w.ProfileID, &w.Driver, &w.Model, &w.Thinking, &w.ForegroundModel, &w.NativeSessionID,
 		&w.WorktreePath, &w.BranchName, &w.BaseSHA, &w.HeadSHA, &w.VerifiedSHA, &w.AssignedVerifier, &w.VerificationOutputDir,
 		&statusRaw, &w.ReworkCount, &w.LastError, &lastActivityRaw, &updatedRaw,
+		&w.WorktreeRequested, &w.WorktreeMode, &w.WorktreeScope, &w.WorktreeReason, &w.TaskRootGitKind, &w.TaskRootBranch,
 	); err != nil {
 		return protocol.Worker{}, err
 	}
+	w.WorktreeScope = w.WorkspaceScope()
 	if w.Round <= 0 {
 		w.Round = 1
 	}

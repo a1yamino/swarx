@@ -242,12 +242,13 @@ func (w *worktreeManagerAdapter) Prepare(ctx context.Context, repoRoot string, o
 		// Non-git directory: fall back to shared directory when isolation wasn't explicitly forced.
 		if opts.Mode != protocol.WorktreeOn {
 			return swarm.WorktreeHandle{
-				TaskID:     opts.TaskID,
-				WorkerID:   opts.WorkerID,
-				WorkerName: opts.WorkerName,
-				Mode:       protocol.WorktreeOff,
-				Shared:     true,
-				Path:       filepath.Clean(repoRoot),
+				TaskID:         opts.TaskID,
+				WorkerID:       opts.WorkerID,
+				WorkerName:     opts.WorkerName,
+				Mode:           protocol.WorktreeOff,
+				Shared:         true,
+				FallbackReason: protocol.WorktreeReasonGitUnavailable,
+				Path:           filepath.Clean(repoRoot),
 			}, nil
 		}
 		return swarm.WorktreeHandle{}, err
@@ -378,30 +379,34 @@ func (w *worktreeManagerAdapter) Cleanup(ctx context.Context, repoRoot string, h
 
 func toSwarmHandle(h worktree.Handle) swarm.WorktreeHandle {
 	return swarm.WorktreeHandle{
-		TaskID:     h.TaskID,
-		WorkerID:   h.WorkerID,
-		WorkerName: h.WorkerName,
-		Mode:       h.Mode,
-		Shared:     h.Shared,
-		Path:       h.Path,
-		BranchName: h.BranchName,
-		BaseSHA:    h.BaseSHA,
-		HeadSHA:    h.HeadSHA,
+		TaskID:          h.TaskID,
+		WorkerID:        h.WorkerID,
+		WorkerName:      h.WorkerName,
+		Mode:            h.Mode,
+		Shared:          h.Shared,
+		Path:            h.Path,
+		BranchName:      h.BranchName,
+		TaskRootGitKind: h.TaskRootGitKind,
+		TaskRootBranch:  h.TaskRootBranch,
+		BaseSHA:         h.BaseSHA,
+		HeadSHA:         h.HeadSHA,
 	}
 }
 
 func fromSwarmHandle(h swarm.WorktreeHandle) worktree.Handle {
 	return worktree.Handle{
-		VerifyPaths: h.VerifyPaths,
-		TaskID:      h.TaskID,
-		WorkerID:    h.WorkerID,
-		WorkerName:  h.WorkerName,
-		Mode:        h.Mode,
-		Shared:      h.Shared,
-		Path:        h.Path,
-		BranchName:  h.BranchName,
-		BaseSHA:     h.BaseSHA,
-		HeadSHA:     h.HeadSHA,
+		VerifyPaths:     h.VerifyPaths,
+		TaskID:          h.TaskID,
+		WorkerID:        h.WorkerID,
+		WorkerName:      h.WorkerName,
+		Mode:            h.Mode,
+		Shared:          h.Shared,
+		Path:            h.Path,
+		BranchName:      h.BranchName,
+		TaskRootGitKind: h.TaskRootGitKind,
+		TaskRootBranch:  h.TaskRootBranch,
+		BaseSHA:         h.BaseSHA,
+		HeadSHA:         h.HeadSHA,
 	}
 }
 

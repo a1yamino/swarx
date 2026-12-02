@@ -32,6 +32,7 @@ func (c *Coordinator) IntegrationSnapshot(ctx context.Context, taskID, verifierI
 		return protocol.PostMessageResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "covered_submit_seqs must refer to existing posts in this task")
 	}
 	paths := slices.Clone(req.VerifyPaths)
+	wholeDirectory := false
 	for _, sub := range posts {
 		if sub.Kind != protocol.PostSubmitVerify {
 			return protocol.PostMessageResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "covered post #%d is not a submit_verify", sub.Seq)
@@ -46,21 +47,23 @@ func (c *Coordinator) IntegrationSnapshot(ctx context.Context, taskID, verifierI
 		if worker.ID == verifier.ID || worker.Role == protocol.RoleVerifier || !integrationWorkerUsesWorkspace(worker, root) {
 			return protocol.PostMessageResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "post #%d must be a submission from a writer in the shared workspace", sub.Seq)
 		}
-		paths = append(paths, metaStringSlice(sub.Metadata, "verify_paths")...)
+		inputs := metaStringSlice(sub.Metadata, "verify_paths")
+		// "." is produced by the server for a whole-directory non-Git submission.
+		// Keep external inputs on the normal project-relative validation path.
+		if !isGit && slices.Equal(inputs, []string{"."}) {
+			wholeDirectory = true
+		} else {
+			paths = append(paths, inputs...)
+		}
 	}
 	paths, err = normalizeVerifyPaths(paths)
 	if err != nil {
 		return protocol.PostMessageResponse{}, err
 	}
-	if !isGit && len(paths) == 0 {
+	if wholeDirectory || (!isGit && len(paths) == 0) {
 		paths = []string{"."}
 	}
-	var ref string
-	if isGit {
-		ref, err = worktree.SharedIntegrationAnchor(ctx, root, paths)
-	} else {
-		ref, err = worktree.SharedInputAnchor(ctx, root, paths)
-	}
+	ref, err := workspaceContentAnchor(ctx, root, isGit, paths)
 	if err != nil {
 		return protocol.PostMessageResponse{}, err
 	}
@@ -140,6 +143,16 @@ func integrationWorkspaceRoot(path string) (string, bool, error) {
 	return canonical, false, nil
 }
 
+func workspaceContentAnchor(ctx context.Context, root string, isGit bool, paths []string) (string, error) {
+	if isGit {
+		return worktree.SharedIntegrationAnchor(ctx, root, paths)
+	}
+	if len(paths) == 0 {
+		paths = []string{"."}
+	}
+	return worktree.SharedInputAnchor(ctx, root, paths)
+}
+
 func integrationWorkerUsesWorkspace(worker protocol.Worker, workspace string) bool {
 	return worker.BranchName == "" && worker.WorktreePath != "" && canonicalWorkspacePath(worker.WorktreePath) == canonicalWorkspacePath(workspace)
 }
@@ -207,19 +220,7 @@ func verifyIntegrationAnchor(ctx context.Context, root string, isGit bool, snaps
 	if snapshot.RefSHA == "" || canonicalWorkspacePath(metaString(snapshot.Metadata, "worktree_path")) != canonicalWorkspacePath(root) {
 		return protocol.NewError(protocol.ErrConflict, "integration verdict has no snapshot for the current workspace; run integration verification again")
 	}
-	var (
-		actual string
-		err    error
-	)
-	if isGit {
-		actual, err = worktree.SharedIntegrationAnchor(ctx, root, metaStringSlice(snapshot.Metadata, "verify_paths"))
-	} else {
-		paths := metaStringSlice(snapshot.Metadata, "verify_paths")
-		if len(paths) == 0 {
-			paths = []string{"."}
-		}
-		actual, err = worktree.SharedInputAnchor(ctx, root, paths)
-	}
+	actual, err := workspaceContentAnchor(ctx, root, isGit, metaStringSlice(snapshot.Metadata, "verify_paths"))
 	if err != nil {
 		return err
 	}
@@ -236,24 +237,27 @@ type integrationReview struct {
 }
 
 func (r integrationReview) resolves(sub unverifiedSubmit) bool {
+	if sub.Failed && keyForSubmission(sub.Post).assignment > 0 {
+		return false
+	}
 	return r.Verdict.Kind == protocol.PostVerifyPass && r.Snapshot.Seq > sub.VerdictSeq && metaString(sub.Post.Metadata, "branch_name") == "" &&
 		slices.Contains(metaSeqs(r.Snapshot.Metadata, "covered_submit_seqs"), sub.Post.Seq)
 }
 
 func supersededCoveredSubmits(posts []protocol.BoardPost, covered []int64) []int64 {
 	posts = currentRoundPosts(posts)
-	seen := make(map[string]bool)
+	seen := make(map[submissionKey]bool)
 	var superseded []int64
 	for i := len(posts) - 1; i >= 0; i-- {
 		p := posts[i]
 		if p.Kind != protocol.PostSubmitVerify {
 			continue
 		}
-		author := nonEmpty(metaString(p.Metadata, "author_worker_name"), p.AuthorID)
-		if seen[author] && slices.Contains(covered, p.Seq) {
+		key := keyForSubmission(p)
+		if seen[key] && slices.Contains(covered, p.Seq) {
 			superseded = append(superseded, p.Seq)
 		}
-		seen[author] = true
+		seen[key] = true
 	}
 	slices.Reverse(superseded)
 	return superseded

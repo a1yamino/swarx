@@ -367,3 +367,26 @@ func TestReopenCompletedTaskIsolatesRoundsAndSameNameMembersAcrossRestart(t *tes
 		t.Fatalf("expected ErrConflict reopening cancelled task, got %v", err)
 	}
 }
+
+func TestNewAssignmentCannotSupersedeAnotherAssignmentsSubmission(t *testing.T) {
+	worker := protocol.Worker{ID: "member1", Name: "sol"}
+	assignment := func(seq int64) protocol.BoardPost {
+		return protocol.BoardPost{Seq: seq, Kind: protocol.PostAssignment, AuthorID: protocol.MemberLead, Recipients: []string{worker.Name}, Metadata: map[string]any{"assignment_type": "implementation", "target_worker_id": worker.ID, "target_worker_name": worker.Name}}
+	}
+	submit := func(seq, assignmentSeq int64) protocol.BoardPost {
+		return protocol.BoardPost{Seq: seq, Kind: protocol.PostSubmitVerify, AuthorID: worker.Name, Recipients: []string{protocol.MemberLead}, Metadata: map[string]any{"assignment_seq": assignmentSeq, "author_worker_id": worker.ID}}
+	}
+	history := []protocol.BoardPost{assignment(1), submit(2, 1), assignment(3)}
+	if err := checkSubmissionAssignment(history, worker.ID, 1); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("late retry from first assignment could deliver the second: %v", err)
+	}
+	history = append(history, submit(4, 3), submit(5, 3))
+	req := protocol.CompleteTaskRequest{AcceptSubmits: []int64{5}, Reason: "Reviewed latest output"}
+	if err := reviewTaskCompletion(req, &protocol.BoardPost{}, []protocol.Worker{worker}, history, integrationReview{}, nil); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), "#2 @sol") {
+		t.Fatalf("the first assignment should still need acceptance: %v", err)
+	}
+	req.AcceptSubmits = []int64{2, 5}
+	if err := reviewTaskCompletion(req, &protocol.BoardPost{}, []protocol.Worker{worker}, history, integrationReview{}, nil); err != nil {
+		t.Fatal(err)
+	}
+}

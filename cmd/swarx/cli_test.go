@@ -628,9 +628,10 @@ func TestDoctorSubcommandRunningAndStoppedDaemon(t *testing.T) {
 func TestSwarxTaskIDEnvFallbackInCLI(t *testing.T) {
 	var seenPaths []string
 	var createBody map[string]any
+	var postBody protocol.PostMessageRequest
 	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
 		if r.URL.Path == protocol.PathHealth {
-			writeJSONResp(w, http.StatusOK, protocol.HealthResponse{LeadOwnershipSupported: true})
+			writeJSONResp(w, http.StatusOK, protocol.HealthResponse{LeadOwnershipSupported: true, AssignmentWorkflowSupported: true, ReviewCheckpointSupported: true})
 			return
 		}
 		seenPaths = append(seenPaths, r.Method+" "+r.URL.Path)
@@ -647,6 +648,7 @@ func TestSwarxTaskIDEnvFallbackInCLI(t *testing.T) {
 				Worker: protocol.Worker{ID: "w-9", Name: "alice", Status: protocol.WorkerRunning},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-env-9/board":
+			_ = json.Unmarshal(body, &postBody)
 			writeJSONResp(w, http.StatusCreated, protocol.PostMessageResponse{
 				Post: protocol.BoardPost{Seq: 2, TaskID: "t-env-9", Kind: protocol.PostProgress, Body: "ping"},
 			})
@@ -687,9 +689,22 @@ func TestSwarxTaskIDEnvFallbackInCLI(t *testing.T) {
 	// Subsequent task-scoped commands work seamlessly without --task.
 	runJSON("--json", "spawn", "--name", "alice", "--role", "general", "--profile", "self", "--brief", "hi")
 	runJSON("--json", "post", "--body", "ping")
+	if postBody.Kind != protocol.PostProgress || postBody.AssignmentType != "" {
+		t.Fatalf("ordinary post got assignment parameters: %+v", postBody)
+	}
+	runJSON("--json", "post", "--kind", "assignment", "--assignment-type", "review", "--to", "alice", "--body", "Review the integration")
+	if postBody.Kind != protocol.PostAssignment || postBody.AssignmentType != protocol.AssignmentReview ||
+		len(postBody.Recipients) != 1 || postBody.Recipients[0] != "alice" {
+		t.Fatalf("post did not send the assignment fields: %+v", postBody)
+	}
+	runJSON("--json", "assign", "--assignment-type", "implementation", "--member", "w-9", "--body", "Fix the export")
+	if postBody.Kind != protocol.PostAssignment || postBody.AssignmentType != protocol.AssignmentImplementation ||
+		len(postBody.Recipients) != 1 || postBody.Recipients[0] != "w-9" {
+		t.Fatalf("assign did not send the assignment fields: %+v", postBody)
+	}
 	runJSON("--json", "status")
 	runJSON("--json", "complete", "--summary", "done")
-	if len(seenPaths) != 5 {
+	if len(seenPaths) != 7 {
 		t.Fatalf("unexpected CLI paths hit: %+v", seenPaths)
 	}
 }
@@ -889,7 +904,14 @@ func TestCLIBoardSeqsAndStatusWorkerStates(t *testing.T) {
 				Task:           protocol.Task{ID: "t-1", Title: "Fix CSV", Status: protocol.TaskActive},
 				LatestBoardSeq: 7,
 				Workers: []protocol.Worker{
-					{ID: "w-1", Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Status: protocol.WorkerRunning, BranchName: "swarm/t-1/fixer", HeadSHA: "abcdef123456"},
+					{ID: "w-1", Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Status: protocol.WorkerRunning,
+						BranchName: "swarm/t-1/fixer", HeadSHA: "abcdef123456", WorktreePath: "/member worktrees/fixer",
+						TaskRootGitKind: protocol.TaskRootGitLinkedWorktree,
+						WorktreeMode:    protocol.WorktreeOn, WorktreeRequested: protocol.WorktreeOn, WorktreeScope: protocol.WorktreeIsolated, WorktreeReason: protocol.WorktreeReasonModeOn},
+					{ID: "w-2", Name: "verifier-1", WorktreePath: "/linked task", WorktreeMode: protocol.WorktreeAuto,
+						TaskRootGitKind: protocol.TaskRootGitLinkedWorktree, TaskRootBranch: "task-base",
+						WorktreeScope: protocol.WorktreeShared, WorktreeReason: protocol.WorktreeReasonAutoVerifier},
+					{ID: "w-3", Name: "legacy", WorktreePath: "/legacy"},
 				},
 				WorkerStates: []protocol.WorkerRuntimeState{
 					{
@@ -947,10 +969,38 @@ func TestCLIBoardSeqsAndStatusWorkerStates(t *testing.T) {
 		"cursor=(6/5)",
 		"waiting_on=verifier-1",
 		"unverified_submit=#4",
+		`Workspace: isolated member worktree "/member worktrees/fixer" · requested on · mode on enables isolation`,
+		`Workspace: shared task directory "/linked task" · inherited auto · verifier shares the task directory in inherited auto mode`,
+		"Workspace: shared task directory \"/legacy\"\n",
+		`Task root at spawn: linked Git worktree · branch="task-base"`,
+		`Task root at spawn: linked Git worktree · detached HEAD`,
 	} {
 		if !strings.Contains(stText, want) {
 			t.Fatalf("expected status output to contain %q, got:\n%s", want, stText)
 		}
+	}
+
+	appJSON, outJSON, errJSON := newTestApp(md.sock, nil)
+	if code := appJSON.Run(context.Background(), []string{"status", "--json", "--task", "t-1"}); code != 0 {
+		t.Fatalf("status --json failed: code=%d stderr=%s", code, errJSON.String())
+	}
+	var envelope struct {
+		Data struct {
+			Workers []map[string]any `json:"workers"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(outJSON.Bytes(), &envelope); err != nil || len(envelope.Data.Workers) != 3 {
+		t.Fatalf("invalid status JSON: %s (%v)", outJSON.String(), err)
+	}
+	isolated, shared, legacy := envelope.Data.Workers[0], envelope.Data.Workers[1], envelope.Data.Workers[2]
+	if isolated["worktree_scope"] != "isolated" || isolated["worktree_requested"] != "on" ||
+		isolated["branch_name"] != "swarm/t-1/fixer" || isolated["task_root_git_kind"] != "linked_worktree" ||
+		isolated["task_root_branch"] != nil ||
+		shared["worktree_scope"] != "shared" || shared["worktree_mode"] != "auto" ||
+		shared["worktree_requested"] != nil || shared["worktree_reason"] != "auto_verifier" ||
+		shared["task_root_git_kind"] != "linked_worktree" || shared["task_root_branch"] != "task-base" || shared["branch_name"] != nil ||
+		legacy["worktree_reason"] != nil || legacy["task_root_git_kind"] != nil || legacy["task_root_branch"] != nil {
+		t.Fatalf("invalid worktree selection in status JSON: %s", outJSON.String())
 	}
 }
 

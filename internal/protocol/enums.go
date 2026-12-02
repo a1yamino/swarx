@@ -105,11 +105,14 @@ type PostKind string
 
 const (
 	PostBrief               PostKind = "brief"
+	PostAssignment          PostKind = "assignment"
 	PostProgress            PostKind = "progress"
 	PostSubmitVerify        PostKind = "submit_verify"
 	PostIntegrationSnapshot PostKind = "integration_snapshot"
 	PostVerifyPass          PostKind = "verify_pass"
 	PostVerifyFail          PostKind = "verify_fail"
+	PostReviewPass          PostKind = "review_pass"
+	PostReviewFail          PostKind = "review_fail"
 	PostTaskCompleted       PostKind = "task_completed"
 	PostTaskReopened        PostKind = "task_reopened"
 	PostClarification       PostKind = "clarification"
@@ -121,11 +124,14 @@ const (
 // PostKinds lists all valid PostKind values.
 var PostKinds = []PostKind{
 	PostBrief,
+	PostAssignment,
 	PostProgress,
 	PostSubmitVerify,
 	PostIntegrationSnapshot,
 	PostVerifyPass,
 	PostVerifyFail,
+	PostReviewPass,
+	PostReviewFail,
 	PostTaskCompleted,
 	PostTaskReopened,
 	PostClarification,
@@ -135,6 +141,18 @@ var PostKinds = []PostKind{
 }
 
 func (k PostKind) Valid() bool { return contains(PostKinds, k) }
+
+// AssignmentType distinguishes implementation and independent review work.
+type AssignmentType string
+
+const (
+	AssignmentImplementation AssignmentType = "implementation"
+	AssignmentReview         AssignmentType = "review"
+)
+
+func (a AssignmentType) Valid() bool {
+	return a == AssignmentImplementation || a == AssignmentReview
+}
 
 // ApprovalMode controls how permission requests matching policy verdict "ask"
 // are resolved. Hard "deny" verdicts are never bypassed in any mode.
@@ -227,6 +245,35 @@ const (
 var WorktreeModes = []WorktreeMode{WorktreeAuto, WorktreeOn, WorktreeOff}
 
 func (m WorktreeMode) Valid() bool { return contains(WorktreeModes, m) }
+
+// WorktreeScope describes the working directory prepared for a member.
+type WorktreeScope string
+
+const (
+	WorktreeShared   WorktreeScope = "shared"
+	WorktreeIsolated WorktreeScope = "isolated"
+)
+
+// TaskRootGitKind identifies the task checkout from which a member was spawned.
+type TaskRootGitKind string
+
+const (
+	TaskRootGitCheckout       TaskRootGitKind = "checkout"
+	TaskRootGitLinkedWorktree TaskRootGitKind = "linked_worktree"
+)
+
+// WorktreeReason records the decision made when preparing a member's workspace.
+type WorktreeReason string
+
+const (
+	WorktreeReasonModeOn          WorktreeReason = "mode_on"
+	WorktreeReasonModeOff         WorktreeReason = "mode_off"
+	WorktreeReasonAutoVerifier    WorktreeReason = "auto_verifier"
+	WorktreeReasonAutoNoWriters   WorktreeReason = "auto_no_active_writers"
+	WorktreeReasonAutoOtherWriter WorktreeReason = "auto_other_active_writer"
+	WorktreeReasonGitUnavailable  WorktreeReason = "git_unavailable"
+	WorktreeReasonSharedOnly      WorktreeReason = "shared_only"
+)
 
 // WaitEventType classifies an event returned by swarm_wait.
 type WaitEventType string
@@ -361,7 +408,7 @@ var PTYFrameTypes = []PTYFrameType{
 
 func (t PTYFrameType) Valid() bool { return contains(PTYFrameTypes, t) }
 
-// VerifyResult is the verification outcome reported by a verifier worker.
+// VerifyResult is the outcome of a verification or review.
 type VerifyResult string
 
 const (

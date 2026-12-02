@@ -535,6 +535,13 @@ func (c *Client) PostMessage(ctx context.Context, taskID string, req protocol.Po
 	if err := requireID("task_id", taskID); err != nil {
 		return nil, err
 	}
+	if req.Kind == protocol.PostAssignment || req.Kind == protocol.PostReviewPass || req.Kind == protocol.PostReviewFail ||
+		req.AssignmentType != "" || req.AssignmentSeq != 0 || req.Result != "" || req.ReviewSeq != 0 {
+		review := req.AssignmentType == protocol.AssignmentReview || req.AssignmentSeq != 0 || req.ReviewSeq != 0 || req.Result != ""
+		if err := c.requireAssignmentWorkflow(ctx, review); err != nil {
+			return nil, err
+		}
+	}
 	var resp protocol.PostMessageResponse
 	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "board"), nil, req, &resp); err != nil {
 		return nil, err
@@ -576,6 +583,11 @@ func (c *Client) Reply(ctx context.Context, taskID string, req protocol.ReplyReq
 func (c *Client) SubmitVerify(ctx context.Context, taskID string, req protocol.SubmitVerifyRequest) (*protocol.SubmitVerifyResponse, error) {
 	if err := requireID("task_id", taskID); err != nil {
 		return nil, err
+	}
+	if req.AssignmentSeq != 0 {
+		if err := c.requireAssignmentWorkflow(ctx, false); err != nil {
+			return nil, err
+		}
 	}
 	var resp protocol.SubmitVerifyResponse
 	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "submit-verify"), nil, req, &resp); err != nil {
@@ -1121,6 +1133,22 @@ func (c *Client) requireLeadOwnership(ctx context.Context) error {
 	}
 	if !health.LeadOwnershipSupported {
 		return protocol.NewError(protocol.ErrConflict, "running swarxd does not support strict task reuse or lead handoff; restart the updated daemon after active sessions finish")
+	}
+	return nil
+}
+
+// Older daemons can silently treat a review verdict as a chat message or
+// submit changes without linking the assignment. Check before writing.
+func (c *Client) requireAssignmentWorkflow(ctx context.Context, review bool) error {
+	var health protocol.HealthResponse
+	if err := c.doJSON(ctx, http.MethodGet, protocol.PathHealth, nil, nil, &health); err != nil {
+		return err
+	}
+	if !health.AssignmentWorkflowSupported {
+		return protocol.NewError(protocol.ErrConflict, "running swarxd does not support structured assignments; restart the updated daemon after active sessions finish and retry")
+	}
+	if review && !health.ReviewCheckpointSupported {
+		return protocol.NewError(protocol.ErrConflict, "running swarxd cannot bind reviews to a version before work starts; restart the updated daemon after active sessions finish and retry")
 	}
 	return nil
 }

@@ -292,6 +292,18 @@ ALTER TABLE workers ADD COLUMN verification_output_dir TEXT NOT NULL DEFAULT '';
 `,
 	},
 	{
+		version: 13,
+		name:    "worker_worktree_selection",
+		sql: `
+ALTER TABLE workers ADD COLUMN worktree_requested TEXT NOT NULL DEFAULT '';
+ALTER TABLE workers ADD COLUMN worktree_mode TEXT NOT NULL DEFAULT '';
+ALTER TABLE workers ADD COLUMN worktree_scope TEXT NOT NULL DEFAULT '';
+ALTER TABLE workers ADD COLUMN worktree_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE workers ADD COLUMN task_root_git_kind TEXT NOT NULL DEFAULT '';
+ALTER TABLE workers ADD COLUMN task_root_branch TEXT NOT NULL DEFAULT '';
+`,
+	},
+	{
 		version:  14,
 		name:     "workspace_project_path",
 		sql:      "ALTER TABLE workspaces ADD COLUMN project_path TEXT NOT NULL DEFAULT '';",

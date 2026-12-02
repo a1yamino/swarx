@@ -366,6 +366,12 @@ func (c *Coordinator) rehydrate(ctx context.Context) error {
 					Post:       &postCopy,
 				}
 
+			case protocol.PostReviewPass, protocol.PostReviewFail:
+				if hasDirectRecipient(p.Recipients, protocol.MemberLead) {
+					review := reviewReportEvent(p)
+					ev = &review
+				}
+
 			case protocol.PostVerifyPass:
 				if metaInt64(p.Metadata, "integration_snapshot_seq") > 0 {
 					integration := integrationVerdictEvent(p)
@@ -1028,6 +1034,7 @@ func (c *Coordinator) GetTaskSnapshot(ctx context.Context, taskID string) (proto
 		Workers:            workers,
 		MemberCursors:      cursors,
 		WorkerStates:       workerStates,
+		PendingAssignments: pendingAssignments(posts),
 		PendingPermissions: pendingPerms,
 		RecentActivities:   c.listRecentActivities(taskID),
 		LatestBoardSeq:     latestSeq,
@@ -1393,6 +1400,9 @@ func (c *Coordinator) ListBoardBySeqs(ctx context.Context, taskID string, seqs [
 }
 
 func (c *Coordinator) PostMessage(ctx context.Context, taskID string, req protocol.PostMessageRequest) (protocol.PostMessageResponse, error) {
+	if req.AssignmentSeq != 0 || req.Result != "" || req.ReviewSeq != 0 {
+		return c.postReviewReport(ctx, taskID, req)
+	}
 	task, err := c.store.GetTask(ctx, taskID)
 	if err != nil {
 		return protocol.PostMessageResponse{}, err
@@ -1408,40 +1418,30 @@ func (c *Coordinator) PostMessage(ctx context.Context, taskID string, req protoc
 		kind = protocol.PostProgress
 	}
 	switch kind {
-	case protocol.PostSubmitVerify, protocol.PostIntegrationSnapshot, protocol.PostVerifyPass, protocol.PostVerifyFail, protocol.PostTaskCompleted, protocol.PostTaskReopened:
+	case protocol.PostSubmitVerify, protocol.PostIntegrationSnapshot, protocol.PostVerifyPass, protocol.PostVerifyFail, protocol.PostReviewPass, protocol.PostReviewFail, protocol.PostTaskCompleted, protocol.PostTaskReopened:
 		return protocol.PostMessageResponse{}, protocol.Errorf(protocol.ErrForbidden, "post kind %q must be created by its dedicated task action", kind)
-	}
-	reopen := task.Status == protocol.TaskCompleted && (author == protocol.MemberLead || author == protocol.MemberUser)
-	round := task.Round
-	if reopen {
-		round = max(round, 1) + 1
-	}
-	var recipients []string
-	if len(req.Recipients) > 0 {
-		workers, err := c.store.ListWorkers(ctx, taskID)
-		if err != nil {
-			return protocol.PostMessageResponse{}, err
-		}
-		recipients, err = canonicalizeRecipients(currentRoundWorkers(round, workers), author, req.Recipients)
-		if err != nil {
-			return protocol.PostMessageResponse{}, err
+	case protocol.PostMonitorPing:
+		if _, reserved := req.Metadata["review_bound"]; reserved {
+			return protocol.PostMessageResponse{}, protocol.NewError(protocol.ErrForbidden, "only Swarx can post a workspace version for a review recheck")
 		}
 	}
-	if reopen {
-		if _, err := c.ReopenTask(ctx, taskID, protocol.ReopenTaskRequest{Reason: "board_post"}); err != nil {
-			return protocol.PostMessageResponse{}, err
-		}
-	}
-
-	post, err := c.store.AppendBoardPost(ctx, protocol.BoardPost{
+	post := protocol.BoardPost{
 		TaskID:     taskID,
 		AuthorID:   author,
 		Kind:       kind,
-		Recipients: recipients,
+		Recipients: req.Recipients,
 		RefSHA:     strings.TrimSpace(req.RefSHA),
 		Body:       req.Body,
 		Metadata:   req.Metadata,
-	})
+	}
+	if kind == protocol.PostAssignment {
+		post, err = c.appendAssignment(ctx, task, post, req.AssignmentType)
+	} else {
+		if req.AssignmentType != "" {
+			return protocol.PostMessageResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "assignment_type requires kind=assignment")
+		}
+		post, err = c.appendOrdinaryBoardMessage(ctx, task, post)
+	}
 	if err != nil {
 		return protocol.PostMessageResponse{}, err
 	}
@@ -1476,6 +1476,30 @@ func (c *Coordinator) PostMessage(ctx context.Context, taskID string, req protoc
 	}
 
 	return protocol.PostMessageResponse{Post: post}, nil
+}
+
+func (c *Coordinator) appendOrdinaryBoardMessage(ctx context.Context, task protocol.Task, post protocol.BoardPost) (protocol.BoardPost, error) {
+	reopen := task.Status == protocol.TaskCompleted && (post.AuthorID == protocol.MemberLead || post.AuthorID == protocol.MemberUser)
+	round := task.Round
+	if reopen {
+		round = max(round, 1) + 1
+	}
+	if len(post.Recipients) > 0 {
+		workers, err := c.store.ListWorkers(ctx, task.ID)
+		if err != nil {
+			return protocol.BoardPost{}, err
+		}
+		post.Recipients, err = canonicalizeRecipients(currentRoundWorkers(round, workers), post.AuthorID, post.Recipients)
+		if err != nil {
+			return protocol.BoardPost{}, err
+		}
+	}
+	if reopen {
+		if _, err := c.ReopenTask(ctx, task.ID, protocol.ReopenTaskRequest{Reason: "board_post"}); err != nil {
+			return protocol.BoardPost{}, err
+		}
+	}
+	return c.store.AppendBoardPost(ctx, post)
 }
 
 func (c *Coordinator) Inbox(ctx context.Context, taskID, memberID string) (protocol.InboxResponse, error) {
@@ -2282,9 +2306,9 @@ func findReviewSubmits(posts []protocol.BoardPost, workers []protocol.Worker, in
 		workersByID[w.ID] = w
 	}
 
-	latestSubmit := make(map[string]protocol.BoardPost)
+	latestSubmit := make(map[submissionKey]protocol.BoardPost)
 	acceptedSubmits := make(map[int64]bool)
-	var authorOrder []string
+	var submitOrder []submissionKey
 	for _, p := range posts {
 		if p.Kind == protocol.PostTaskCompleted {
 			if entries, ok := p.Metadata["accepted_submit_seqs"].([]any); ok {
@@ -2298,19 +2322,20 @@ func findReviewSubmits(posts []protocol.BoardPost, workers []protocol.Worker, in
 		if p.Kind != protocol.PostSubmitVerify {
 			continue
 		}
-		authorKey := nonEmpty(metaString(p.Metadata, "author_worker_name"), p.AuthorID)
-		if _, exists := latestSubmit[authorKey]; !exists {
-			authorOrder = append(authorOrder, authorKey)
+		key := keyForSubmission(p)
+		if _, exists := latestSubmit[key]; !exists {
+			submitOrder = append(submitOrder, key)
 		}
-		latestSubmit[authorKey] = p
+		latestSubmit[key] = p
 	}
 	if len(latestSubmit) == 0 {
 		return nil
 	}
 
 	var out []unverifiedSubmit
-	for _, authorKey := range authorOrder {
-		sub := latestSubmit[authorKey]
+	for _, key := range submitOrder {
+		sub := latestSubmit[key]
+		authorKey := nonEmpty(metaString(sub.Metadata, "author_worker_name"), sub.AuthorID)
 		if acceptedSubmits[sub.Seq] {
 			continue
 		}
@@ -2321,32 +2346,7 @@ func findReviewSubmits(posts []protocol.BoardPost, workers []protocol.Worker, in
 			}
 		}
 
-		var verdict protocol.BoardPost
-		for i := len(posts) - 1; i >= 0; i-- {
-			p := posts[i]
-			if p.Seq <= sub.Seq {
-				break
-			}
-			if (p.Kind != protocol.PostVerifyPass && p.Kind != protocol.PostVerifyFail) || metaInt64(p.Metadata, "integration_snapshot_seq") > 0 {
-				continue
-			}
-			targetName := metaString(p.Metadata, "target_worker_name")
-			targetID := metaString(p.Metadata, "target_worker_id")
-			sameWorker := (targetName != "" && targetName == authorKey) ||
-				(targetID != "" && subWorkerID != "" && targetID == subWorkerID) ||
-				(targetName == "" && targetID == "" && hasDirectRecipient(p.Recipients, authorKey))
-			if !sameWorker {
-				continue
-			}
-			if reportSeq := metaInt64(p.Metadata, "submit_post_seq"); reportSeq > 0 && reportSeq != sub.Seq {
-				continue
-			}
-			if sub.RefSHA != "" && p.RefSHA != "" && p.RefSHA != sub.RefSHA {
-				continue
-			}
-			verdict = p
-			break
-		}
+		verdict := latestSubmissionVerdict(posts, sub, subWorkerID, authorKey)
 		if verdict.Kind == protocol.PostVerifyPass || (verdict.Kind == protocol.PostVerifyFail && !includeFailed) {
 			continue
 		}
@@ -2374,6 +2374,44 @@ func findReviewSubmits(posts []protocol.BoardPost, workers []protocol.Worker, in
 		})
 	}
 	return out
+}
+
+// A rejected formal submission requires a new delivery, even if legacy
+// history contains a later pass for the same rejected board post.
+func latestSubmissionVerdict(posts []protocol.BoardPost, sub protocol.BoardPost, workerID, workerName string) protocol.BoardPost {
+	formal := keyForSubmission(sub).assignment > 0
+	var verdict protocol.BoardPost
+	for _, p := range slices.Backward(posts) {
+		if p.Seq <= sub.Seq {
+			break
+		}
+		if (p.Kind != protocol.PostVerifyPass && p.Kind != protocol.PostVerifyFail) || metaInt64(p.Metadata, "integration_snapshot_seq") > 0 {
+			continue
+		}
+		targetName := metaString(p.Metadata, "target_worker_name")
+		targetID := metaString(p.Metadata, "target_worker_id")
+		if targetID != "" {
+			if targetID != workerID {
+				continue
+			}
+		} else if (targetName != "" && targetName != workerName) ||
+			(targetName == "" && !hasDirectRecipient(p.Recipients, workerName)) {
+			continue
+		}
+		if reportSeq := metaInt64(p.Metadata, "submit_post_seq"); reportSeq != sub.Seq && (reportSeq > 0 || formal) {
+			continue
+		}
+		if sub.RefSHA != "" && p.RefSHA != "" && p.RefSHA != sub.RefSHA {
+			continue
+		}
+		if !formal || p.Kind == protocol.PostVerifyFail {
+			return p
+		}
+		if verdict.Seq == 0 {
+			verdict = p
+		}
+	}
+	return verdict
 }
 
 func findUnverifiedSubmitTargets(posts []protocol.BoardPost, workers []protocol.Worker) []unverifiedSubmitTarget {
@@ -2559,21 +2597,23 @@ func worktreeHandleFromWorker(w protocol.Worker, repoRoot string) WorktreeHandle
 	} else {
 		p = filepath.Clean(p)
 	}
-	shared := w.BranchName == ""
+	shared := w.WorkspaceScope() != protocol.WorktreeIsolated
 	mode := protocol.WorktreeOff
 	if !shared {
 		mode = protocol.WorktreeOn
 	}
 	return WorktreeHandle{
-		TaskID:     w.TaskID,
-		WorkerID:   w.ID,
-		WorkerName: w.Name,
-		Mode:       mode,
-		Shared:     shared,
-		Path:       p,
-		BranchName: w.BranchName,
-		BaseSHA:    w.BaseSHA,
-		HeadSHA:    w.HeadSHA,
+		TaskID:          w.TaskID,
+		WorkerID:        w.ID,
+		WorkerName:      w.Name,
+		Mode:            mode,
+		Shared:          shared,
+		Path:            p,
+		BranchName:      w.BranchName,
+		TaskRootGitKind: w.TaskRootGitKind,
+		TaskRootBranch:  w.TaskRootBranch,
+		BaseSHA:         w.BaseSHA,
+		HeadSHA:         w.HeadSHA,
 	}
 }
 

@@ -365,7 +365,7 @@ func (w *Workbench) renderBoardTab(c *ui.Context, triage triageBundle) {
 	taskID := w.uiSnap.Task.ID
 	ui.Column(c).Fill().Children(func() {
 		ui.Box(c).Grow(1).FillWidth().Clip().Children(func() {
-			ui.Scroll(c.Key("board-scroll-" + taskID)).TrackScroll(&w.boardScroll).Fill().Padding(10, 12).Children(func() {
+			ui.Scroll(c.Key("board-scroll-"+taskID)).TrackScroll(&w.boardScroll).Fill().Padding(10, 12).Children(func() {
 				ui.Column(c.Key("board-content")).Gap(12).FillWidth().Children(func() {
 					w.renderTriageSection(c, taskID, triage)
 					w.renderBoardPosts(c, triage.clarifications)
@@ -573,15 +573,15 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, triage tri
 						ui.Text(mc.Key("conflicts"), "冲突文件: "+strings.Join(m.ConflictedFiles, ", ")).FontSize(11).TextColor(t.Danger).Wrap()
 					}
 					ui.Row(mc.Key("actions")).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-						if swarxPrimaryButton(mc.Key("merge"), p, "仅本次合入", merging).Label("仅本次合入 "+m.BranchName).Clicked() {
+						if swarxPrimaryButton(mc.Key("merge"), p, "仅本次合入", merging).Label("仅本次合入 " + m.BranchName).Clicked() {
 							w.mergeBranch(taskID, m, false)
 						}
 						if !w.uiSnap.Task.AllowLeadMerge {
-							if swarxSecondaryButton(mc.Key("merge-allow"), p, "合入并开启持续代合入", merging).Label("合入并开启持续代合入 "+m.BranchName).Clicked() {
+							if swarxSecondaryButton(mc.Key("merge-allow"), p, "合入并开启持续代合入", merging).Label("合入并开启持续代合入 " + m.BranchName).Clicked() {
 								w.mergeBranch(taskID, m, true)
 							}
 						}
-						if swarxGhostButton(mc.Key("viewdiff"), p, "查看分支 Diff", false).Label("查看分支 Diff "+m.BranchName).Clicked() {
+						if swarxGhostButton(mc.Key("viewdiff"), p, "查看分支 Diff", false).Label("查看分支 Diff " + m.BranchName).Clicked() {
 							w.showMergeDiff(taskID, m)
 						}
 					})
@@ -634,12 +634,12 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, triage tri
 							ui.Select(ic.Key("sel"), &chosen, profileIDs).Label("干预目标预设 " + witem.Name)
 							w.switchChoice[witem.ID] = chosen
 							targetProfile := chosen
-							if swarxSecondaryButton(ic.Key("switch"), p, "换预设续跑").Label("干预换预设 "+witem.Name).Clicked() {
+							if swarxSecondaryButton(ic.Key("switch"), p, "换预设续跑").Label("干预换预设 " + witem.Name).Clicked() {
 								w.triggerSwitchProfile(taskID, witem, targetProfile)
 							}
 						}
 						if witem.BranchName != "" || !WorkerDiffStats(witem, w.uiDiffs).Empty() {
-							if swarxGhostButton(ic.Key("diff"), p, "查看分支 Diff", false).Label("查看干预 Diff "+witem.Name).Clicked() {
+							if swarxGhostButton(ic.Key("diff"), p, "查看分支 Diff", false).Label("查看干预 Diff " + witem.Name).Clicked() {
 								w.showWorkerDiff(taskID, witem)
 							}
 						}
@@ -875,7 +875,7 @@ func (w *Workbench) renderMembersTab(c *ui.Context) {
 		visibleWorkers = append(visibleWorkers, wk)
 	}
 	ui.Box(c).Grow(1).FillWidth().Clip().Children(func() {
-		ui.Scroll(c.Key("members-scroll-" + task.ID)).Fill().Padding(8, 10).Children(func() {
+		ui.Scroll(c.Key("members-scroll-"+task.ID)).Fill().Padding(8, 10).Children(func() {
 			ui.Column(c.Key("members-list")).Gap(4).FillWidth().Children(func() {
 				if task.Round > 1 {
 					ui.Row(c.Key("round-filter")).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
@@ -1007,11 +1007,13 @@ func (w *Workbench) renderMemberRow(c *ui.Context, task protocol.Task, wk protoc
 			ui.Column(c.Key("identity")).Gap(1).Grow(1).Children(func() {
 				ui.Row(c.Key("name-row")).Gap(6).AlignItems(ui.Center).Children(func() {
 					ui.Text(c, "@"+wk.Name).FontSize(11.5).FontWeight(600).TextColor(t.Text).SingleLine()
-					scopeTag := "shared"
+					scopeTag := workerWorkspaceLabel(wk)
 					if wk.BranchName != "" {
 						scopeTag = wk.BranchName
 					}
-					ui.Text(c, scopeTag).Font("monospace").FontSize(10.5).TextColor(t.TextMuted).SingleLine().TruncateMiddle()
+					if scopeTag != "" {
+						ui.Text(c, scopeTag).Font("monospace").FontSize(10.5).TextColor(t.TextMuted).SingleLine().TruncateMiddle()
+					}
 				})
 				sub := workerRoleLabel(wk.Role)
 				if selection := wk.SelectionLabel(); selection != "" {
@@ -1073,7 +1075,7 @@ func (w *Workbench) renderMemberActions(c *ui.Context, task protocol.Task, wk pr
 					}
 				}
 				if hasDiff {
-					diffBtn := swarxGhostButton(c.Key("diff"), p, "", false).Label("查看成员 Diff " + wk.Name).Padding(3, 7)
+					diffBtn := swarxGhostButton(c.Key("diff"), p, "", false).Label("查看成员 Diff "+wk.Name).Padding(3, 7)
 					diffBtn.Children(func() {
 						ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
 							ui.Icon(c, iconTabDiff).FontSize(12).TextColor(t.TextMuted)
@@ -1087,7 +1089,7 @@ func (w *Workbench) renderMemberActions(c *ui.Context, task protocol.Task, wk pr
 				if !active {
 					return
 				}
-				stopBtn := swarxGhostButton(c.Key("stop"), p, "", false, busy).Label("停止 " + wk.Name).Padding(3, 7)
+				stopBtn := swarxGhostButton(c.Key("stop"), p, "", false, busy).Label("停止 "+wk.Name).Padding(3, 7)
 				stopBtn.Children(func() {
 					ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
 						ui.Icon(c, iconStopSquare).FontSize(11.5).TextColor(t.TextMuted)
@@ -1097,7 +1099,7 @@ func (w *Workbench) renderMemberActions(c *ui.Context, task protocol.Task, wk pr
 				if stopBtn.Clicked() {
 					w.requestStopWorker(task.ID, wk)
 				}
-				retryBtn := swarxGhostButton(c.Key("retry"), p, "", false, busy).Label("重试 " + wk.Name).Padding(3, 7)
+				retryBtn := swarxGhostButton(c.Key("retry"), p, "", false, busy).Label("重试 "+wk.Name).Padding(3, 7)
 				retryBtn.Children(func() {
 					ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
 						ui.Icon(c, iconRefresh).FontSize(11.5).TextColor(t.TextMuted)
@@ -1149,7 +1151,7 @@ func (w *Workbench) renderBoardComposer(c *ui.Context, taskID string) {
 		ui.Select(c.Key("board-to"), &w.boardRecipient, recipients).Label("消息板收件人")
 		draft := w.boardDrafts[taskID]
 		in := ui.TextInput(c.Key("board-input-"+taskID), &draft).
-			Placeholder("Message @"+w.boardRecipient+"…").
+			Placeholder("Message @" + w.boardRecipient + "…").
 			Label("填写消息板指令").
 			Radius(7).
 			Disabled(w.boardSending).
@@ -1169,9 +1171,9 @@ func (w *Workbench) renderBoardComposer(c *ui.Context, taskID string) {
 
 func boardPostKindStyle(t *ui.Theme, p swarxPalette, kind protocol.PostKind) (ui.Color, ui.Color) {
 	switch kind {
-	case protocol.PostVerifyPass:
+	case protocol.PostVerifyPass, protocol.PostReviewPass:
 		return t.Success, p.SuccessTint
-	case protocol.PostVerifyFail, protocol.PostEscalation:
+	case protocol.PostVerifyFail, protocol.PostReviewFail, protocol.PostEscalation:
 		return t.Danger, p.DangerTint
 	case protocol.PostClarification, protocol.PostMonitorPing:
 		return t.Warning, p.WarningTint
@@ -1184,9 +1186,9 @@ func boardPostKindStyle(t *ui.Theme, p swarxPalette, kind protocol.PostKind) (ui
 
 func boardPostLEDState(kind protocol.PostKind) swarxLEDState {
 	switch kind {
-	case protocol.PostVerifyPass, protocol.PostTaskCompleted:
+	case protocol.PostVerifyPass, protocol.PostReviewPass, protocol.PostTaskCompleted:
 		return ledRunning
-	case protocol.PostVerifyFail, protocol.PostEscalation:
+	case protocol.PostVerifyFail, protocol.PostReviewFail, protocol.PostEscalation:
 		return ledRedline
 	case protocol.PostClarification, protocol.PostMonitorPing, protocol.PostSubmitVerify, protocol.PostTaskReopened:
 		return ledAttention

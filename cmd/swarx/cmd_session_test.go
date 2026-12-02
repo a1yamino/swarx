@@ -375,6 +375,14 @@ exit 1
 	if code, _, _ := runCLI(t, "", "--json", "setup", "codex", "--skill-dir", skillDir, "--binary", fakeSwarx); code == 0 {
 		t.Fatal("expected setup codex to fail on conflicting disabled swarx MCP server")
 	}
+	spec := `{"enabled":true,"disabled_tools":["swarm_assign"],"transport":{"type":"stdio","command":"` + fakeSwarx + `","args":["mcp","--mode=lead","--lead-agent","codex"]}}`
+	if err := os.WriteFile(stateFile, []byte(spec), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut = runCLI(t, "", "--json", "setup", "codex", "--skill-dir", skillDir, "--binary", fakeSwarx)
+	if code == 0 || !strings.Contains(out, "missing lead tools: swarm_assign") {
+		t.Fatalf("setup codex missed the disabled lead tool: out=%s err=%s", out, errOut)
+	}
 }
 
 func TestSetupClaudeLinksSkillAndPreservesConflicts(t *testing.T) {

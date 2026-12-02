@@ -17,6 +17,17 @@ func resolveMCPTaskID(taskID string) string {
 	return strings.TrimSpace(os.Getenv("SWARX_TASK_ID"))
 }
 
+// LeadToolNames returns the names exposed by the lead MCP server.
+func LeadToolNames() []string {
+	s := &Server{tools: make(map[string]registeredTool)}
+	s.registerLeadTools()
+	names := make([]string, 0, len(s.toolList))
+	for _, tool := range s.toolList {
+		names = append(names, tool.Name)
+	}
+	return names
+}
+
 func (s *Server) registerLeadTools() {
 	s.registerTool(Tool{
 		Name:        "swarm_list_profiles",
@@ -62,7 +73,7 @@ func (s *Server) registerLeadTools() {
 			"verify_paths":     strArrayProp("Literal project-relative input files or directories, including dependencies, for shared-workspace verification. Omit to verify the whole workspace."),
 			"foreground_model": strProp("For synthesized self, pass the model ID from the active foreground turn. Read it locally in the foreground shell with swarx current-model --lead-agent codex (or agy)."),
 			"brief":            strProp("Assignment brief stating ownership, boundaries, and acceptance criteria."),
-			"worktree":         enumProp("Override worktree mode for this worker.", "auto", "on", "off"),
+			"worktree":         enumProp("Override worktree mode for this worker. Omit to inherit the task mode.", "auto", "on", "off"),
 			"verifier":         strProp("Optional paired verifier worker name for verification routing."),
 		}, []string{"task_id", "name", "role", "brief"}),
 	}, s.handleSwarmSpawn)
@@ -79,7 +90,7 @@ func (s *Server) registerLeadTools() {
 
 	s.registerTool(Tool{
 		Name:        "swarm_status",
-		Description: "Fetch the current task snapshot (task metadata, workers, and pending permissions).",
+		Description: "Fetch the current task snapshot, including pending permissions and each worker's working directory and recorded worktree decision.",
 		InputSchema: objectSchema(map[string]any{
 			"task_id": strProp("Task ID."),
 		}, []string{"task_id"}),
@@ -106,15 +117,28 @@ func (s *Server) registerLeadTools() {
 	}, s.handleSwarmInbox)
 
 	s.registerTool(Tool{
-		Name:        "swarm_post",
-		Description: "Append a message to the task message board as the foreground lead.",
+		Name:        "swarm_assign",
+		Description: "Give one available member in the current task round a new implementation or independent review deliverable. Include the deliverable and acceptance criteria in body. Use swarm_post for coordination or follow-up on existing work.",
 		InputSchema: objectSchema(map[string]any{
-			"task_id":    strProp("Task ID."),
-			"body":       strProp("Message body."),
-			"recipients": strArrayProp("Only recipients control routing and wakeups. Use current worker names/IDs, lead, user, all, verifiers, fixers or generals. Omit or pass [] for a board-only note. Body @names are plain text."),
-			"kind":       enumProp("Board post kind (defaults to 'progress').", "brief", "progress", "submit_verify", "verify_pass", "verify_fail", "clarification", "reply", "escalation", "monitor_ping"),
-			"ref_sha":    strProp("Optional git commit SHA reference."),
-			"metadata":   map[string]any{"type": "object", "description": "Optional structured metadata."},
+			"task_id":         strProp("Task ID."),
+			"member":          strProp("One available member name or ID in the current task round."),
+			"assignment_type": enumProp("Type of deliverable.", "implementation", "review"),
+			"body":            strProp("Deliverable and acceptance criteria."),
+			"ref_sha":         strProp("Optional Git commit SHA reference for an implementation assignment. Swarx records the current workspace version for a review assignment."),
+		}, []string{"task_id", "member", "assignment_type", "body"}),
+	}, s.handleSwarmAssign)
+
+	s.registerTool(Tool{
+		Name:        "swarm_post",
+		Description: "Post to the task board as the foreground lead. Use progress for coordination or follow-up, and swarm_assign to give an existing member a new deliverable.",
+		InputSchema: objectSchema(map[string]any{
+			"task_id":         strProp("Task ID."),
+			"body":            strProp("Message body."),
+			"recipients":      strArrayProp("Only recipients control routing and wakeups. An assignment requires one available current worker name or ID. Other posts accept worker names/IDs, lead, user, all, verifiers, fixers or generals. Omit for a board-only note. Body @names are plain text."),
+			"kind":            enumProp("Board post kind (defaults to 'progress').", "brief", "progress", "assignment", "clarification", "reply", "escalation", "monitor_ping"),
+			"assignment_type": enumProp("Required for an assignment. Choose implementation for a new change or review for independent review.", "implementation", "review"),
+			"ref_sha":         strProp("Optional Git commit SHA reference for a message or implementation assignment. Swarx records the current workspace version for a review assignment."),
+			"metadata":        map[string]any{"type": "object", "description": "Optional structured metadata."},
 		}, []string{"task_id", "body"}),
 	}, s.handleSwarmPost)
 
@@ -371,14 +395,49 @@ func (s *Server) handleSwarmInbox(ctx context.Context, raw json.RawMessage) (any
 	return s.backend.Inbox(ctx, args.TaskID, args.MemberID)
 }
 
+func (s *Server) handleSwarmAssign(ctx context.Context, raw json.RawMessage) (any, error) {
+	var args struct {
+		TaskID         string                  `json:"task_id"`
+		Member         string                  `json:"member"`
+		AssignmentType protocol.AssignmentType `json:"assignment_type"`
+		Body           string                  `json:"body"`
+		RefSHA         string                  `json:"ref_sha"`
+	}
+	if err := decodeArgs(raw, &args); err != nil {
+		return nil, err
+	}
+	args.TaskID = resolveMCPTaskID(args.TaskID)
+	if args.TaskID == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
+	}
+	if strings.TrimSpace(args.Member) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "member is required")
+	}
+	if !args.AssignmentType.Valid() {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "assignment_type must be implementation or review")
+	}
+	if strings.TrimSpace(args.Body) == "" {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "body is required")
+	}
+	return s.backend.PostMessage(ctx, args.TaskID, protocol.PostMessageRequest{
+		AuthorID:       protocol.MemberLead,
+		Kind:           protocol.PostAssignment,
+		AssignmentType: args.AssignmentType,
+		Recipients:     []string{args.Member},
+		Body:           args.Body,
+		RefSHA:         args.RefSHA,
+	})
+}
+
 func (s *Server) handleSwarmPost(ctx context.Context, raw json.RawMessage) (any, error) {
 	var args struct {
-		TaskID     string            `json:"task_id"`
-		Kind       protocol.PostKind `json:"kind"`
-		Recipients []string          `json:"recipients"`
-		RefSHA     string            `json:"ref_sha"`
-		Body       string            `json:"body"`
-		Metadata   map[string]any    `json:"metadata"`
+		TaskID         string                  `json:"task_id"`
+		Kind           protocol.PostKind       `json:"kind"`
+		AssignmentType protocol.AssignmentType `json:"assignment_type"`
+		Recipients     []string                `json:"recipients"`
+		RefSHA         string                  `json:"ref_sha"`
+		Body           string                  `json:"body"`
+		Metadata       map[string]any          `json:"metadata"`
 	}
 	if err := decodeArgs(raw, &args); err != nil {
 		return nil, err
@@ -398,12 +457,13 @@ func (s *Server) handleSwarmPost(ctx context.Context, raw json.RawMessage) (any,
 		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "invalid post kind %q", kind)
 	}
 	return s.backend.PostMessage(ctx, args.TaskID, protocol.PostMessageRequest{
-		AuthorID:   protocol.MemberLead,
-		Kind:       kind,
-		Recipients: args.Recipients,
-		RefSHA:     args.RefSHA,
-		Body:       args.Body,
-		Metadata:   args.Metadata,
+		AuthorID:       protocol.MemberLead,
+		Kind:           kind,
+		AssignmentType: args.AssignmentType,
+		Recipients:     args.Recipients,
+		RefSHA:         args.RefSHA,
+		Body:           args.Body,
+		Metadata:       args.Metadata,
 	})
 }
 

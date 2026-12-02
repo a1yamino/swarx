@@ -133,6 +133,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return a.cmdCurrentModel(&globals, subArgs)
 	case "spawn":
 		return a.cmdSpawn(ctx, &globals, subArgs)
+	case "assign":
+		return a.cmdAssign(ctx, &globals, subArgs)
 	case "wait":
 		return a.cmdWait(ctx, &globals, subArgs)
 	case "inbox":
@@ -298,6 +300,7 @@ Commands:
   create         Create a new swarm task (alias: create-task)
   current-model  Read the model ID of the active foreground turn
   spawn          Spawn a background worker on a task
+  assign         Give one existing member an implementation or review assignment
   wait           Wait for the next actionable swarm event or heartbeat
   inbox          Fetch unread events, pending permissions, and waiting merges
   post           Append a message to a task's message board

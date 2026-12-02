@@ -51,22 +51,25 @@ Codex 驱动支持时，Swarx 将默认自动复核模式切至同等沙箱的�
 
 ## 等待事件
 
-- `swarm_post` 和 `worker_post` 仅按 `recipients` 投递，CLI 对应 `swarx post --to`。支持本轮成员名或 ID、`lead`、`user`、`all` 及角色组。省略或传空列表仅留记录，正文中的 `@name` 不会唤醒成员。
+- 普通的 `swarm_post` 和 `worker_post` 消息按 `recipients` 投递，CLI 对应 `swarx post --to`。普通消息支持本轮成员名或 ID、`lead`、`user`、`all` 及角色组。省略或传空列表仅留记录，正文中的 `@name` 不会唤醒成员。负责人追加交付时使用 `swarm_assign`（CLI 对应 `swarx assign`），指定一名本轮可行动的成员，并填写 `assignment_type="implementation"` 或 `"review"`。
+- 实施成员送验时，将工单序号传给 `worker_submit_verify(assignment_seq=...)`。Swarx 自动选择验证员，缺少验证员时交负责人签收。验证员打回时，原成员按原工单号复交；专人验收或返工期间，同一共享目录的下一份正式实施须等复验通过。
+- 复核工单发布时记录任务目录及工作区指纹。复核成员检查该目录，通过 `worker_post(assignment_seq=..., result="pass"|"fail", body=...)` 提交结论和证据，回执自动通知负责人。如果收到重查通知，按通知绑定的版本重新检查，使用原 `assignment_seq`，并传 `review_seq` 指明该通知的消息板序号（CLI 对应 `swarx post --assignment-seq SEQ --review-seq RECHECK_SEQ --result pass|fail`）。
+- `swarm_status` 的 `pending_assignments` 列出未交付的实施工单和未通过的复核工单。提交回执和普通完工都会核对工作区指纹。如果版本已变化，系统拒绝将旧复核用于当前工作区，并向原复核成员发布重查通知。重复尝试会复用仍有效的通知。
 - `board_message`：收到直接发给 `@lead` 的消息板新帖，核对发件人、内容和关联 SHA，按需回复、调度成员或直接采纳结果。
 - `monitor_ping`：来自 `@monitor` 的静默提醒，通常提示全队长时间无进展或某成员可能卡住；先用 `swarm_status` 和 `swarm_board` 检查现场，再决定催办，或通过 `swarm_worker` 执行 `stop`、`retry` 或 `switch_profile`。
 - `clarification_requested`：依据已有约定用 `swarm_reply` 回复；需要用户取舍时再询问。
 - `rework_escalated` 或 `merge_conflict`：查看消息板、失败记录和 diff，保留送验版本，向用户说明需要决定的事项。
 - `heartbeat`：检查成员状态、收件箱和消息板。配额耗尽或驱动出错时，可按预设的已授权 fallback，或经用户同意，用 `swarm_worker(action="switch_profile", ...)` 续跑。
-- `ready_for_lead`：核对任务目标、变更、验证结果和合入状态；仍有遗漏时通过 `swarm_post` 退回相应成员。只读任务可根据成员回帖直接验收。
+- `ready_for_lead`：核对任务目标、变更、验证结果和合入状态；原交付需要修订时用 `swarm_post` 通知原成员，并保留原工单号；独立的后续交付用 `swarm_assign` 派工。只读任务可根据成员回帖直接验收。
 
 ## 处理结单冲突
 
-`complete` 返回仍在工作的成员或待验帖时，先按序号读取原帖及之后的正式回执。指定给验证员的送验由验证员完成。直接路由给负责人的送验，经实际核验可用 `--accept-submit SEQ --reason "依据"` 签收，多份可重复传参。存在遗留且明确决定中断时，用 `--interrupt --reason "中断原因与遗留事项"` 并向用户披露。`--force-cleanup` 独立控制工作树清理。正常任务结单后可以继续使用前台终端。
+`complete` 返回仍在工作的成员或待验帖时，先按序号读取原帖及之后的正式回执。指定给验证员的送验由验证员完成。直接路由给负责人的送验，经实际核验可用 `--accept-submit SEQ --reason "依据"` 签收，多份可重复传参。同一共享目录连续送验时，逐条签收已核验的交付。较新的全仓送验可作为最终版本依据，结单记录保留它覆盖的送验序号；旧交付声明的输入范围单独校验。存在遗留且明确决定中断时，用 `--interrupt --reason "中断原因与遗留事项"` 并向用户披露。`--force-cleanup` 独立控制工作树清理。正常任务结单后可以继续使用前台终端。
 
 ## 重开已完工任务（第 N 轮协作）
 
 用户在同一会话对已完工任务追加需求时，无需放弃原任务：
 
-- 使用 `swarm_reopen`（CLI 对应 `swarx reopen --task TASK_ID [--reason ...] [--goal ...]`）开启下一轮协作，`task.round` 递增并在消息板写入 `task_reopened` 分隔帖；也可对已完工任务直接执行 `swarm_spawn` / `swarm_post` / `retry` 或 `reuse_task_id`，系统会自动重开进入新轮次。
+- 使用 `swarm_reopen`（CLI 对应 `swarx reopen --task TASK_ID [--reason ...] [--goal ...]`）开启下一轮协作，`task.round` 递增并在消息板写入 `task_reopened` 分隔帖；也可对已完工任务直接执行 `swarm_spawn` / 普通 `swarm_post` / `retry` 或 `reuse_task_id`，系统会自动重开进入新轮次。调用 `swarm_assign` 前，先让收件人成为当前轮成员。
 - 新轮次允许重新派出与上一轮同名的成员（如 `@fixer`、`@verifier`），上一轮历史记录与已停止成员保留在原轮次，不会被 `@all`、收件箱或送验签名交叉污染。
 - 失败（`failed`）或已取消（`cancelled`）的任务属于不可逆终态，须另建新任务。

@@ -28,12 +28,77 @@ func (s *Store) AppendOpenTaskBoardPost(ctx context.Context, post protocol.Board
 	})
 }
 
+// AppendWorkflowPost checks the open round, member state, and board history
+// in the same write transaction as the workflow post.
+func (s *Store) AppendWorkflowPost(ctx context.Context, post protocol.BoardPost, check func(*protocol.BoardPost, int, []protocol.Worker, []protocol.BoardPost) error) (protocol.BoardPost, error) {
+	return s.appendBoardPost(ctx, post, func(conn *sql.Conn, post *protocol.BoardPost) error {
+		round, err := requireTaskOpenRound(ctx, conn, post.TaskID)
+		if err != nil {
+			return err
+		}
+		workers, err := listWorkers(ctx, conn, post.TaskID)
+		if err != nil {
+			return err
+		}
+		posts, err := listBoardPosts(ctx, conn, post.TaskID, 0, 0)
+		if err != nil {
+			return err
+		}
+		return check(post, round, workers, posts)
+	})
+}
+
+// AppendSubmission records the worker's new anchor and withdraws its previous
+// merge approval only after the current assignment and round have been checked.
+func (s *Store) AppendSubmission(ctx context.Context, post protocol.BoardPost, worker protocol.Worker, check func([]protocol.Worker, []protocol.BoardPost) error) (protocol.BoardPost, error) {
+	return s.appendBoardPost(ctx, post, func(conn *sql.Conn, post *protocol.BoardPost) error {
+		round, err := requireTaskOpenRound(ctx, conn, post.TaskID)
+		if err != nil {
+			return err
+		}
+		if worker.Round != round {
+			return protocol.NewError(protocol.ErrConflict, "submission belongs to a previous collaboration round")
+		}
+		workers, err := listWorkers(ctx, conn, post.TaskID)
+		if err != nil {
+			return err
+		}
+		posts, err := listBoardPosts(ctx, conn, post.TaskID, 0, 0)
+		if err != nil {
+			return err
+		}
+		if err := check(workers, posts); err != nil {
+			return err
+		}
+		_, err = conn.ExecContext(ctx, `UPDATE workers SET worktree_path=?, branch_name=?, base_sha=?, head_sha=?, verified_sha='', updated_at=? WHERE id=? AND task_id=?`,
+			worker.WorktreePath, worker.BranchName, worker.BaseSHA, worker.HeadSHA, formatTime(post.CreatedAt), worker.ID, post.TaskID)
+		if err != nil {
+			return err
+		}
+		return deleteWaitingMerge(ctx, conn, post.TaskID, worker.ID)
+	})
+}
+
 // AppendVerificationReport writes the verdict and its effects on merge eligibility together.
-func (s *Store) AppendVerificationReport(ctx context.Context, workerID string, post protocol.BoardPost) (protocol.BoardPost, int, error) {
+func (s *Store) AppendVerificationReport(ctx context.Context, workerID string, post protocol.BoardPost, check func(int, []protocol.Worker, []protocol.BoardPost) error) (protocol.BoardPost, int, error) {
 	var reworkCount int
 	report, err := s.appendBoardPost(ctx, post, func(conn *sql.Conn, post *protocol.BoardPost) error {
-		if err := requireTaskOpen(ctx, conn, post.TaskID); err != nil {
+		round, err := requireTaskOpenRound(ctx, conn, post.TaskID)
+		if err != nil {
 			return err
+		}
+		if check != nil {
+			workers, err := listWorkers(ctx, conn, post.TaskID)
+			if err != nil {
+				return err
+			}
+			posts, err := listBoardPosts(ctx, conn, post.TaskID, 0, 0)
+			if err != nil {
+				return err
+			}
+			if err := check(round, workers, posts); err != nil {
+				return err
+			}
 		}
 		switch post.Kind {
 		case protocol.PostVerifyPass:
@@ -110,15 +175,15 @@ func (s *Store) appendBoardPost(ctx context.Context, post protocol.BoardPost, be
 		post.CreatedAt = time.Now().UTC()
 	}
 
-	recipJSON, err := marshalStringSlice(post.Recipients)
-	if err != nil {
-		return protocol.BoardPost{}, err
-	}
-	err = s.withWriteTx(ctx, func(conn *sql.Conn) error {
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
 		if beforeInsert != nil {
 			if err := beforeInsert(conn, &post); err != nil {
 				return err
 			}
+		}
+		recipJSON, err := marshalStringSlice(post.Recipients)
+		if err != nil {
+			return err
 		}
 		metaJSON := "{}"
 		if len(post.Metadata) > 0 {
@@ -136,7 +201,7 @@ func (s *Store) appendBoardPost(ctx context.Context, post protocol.BoardPost, be
 			return err
 		}
 		post.Seq = nextSeq
-		_, err := conn.ExecContext(ctx, `
+		_, err = conn.ExecContext(ctx, `
 INSERT INTO board_posts(
 	id, task_id, seq, author_id, kind, recipients_json, ref_sha, body, metadata_json, created_at
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
