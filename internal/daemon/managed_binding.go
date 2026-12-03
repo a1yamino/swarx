@@ -11,9 +11,6 @@ import (
 )
 
 func (s *Server) maybeBindManagedSession(r *http.Request, taskID string) {
-	if s.ptyMgr == nil {
-		return
-	}
 	raw := r.Header.Get(protocol.HeaderManagedSession)
 	if raw == "" {
 		return
@@ -24,11 +21,11 @@ func (s *Server) maybeBindManagedSession(r *http.Request, taskID string) {
 		r.Header.Get(protocol.HeaderLeadSource) != "pty:"+evidence.PTYID {
 		return
 	}
-	terminal, ok := s.ptyMgr.Get(evidence.PTYID)
-	if !ok {
+	host, err := s.terminalHost(r.Context(), false)
+	if err != nil || host == nil {
 		return
 	}
-	if err := terminal.ObserveManagedBinding(taskID, evidence, func(binding protocol.SessionBinding) (bool, error) {
+	if err := host.ObserveManagedBinding(r.Context(), evidence.PTYID, taskID, evidence, func(binding protocol.SessionBinding) (bool, error) {
 		stored, err := s.coord.RecordManagedBinding(r.Context(), binding)
 		if err == nil && stored {
 			tabID := strings.TrimSpace(evidence.TabID)
@@ -47,31 +44,8 @@ func (s *Server) syncManagedBindingToTab(ctx context.Context, tabID string, bind
 	if s.store == nil || binding.ExternalSessionID == "" {
 		return
 	}
-	var (
-		tab protocol.AgentTab
-		err error
-	)
-	if tabID != "" {
-		tab, err = s.store.GetAgentTab(ctx, tabID)
-	} else {
-		tab, err = s.store.GetAgentTabByPTYSession(ctx, binding.PTYSessionID)
-	}
-	if err != nil {
-		return
-	}
-	// Only populate or refresh matching external session metadata so an automatic
-	// background sync never clears active_task_id via UpdateAgentTabSession's /new check.
-	if tab.ExternalSessionID != "" && tab.ExternalSessionID != binding.ExternalSessionID {
-		return
-	}
-	updated, _, uerr := s.store.UpdateAgentTabSession(ctx, tab.ID, protocol.BindTabSessionRequest{
-		Provider:          binding.Provider,
-		PTYSessionID:      binding.PTYSessionID,
-		ExternalSessionID: binding.ExternalSessionID,
-		Cwd:               binding.Cwd,
-		ResumeArgv:        binding.ResumeArgv,
-	})
-	if uerr == nil {
+	updated, err := s.store.SyncManagedTab(ctx, tabID, binding)
+	if err == nil && updated.RecoveryPTYID == binding.PTYSessionID {
 		s.coord.Events().PublishStream(protocol.StreamTabUpdated, updated.ActiveTaskID, updated)
 	}
 }

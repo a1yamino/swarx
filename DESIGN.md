@@ -39,7 +39,7 @@ Swarx 是一个本地多智能体协作运行时与工作台。核心采用 **Sk
 
 | 角色 | 运行方式 | 约束与交互行为 |
 | --- | --- | --- |
-| 前台负责人 | 直接运行官方交互式 CLI（不走 ACP）。纯 Skill 模式下运行在用户当前客户端内；桌面端由 `swarxd` 托管 PTY 并映射到内嵌 Ghostty，关窗不中断。 | 绝不向 PTY 盲注字符，也不抓取终端输出。负责人通过 `SKILL.md` 引导，调用 Swarx 提供的 MCP 工具或本地 CLI 完成派工、等待事件、收件与完工判定。 |
+| 前台负责人 | 直接运行官方交互式 CLI（不走 ACP）。纯 Skill 模式下运行在用户当前客户端内；桌面端经 `swarxd` 连接独立宿主持有的 PTY，并映射到内嵌 Ghostty。关窗或重启 daemon 后可接回原进程。 | 终端宿主读取输出用于显示、附着和活动提示。负责人通过 `SKILL.md` 引导，调用 Swarx 提供的 MCP 工具或本地 CLI 完成派工、等待事件、收件与完工判定。 |
 | 后台成员 | 由 `swarxd` 通过 Go 原生 ACP Client 统一驱动合规的官方/社区 ACP Server（首版打透 `agy acp` 与 `codex-acp`，按配置扩展 `pi-acp`、`claude-code-acp` 等；保留非 ACP / `acpx` 兼容适配位）。 | 提示词软约束成员不自建子代理，但允许成员按需自行完成其子任务。每个成员拥有独立会话；活动视图为**只读**（展示当前任务、工具调用、改动、测试结果与阻塞原因），开放运维操作：停止、重试、以及配额耗尽或驱动异常时在保留任务上下文的前提下切换模型/驱动续跑。 |
 
 ## 可用成员配置（Profiles）
@@ -73,11 +73,11 @@ Swarx 是一个本地多智能体协作运行时与工作台。核心采用 **Sk
 ## 持久化与首版技术实现
 
 - **工作区与持久化**：一个工作区对应一个项目目录，可容纳多项任务。每项任务保存目标、用户约定、负责人信息、成员会话、worktree 映射、消息板与成员游标、改动、验证证据及审批记录，统一存入 `swarxd` 管理的 SQLite；代码与产物保留在对应工作目录。
-- **常驻运行**：关闭桌面窗口或退出外部客户端后，`swarxd` 继续推进后台在途任务，并保持由其托管的前台 PTY 存活；重开客户端自动接回进度、收件箱与待确认队列。
+- **常驻运行**：关闭桌面窗口或退出外部客户端后，`swarxd` 继续推进后台在途任务。前台 PTY 由独立进程托管，重启 daemon 后能接回仍在运行的 Shell、编辑器或 Agent。重开客户端可读取任务进度和收件箱。[终端保留](docs/terminal-retention.md)
 - **纯 Go 单栈**（Go Module：`github.com/a1yamino/swarx`）：
-  - `swarxd`：由 `swarx daemon` 启动的本地守护进程，负责 Go 原生 ACP Client（`codex-acp` 优先调用 `PATH` 中已安装版本，缺失时自动回退 `npx -y --package=@agentclientprotocol/codex-acp -- codex-acp`）、PTY 会话托管、消息板调度、按需 worktree 管理、确定性规则引擎与 SQLite 存储。
+  - `swarxd`：由 `swarx daemon` 启动的本地守护进程，负责 Go 原生 ACP Client（`codex-acp` 优先调用 `PATH` 中已安装版本，缺失时自动回退 `npx -y --package=@agentclientprotocol/codex-acp -- codex-acp`）、终端宿主连接、消息板调度、按需 worktree 管理、确定性规则引擎与 SQLite 存储。
   - `swarx`：薄 CLI 与内置 MCP Server，供用户命令行运维及外部 Agent 客户端通过 Skill 调用。
-  - MyGo Native GUI：基于 `egoist/mygo` 原生 GPU UI（`plugins/terminal` 通过自定义 `Conn` / `Mirror` 同步画面防光标错位，对接 `swarxd` 托管的 PTY 实现内嵌 Ghostty；`ui/markdown` 渲染活动流与 Diff；配合系统托盘，macOS 原生系统通知需以 `.app` bundle 形态发布启用）。
+  - MyGo Native GUI：基于 `egoist/mygo` 原生 GPU UI（`plugins/terminal` 通过自定义 `Conn` / `Mirror` 同步画面防光标错位，经 `swarxd` 连接独立宿主的 PTY 实现内嵌 Ghostty；`ui/markdown` 渲染活动流与 Diff；配合系统托盘，macOS 原生系统通知需以 `.app` bundle 形态发布启用）。
 
 ## 首版前置验证与验收
 

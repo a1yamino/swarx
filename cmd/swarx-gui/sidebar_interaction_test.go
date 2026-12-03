@@ -128,6 +128,113 @@ func TestPureAgentTabRailAttachmentAndDecoupledSwarmSwitcher(t *testing.T) {
 	})
 }
 
+func TestCreatingConversationFromStandaloneTabKeepsExactSelection(t *testing.T) {
+	cli := startLeadTestDaemon(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	workspace := t.TempDir()
+	makeTab := func(title, taskID string) (protocol.AgentTab, string) {
+		t.Helper()
+		tab, err := cli.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{
+			WorkspacePath: workspace, Cwd: workspace, Title: title, Provider: "shell", ActiveTaskID: taskID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pty, err := cli.CreatePTYSession(ctx, protocol.CreatePTYRequest{
+			WorkspacePath: workspace, Cwd: workspace, TabID: tab.ID, TaskID: taskID, Command: "/bin/cat",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return *tab, pty.Session.ID
+	}
+	standalone, standalonePTY := makeTab("普通终端", "")
+	wb := NewWorkbench(cli, workspace, "/bin/sh")
+	defer wb.DetachPTY()
+	if err := wb.RefreshAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	streamDone := make(chan struct{})
+	go func() {
+		defer close(streamDone)
+		wb.RunEventLoop(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-streamDone
+	}()
+	view := ui.NewTester(wb.View, 1380, 800)
+	waitUI(t, view, "the standalone tab is selected and attached", func() bool {
+		return wb.uiActiveTabID == standalone.ID && wb.uiTaskID == "" && wb.uiSessionID == standalonePTY
+	})
+	if err := view.Click("新对话"); err != nil {
+		t.Fatal(err)
+	}
+	waitUI(t, view, "the conversation form is ready", func() bool {
+		return wb.page == pageNewTask && view.HasText("开始对话")
+	})
+	if err := view.Click("开始对话"); err != nil {
+		t.Fatal(err)
+	}
+	waitUI(t, view, "the newly created conversation owns the selection and terminal", func() bool {
+		return wb.page == pageWorkbench && wb.uiTaskID != "" && wb.uiActiveTabID != standalone.ID &&
+			wb.uiSessionID != "" && wb.uiSessionID != standalonePTY
+	})
+	taskID, conversationPTY := wb.uiTaskID, wb.uiSessionID
+	active, err := cli.ListPTYSessions(ctx, client.ListPTYFilter{TaskID: taskID})
+	if err != nil || len(active.Sessions) != 1 || active.Sessions[0].ID != conversationPTY {
+		t.Fatalf("expected one PTY for the conversation, got %+v, %v", active, err)
+	}
+	conversationTabID := active.Sessions[0].TabID
+	if conversationTabID == "" {
+		t.Fatalf("new conversation PTY %q has no stable tab", conversationPTY)
+	}
+	waitUI(t, view, "the tab event adopts the already attached conversation terminal", func() bool {
+		return wb.uiActiveTabID == conversationTabID && wb.uiTaskID == taskID && wb.uiSessionID == conversationPTY
+	})
+	neighbor, neighborPTY := makeTab("同任务的另一个终端", taskID)
+	waitUI(t, view, "the neighbor's events do not replace the selected terminal", func() bool {
+		return view.HasText(neighbor.Title) && wb.uiActiveTabID == conversationTabID && wb.uiSessionID == conversationPTY
+	})
+	if err := view.Click(neighbor.Title); err != nil {
+		t.Fatal(err)
+	}
+	waitUI(t, view, "clicking the neighbor selects its exact instance", func() bool {
+		return wb.uiActiveTabID == neighbor.ID && wb.uiTaskID == taskID && wb.uiSessionID == neighborPTY
+	})
+	wb.selectTask(taskID)
+	if err := wb.RefreshAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	view.Frame()
+	if wb.uiActiveTabID != neighbor.ID || wb.uiSessionID != neighborPTY {
+		t.Fatalf("refresh replaced selected tab or instance: %q %q", wb.uiActiveTabID, wb.uiSessionID)
+	}
+	if _, err := cli.EndAgentTab(ctx, neighbor.ID); err != nil {
+		t.Fatal(err)
+	}
+	waitUI(t, view, "an ended tab does not attach to an active neighbor on the same task", func() bool {
+		return wb.uiActiveTabID == neighbor.ID && wb.uiSessionID == "" && wb.uiTerm == nil
+	})
+	if err := wb.RefreshAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	view.Frame()
+	if wb.uiActiveTabID != neighbor.ID || wb.uiTerm != nil {
+		t.Fatalf("refresh rebound the ended tab to a live PTY: %q %q", wb.uiActiveTabID, wb.uiSessionID)
+	}
+	remaining, err := cli.ListPTYSessions(ctx, client.ListPTYFilter{TaskID: taskID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, session := range remaining.Sessions {
+		if session.Status == protocol.PTYRunning && session.ID != conversationPTY {
+			t.Fatalf("selection or refresh started a new instance: %+v", remaining.Sessions)
+		}
+	}
+}
+
 func TestWorktreeProjectRailActions(t *testing.T) {
 	ctx := context.Background()
 	state, err := os.MkdirTemp("/tmp", "swarx-rail-")

@@ -409,6 +409,7 @@ func (m *Manager) StartRequestWithWorkspace(req protocol.CreatePTYRequest, id, w
 		TabID:       req.TabID,
 		Command:     req.Command,
 		Args:        req.Args,
+		Argv:        req.Argv,
 		Cwd:         cwd,
 		Env:         req.Env,
 		Cols:        req.Cols,

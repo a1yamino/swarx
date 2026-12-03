@@ -11,13 +11,31 @@ import (
 // foreground program. Deduplicate per process and conversation so clearing
 // a binding is not undone by another call from the same conversation.
 func (s *Session) ObserveManagedBinding(taskID string, evidence protocol.ManagedSession, record func(protocol.SessionBinding) (bool, error)) error {
+	binding, pid := s.managedBindingCandidate(taskID, evidence)
+	if binding == nil {
+		return nil
+	}
+	s.managedBindingMu.Lock()
+	defer s.managedBindingMu.Unlock()
+	if s.lastManagedPID == pid && s.lastManagedID == binding.ExternalSessionID {
+		return nil
+	}
+	stored, err := record(*binding)
+	if stored {
+		s.lastManagedPID = pid
+		s.lastManagedID = binding.ExternalSessionID
+	}
+	return err
+}
+
+func (s *Session) managedBindingCandidate(taskID string, evidence protocol.ManagedSession) (*protocol.SessionBinding, int) {
 	taskID = strings.TrimSpace(taskID)
 	if taskID == "" || s.TaskID() != taskID || s.id != evidence.PTYID || !s.IsAlive() {
-		return nil
+		return nil, 0
 	}
 	pid, argv := s.foregroundProgram()
 	if len(argv) == 0 {
-		return nil
+		return nil, 0
 	}
 	binding := protocol.SessionBinding{TaskID: taskID, PTYSessionID: s.id, Cwd: s.cwd}
 	switch filepath.Base(argv[0]) {
@@ -40,20 +58,10 @@ func (s *Session) ObserveManagedBinding(taskID string, evidence protocol.Managed
 			setCodexBinding(&binding, evidence.CodexID, argv[2:])
 		}
 	}
-	if !validManagedSessionID(binding.ExternalSessionID) {
-		return nil
+	if binding.ExternalSessionID == "" || protocol.NativeResumeID(binding.ResumeArgv) != binding.ExternalSessionID {
+		return nil, 0
 	}
-	s.managedBindingMu.Lock()
-	defer s.managedBindingMu.Unlock()
-	if s.lastManagedPID == pid && s.lastManagedID == binding.ExternalSessionID {
-		return nil
-	}
-	stored, err := record(binding)
-	if stored {
-		s.lastManagedPID = pid
-		s.lastManagedID = binding.ExternalSessionID
-	}
-	return err
+	return &binding, pid
 }
 
 func setCodexBinding(binding *protocol.SessionBinding, id string, args []string) {
@@ -63,16 +71,4 @@ func setCodexBinding(binding *protocol.SessionBinding, id string, args []string)
 	binding.Provider = protocol.AgentCodex
 	binding.ExternalSessionID = id
 	binding.ResumeArgv = []string{"codex", "resume", id}
-}
-
-func validManagedSessionID(id string) bool {
-	if id == "" || len(id) > 128 || strings.HasPrefix(id, "-") || id == "." || id == ".." {
-		return false
-	}
-	for _, ch := range id {
-		if !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.", ch) {
-			return false
-		}
-	}
-	return true
 }

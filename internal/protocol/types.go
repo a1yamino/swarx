@@ -158,6 +158,8 @@ type PTYActivity struct {
 // AgentTab represents an independent interactive terminal or CLI agent tab inside
 // a workspace, decoupled from Swarm collaboration tasks until dynamically bound.
 type AgentTab struct {
+	// RecoveryPTYID identifies the instance which verified this tab's native resume data.
+	RecoveryPTYID     string    `json:"-"`
 	ID                string    `json:"id"`
 	WorkspaceID       string    `json:"workspace_id"`
 	Title             string    `json:"title"`
@@ -169,6 +171,10 @@ type AgentTab struct {
 	ActiveTaskID      string    `json:"active_task_id,omitempty"`
 	Pinned            bool      `json:"pinned,omitempty"`
 	Archived          bool      `json:"archived,omitempty"`
+	KeepAfterLoss     bool      `json:"keep_after_loss"`
+	TerminalStatus    PTYStatus `json:"terminal_status,omitempty"`
+	ExitCode          *int      `json:"exit_code,omitempty"`
+	RecoveryError     string    `json:"recovery_error,omitempty"`
 	CreatedAt         time.Time `json:"created_at"`
 	UpdatedAt         time.Time `json:"updated_at"`
 }
@@ -176,18 +182,21 @@ type AgentTab struct {
 // PTYSession records a foreground interactive CLI session hosted by swarxd
 // and shared between the MyGo desktop GUI and `swarx attach`.
 type PTYSession struct {
-	ID          string       `json:"id"`
-	WorkspaceID string       `json:"workspace_id"`
-	TaskID      string       `json:"task_id,omitempty"`
-	TabID       string       `json:"tab_id,omitempty"`
-	Command     string       `json:"command"`
-	Cwd         string       `json:"cwd"`
-	Cols        int          `json:"cols,omitempty"`
-	Rows        int          `json:"rows,omitempty"`
-	Status      PTYStatus    `json:"status"`
-	CreatedAt   time.Time    `json:"created_at"`
-	Recovery    *PTYRecovery `json:"recovery,omitempty"`
-	Activity    *PTYActivity `json:"activity,omitempty"`
+	// NativeResumeArgv is present only for a recognized native resume launch.
+	NativeResumeArgv []string     `json:"native_resume_argv,omitempty"`
+	ID               string       `json:"id"`
+	WorkspaceID      string       `json:"workspace_id"`
+	TaskID           string       `json:"task_id,omitempty"`
+	TabID            string       `json:"tab_id,omitempty"`
+	Command          string       `json:"command"`
+	Cwd              string       `json:"cwd"`
+	LastLocalCwd     string       `json:"last_local_cwd,omitempty"` // Most recent directory observed on the local root shell process.
+	Cols             int          `json:"cols,omitempty"`
+	Rows             int          `json:"rows,omitempty"`
+	Status           PTYStatus    `json:"status"`
+	CreatedAt        time.Time    `json:"created_at"`
+	Recovery         *PTYRecovery `json:"recovery,omitempty"`
+	Activity         *PTYActivity `json:"activity,omitempty"`
 }
 
 // PTYRecovery records what AGY reported rendering during this PTY's resume.

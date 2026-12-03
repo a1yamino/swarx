@@ -61,6 +61,7 @@ type StartOptions struct {
 	TabID           string
 	Command         string
 	Args            []string
+	Argv            []string
 	Cwd             string
 	Env             map[string]string
 	Cols            int
@@ -200,9 +201,17 @@ func (m *Manager) Start(opts StartOptions) (*Session, error) {
 		opts.CellH = defaultCellH
 	}
 
-	argv, cmdDisplay := resolveCommand(opts.Command, opts.Args)
+	argv := opts.Argv
+	executable, cmdDisplay := opts.Command, strings.Join(argv, " ")
 	if len(argv) == 0 {
+		argv, cmdDisplay = resolveCommand(opts.Command, opts.Args)
+		executable = ""
+	}
+	if len(argv) == 0 || argv[0] == "" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "empty PTY command")
+	}
+	if executable == "" {
+		executable = argv[0]
 	}
 
 	cwd := opts.Cwd
@@ -226,7 +235,8 @@ func (m *Manager) Start(opts StartOptions) (*Session, error) {
 		}
 	}
 
-	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd := exec.Command(executable, argv[1:]...)
+	cmd.Args[0] = argv[0]
 	cmd.Dir = cwd
 	cmd.Env = buildPTYEnv(ptyEnv)
 
@@ -509,6 +519,7 @@ type Session struct {
 
 	mu                 sync.Mutex // guards lifecycle status, activity & client registry
 	status             protocol.PTYStatus
+	lastLocalCwd       string
 	recovery           *protocol.PTYRecovery
 	exited             bool
 	exitCode           int
@@ -593,6 +604,7 @@ func (s *Session) Metadata() protocol.PTYSession {
 	s.mu.Lock()
 	status := s.status
 	taskID := s.taskID
+	lastLocalCwd := s.lastLocalCwd
 	var recovery *protocol.PTYRecovery
 	if s.recovery != nil {
 		snapshot := *s.recovery
@@ -601,19 +613,25 @@ func (s *Session) Metadata() protocol.PTYSession {
 	act := s.activitySnapshotLocked()
 	s.mu.Unlock()
 
+	var nativeArgv []string
+	if s.cmd != nil && protocol.NativeResumeID(s.cmd.Args) != "" && (s.cmd.Args[0] == s.cmd.Path || s.cmd.Args[0] == filepath.Base(s.cmd.Path)) {
+		nativeArgv = slices.Clone(s.cmd.Args)
+	}
 	return protocol.PTYSession{
-		Recovery:    recovery,
-		ID:          s.id,
-		WorkspaceID: s.workspaceID,
-		TaskID:      taskID,
-		TabID:       s.tabID,
-		Command:     s.command,
-		Cwd:         s.cwd,
-		Cols:        cols,
-		Rows:        rows,
-		Status:      status,
-		CreatedAt:   s.createdAt,
-		Activity:    &act,
+		NativeResumeArgv: nativeArgv,
+		Recovery:         recovery,
+		ID:               s.id,
+		WorkspaceID:      s.workspaceID,
+		TaskID:           taskID,
+		TabID:            s.tabID,
+		Command:          s.command,
+		Cwd:              s.cwd,
+		LastLocalCwd:     lastLocalCwd,
+		Cols:             cols,
+		Rows:             rows,
+		Status:           status,
+		CreatedAt:        s.createdAt,
+		Activity:         &act,
 	}
 }
 
@@ -1428,7 +1446,7 @@ func resolveCommand(command string, args []string) ([]string, string) {
 	if command == "" {
 		shell := os.Getenv("SHELL")
 		if shell == "" {
-			shell = "/bin/zsh"
+			shell = "/bin/sh"
 		}
 		return []string{shell, "-l"}, filepath.Base(shell) + " -l"
 	}
@@ -1455,6 +1473,9 @@ var strippedPTYEnvKeys = map[string]bool{
 	"FORCE_COLOR":                 true,
 	"CLICOLOR_FORCE":              true,
 	"TERM_PROGRAM":                true,
+	"SWARX_TASK_ID":               true,
+	"SWARX_TAB_ID":                true,
+	"SWARX_WORKER_TOKEN":          true,
 }
 
 func buildPTYEnv(extra map[string]string) []string {

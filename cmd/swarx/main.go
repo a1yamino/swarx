@@ -115,6 +115,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return a.succeed(globals, map[string]string{"version": Version}, func(w io.Writer) {
 			fmt.Fprintf(w, "swarx %s\n", Version)
 		})
+	case "__pty-holder":
+		return a.cmdPTYHolder(ctx, &globals, subArgs)
 	case "daemon":
 		return a.cmdDaemon(ctx, &globals, subArgs)
 	case "mcp":
@@ -167,6 +169,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return a.cmdReopen(ctx, &globals, subArgs)
 	case "attach":
 		return a.cmdAttach(ctx, &globals, subArgs)
+	case "term":
+		return a.cmdTerm(ctx, &globals, subArgs)
 	case "session":
 		return a.cmdSession(ctx, &globals, subArgs)
 	case "setup":
@@ -317,6 +321,7 @@ Commands:
   complete       Complete a task after final review
   reopen         Reopen a completed task into a new collaboration round
   attach         Attach raw terminal to a daemon-hosted foreground PTY session
+  term           Start, find, attach, keep, or end hosted terminals
   session        Bind, clear, or manage hooks for external CLI sessions on a task
   setup          Connect Codex, Antigravity, or Claude Code to Swarx on demand
   open           Open the desktop workbench (optionally focused on --task)

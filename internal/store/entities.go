@@ -812,6 +812,13 @@ func scanWorker(sc scanner) (protocol.Worker, error) {
 
 // --- PTY Sessions ---
 
+const ptySessionSelect = `
+SELECT pty.id, pty.workspace_id, pty.task_id, pty.command, pty.cwd, pty.cols, pty.rows,
+	pty.status, pty.created_at, pty.exit_code, pty.last_local_cwd,
+	COALESCE((SELECT tab.id FROM agent_tabs AS tab WHERE tab.pty_session_id = pty.id
+		ORDER BY tab.updated_at DESC, tab.id LIMIT 1), '')
+FROM pty_sessions AS pty`
+
 func (s *Store) CreatePTYSession(ctx context.Context, sess protocol.PTYSession) (protocol.PTYSession, error) {
 	if strings.TrimSpace(sess.WorkspaceID) == "" {
 		return protocol.PTYSession{}, protocol.NewError(protocol.ErrInvalidArgument, "pty workspace_id is required")
@@ -839,10 +846,10 @@ func (s *Store) CreatePTYSession(ctx context.Context, sess protocol.PTYSession) 
 
 	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
 		_, err := conn.ExecContext(ctx, `
-INSERT INTO pty_sessions(id, workspace_id, task_id, command, cwd, cols, rows, status, created_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+INSERT INTO pty_sessions(id, workspace_id, task_id, command, cwd, cols, rows, status, created_at, exit_code, last_local_cwd)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			sess.ID, sess.WorkspaceID, taskID, sess.Command, sess.Cwd, sess.Cols, sess.Rows,
-			string(sess.Status), formatTime(sess.CreatedAt),
+			string(sess.Status), formatTime(sess.CreatedAt), terminalExitCode(sess), sess.LastLocalCwd,
 		)
 		return err
 	})
@@ -850,9 +857,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 }
 
 func (s *Store) GetPTYSession(ctx context.Context, id string) (protocol.PTYSession, error) {
-	row := s.db.QueryRowContext(ctx, `
-SELECT id, workspace_id, task_id, command, cwd, cols, rows, status, created_at
-FROM pty_sessions WHERE id = ?`, id)
+	row := s.db.QueryRowContext(ctx, ptySessionSelect+` WHERE pty.id = ?`, id)
 	sess, err := scanPTYSession(row)
 	if err != nil {
 		return protocol.PTYSession{}, mapNotFound(err, "pty_session", id)
@@ -860,21 +865,83 @@ FROM pty_sessions WHERE id = ?`, id)
 	return sess, nil
 }
 
+// ListTrackedPTYs returns running or lost instances for reconciliation with
+// the terminal host. The host's inventory establishes which processes are alive.
+func (s *Store) ListTrackedPTYs(ctx context.Context) ([]protocol.PTYSession, error) {
+	return s.queryPTYSessions(ctx, ptySessionSelect+` WHERE pty.status IN (?, ?) ORDER BY RTRIM(pty.created_at, 'Z'), pty.id`,
+		protocol.PTYRunning, protocol.PTYLost)
+}
+
+// ListRecentPTYs returns exited or lost instances, newest starts first.
+// A positive limit caps the result.
+func (s *Store) ListRecentPTYs(ctx context.Context, workspaceID, taskID string, limit int) ([]protocol.PTYSession, error) {
+	if limit <= 0 {
+		limit = -1
+	}
+	return s.queryPTYSessions(ctx, ptySessionSelect+` WHERE pty.status IN (?1, ?2)
+		AND (?3 = '' OR pty.workspace_id = ?3) AND (?4 = '' OR pty.task_id = ?4)
+		ORDER BY RTRIM(pty.created_at, 'Z') DESC, pty.id DESC LIMIT ?5`,
+		protocol.PTYExited, protocol.PTYLost, workspaceID, taskID, limit)
+}
+
+func (s *Store) queryPTYSessions(ctx context.Context, query string, args ...any) ([]protocol.PTYSession, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var sessions []protocol.PTYSession
+	for rows.Next() {
+		session, err := scanPTYSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		sessions = append(sessions, session)
+	}
+	return sessions, rows.Err()
+}
+
 func (s *Store) UpdatePTYSessionStatus(ctx context.Context, id string, status protocol.PTYStatus) error {
-	if !status.Valid() {
-		return protocol.Errorf(protocol.ErrInvalidArgument, "invalid pty status %q", status)
+	return s.RecordTerminalState(ctx, protocol.PTYSession{ID: id, Status: status})
+}
+
+// RecordTerminalState updates a registered instance without modifying its task
+// binding. An exit can confirm a loss, and stale snapshots cannot reopen an instance.
+func (s *Store) RecordTerminalState(ctx context.Context, meta protocol.PTYSession) error {
+	if !meta.Status.Valid() {
+		return protocol.Errorf(protocol.ErrInvalidArgument, "invalid pty status %q", meta.Status)
+	}
+	var cols, rows any
+	if meta.Cols > 0 && meta.Rows > 0 {
+		cols, rows = meta.Cols, meta.Rows
 	}
 	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		res, err := conn.ExecContext(ctx, "UPDATE pty_sessions SET status = ? WHERE id = ?", string(status), id)
+		res, err := conn.ExecContext(ctx, `
+UPDATE pty_sessions SET
+	status = CASE
+		WHEN status = 'exited' OR (status = 'lost' AND ?1 = 'running') THEN status
+		ELSE ?1
+	END,
+	exit_code = COALESCE(exit_code, ?2),
+	cols = COALESCE(?3, cols), rows = COALESCE(?4, rows),
+	last_local_cwd = COALESCE(NULLIF(?5, ''), last_local_cwd)
+WHERE id = ?6`, meta.Status, terminalExitCode(meta), cols, rows, meta.LastLocalCwd, meta.ID)
 		if err != nil {
 			return err
 		}
-		n, _ := res.RowsAffected()
-		if n == 0 {
-			return protocol.Errorf(protocol.ErrNotFound, "pty_session %q not found", id)
+		n, err := res.RowsAffected()
+		if err == nil && n == 0 {
+			return protocol.Errorf(protocol.ErrNotFound, "pty_session %q not found", meta.ID)
 		}
-		return nil
+		return err
 	})
+}
+
+func terminalExitCode(sess protocol.PTYSession) *int {
+	if sess.Status == protocol.PTYExited && sess.Activity != nil {
+		return sess.Activity.ExitCode
+	}
+	return nil
 }
 
 func (s *Store) UpdatePTYSessionSize(ctx context.Context, id string, cols, rows int) error {
@@ -912,10 +979,11 @@ func (s *Store) UpdatePTYSessionTaskID(ctx context.Context, id, taskID string) e
 func scanPTYSession(sc scanner) (protocol.PTYSession, error) {
 	var sess protocol.PTYSession
 	var taskID sql.NullString
+	var exitCode *int
 	var statusRaw, createdRaw string
 	if err := sc.Scan(
 		&sess.ID, &sess.WorkspaceID, &taskID, &sess.Command, &sess.Cwd,
-		&sess.Cols, &sess.Rows, &statusRaw, &createdRaw,
+		&sess.Cols, &sess.Rows, &statusRaw, &createdRaw, &exitCode, &sess.LastLocalCwd, &sess.TabID,
 	); err != nil {
 		return protocol.PTYSession{}, err
 	}
@@ -923,6 +991,14 @@ func scanPTYSession(sc scanner) (protocol.PTYSession, error) {
 		sess.TaskID = taskID.String
 	}
 	sess.Status = protocol.PTYStatus(statusRaw)
+	if exitCode != nil {
+		sess.Activity = &protocol.PTYActivity{SessionID: sess.ID, TabID: sess.TabID, ExitCode: exitCode}
+		if *exitCode == 0 {
+			sess.Activity.State = protocol.AgentTabIdle
+		} else {
+			sess.Activity.State = protocol.AgentTabError
+		}
+	}
 	var err error
 	if sess.CreatedAt, err = parseTime(createdRaw); err != nil {
 		return protocol.PTYSession{}, err
@@ -986,7 +1062,18 @@ ON CONFLICT(task_id) DO UPDATE SET
 			binding.TaskID, binding.PTYSessionID, binding.Provider, binding.ExternalSessionID,
 			binding.Cwd, argvJSON, formatTime(binding.UpdatedAt),
 		)
-		return err
+		if err != nil {
+			return err
+		}
+		// Explicitly replacing a task binding also withdraws its previous
+		// automatic target. The displayed history remains available manually.
+		_, err = conn.ExecContext(ctx, `UPDATE agent_tabs SET recovery_pty_id='',recovery_task_id=''
+			WHERE recovery_task_id=? AND (pty_session_id!=? OR external_session_id!=? OR resume_argv_json!=?)`,
+			binding.TaskID, binding.PTYSessionID, binding.ExternalSessionID, argvJSON)
+		if err != nil {
+			return err
+		}
+		return syncTaskBindingTab(ctx, conn, "", binding)
 	})
 	if err != nil {
 		return protocol.SessionBinding{}, err
@@ -1039,7 +1126,14 @@ func (s *Store) DeleteTaskSessionBinding(ctx context.Context, taskID string) err
 		if err := conn.QueryRowContext(ctx, "SELECT 1 FROM tasks WHERE id = ?", taskID).Scan(&exists); err != nil {
 			return mapNotFound(err, "task", taskID)
 		}
-		_, err := conn.ExecContext(ctx, "DELETE FROM task_session_bindings WHERE task_id = ?", taskID)
+		_, err := conn.ExecContext(ctx, `UPDATE agent_tabs SET recovery_pty_id='',recovery_task_id=''
+			WHERE recovery_task_id=? OR ((active_task_id IS NULL OR active_task_id=?) AND EXISTS(
+				SELECT 1 FROM task_session_bindings AS b WHERE b.task_id=? AND b.pty_session_id=agent_tabs.pty_session_id
+				AND b.pty_session_id!='' AND b.external_session_id=agent_tabs.external_session_id))`, taskID, taskID, taskID)
+		if err != nil {
+			return err
+		}
+		_, err = conn.ExecContext(ctx, "DELETE FROM task_session_bindings WHERE task_id = ?", taskID)
 		return err
 	})
 }

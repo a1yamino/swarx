@@ -29,6 +29,8 @@ type CLIResponse struct {
 
 // HealthResponse is returned by GET /v1/health.
 type HealthResponse struct {
+	PTYHolderPID int `json:"pty_holder_pid,omitempty"`
+	TerminalRetentionSupported bool `json:"terminal_retention_supported,omitempty"`
 	Status                       string    `json:"status"` // "ok"
 	Version                      string    `json:"version,omitempty"`
 	BuildID                      string    `json:"build_id,omitempty"`
@@ -500,6 +502,7 @@ type CreatePTYRequest struct {
 	TabID             string            `json:"tab_id,omitempty"`
 	Command           string            `json:"command"`
 	Args              []string          `json:"args,omitempty"`
+	Argv              []string          `json:"argv,omitempty"` // Exact argument vector. Command may specify the executable path separately.
 	Cwd               string            `json:"cwd,omitempty"`
 	Env               map[string]string `json:"env,omitempty"`
 	Cols              int               `json:"cols,omitempty"`
@@ -541,15 +544,17 @@ type CreateAgentTabRequest struct {
 	ResumeArgv        []string `json:"resume_argv,omitempty"`
 	ActiveTaskID      string   `json:"active_task_id,omitempty"`
 	Pinned            bool     `json:"pinned,omitempty"`
+	KeepAfterLoss     bool     `json:"keep_after_loss,omitempty"`
 }
 
 // UpdateAgentTabRequest updates editable or binding metadata on an Agent tab.
 type UpdateAgentTabRequest struct {
-	Title        *string `json:"title,omitempty"`
-	PTYSessionID *string `json:"pty_session_id,omitempty"`
-	ActiveTaskID *string `json:"active_task_id,omitempty"`
-	Pinned       *bool   `json:"pinned,omitempty"`
-	Archived     *bool   `json:"archived,omitempty"`
+	Title         *string `json:"title,omitempty"`
+	PTYSessionID  *string `json:"pty_session_id,omitempty"`
+	ActiveTaskID  *string `json:"active_task_id,omitempty"`
+	Pinned        *bool   `json:"pinned,omitempty"`
+	Archived      *bool   `json:"archived,omitempty"`
+	KeepAfterLoss *bool   `json:"keep_after_loss,omitempty"`
 }
 
 // BindTabSessionRequest records or rotates the CLI session bound to an Agent tab.

@@ -472,6 +472,72 @@ func TestResumeLeadTerminalUsesGenericSessionBindingAndOpenShell(t *testing.T) {
 	}
 }
 
+func TestExitedTerminalTabRequiresExplicitNativeResume(t *testing.T) {
+	cli := startLeadTestDaemon(t)
+	ctx := context.Background()
+	workspace := t.TempDir()
+	marker := filepath.Join(workspace, "resumed")
+	resume := []string{"/bin/sh", "-c", `printf resumed > resumed; exec /bin/cat`}
+	created, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: workspace, Title: "绑定对话", LeadAgent: "shell",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID := created.Task.ID
+	if _, err := cli.BindTaskSession(ctx, taskID, protocol.BindSessionRequest{
+		Provider: "myagent", ExternalSessionID: "old-native-session", Cwd: workspace, ResumeArgv: resume,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tab, err := cli.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{
+		WorkspacePath: workspace, Cwd: workspace, Title: "保留的终端", Provider: "shell", ActiveTaskID: taskID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	last, err := cli.CreatePTYSession(ctx, protocol.CreatePTYRequest{
+		WorkspacePath: workspace, Cwd: workspace, TabID: tab.ID, TaskID: taskID,
+		Command: "/bin/sh", Args: []string{"-c", "exit 7"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	limit := time.Now().Add(5 * time.Second)
+	for {
+		tab, err = cli.GetAgentTab(ctx, tab.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tab.TerminalStatus == protocol.PTYExited && tab.ExitCode != nil && *tab.ExitCode == 7 {
+			break
+		}
+		if time.Now().After(limit) {
+			t.Fatalf("expected an exited tab with code 7, got %+v", tab)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	workbench := NewWorkbench(cli, workspace, "")
+	defer workbench.DetachPTY()
+	if err := workbench.RefreshAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	view := ui.NewTester(workbench.View, 1380, 800)
+	waitUI(t, view, "finished tab shows its exit code and offers manual resume", func() bool {
+		return view.HasText("终端已结束（退出码 7）") && view.HasText("恢复 myagent 会话")
+	})
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("opening the ended tab replayed its native binding: %v", err)
+	}
+	if err := view.Click("恢复 myagent 会话"); err != nil {
+		t.Fatal(err)
+	}
+	waitUI(t, view, "explicit resume opens a new native PTY", func() bool {
+		_, err := os.Stat(marker)
+		return err == nil && workbench.uiSessionID != "" && workbench.uiSessionID != last.Session.ID
+	})
+}
+
 func TestShellSessionBindingResumeAndClearUI(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -598,7 +664,7 @@ func TestShellSessionBindingResumeAndClearUI(t *testing.T) {
 	assertLaunch := func(window *Workbench, tester *ui.Tester, externalID string) string {
 		t.Helper()
 		var parts []string
-		waitUI(t, tester, "bound provider automatically starts and attaches its native session", func() bool {
+		waitUI(t, tester, "bound provider starts and attaches its native session", func() bool {
 			raw, _ := os.ReadFile(outFile)
 			parts = strings.Split(string(bytes.TrimSuffix(raw, []byte{0})), "\x00")
 			return window.uiTerm != nil && len(parts) == 5 && parts[2] == window.uiSessionID && parts[4] == externalID && tester.HasText("Shell · myagent")
@@ -646,13 +712,21 @@ func TestShellSessionBindingResumeAndClearUI(t *testing.T) {
 	stopStream()
 	<-streamDone
 
-	// A fresh workbench resumes the persisted binding even with a different -cmd for new terminals.
+	// A fresh workbench preserves the ended tab and offers its native binding
+	// explicitly, even with a different -cmd for new terminals.
 	cold := NewWorkbench(cli, wsDir, "/usr/bin/false")
 	defer cold.DetachPTY()
 	if err := cold.RefreshAll(ctx); err != nil {
 		t.Fatal(err)
 	}
 	coldUI := ui.NewTester(cold.View, 1380, 800)
+	waitUI(t, coldUI, "the ended terminal remains detached", func() bool {
+		return cold.uiTerm == nil && coldUI.HasText("恢复 myagent 会话")
+	})
+	assertHostedSessions(taskID, "")
+	if err := coldUI.Click("恢复 myagent 会话"); err != nil {
+		t.Fatal(err)
+	}
 	secondID := assertLaunch(cold, coldUI, "sess-901")
 	if secondID == firstID {
 		t.Fatalf("new workbench reused stopped PTY %q", secondID)
@@ -884,6 +958,10 @@ exec /bin/cat
 	}); err != nil {
 		t.Fatal(err)
 	}
+	waitUI(t, tt, "the replacement native binding is available on the ended tab", func() bool {
+		return wb.uiTaskID == other.Task.ID && wb.uiTerm == nil && tt.HasText("恢复 Antigravity 会话")
+	})
+	click("恢复 Antigravity 会话")
 	waitUI(t, tt, "unconfirmed recovery retains its state without blocking the terminal or adding a warning", func() bool {
 		return wb.uiTaskID == other.Task.ID && wb.uiSessionID != ordinaryID && wb.uiTerm != nil &&
 			strings.Contains(wb.uiTerm.Text(), "hosted AGY fixture ready") && hasRecovery("unconfirmed", 0) && noStatusBanner()
@@ -1059,7 +1137,7 @@ func TestShellTabTaskReconnectReusesExistingPTYWithoutDuplication(t *testing.T) 
 	// and all three must target the original PTY rather than pty_dup.
 	_ = wb.EnsurePTYAttached(context.Background(), "task_shell")
 	_ = wb.EnsureTabPTYAttached(context.Background(), "tab_shell")
-	_ = wb.startTabPTY(context.Background(), origTab, nil)
+	_, _ = wb.startTabPTY(context.Background(), origTab, nil)
 	if createCalls != 0 {
 		t.Fatalf("expected 0 CreatePTYSession calls when live tab/owner PTY exists, got %d", createCalls)
 	}

@@ -868,6 +868,17 @@ func (c *Client) CreateAgentTab(ctx context.Context, req protocol.CreateAgentTab
 	return &resp, nil
 }
 
+func (c *Client) GetAgentTab(ctx context.Context, tabID string) (*protocol.AgentTab, error) {
+	if err := requireID("tab_id", tabID); err != nil {
+		return nil, err
+	}
+	var resp protocol.AgentTab
+	if err := c.doJSON(ctx, http.MethodGet, tabPath(tabID), nil, nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 func (c *Client) UpdateAgentTab(ctx context.Context, tabID string, req protocol.UpdateAgentTabRequest) (*protocol.AgentTab, error) {
 	if err := requireID("tab_id", tabID); err != nil {
 		return nil, err
@@ -884,6 +895,17 @@ func (c *Client) DeleteAgentTab(ctx context.Context, tabID string) error {
 		return err
 	}
 	return c.doJSON(ctx, http.MethodDelete, tabPath(tabID), nil, nil, nil)
+}
+
+func (c *Client) EndAgentTab(ctx context.Context, tabID string) (*protocol.AgentTab, error) {
+	if err := requireID("tab_id", tabID); err != nil {
+		return nil, err
+	}
+	var resp protocol.AgentTab
+	if err := c.doJSON(ctx, http.MethodPost, tabPath(tabID, "end"), nil, nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
 }
 
 func (c *Client) BindAgentTabSession(ctx context.Context, tabID string, req protocol.BindTabSessionRequest) (*protocol.AgentTab, error) {

@@ -275,39 +275,40 @@ type Workbench struct {
 	lastOSTitle  string
 	lastOSTopKey string
 
-	uiRailCacheVer     uint64
-	uiRailCacheReady   bool
-	uiSyncedVer        uint64
-	railBuildCount     uint64
-	uiConnected        bool
-	uiConnError        string
-	uiWorkspaces       []protocol.Workspace
-	uiTasks            []protocol.Task
-	uiAgentTabs        []protocol.AgentTab
-	uiRailTasks        []railTaskVM
-	uiAttentionQueue   []AttentionItem
-	uiRecentWorkspaces []string
-	uiActiveTabID      string
-	uiTaskID           string
-	inspectTaskChoice  map[string]string
-	uiSnap             *protocol.TaskSnapshot
-	uiBoard            []protocol.BoardPost
-	uiInbox            protocol.InboxResponse
-	uiDiffs            []protocol.BranchDiff
-	uiProfiles         []protocol.ProfileView
-	uiCandidates       []protocol.DetectedCLI
-	uiProfilesLoaded   bool
-	uiProfilesError    string
-	uiActivities       []protocol.WorkerActivityEvent
-	uiSessions         []protocol.PTYSession
-	uiTerm             *terminal.Terminal
-	styledTerm         *terminal.Terminal
-	uiConn             *remotePTYConn
-	uiSessionID        string
-	uiResumeIssue      string
-	uiResumeAttempted  bool
-	uiNotice           string
-	uiPendingToasts    []ui.Toast
+	uiRailCacheVer               uint64
+	uiRailCacheReady             bool
+	uiSyncedVer                  uint64
+	railBuildCount               uint64
+	uiConnected                  bool
+	uiTerminalRetentionSupported bool
+	uiConnError                  string
+	uiWorkspaces                 []protocol.Workspace
+	uiTasks                      []protocol.Task
+	uiAgentTabs                  []protocol.AgentTab
+	uiRailTasks                  []railTaskVM
+	uiAttentionQueue             []AttentionItem
+	uiRecentWorkspaces           []string
+	uiActiveTabID                string
+	uiTaskID                     string
+	inspectTaskChoice            map[string]string
+	uiSnap                       *protocol.TaskSnapshot
+	uiBoard                      []protocol.BoardPost
+	uiInbox                      protocol.InboxResponse
+	uiDiffs                      []protocol.BranchDiff
+	uiProfiles                   []protocol.ProfileView
+	uiCandidates                 []protocol.DetectedCLI
+	uiProfilesLoaded             bool
+	uiProfilesError              string
+	uiActivities                 []protocol.WorkerActivityEvent
+	uiSessions                   []protocol.PTYSession
+	uiTerm                       *terminal.Terminal
+	styledTerm                   *terminal.Terminal
+	uiConn                       *remotePTYConn
+	uiSessionID                  string
+	uiResumeIssue                string
+	uiResumeAttempted            bool
+	uiNotice                     string
+	uiPendingToasts              []ui.Toast
 }
 
 func NewWorkbench(cli *client.Client, workspaceDir, defaultCmd string) *Workbench {
@@ -565,15 +566,15 @@ func (w *Workbench) RefreshAll(ctx context.Context) error {
 		w.store.daemonInfo = *health
 	}
 	w.store.agentTabs = slices.Clone(agentTabs)
+	activeID = w.store.activeTaskID
+	w.store.adoptAttachedTaskTab()
 	if w.store.activeTabID != "" {
 		foundTab := false
 		for _, tab := range w.store.agentTabs {
 			if tab.ID == w.store.activeTabID {
 				foundTab = true
-				if tab.ActiveTaskID != "" {
-					activeID = tab.ActiveTaskID
-					w.store.activeTaskID = tab.ActiveTaskID
-				}
+				activeID = tab.ActiveTaskID
+				w.store.activeTaskID = activeID
 				break
 			}
 		}
@@ -590,6 +591,9 @@ func (w *Workbench) RefreshAll(ctx context.Context) error {
 				break
 			}
 		}
+	}
+	if w.store.activeTabID == "" && activeID != "" {
+		w.store.activeTabID = w.store.onlyTabForTask(activeID)
 	}
 	activeTabID = w.store.activeTabID
 	if ptyLoaded {
@@ -631,10 +635,10 @@ func (w *Workbench) RefreshAll(ctx context.Context) error {
 			w.mu.Unlock()
 		}
 	}
-	if activeID != "" {
-		_ = w.EnsurePTYAttached(ctx, activeID)
-	} else if activeTabID != "" {
+	if activeTabID != "" {
 		_ = w.EnsureTabPTYAttached(ctx, activeTabID)
+	} else if activeID != "" {
+		_ = w.EnsurePTYAttached(ctx, activeID)
 	}
 	w.requestRedraw()
 	return nil
@@ -881,7 +885,11 @@ func (w *Workbench) HandleStreamEvent(ctx context.Context, ev protocol.StreamEve
 		if json.Unmarshal(ev.Payload, &tab) == nil && tab.ID != "" {
 			w.mu.Lock()
 			w.store.upsertAgentTab(tab)
-			if w.store.activeTabID == tab.ID && tab.ActiveTaskID != "" {
+			w.store.adoptAttachedTaskTab()
+			active := w.store.activeTabID == tab.ID
+			needsAttach := active && tab.TerminalStatus == protocol.PTYRunning &&
+				(w.store.attachedSessionID != tab.PTYSessionID || !w.store.attachedConn.isOpen())
+			if active {
 				w.store.activeTaskID = tab.ActiveTaskID
 			}
 			w.store.bump()
@@ -893,13 +901,25 @@ func (w *Workbench) HandleStreamEvent(ctx context.Context, ev protocol.StreamEve
 					_ = w.RefreshTask(rctx, taskID)
 				}(tab.ActiveTaskID)
 			}
+			if needsAttach {
+				w.runAction(func(ctx context.Context) {
+					_ = w.EnsureTabPTYAttached(ctx, tab.ID)
+				})
+			}
 			w.requestRedraw()
 		}
 	case protocol.StreamTabDeleted:
 		var payload struct {
+			ID    string `json:"id"`
 			TabID string `json:"tab_id"`
 		}
-		if json.Unmarshal(ev.Payload, &payload) == nil && payload.TabID != "" {
+		if json.Unmarshal(ev.Payload, &payload) == nil {
+			if payload.TabID == "" {
+				payload.TabID = payload.ID
+			}
+			if payload.TabID == "" {
+				return
+			}
 			w.mu.Lock()
 			w.store.removeAgentTab(payload.TabID)
 			if w.store.activeTabID == payload.TabID {
@@ -1076,6 +1096,7 @@ func (w *Workbench) syncUIState() {
 		w.store.pendingToasts = nil
 	}
 	w.uiConnected = w.store.connected
+	w.uiTerminalRetentionSupported = w.store.daemonInfo.TerminalRetentionSupported
 	w.uiConnError = w.store.connError
 	w.uiNotice = w.store.lastNotice
 
@@ -1105,8 +1126,8 @@ func (w *Workbench) syncUIState() {
 	}
 
 	w.uiTerm, w.uiConn, w.uiSessionID = nil, nil, ""
-	if (activeTabID != "" && w.store.attachedTabID == activeTabID) ||
-		(activeID != "" && w.store.attachedTaskID == activeID) {
+	if w.store.attachedConn.isOpen() && ((activeTabID != "" && w.store.attachedTabID == activeTabID) ||
+		(activeTabID == "" && activeID != "" && w.store.attachedTaskID == activeID)) {
 		w.uiTerm = w.store.attachedTerm
 		w.uiConn = w.store.attachedConn
 		w.uiSessionID = w.store.attachedSessionID
@@ -1219,7 +1240,7 @@ func (w *Workbench) syncUIState() {
 				}
 			}
 			if ptyPtr == nil && taskID != "" {
-				if s, ok := ptyByTaskID[taskID]; ok {
+				if s, ok := ptyByTaskID[taskID]; ok && (tab == nil || legacyTaskTerminalForTab(tab, s)) {
 					sCopy := s
 					ptyPtr = &sCopy
 				}
@@ -1457,10 +1478,13 @@ func (w *Workbench) selectTask(taskID string) {
 	w.mu.Lock()
 	matchedTabID := ""
 	for _, tab := range w.store.agentTabs {
-		if tab.ActiveTaskID == taskID {
+		if tab.ActiveTaskID == taskID && tab.ID == w.store.activeTabID {
 			matchedTabID = tab.ID
 			break
 		}
+	}
+	if matchedTabID == "" {
+		matchedTabID = w.store.onlyTabForTask(taskID)
 	}
 	changed := w.store.activeTaskID != taskID || w.store.activeTabID != matchedTabID
 	if changed && w.store.resumeAttempts[taskID].message == "" {
@@ -2027,8 +2051,10 @@ func (w *Workbench) railEntryVisual(vm railTaskVM) AgentTabVisualState {
 	var actPtr *protocol.PTYActivity
 	for i := range w.uiSessions {
 		s := w.uiSessions[i]
-		match := (vm.Tab != nil && (s.ID == vm.Tab.PTYSessionID || s.TabID == vm.Tab.ID)) ||
-			(vm.Task.ID != "" && s.TaskID == vm.Task.ID)
+		match := vm.Task.ID != "" && s.TaskID == vm.Task.ID
+		if vm.Tab != nil {
+			match = s.ID == vm.Tab.PTYSessionID || s.TabID == vm.Tab.ID || legacyTaskTerminalForTab(vm.Tab, s)
+		}
 		if match {
 			if ptyPtr == nil || (ptyPtr.Status != protocol.PTYRunning && s.Status == protocol.PTYRunning) {
 				sCopy := s
@@ -2073,6 +2099,9 @@ func (w *Workbench) renderLeftRail(c *ui.Context) {
 			}
 			if swarxIconButton(c.Key("new"), p, iconPlus, 22, "新对话", false).Clicked() {
 				w.openConversationComposer(w.activeWorkspacePath())
+			}
+			if swarxIconButton(c.Key("new-terminal"), p, iconTerminal, 22, "新建终端", false).Clicked() {
+				w.chooseTerminalDirectory()
 			}
 		})
 		if bar := c.TitleBar(); bar.Left > 10 {
@@ -2372,10 +2401,11 @@ func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm rail
 			if m.Item("在 Finder 中打开目录").Disabled(vm.WorkspacePath == "").Chosen() {
 				w.revealLocalPath(vm.WorkspacePath)
 			}
-			if vm.Tab != nil && vm.Tab.PTYSessionID != "" {
+			if vm.Tab != nil {
 				if m.Item("复制终端连接命令").Chosen() {
-					w.copyText("swarx attach --pty "+vm.Tab.PTYSessionID, "连接命令")
+					w.copyText("swarx term attach "+vm.Tab.ID, "连接命令")
 				}
+				w.renderTerminalLifecycleMenu(m, vm.Tab)
 			} else if vm.Task.ID != "" {
 				if m.Item("复制终端连接命令").Chosen() {
 					w.copyText("swarx attach --task "+vm.Task.ID, "连接命令")
@@ -2395,7 +2425,7 @@ func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm rail
 				}
 			} else if vm.Tab != nil {
 				m.Separator()
-				if m.Item("关闭标签").Chosen() {
+				if m.Item("移除标签").Chosen() {
 					w.requestDeleteAgentTab(*vm.Tab)
 				}
 			}
@@ -2520,10 +2550,11 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 	p := swarxPaletteOf(c)
 	taskID := w.uiTaskID
 	activeTab := w.activeAgentTab()
+	terminalStatus, exitCode := terminalTabState(activeTab, taskID, w.uiSessions)
 	inspectKey := w.inspectorKey()
 	leadAction, leadLabel := w.leadLaunchAction()
 	var launchLead func()
-	if w.uiSnap != nil && leadLabel != "" {
+	if w.uiSnap != nil && leadLabel != "" && (activeTab == nil || activeTab.ActiveTaskID == taskID) {
 		owner := w.uiSnap.Task.LeadOwner
 		launchLead = func() { w.requestLeadLaunch(taskID, owner, leadAction, leadLabel) }
 	}
@@ -2538,6 +2569,15 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 				title = strings.TrimSpace(activeTab.Title)
 				agentLabel = formatAgentName(activeTab.Provider)
 				leadIcon = agentIconFor(activeTab.Provider)
+				if w.uiSnap != nil && activeTab.ActiveTaskID == taskID && w.uiSnap.SessionBinding != nil {
+					provider := strings.TrimSpace(w.uiSnap.SessionBinding.Provider)
+					if provider != "" && !strings.EqualFold(provider, activeTab.Provider) {
+						agentLabel += " · " + formatAgentName(provider)
+						if strings.EqualFold(activeTab.Provider, "shell") {
+							leadIcon = agentIconFor(provider)
+						}
+					}
+				}
 				for _, ws := range w.uiWorkspaces {
 					if ws.ID == activeTab.WorkspaceID && strings.TrimSpace(ws.RootPath) != "" {
 						wsName = filepath.Base(ws.RootPath)
@@ -2612,18 +2652,24 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 						}
 					})
 				}
-				if m.Item("重连终端").Disabled(w.uiSessionID == "").Chosen() {
+				if m.Item("重连终端").Disabled(w.uiSessionID == "" && terminalStatus != protocol.PTYRunning).Chosen() {
+					sessionID := w.uiSessionID
 					w.runAction(func(ctx context.Context) {
 						var err error
-						if taskID != "" {
-							err = w.connectTaskTerminal(ctx, taskID, reconnectTerminal, nil)
+						if activeTab != nil && sessionID != "" {
+							err = w.attachResolvedSessionLockedForTab(ctx, *activeTab, sessionID)
 						} else if activeTab != nil {
-							err = w.attachResolvedSessionLockedForTab(ctx, *activeTab, w.uiSessionID)
+							err = w.EnsureTabPTYAttached(ctx, activeTab.ID)
+						} else if taskID != "" {
+							err = w.connectTaskTerminal(ctx, taskID, reconnectTerminal, nil)
 						}
 						if err != nil {
 							w.setNotice(fmt.Sprintf("重连终端失败：%v", err))
 						}
 					})
+				}
+				if activeTab != nil {
+					w.renderTerminalLifecycleMenu(m, activeTab)
 				}
 				if w.uiTerm != nil && launchLead != nil && m.Item(leadLabel).Chosen() {
 					launchLead()
@@ -2684,15 +2730,16 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 					w.focusTerminal = false
 				}
 			})
-		} else if w.uiSnap != nil {
+		} else if w.uiSnap != nil && (activeTab == nil || activeTab.ActiveTaskID == taskID) {
 			subtitle := shortenHomePath(w.uiSnap.Workspace.RootPath)
 			var hint string
 			var providerLabel string
 			status := w.uiSnap.Task.Status
-			canOpen := !status.Terminal()
+			canOpen := !status.Terminal() && terminalStatus != protocol.PTYRunning
 			binding := w.uiSnap.SessionBinding
 			canResume := canResumeTask(*w.uiSnap)
-			canAutoResume := canAutoResumeTask(*w.uiSnap)
+			canResumeDirect := canAutoResumeTask(*w.uiSnap)
+			canAutoResume := canResumeDirect && !hasHostedTerminalHistory(activeTab, taskID, w.uiSessions)
 			if canResume {
 				providerLabel = formatAgentName(binding.Provider)
 				hint = fmt.Sprintf("已记录 %s 会话", providerLabel)
@@ -2710,13 +2757,16 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 					subtitle = hint
 				}
 			}
+			if activeTab != nil && activeTab.RecoveryError != "" {
+				subtitle += "\n" + activeTab.RecoveryError
+			}
 			var actions func()
-			title := "终端未连接"
+			title := terminalUnavailableTitle(terminalStatus, exitCode, "终端未连接")
 			if canAutoResume && !w.uiResumeAttempted {
 				title = "正在恢复终端…"
-			} else if canResume || canOpen {
+			} else if terminalStatus != protocol.PTYRunning && (canResume || canOpen) {
 				actions = func() {
-					if canAutoResume {
+					if canResumeDirect {
 						label := fmt.Sprintf("恢复 %s 会话", providerLabel)
 						if w.uiResumeIssue != "" {
 							label = "重试恢复"
@@ -2747,23 +2797,47 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 					subtitle = hint
 				}
 			}
-			swarxEmptyState(c, p, iconTerminal, "标签未启动终端", subtitle, func() {
-				label := "打开终端"
-				if len(tabCopy.ResumeArgv) > 0 {
-					label = "恢复会话"
+			if tabCopy.RecoveryError != "" {
+				subtitle += "\n" + tabCopy.RecoveryError
+			}
+			title := terminalUnavailableTitle(terminalStatus, exitCode, "标签未启动终端")
+			var actions func()
+			if terminalStatus != protocol.PTYRunning {
+				actions = func() {
+					label := "打开终端"
+					if len(tabCopy.ResumeArgv) > 0 {
+						label = "恢复会话"
+					} else if terminalStatus == protocol.PTYExited || terminalStatus == protocol.PTYLost {
+						label = "打开新 Shell"
+					}
+					if swarxPrimaryButton(c.Key("center-start-tab-pty"), p, label).Padding(6, 16).Clicked() {
+						w.runAction(func(ctx context.Context) {
+							if _, err := w.startTabPTY(ctx, tabCopy, nil); err != nil {
+								w.setNotice(fmt.Sprintf("启动终端失败：%v", err))
+							}
+						})
+					}
 				}
-				if swarxPrimaryButton(c.Key("center-start-tab-pty"), p, label).Padding(6, 16).Clicked() {
-					w.runAction(func(ctx context.Context) {
-						if err := w.startTabPTY(ctx, tabCopy, nil); err != nil {
-							w.setNotice(fmt.Sprintf("启动终端失败：%v", err))
-						}
-					})
-				}
-			})
+			}
+			swarxEmptyState(c, p, iconTerminal, title, subtitle, actions)
 		} else {
 			ui.Box(c).Grow(1).FillWidth()
 		}
 	})
+}
+
+func (w *Workbench) renderTerminalLifecycleMenu(m *ui.Menu, tab *protocol.AgentTab) {
+	if m.Item("丢失后恢复").Checked(tab.KeepAfterLoss).Disabled(!w.uiTerminalRetentionSupported).Chosen() {
+		w.setTerminalKeep(tab.ID, !tab.KeepAfterLoss)
+	}
+	if tab.KeepAfterLoss && tab.RecoveryError != "" && m.Item("重试终端恢复").Chosen() {
+		w.setTerminalKeep(tab.ID, true)
+	}
+	status, _ := terminalTabState(tab, tab.ActiveTaskID, w.uiSessions)
+	canEnd := status == protocol.PTYRunning || (status == protocol.PTYLost && tab.KeepAfterLoss)
+	if m.Item("结束终端").Disabled(!canEnd || !w.uiTerminalRetentionSupported).Chosen() {
+		w.requestEndTerminal(*tab)
+	}
 }
 
 func (w *Workbench) attachResolvedSessionLockedForTab(ctx context.Context, tab protocol.AgentTab, sessionID string) error {

@@ -17,3 +17,21 @@ func processArgv(pid int) []string {
 	}
 	return strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")
 }
+
+func processCwd(pid int) string {
+	link := "/proc/" + strconv.Itoa(pid) + "/cwd"
+	cwd, err := os.Readlink(link)
+	if err != nil {
+		return ""
+	}
+	if strings.HasSuffix(cwd, " (deleted)") {
+		// Linux appends this suffix to unlinked targets. An existing directory
+		// with that literal suffix is valid only if it is the same inode.
+		target, targetErr := os.Stat(link)
+		path, pathErr := os.Stat(cwd)
+		if targetErr != nil || pathErr != nil || !os.SameFile(target, path) {
+			return ""
+		}
+	}
+	return cwd
+}

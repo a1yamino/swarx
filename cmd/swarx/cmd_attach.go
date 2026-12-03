@@ -60,50 +60,47 @@ func (a *App) cmdAttach(ctx context.Context, g *globalOpts, args []string) int {
 		}
 	}
 
-	var (
-		ttyFD    uintptr
-		isTTY    bool
-		rawState *termState
-	)
+	return a.attachPTY(ctx, *g, cli, sessionID, cols, rows, detachByte, hasDetach, false)
+}
+
+func (a *App) attachPTY(ctx context.Context, g globalOpts, cli *client.Client, sessionID string, cols, rows int, detachByte byte, hasDetach, redraw bool) int {
+	var ttyFD uintptr
+	var isTTY bool
 	if f, ok := a.Stdin.(*os.File); ok && isTerminal(f.Fd()) {
 		ttyFD = f.Fd()
 		isTTY = true
-		if cols <= 0 || rows <= 0 {
-			if w, h, szErr := getTermSize(ttyFD); szErr == nil {
-				if cols <= 0 {
-					cols = w
-				}
-				if rows <= 0 {
-					rows = h
-				}
-			}
-		}
-	}
-	if cols <= 0 {
-		cols = 80
-	}
-	if rows <= 0 {
-		rows = 24
 	}
 
+	cols, rows = a.attachSize(cols, rows)
+	mode := client.PTYAttachRaw
+	if f, ok := a.Stdout.(*os.File); redraw && isTTY && ok && isTerminal(f.Fd()) {
+		mode = client.PTYAttachMirror
+	}
 	ptyConn, err := cli.AttachPTY(ctx, sessionID, client.PTYAttachOptions{
-		Mode: client.PTYAttachRaw,
+		Mode: mode,
 		Cols: cols,
 		Rows: rows,
 	})
 	if err != nil {
-		return a.fail(*g, err)
+		return a.fail(g, err)
 	}
 	defer ptyConn.Close()
 
 	if isTTY {
 		st, rawErr := makeRaw(ttyFD)
 		if rawErr != nil {
-			return a.fail(*g, protocol.WrapError(protocol.ErrInternal, "enter raw terminal mode", rawErr))
+			return a.fail(g, protocol.WrapError(protocol.ErrInternal, "enter raw terminal mode", rawErr))
 		}
-		rawState = st
 		defer func() {
-			_ = restoreTerm(ttyFD, rawState)
+			_ = restoreTerm(ttyFD, st)
+		}()
+	}
+	if mode == client.PTYAttachMirror {
+		// Preserve the invoking terminal's title and restore input and display
+		// modes that a mirrored full-screen program may have left active.
+		_, _ = io.WriteString(a.Stdout, "\x1b[22;0t")
+		defer func() {
+			_, _ = io.WriteString(a.Stdout, "\x1b[?1049l\x1b[?1;5;9;66;67;1000;1002;1003;1004;1005;1006;1007;1015;1016;1035;1036;1039;2004;2027l\x1b[?25h\x1b[=0;1u\x1b[>4;0m\x1b[0m\x1b[0 q\x1b]110\x1b\\\x1b]111\x1b\\\x1b]112\x1b\\\x1b]104\x1b\\\x1b[23;0t\r\n")
 		}()
 	}
 
@@ -145,15 +142,25 @@ func (a *App) cmdAttach(ctx context.Context, g *globalOpts, args []string) int {
 		for {
 			frame, rerr := ptyConn.ReadFrame()
 			if rerr != nil {
-				if errors.Is(rerr, io.EOF) || attachCtx.Err() != nil {
+				if attachCtx.Err() != nil || (errors.Is(rerr, io.EOF) && !redraw) {
 					readDone <- readOutcome{exitCode: 0}
 					return
+				}
+				if errors.Is(rerr, io.EOF) {
+					rerr = protocol.NewError(protocol.ErrDaemonUnavailable, "terminal connection interrupted")
 				}
 				readDone <- readOutcome{exitCode: 1, err: rerr}
 				return
 			}
 			switch frame.Type {
-			case protocol.PTYFrameOutput, protocol.PTYFrameSnapshot, protocol.PTYFrameMirrorFrame:
+			case protocol.PTYFrameMirrorFrame:
+				// Ghostty's mirror clears the destination's old scrollback when
+				// it redraws. Keep the invoking terminal's scrollback intact.
+				if mode == client.PTYAttachMirror {
+					frame.Data = bytes.ReplaceAll(frame.Data, []byte("\x1b[3J"), nil)
+				}
+				_, _ = a.Stdout.Write(frame.Data)
+			case protocol.PTYFrameOutput, protocol.PTYFrameSnapshot:
 				if len(frame.Data) > 0 {
 					_, _ = a.Stdout.Write(frame.Data)
 				}
@@ -213,7 +220,7 @@ func (a *App) cmdAttach(ctx context.Context, g *globalOpts, args []string) int {
 	case out := <-readDone:
 		cancelAttach()
 		if out.err != nil {
-			return a.fail(*g, out.err)
+			return a.fail(g, out.err)
 		}
 		return out.exitCode
 	case <-ctx.Done():
@@ -222,6 +229,26 @@ func (a *App) cmdAttach(ctx context.Context, g *globalOpts, args []string) int {
 		<-readDone
 		return 0
 	}
+}
+
+func (a *App) attachSize(cols, rows int) (int, int) {
+	if f, ok := a.Stdin.(*os.File); ok && isTerminal(f.Fd()) && (cols <= 0 || rows <= 0) {
+		if w, h, err := getTermSize(f.Fd()); err == nil {
+			if cols <= 0 {
+				cols = w
+			}
+			if rows <= 0 {
+				rows = h
+			}
+		}
+	}
+	if cols <= 0 {
+		cols = 80
+	}
+	if rows <= 0 {
+		rows = 24
+	}
+	return cols, rows
 }
 
 func parseDetachKey(spec string) (byte, bool, error) {

@@ -91,13 +91,16 @@ func (s *Server) deleteConversation(ctx context.Context, taskID string) error {
 	s.ptyLifecycle.Lock()
 	defer s.ptyLifecycle.Unlock()
 
-	sessions := s.conversationTerminals()
+	host, sessions, err := s.liveTerminals(ctx)
+	if err != nil {
+		return err
+	}
 	if err := s.coord.DeleteTask(ctx, taskID, func(id string) bool {
-		return s.taskTerminalBusy(ctx, sessions, id)
+		return s.taskTerminalBusy(ctx, host, sessions, id)
 	}); err != nil {
 		return err
 	}
-	s.closeDeletedTerminals(sessions, map[string]bool{taskID: true}, nil)
+	s.closeDeletedTerminals(ctx, host, sessions, map[string]bool{taskID: true}, nil)
 	s.coord.Events().PublishStream(protocol.StreamTaskListUpdated, "", nil)
 	return nil
 }
@@ -106,7 +109,10 @@ func (s *Server) deleteWorkspaces(ctx context.Context, id string, wholeProject b
 	s.ptyLifecycle.Lock()
 	defer s.ptyLifecycle.Unlock()
 
-	sessions := s.conversationTerminals()
+	host, sessions, err := s.liveTerminals(ctx)
+	if err != nil {
+		return err
+	}
 	var targets []protocol.Workspace
 	var outside []protocol.PTYSession
 	checkWorkspaces := func(workspaces []protocol.Workspace) error {
@@ -115,7 +121,7 @@ func (s *Server) deleteWorkspaces(ctx context.Context, id string, wholeProject b
 		for _, sess := range sessions {
 			if !terminalInWorkspaces(sess, workspaces) {
 				outside = append(outside, sess)
-			} else if s.terminalBlocksDeletion(ctx, sess) {
+			} else if s.terminalBlocksDeletion(ctx, host, sess) {
 				return protocol.NewError(protocol.ErrConflict, "项目有正在使用的终端，请先结束命令或退出终端")
 			}
 		}
@@ -123,7 +129,7 @@ func (s *Server) deleteWorkspaces(ctx context.Context, id string, wholeProject b
 	}
 	// A terminal in another workspace can still belong to a target task.
 	ids, err := s.coord.DeleteWorkspaces(ctx, id, wholeProject, checkWorkspaces, func(taskID string) bool {
-		return s.taskTerminalBusy(ctx, outside, taskID)
+		return s.taskTerminalBusy(ctx, host, outside, taskID)
 	})
 	if err != nil {
 		return err
@@ -132,35 +138,26 @@ func (s *Server) deleteWorkspaces(ctx context.Context, id string, wholeProject b
 	for _, id := range ids {
 		tasks[id] = true
 	}
-	s.closeDeletedTerminals(sessions, tasks, targets)
+	s.closeDeletedTerminals(ctx, host, sessions, tasks, targets)
 	s.coord.Events().PublishStream(protocol.StreamTaskListUpdated, "", nil)
 	return nil
 }
 
-// The daemon's live PTY manager owns process state. Persisted running rows
-// can survive a daemon restart after their processes have exited.
-func (s *Server) conversationTerminals() []protocol.PTYSession {
-	if s.ptyMgr == nil {
-		return nil
-	}
-	return s.ptyMgr.List()
-}
-
-func (s *Server) taskTerminalBusy(ctx context.Context, sessions []protocol.PTYSession, taskID string) bool {
+func (s *Server) taskTerminalBusy(ctx context.Context, host terminalHost, sessions []protocol.PTYSession, taskID string) bool {
 	for _, sess := range sessions {
-		if sess.TaskID == taskID && s.terminalBlocksDeletion(ctx, sess) {
+		if sess.TaskID == taskID && s.terminalBlocksDeletion(ctx, host, sess) {
 			return true
 		}
 	}
 	return false
 }
 
-func (s *Server) terminalBlocksDeletion(ctx context.Context, meta protocol.PTYSession) bool {
+func (s *Server) terminalBlocksDeletion(ctx context.Context, host terminalHost, meta protocol.PTYSession) bool {
 	if meta.Status == protocol.PTYExited {
 		return false
 	}
-	session, ok := s.ptyMgr.Get(meta.ID)
-	return ok && !session.IdleInteractiveShell(ctx)
+	idle, err := host.IdleShell(ctx, meta.ID)
+	return err != nil || !idle
 }
 
 func terminalInWorkspaces(session protocol.PTYSession, workspaces []protocol.Workspace) bool {
@@ -177,10 +174,10 @@ func terminalInWorkspaces(session protocol.PTYSession, workspaces []protocol.Wor
 	})
 }
 
-func (s *Server) closeDeletedTerminals(sessions []protocol.PTYSession, tasks map[string]bool, workspaces []protocol.Workspace) {
+func (s *Server) closeDeletedTerminals(ctx context.Context, host terminalHost, sessions []protocol.PTYSession, tasks map[string]bool, workspaces []protocol.Workspace) {
 	for _, sess := range sessions {
 		if tasks[sess.TaskID] || terminalInWorkspaces(sess, workspaces) {
-			_ = s.ptyMgr.CloseSession(sess.ID)
+			_ = host.EndSession(ctx, sess.ID)
 		}
 	}
 }

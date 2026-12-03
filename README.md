@@ -30,7 +30,13 @@ swarx_installer=$(mktemp) &&
 
 命令入口是 `~/.local/bin/swarx`。如果终端尚未找到它，执行 `export PATH="$HOME/.local/bin:$PATH"`。用 `swarx version` 查看版本，用 `swarx doctor --json` 查看运行状态。从源码版切换时，可用 `command -v swarx` 核对终端选中的路径。若客户端仍配置了旧版的路径，`setup` 会指出冲突并保留原配置。
 
-更新 CLI 时重跑安装命令。需要固定版本时，从该版本的发布页下载 `install-cli.sh`，执行 `sh install-cli.sh vX.Y.Z`，把参数换成实际标签。如果诊断中出现 `daemon_stale: true`，请等现有终端和任务结束后再重启守护进程。
+更新 CLI 时重跑安装命令。需要固定版本时，从该版本的发布页下载 `install-cli.sh`，执行 `sh install-cli.sh vX.Y.Z`，把参数换成实际标签。若诊断出现 `daemon_stale: true`，先等在途协作任务结束。首次从旧版升级，若 `daemon_health.terminal_retention_supported` 缺失，还要等旧版托管的终端退出，再重启守护进程。已使用独立宿主的终端可以跨兼容的 daemon 更新继续运行。
+
+## 保留本机终端
+
+在任意工作目录执行 `swarx term run` 打开 Shell，或执行 `swarx term run -- vim notes.txt` 打开编辑器。按 `Ctrl-]` 暂时离开。稍后用 `swarx term ls` 找到终端 ID，用 `swarx term attach <ID>` 接回。macOS 工作台的“新建终端”和侧栏使用同一批终端。关掉所有窗口或重启 `swarxd` 时，独立宿主仍持有原进程和屏幕。
+
+如果还希望在电脑重启或宿主丢失后自动开回终端，可在工作台菜单勾选“丢失后恢复”，或执行 `swarx term keep <ID>`。用 `swarx term keep <ID> --off` 关闭。原进程已丢失时，Swarx 在已记录的目录开一个新 Shell，或恢复绑定到该实例的原生会话。普通命令只执行一次。自然退出或 `swarx term end <ID>` 会结束这次运行。[恢复行为与验收](docs/terminal-retention.md)
 
 ## 接入智能体
 

@@ -16,11 +16,12 @@ import (
 )
 
 type terminalAttachHooks struct {
-	OnExit   func(code int)
-	OnKey    func(mods ui.Modifiers, key ui.Key) bool
-	OnCopy   func(text string, by terminal.CopySource)
-	OnSearch func(s terminal.SearchStatus)
-	OpenLink func(link string) bool
+	OnExit       func(code int)
+	OnDisconnect func()
+	OnKey        func(mods ui.Modifiers, key ui.Key) bool
+	OnCopy       func(text string, by terminal.CopySource)
+	OnSearch     func(s terminal.SearchStatus)
+	OpenLink     func(link string) bool
 }
 
 type streamChunk struct {
@@ -35,10 +36,11 @@ type streamChunk struct {
 // before returning the first byte of the subsequent Mirror frame so the local
 // Ghostty emulator lays out every byte at the exact server dimensions.
 type remotePTYConn struct {
-	sessionID string
-	fc        *client.PTYConn
-	onTheme   func(*terminal.Theme) error
-	onExit    func(code int)
+	sessionID    string
+	fc           *client.PTYConn
+	onTheme      func(*terminal.Theme) error
+	onExit       func(code int)
+	onDisconnect func()
 
 	mu        sync.Mutex
 	cond      *sync.Cond
@@ -50,13 +52,14 @@ type remotePTYConn struct {
 	done      chan struct{}
 }
 
-func newRemotePTYConn(sessionID string, fc *client.PTYConn, onTheme func(*terminal.Theme) error, onExit func(int)) *remotePTYConn {
+func newRemotePTYConn(sessionID string, fc *client.PTYConn, onTheme func(*terminal.Theme) error, hooks terminalAttachHooks) *remotePTYConn {
 	c := &remotePTYConn{
-		sessionID: sessionID,
-		fc:        fc,
-		onTheme:   onTheme,
-		onExit:    onExit,
-		done:      make(chan struct{}),
+		sessionID:    sessionID,
+		fc:           fc,
+		onTheme:      onTheme,
+		onExit:       hooks.OnExit,
+		onDisconnect: hooks.OnDisconnect,
+		done:         make(chan struct{}),
 	}
 	c.cond = sync.NewCond(&c.mu)
 	go c.readLoop()
@@ -71,12 +74,17 @@ func (c *remotePTYConn) BindTerminal(t *terminal.Terminal) {
 }
 
 func (c *remotePTYConn) readLoop() {
+	defer c.fc.Close()
 	defer func() {
 		c.mu.Lock()
+		wasOpen := !c.closed
 		c.closed = true
 		c.mu.Unlock()
 		c.cond.Broadcast()
 		close(c.done)
+		if wasOpen && c.onDisconnect != nil {
+			c.onDisconnect()
+		}
 	}()
 
 	for {
@@ -110,6 +118,15 @@ func (c *remotePTYConn) readLoop() {
 			return
 		}
 	}
+}
+
+func (c *remotePTYConn) isOpen() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.closed
 }
 
 func (c *remotePTYConn) Read(p []byte) (int, error) {
@@ -250,7 +267,7 @@ func attachRemoteTerminal(
 			defer cancel()
 			return cli.SyncPTYTheme(tctx, sessionID, payload)
 		},
-		hooks.OnExit,
+		hooks,
 	)
 	term, err := terminal.New(terminal.Options{
 		Conn:         conn,

@@ -309,6 +309,33 @@ ALTER TABLE workers ADD COLUMN task_root_branch TEXT NOT NULL DEFAULT '';
 		sql:      "ALTER TABLE workspaces ADD COLUMN project_path TEXT NOT NULL DEFAULT '';",
 		backfill: backfillWorkspaceProjectPaths,
 	},
+	{
+		version: 15,
+		name:    "terminal_retention",
+		sql: `
+ALTER TABLE agent_tabs ADD COLUMN keep_after_loss INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE pty_sessions ADD COLUMN exit_code INTEGER;
+CREATE INDEX idx_agent_tabs_pty ON agent_tabs(pty_session_id, updated_at DESC);
+
+-- Pre-retention PTYs were owned by the previous daemon and cannot be reattached.
+UPDATE pty_sessions SET status = 'lost' WHERE status = 'running';
+`,
+	},
+	{
+		version: 16,
+		name:    "instance_native_recovery",
+		sql: `
+-- Historical argv remains available for manual use. Existing rows contain no
+-- evidence tying the displayed history to the currently selected process.
+ALTER TABLE agent_tabs ADD COLUMN recovery_pty_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE agent_tabs ADD COLUMN recovery_task_id TEXT NOT NULL DEFAULT '';
+`,
+	},
+	{
+		version: 17,
+		name:    "terminal_local_working_directory",
+		sql:     `ALTER TABLE pty_sessions ADD COLUMN last_local_cwd TEXT NOT NULL DEFAULT '';`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

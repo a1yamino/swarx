@@ -369,10 +369,11 @@ type PTYStatus string
 const (
 	PTYRunning PTYStatus = "running"
 	PTYExited  PTYStatus = "exited"
+	PTYLost    PTYStatus = "lost"
 )
 
 // PTYStatuses lists all valid PTYStatus values.
-var PTYStatuses = []PTYStatus{PTYRunning, PTYExited}
+var PTYStatuses = []PTYStatus{PTYRunning, PTYExited, PTYLost}
 
 func (s PTYStatus) Valid() bool { return contains(PTYStatuses, s) }
 

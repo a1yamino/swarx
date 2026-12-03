@@ -20,7 +20,12 @@ fi
 scratch=$(mktemp -d /tmp/swarx-verify.XXXXXXXX)
 scratch=$(cd "$scratch" && pwd -P)
 daemon_pid=
+holder_pid=
 cleanup() {
+  if [[ -n $holder_pid && -S $socket ]] &&
+     [[ $(curl -fsS --max-time 1 --unix-socket "$socket" http://localhost/v1/health 2>/dev/null | jq -r '.pty_holder_pid // 0') == "$holder_pid" ]]; then
+    kill "$holder_pid" 2>/dev/null || true
+  fi
   if [[ -n $daemon_pid ]]; then
     kill "$daemon_pid" 2>/dev/null || true
     wait "$daemon_pid" 2>/dev/null || true
@@ -106,9 +111,11 @@ for ((attempt = 0; attempt < 50; attempt++)); do
   sleep 0.1
 done
 [[ $(cat shell-result) == swarx ]]
+holder_pid=$(curl -fsS --unix-socket "$socket" http://localhost/v1/health |
+  jq -er 'select(.terminal_retention_supported) | .pty_holder_pid | select(. > 0)')
 case "$target" in
-  darwin-*) /usr/sbin/lsof -Fn -p "$daemon_pid" | grep -Fx "n$resources/libghostty-vt.dylib" >/dev/null ;;
-  linux-*) grep -F " $resources/libghostty-vt.so" "/proc/$daemon_pid/maps" >/dev/null ;;
+  darwin-*) /usr/sbin/lsof -Fn -p "$holder_pid" | grep -Fx "n$resources/libghostty-vt.dylib" >/dev/null ;;
+  linux-*) grep -F " $resources/libghostty-vt.so" "/proc/$holder_pid/maps" >/dev/null ;;
 esac
 
 if [[ $target == darwin-* ]]; then

@@ -13,7 +13,7 @@
 | Codex CLI + ACP | `/opt/homebrew/bin/codex` (`0.169.0`) + `/opt/homebrew/bin/codex-acp` (`@agentclientprotocol/codex-acp@2.8.0`) | 已全局安装 `codex-acp`，同时保留 `npx -y --package=@agentclientprotocol/codex-acp -- codex-acp` 自动回退 |
 | 其他本机 CLI | `pi`、`claude` 已安装 | 仅作为候选清单探测目标，**未经用户显式授权绝不自动调用** |
 | ACP Go SDK | `github.com/coder/acp-go-sdk@v0.20.0` | 通过 `ConfigOptions`（`SetSessionConfigOption`）与 `Patch[T]` 对接 ACP v1 协议 |
-| MyGo + Ghostty | `github.com/egoist/mygo@v0.10.0` + `plugins/terminal` | 底层通过 `purego` 运行时加载 `libghostty-vt`（无需本机安装 Zig），支持自定义 `Conn` 与 `Mirror` 同步守护进程 PTY；macOS 原生通知需以 `.app` bundle 形态运行 |
+| MyGo + Ghostty | `github.com/egoist/mygo@v0.10.0` + `plugins/terminal` | 底层通过 `purego` 运行时加载 `libghostty-vt`（无需本机安装 Zig），支持自定义 `Conn` 与 `Mirror` 同步终端宿主的 PTY；macOS 原生通知需以 `.app` bundle 形态运行 |
 
 ---
 
@@ -35,7 +35,6 @@ flowchart LR
     Policy["确定性权限规则引擎（allow / deny / ask + 授权开关）"]
     Prof["Profiles 管理（默认同配置 + 三层收窄）"]
     WT["Git Worktree 管理器（独立分支 / SHA 锚定 / 授权合入）"]
-    PTY["PTY 托管服务（关窗保活 / Mirror / attach）"]
     Store["SQLite（WAL 模式，唯一写权）"]
     ACP["Go 原生 ACP Client 池（coder/acp-go-sdk）"]
   end
@@ -46,6 +45,7 @@ flowchart LR
     More["pi-acp / 其他可配驱动"]
   end
 
+  PTY["独立终端宿主（PTY / 屏幕 / attach）"]
   ExtCLI -->|MCP 或 JSON CLI| CLI
   CLI --> API
   GUI --> API
@@ -224,11 +224,11 @@ stateDiagram-v2
 
 ### Phase 4：MyGo 原生桌面工作台（扩展层）
 
-- 实现 `internal/ptyhost`：由 `swarxd` 托管前台官方 CLI PTY 并维护服务端 `terminal.Terminal` + `NewMirror()`（或回退环缓冲），通过 Unix Socket 暴露流式 attach/detach 与 resize；同步支持 `swarx attach` 终端附着。
+- 实现 `internal/ptyhost`：由独立终端宿主持有前台 PTY 和 `terminal.Terminal`，`swarxd` 通过 Unix socket 转发附着与 resize。交互查看使用 Mirror，raw 字节流保留有限回放。正式 CLI 包自带 Ghostty 库。[终端保留](terminal-retention.md)
 - 实现 `cmd/swarx-gui`（MyGo Native UI，通过 `swarx-gui --bundle-app` 打包 `Swarx.app`，完整交付步骤见 [本地交付规则](../AGENTS.md)）：
-  - **项目与对话**：左侧按项目展开或收起对话。点击对话切换前台终端，项目旁的加号打开「新对话」选择页。右键菜单支持归档、恢复、删除对话，以及删除整个项目的记录。需要用户处理的对话提供直接跳转入口。主区采用 Ghostty 与守护进程托管的 PTY。
+  - **项目与对话**：左侧按项目展开或收起对话。点击对话切换前台终端，项目旁的加号打开「新对话」选择页。右键菜单支持归档、恢复、删除对话，以及删除整个项目的记录。需要用户处理的对话提供直接跳转入口。主区采用 Ghostty，通过守护进程连接独立宿主上的 PTY。
   - **Swarm 面板**：Board 显示协作消息和待处理事项，Members 提供成员列表、控制台和派工入口，Diff 可按文件查看变更并处理合入。普通对话默认收起面板。
-  - **常驻体验**：macOS 工作台启动独立的 `Swarx Tray.app`，由它显示状态栏图标和原生系统通知。退出工作台后，托盘仍可查看待办并打开工作台。退出任一界面进程时，`swarxd` 和它托管的终端与成员继续运行。
+  - **常驻体验**：macOS 工作台启动独立的 `Swarx Tray.app`，由它显示状态栏图标和原生系统通知。退出工作台后，托盘仍可查看待办并打开工作台。退出任一界面进程时，`swarxd`、独立终端宿主及在途成员继续运行。
 - **里程碑 2（扩展路径验收）**：跑通 MyGo 桌面工作台连接同一 `swarxd` 的完整端到端验收。
 
 ---

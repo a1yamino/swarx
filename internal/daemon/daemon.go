@@ -49,6 +49,9 @@ type Config struct {
 	LockPath   string
 	Version    string
 	BuildID    string
+	// HolderExecutable is the CLI which can serve the independent terminal host.
+	// Embedded users may supply their own in-process manager/handler instead.
+	HolderExecutable string
 
 	// Optional pre-constructed dependencies (if nil, Server initializes defaults).
 	Store       *store.Store
@@ -109,17 +112,24 @@ type Server struct {
 	sseKeepalive time.Duration
 	startedAt    time.Time
 
-	store        *store.Store
-	ownsStore    bool
-	coord        *swarm.Coordinator
-	ownsCoord    bool
-	acpPool      *acp.ClientPool
-	ownsPool     bool
-	ptyMgr       *ptyhost.Manager
-	ownsPTY      bool
-	ptyHandler   http.Handler
-	handler      http.Handler
-	ptyLifecycle sync.Mutex // serializes hosted terminal start/stop with deletion
+	store          *store.Store
+	ownsStore      bool
+	coord          *swarm.Coordinator
+	ownsCoord      bool
+	acpPool        *acp.ClientPool
+	ownsPool       bool
+	ptyMgr         *ptyhost.Manager
+	ownsPTY        bool
+	ptyHandler     http.Handler
+	handler        http.Handler
+	ptyLifecycle   sync.Mutex // serializes hosted terminal start/stop with deletion
+	holder         *holderConnection
+	terminalWake   chan struct{}
+	terminalDone   chan struct{}
+	terminalCancel context.CancelFunc
+	lastTerminals  map[string]protocol.PTYSession
+	lastHolderID   string
+	recoveryErrors sync.Map // tab ID to cold recovery failure
 
 	leadLocks    sync.Map // task ID -> *sync.Mutex; serializes handoff with admitted writes
 	mu           sync.Mutex
@@ -136,21 +146,12 @@ type Server struct {
 // store, ACP pool, Git worktree manager, PTY host, and swarm Coordinator), and
 // constructs the HTTP/SSE/PTY mux.
 func NewServer(cfg Config) (*Server, error) {
-	socketPath := strings.TrimSpace(cfg.SocketPath)
-	if socketPath == "" {
-		socketPath = DefaultSocketPath()
-	}
-	socketPath = filepath.Clean(socketPath)
+	socketPath, lockPath := daemonEndpoint(cfg)
 
-	stateDir := strings.TrimSpace(cfg.StateDir)
-	if stateDir == "" {
-		if cfg.SocketPath != "" {
-			stateDir = filepath.Dir(socketPath)
-		} else {
-			stateDir = DefaultStateDir()
-		}
+	stateDir, err := daemonStateDir(cfg, socketPath)
+	if err != nil {
+		return nil, err
 	}
-	stateDir = filepath.Clean(stateDir)
 
 	dbPath := strings.TrimSpace(cfg.DBPath)
 	if dbPath == "" {
@@ -161,11 +162,6 @@ func NewServer(cfg Config) (*Server, error) {
 	if pidPath == "" {
 		pidPath = socketPath + ".pid"
 	}
-	lockPath := strings.TrimSpace(cfg.LockPath)
-	if lockPath == "" {
-		lockPath = socketPath + ".lock"
-	}
-
 	version := strings.TrimSpace(cfg.Version)
 	if version == "" {
 		version = defaultVersion
@@ -272,7 +268,11 @@ func NewServer(cfg Config) (*Server, error) {
 	// 3) PTY Host Manager / Handler
 	s.ptyMgr = cfg.PTYManager
 	s.ptyHandler = cfg.PTYHandler
-	if s.ptyHandler == nil {
+	if cfg.HolderExecutable != "" && s.ptyMgr == nil && s.ptyHandler == nil {
+		s.holder = &holderConnection{executable: cfg.HolderExecutable, socket: holderSocketPath(stateDir)}
+		s.terminalWake = make(chan struct{}, 1)
+		s.terminalDone = make(chan struct{})
+	} else if s.ptyHandler == nil {
 		if s.ptyMgr == nil {
 			s.ptyMgr = ptyhost.NewManager(
 				ptyhost.WithSessionCallback(func(meta protocol.PTYSession) {
@@ -311,6 +311,34 @@ func (s *Server) DBPath() string { return s.dbPath }
 // binds the Unix domain socket listener, writes the PID file, and begins
 // serving HTTP/SSE/PTY requests in the background.
 func (s *Server) Start(ctx context.Context) error {
+	return s.start(ctx, nil)
+}
+
+func daemonEndpoint(cfg Config) (socket, lock string) {
+	socket = strings.TrimSpace(cfg.SocketPath)
+	if socket == "" {
+		socket = DefaultSocketPath()
+	}
+	socket = filepath.Clean(socket)
+	lock = strings.TrimSpace(cfg.LockPath)
+	if lock == "" {
+		lock = socket + ".lock"
+	}
+	return socket, lock
+}
+
+func daemonStateDir(cfg Config, socket string) (string, error) {
+	dir := strings.TrimSpace(cfg.StateDir)
+	if dir == "" {
+		dir = DefaultStateDir()
+		if cfg.SocketPath != "" {
+			dir = filepath.Dir(socket)
+		}
+	}
+	return filepath.Abs(dir)
+}
+
+func (s *Server) start(ctx context.Context, lockFile *os.File) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.started {
@@ -320,14 +348,16 @@ func (s *Server) Start(ctx context.Context) error {
 		return protocol.NewError(protocol.ErrConflict, "daemon server has already been shut down")
 	}
 
-	if err := os.MkdirAll(filepath.Dir(s.socketPath), 0o755); err != nil {
-		return fmt.Errorf("create socket directory: %w", err)
+	if lockFile == nil {
+		var err error
+		lockFile, err = acquireFileLock(s.lockPath)
+		if err != nil {
+			return err
+		}
 	}
-
-	// 1) Acquire exclusive lock file so two daemons never clobber the same socket.
-	lockFile, err := acquireFileLock(s.lockPath)
-	if err != nil {
-		return err
+	if err := os.MkdirAll(filepath.Dir(s.socketPath), 0o755); err != nil {
+		releaseFileLock(lockFile, s.lockPath)
+		return fmt.Errorf("create socket directory: %w", err)
 	}
 
 	// 2) Check existing socket file: if a live server answers dial, refuse to
@@ -372,6 +402,13 @@ func (s *Server) Start(ctx context.Context) error {
 	s.started = true
 	s.startedAt = time.Now().UTC()
 
+	if s.holder != nil {
+		var terminalCtx context.Context
+		terminalCtx, s.terminalCancel = context.WithCancel(ctx)
+		// Reconcile before serving a stale tab to a reconnecting workbench.
+		s.syncRetainedTerminals(terminalCtx, true)
+		go s.watchTerminals(terminalCtx)
+	}
 	go func() {
 		defer close(s.serveDone)
 		_ = httpSrv.Serve(ln)
@@ -381,8 +418,8 @@ func (s *Server) Start(ctx context.Context) error {
 }
 
 // Shutdown gracefully stops the HTTP server, terminates active SSE/wait
-// connections, stops all background workers and PTY sessions (preventing
-// orphan child processes), closes the SQLite store, and removes the socket,
+// connections, stops background workers and releases its terminal connection.
+// Independently hosted PTYs survive. It closes the SQLite store and removes the socket,
 // PID, and lock files. Shutdown is safe to call multiple times.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
@@ -404,6 +441,11 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 	// Signal active SSE and long-polling Wait handlers to exit immediately.
 	close(s.shutdownCh)
+	if s.terminalCancel != nil {
+		s.terminalCancel()
+		<-s.terminalDone
+		s.holder.close()
+	}
 
 	var errs []error
 	if s.cfg.OnShutdown != nil {
@@ -466,11 +508,40 @@ func Run(ctx context.Context, cfg Config) error {
 	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	srv, err := NewServer(cfg)
+	if cfg.PTYManager == nil && cfg.PTYHandler == nil && cfg.HolderExecutable == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		cfg.HolderExecutable = exe
+	}
+	// Losing concurrent launchers must leave migrations, worker rehydration,
+	// and adopted PTYs untouched. Take the daemon lease before opening SQLite.
+	socket, lockPath := daemonEndpoint(cfg)
+	stateDir, err := daemonStateDir(cfg, socket)
 	if err != nil {
 		return err
 	}
-	if err := srv.Start(sigCtx); err != nil {
+	if err := os.MkdirAll(stateDir, 0700); err != nil {
+		return err
+	}
+	// Different socket aliases can name the same state directory. Only one
+	// controller may migrate it or decide which missing terminals to restore.
+	controller, err := acquireFileLock(filepath.Join(stateDir, "terminal-controller.lock"))
+	if err != nil {
+		return err
+	}
+	defer releaseFileLock(controller, "")
+	lock, err := acquireFileLock(lockPath)
+	if err != nil {
+		return err
+	}
+	srv, err := NewServer(cfg)
+	if err != nil {
+		releaseFileLock(lock, lockPath)
+		return err
+	}
+	if err := srv.start(sigCtx, lock); err != nil {
 		_ = srv.Shutdown(context.Background())
 		return err
 	}
@@ -489,40 +560,34 @@ func (s *Server) syncPTYSessionToStore(meta protocol.PTYSession) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	if _, err := s.store.GetPTYSession(ctx, meta.ID); err == nil {
-		if meta.Cols > 0 && meta.Rows > 0 {
-			_ = s.store.UpdatePTYSessionSize(ctx, meta.ID, meta.Cols, meta.Rows)
-		}
-		if meta.Status.Valid() {
-			_ = s.store.UpdatePTYSessionStatus(ctx, meta.ID, meta.Status)
-		}
-	}
+	_ = s.store.RecordTerminalState(ctx, meta)
 }
 
 // Initial registration is confined to the start request. Resize and exit
 // callbacks can arrive after a conversation has been deleted.
-func (s *Server) registerPTYSession(meta protocol.PTYSession, workspaceID string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
+func (s *Server) registerPTYSession(ctx context.Context, meta protocol.PTYSession, workspaceID string) error {
 	if workspaceID == "" {
 		root := strings.TrimSpace(meta.WorkspaceID)
 		if root == "" {
 			root = meta.Cwd
 		}
 		if root == "" {
-			return
+			return protocol.NewError(protocol.ErrInvalidArgument, "terminal workspace is required")
 		}
 		ws, err := s.store.GetWorkspace(ctx, root)
 		if protocol.IsCode(err, protocol.ErrNotFound) {
 			ws, err = s.store.EnsureWorkspace(ctx, root)
 		}
 		if err != nil {
-			return
+			return err
 		}
 		workspaceID = ws.ID
 	}
 	meta.WorkspaceID = workspaceID
-	_, _ = s.store.CreatePTYSession(ctx, meta)
+	if _, err := s.store.CreatePTYSession(ctx, meta); err != nil {
+		return err
+	}
+	return s.store.RecordTerminalState(ctx, meta)
 }
 
 func writePIDFile(pidPath string) error {

@@ -64,14 +64,34 @@ func (s *Session) watchForeground() {
 			s.mu.Unlock()
 			return
 		}
-		if !s.refreshForegroundLocked() || s.onActivity == nil {
-			s.mu.Unlock()
-			continue
+		var act protocol.PTYActivity
+		activityChanged := s.refreshForegroundLocked() && s.onActivity != nil
+		if activityChanged {
+			act = s.activitySnapshotLocked()
 		}
-		act := s.activitySnapshotLocked()
+		cwdChanged := s.refreshLocalCwdLocked()
 		s.mu.Unlock()
-		s.onActivity(act)
+		if activityChanged {
+			s.onActivity(act)
+		}
+		if cwdChanged && s.onChange != nil {
+			s.onChange(s.Metadata())
+		}
 	}
+}
+
+func (s *Session) refreshLocalCwdLocked() bool {
+	if s.foregroundProvider != "shell" {
+		return false
+	}
+	// A foreground SSH client can emit OSC 7 for a remote path. Read only the
+	// local shell that owns this session when it is back in the foreground.
+	cwd := processCwd(s.cmd.Process.Pid)
+	if !filepath.IsAbs(cwd) || cwd == s.lastLocalCwd {
+		return false
+	}
+	s.lastLocalCwd = cwd
+	return true
 }
 
 func (s *Session) refreshForegroundLocked() bool {

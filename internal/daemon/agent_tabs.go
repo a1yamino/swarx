@@ -28,6 +28,9 @@ func (s *Server) handleAgentTabs(w http.ResponseWriter, r *http.Request) {
 			if tabs == nil {
 				tabs = []protocol.AgentTab{}
 			}
+			for i := range tabs {
+				s.withRecoveryError(&tabs[i])
+			}
 			writeJSON(w, http.StatusOK, protocol.ListAgentTabsResponse{Tabs: tabs})
 		case http.MethodPost:
 			var req protocol.CreateAgentTabRequest
@@ -58,6 +61,7 @@ func (s *Server) handleAgentTabs(w http.ResponseWriter, r *http.Request) {
 				ResumeArgv:        req.ResumeArgv,
 				ActiveTaskID:      req.ActiveTaskID,
 				Pinned:            req.Pinned,
+				KeepAfterLoss:     req.KeepAfterLoss,
 			})
 			if err != nil {
 				writeError(w, err)
@@ -93,6 +97,7 @@ func (s *Server) handleAgentTabs(w http.ResponseWriter, r *http.Request) {
 				writeError(w, err)
 				return
 			}
+			s.withRecoveryError(&tab)
 			writeJSON(w, http.StatusOK, tab)
 		case http.MethodPatch:
 			var req protocol.UpdateAgentTabRequest
@@ -100,22 +105,47 @@ func (s *Server) handleAgentTabs(w http.ResponseWriter, r *http.Request) {
 				writeError(w, err)
 				return
 			}
+			s.ptyLifecycle.Lock()
+			defer s.ptyLifecycle.Unlock()
 			tab, err := s.store.UpdateAgentTab(r.Context(), tabID, req)
 			if err != nil {
 				writeError(w, err)
 				return
 			}
+			if req.KeepAfterLoss != nil || req.PTYSessionID != nil {
+				s.recoveryErrors.Delete(tab.ID)
+				s.wakeTerminals()
+			}
 			s.coord.Events().PublishStream(protocol.StreamTabUpdated, tab.ActiveTaskID, tab)
 			writeJSON(w, http.StatusOK, tab)
 		case http.MethodDelete:
+			s.ptyLifecycle.Lock()
+			defer s.ptyLifecycle.Unlock()
 			tab, gerr := s.store.GetAgentTab(r.Context(), tabID)
 			if gerr != nil {
 				writeError(w, gerr)
 				return
 			}
-			if s.ptyMgr != nil && tab.PTYSessionID != "" {
-				_ = s.ptyMgr.CloseSession(tab.PTYSessionID)
+			host, sessions, err := s.liveTerminals(r.Context())
+			if err != nil {
+				writeError(w, err)
+				return
 			}
+			for _, meta := range sessions {
+				if (meta.TabID == tab.ID || meta.ID == tab.PTYSessionID) && s.terminalBlocksDeletion(r.Context(), host, meta) {
+					writeError(w, protocol.NewError(protocol.ErrConflict, "终端有正在运行的程序，请先选择“结束终端”再移除标签"))
+					return
+				}
+			}
+			for _, meta := range sessions {
+				if meta.Status == protocol.PTYRunning && (meta.TabID == tab.ID || meta.ID == tab.PTYSessionID) {
+					if err := s.endTerminal(r.Context(), meta.ID); err != nil {
+						writeError(w, err)
+						return
+					}
+				}
+			}
+			s.recoveryErrors.Delete(tabID)
 			if err := s.store.DeleteAgentTab(r.Context(), tabID); err != nil {
 				writeError(w, err)
 				return
@@ -128,6 +158,35 @@ func (s *Server) handleAgentTabs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if action == "end" {
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(w, http.MethodPost)
+			return
+		}
+		s.ptyLifecycle.Lock()
+		defer s.ptyLifecycle.Unlock()
+		tab, err := s.store.GetAgentTab(r.Context(), tabID)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		if tab.PTYSessionID == "" {
+			writeError(w, protocol.NewError(protocol.ErrConflict, "terminal has not started"))
+			return
+		}
+		s.recoveryErrors.Delete(tabID)
+		if err := s.endTerminal(r.Context(), tab.PTYSessionID); err != nil {
+			writeError(w, err)
+			return
+		}
+		tab, err = s.store.GetAgentTab(r.Context(), tabID)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, tab)
+		return
+	}
 	if action == "session" {
 		if r.Method != http.MethodPost {
 			writeMethodNotAllowed(w, http.MethodPost)
@@ -138,6 +197,8 @@ func (s *Server) handleAgentTabs(w http.ResponseWriter, r *http.Request) {
 			writeError(w, err)
 			return
 		}
+		s.ptyLifecycle.Lock()
+		defer s.ptyLifecycle.Unlock()
 		tab, unbound, err := s.store.UpdateAgentTabSession(r.Context(), tabID, req)
 		if err != nil {
 			writeError(w, err)
@@ -160,10 +221,8 @@ func (s *Server) syncTabPTYTask(ctx context.Context, ptyID, taskID string) {
 		return
 	}
 	taskID = strings.TrimSpace(taskID)
-	if s.ptyMgr != nil {
-		if sess, ok := s.ptyMgr.Get(ptyID); ok {
-			sess.SetTaskID(taskID)
-		}
+	if host, err := s.terminalHost(ctx, false); err == nil && host != nil {
+		_ = host.SetSessionTask(ctx, ptyID, taskID)
 	}
 	if s.store != nil {
 		_ = s.store.UpdatePTYSessionTaskID(ctx, ptyID, taskID)

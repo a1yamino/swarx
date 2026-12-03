@@ -34,9 +34,9 @@ func releaseFileLock(f *os.File, lockPath string) {
 	if f == nil {
 		return
 	}
-	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-	_ = f.Close()
 	if lockPath != "" {
 		_ = os.Remove(lockPath)
 	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	_ = f.Close()
 }

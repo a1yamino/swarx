@@ -13,6 +13,47 @@ import (
 	"github.com/a1yamino/swarx/internal/protocol"
 )
 
+func TestShellReportsLastLocalWorkingDirectory(t *testing.T) {
+	start, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := filepath.Join(start, "next directory")
+	if err := os.Mkdir(next, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	updates := make(chan protocol.PTYSession, 8)
+	mgr := NewManager(WithSessionCallback(func(meta protocol.PTYSession) {
+		updates <- meta
+	}))
+	defer mgr.Shutdown()
+	shell, err := mgr.Start(StartOptions{
+		Command: "/bin/sh", Args: []string{"-i"}, Cwd: start,
+		Env: map[string]string{"CWD_TEST_DEST": next}, DisableMirror: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shell.WriteInput([]byte("cd \"$CWD_TEST_DEST\"\n")); err != nil {
+		t.Fatal(err)
+	}
+	timeout := time.After(4 * time.Second)
+	for {
+		select {
+		case update := <-updates:
+			if update.LastLocalCwd != next {
+				continue
+			}
+			if update.Cwd != start || shell.Metadata().LastLocalCwd != next {
+				t.Fatalf("shell metadata lost its startup or current directory: %+v", update)
+			}
+			return
+		case <-timeout:
+			t.Fatalf("no directory update for %q, last snapshot: %+v", next, shell.Metadata())
+		}
+	}
+}
+
 func TestShellForegroundAGYActivity(t *testing.T) {
 	dir := t.TempDir()
 	agy := filepath.Join(dir, "agy")

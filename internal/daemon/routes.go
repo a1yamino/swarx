@@ -56,6 +56,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		Version:                      s.version,
 		BuildID:                      s.buildID,
 		PID:                          os.Getpid(),
+		PTYHolderPID:                 s.holder.pid(),
+		TerminalRetentionSupported:   s.holder != nil,
 		StartedAt:                    s.startedAt,
 		SocketPath:                   s.socketPath,
 		DBPath:                       s.dbPath,
@@ -280,6 +282,11 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 	}
 	_, _, worker := extractWorkerAuth(r)
 	if !worker && len(segs) >= 2 && guardsLeadAction(r, segs[1]) {
+		if segs[1] == "session-binding" {
+			// Order this before the lead lock, as in hosted PTY creation.
+			s.ptyLifecycle.Lock()
+			defer s.ptyLifecycle.Unlock()
+		}
 		unlock := s.lockLead(taskID)
 		err := s.checkLead(r, taskID, segs[1] != "session-binding")
 		if segs[1] == "wait" {
@@ -421,11 +428,13 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 				writeError(w, err)
 				return
 			}
-			if req.InferAGYPermissions && s.ptyMgr != nil && req.ExternalSessionID != "" &&
+			if req.InferAGYPermissions && req.ExternalSessionID != "" &&
 				(strings.EqualFold(req.Provider, "agy") || strings.EqualFold(req.Provider, "antigravity")) &&
 				slices.Equal(req.ResumeArgv, []string{"agy", "--conversation", req.ExternalSessionID}) {
-				if session, ok := s.ptyMgr.Get(req.PTYSessionID); ok && session.AGYSkipsPermissions(taskID) {
-					req.ResumeArgv = append(req.ResumeArgv, "--dangerously-skip-permissions")
+				if host, err := s.terminalHost(r.Context(), false); err == nil && host != nil {
+					if skips, err := host.SkipsPermissions(r.Context(), req.PTYSessionID, taskID); err == nil && skips {
+						req.ResumeArgv = append(req.ResumeArgv, "--dangerously-skip-permissions")
+					}
 				}
 			}
 			resp, err := s.coord.BindTaskSession(r.Context(), taskID, req)
@@ -1088,74 +1097,85 @@ func writeSSEEvent(w io.Writer, flusher http.Flusher, ev protocol.StreamEvent) e
 
 // --- PTY Mount (/v1/pty/sessions & /v1/pty/sessions/...) ---
 
-type ptyResizer interface {
-	Resize(id string, cols, rows, cellW, cellH int) error
-}
-
 func (s *Server) handlePTY(w http.ResponseWriter, r *http.Request) {
 	if err := s.rejectIfWorkerRequest(r); err != nil {
 		writeError(w, err)
 		return
 	}
-	if s.ptyHandler == nil {
-		writeError(w, protocol.NewError(protocol.ErrDriverUnavailable, "PTY host is not configured on this daemon"))
+	isCollection := r.URL.Path == protocol.PathPTYSessions
+	if s.holder == nil && (s.ptyMgr == nil || s.ptyHandler != s.ptyMgr) {
+		if s.ptyHandler == nil {
+			writeError(w, protocol.NewError(protocol.ErrDriverUnavailable, "terminal host is not configured"))
+			return
+		}
+		if r.Method == http.MethodGet && isCollection && s.ptyMgr != nil &&
+			(r.URL.Query().Get("workspace_id") != "" || r.URL.Query().Get("task_id") != "") {
+			s.listTerminals(w, r)
+			return
+		}
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/attach") {
+			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, protocol.PathPTYSessions+"/"), "/attach")
+			if resizer, ok := s.ptyHandler.(terminalResizer); ok {
+				resizeForAttach(resizer, id, r)
+			} else if s.ptyMgr != nil {
+				resizeForAttach(s.ptyMgr, id, r)
+			}
+		}
+		s.ptyHandler.ServeHTTP(w, r)
 		return
 	}
-
-	if (r.Method == http.MethodPost && r.URL.Path == protocol.PathPTYSessions) || r.Method == http.MethodDelete {
+	if (r.Method == http.MethodPost && isCollection) || r.Method == http.MethodDelete {
 		s.ptyLifecycle.Lock()
 		defer s.ptyLifecycle.Unlock()
 	}
-
-	if r.Method == http.MethodPost && r.URL.Path == protocol.PathPTYSessions && s.ptyMgr != nil && s.ptyHandler == s.ptyMgr {
+	if r.Method == http.MethodPost && isCollection {
 		s.createHostedPTY(w, r)
 		return
 	}
-
-	// Support optional workspace_id / task_id query filtering on GET /v1/pty/sessions
-	// when backed by *ptyhost.Manager.
-	if r.Method == http.MethodGet && r.URL.Path == protocol.PathPTYSessions && s.ptyMgr != nil {
-		wsFilter := strings.TrimSpace(r.URL.Query().Get("workspace_id"))
-		taskFilter := strings.TrimSpace(r.URL.Query().Get("task_id"))
-		if wsFilter != "" || taskFilter != "" {
-			all := s.ptyMgr.List()
-			filtered := make([]protocol.PTYSession, 0, len(all))
-			for _, sess := range all {
-				if wsFilter != "" && sess.WorkspaceID != wsFilter {
-					continue
-				}
-				if taskFilter != "" && sess.TaskID != taskFilter {
-					continue
-				}
-				filtered = append(filtered, sess)
-			}
-			writeJSON(w, http.StatusOK, protocol.ListPTYResponse{Sessions: filtered})
+	if r.Method == http.MethodGet && isCollection {
+		s.listTerminals(w, r)
+		return
+	}
+	id, action, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, protocol.PathPTYSessions+"/"), "/")
+	if r.Method == http.MethodDelete && id != "" && action == "" {
+		if err := s.endTerminal(r.Context(), id); err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"closed": true, "id": id})
+		return
+	}
+	host, err := s.terminalHost(r.Context(), false)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if r.Method == http.MethodGet && action == "" && id != "" && s.holder != nil {
+		if meta, err := s.store.GetPTYSession(r.Context(), id); err == nil && meta.Status != protocol.PTYRunning {
+			writeJSON(w, http.StatusOK, meta)
 			return
 		}
 	}
-
-	// Integration note #25/#29: if GET /v1/pty/sessions/{id}/attach includes
-	// optional positive cols & rows query parameters, apply the initial resize
-	// before handing off to PTYHandler (without wrapping w so http.Hijacker
-	// remains intact for `101 Switching Protocols`).
-	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, protocol.PathPTYSessions+"/") {
-		rest := strings.TrimPrefix(r.URL.Path, protocol.PathPTYSessions+"/")
-		id, action, ok := strings.Cut(rest, "/")
-		if ok && action == "attach" && id != "" {
-			q := r.URL.Query()
-			cols, _ := strconv.Atoi(strings.TrimSpace(q.Get("cols")))
-			rows, _ := strconv.Atoi(strings.TrimSpace(q.Get("rows")))
-			if cols > 0 && rows > 0 {
-				if resizer, ok := s.ptyHandler.(ptyResizer); ok {
-					_ = resizer.Resize(id, cols, rows, 0, 0)
-				} else if s.ptyMgr != nil {
-					_ = s.ptyMgr.Resize(id, cols, rows, 0, 0)
-				}
-			}
-		}
+	if host == nil {
+		writeError(w, protocol.Errorf(protocol.ErrNotFound, "terminal %q is not running", id))
+		return
 	}
+	if r.Method == http.MethodGet && action == "attach" && s.ptyMgr != nil {
+		resizeForAttach(s.ptyMgr, id, r)
+	}
+	host.ServeHTTP(w, r)
+}
 
-	s.ptyHandler.ServeHTTP(w, r)
+type terminalResizer interface {
+	Resize(string, int, int, int, int) error
+}
+
+func resizeForAttach(host terminalResizer, id string, r *http.Request) {
+	cols, _ := strconv.Atoi(r.URL.Query().Get("cols"))
+	rows, _ := strconv.Atoi(r.URL.Query().Get("rows"))
+	if id != "" && cols > 0 && rows > 0 {
+		_ = host.Resize(id, cols, rows, 0, 0)
+	}
 }
 
 // --- Worker Isolation & Auth Helpers ---

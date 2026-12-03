@@ -45,11 +45,11 @@ func (w *Workbench) changeTaskArchive(vm railTaskVM, archived bool) {
 }
 
 func (w *Workbench) requestDeleteAgentTab(tab protocol.AgentTab) {
-	message := fmt.Sprintf("将关闭「%s」Agent 标签并移除其侧栏记录，原有 Swarm 协作历史保留。此操作无法撤销。", tab.Title)
-	w.openConfirmDialog("关闭标签？", message, "取消", "关闭标签", func() {
+	message := fmt.Sprintf("将从侧栏永久移除「%s」，保留 Swarm 协作历史。若终端仍有活跃作业，请先选择「结束终端」。", tab.Title)
+	w.openConfirmDialog("移除标签？", message, "取消", "移除标签", func() {
 		w.runAction(func(ctx context.Context) {
 			if err := w.client.DeleteAgentTab(ctx, tab.ID); err != nil {
-				w.setNotice(fmt.Sprintf("关闭标签失败：%v", err))
+				w.setNotice(fmt.Sprintf("移除标签失败：%v", err))
 				return
 			}
 			w.mu.Lock()
@@ -64,7 +64,44 @@ func (w *Workbench) requestDeleteAgentTab(tab protocol.AgentTab) {
 			w.store.bump()
 			w.mu.Unlock()
 			_ = w.RefreshAll(ctx)
-			w.setNotice("已关闭标签 " + tab.Title)
+			w.setNotice("已移除标签 " + tab.Title)
+		})
+	})
+}
+
+func (w *Workbench) setTerminalKeep(tabID string, keep bool) {
+	w.runAction(func(ctx context.Context) {
+		tab, err := w.client.UpdateAgentTab(ctx, tabID, protocol.UpdateAgentTabRequest{KeepAfterLoss: &keep})
+		if err != nil {
+			w.setNotice(fmt.Sprintf("更新终端恢复设置失败：%v", err))
+			return
+		}
+		if tab.KeepAfterLoss != keep {
+			w.setNotice("当前守护进程不支持终端丢失后恢复设置")
+			return
+		}
+		w.mu.Lock()
+		w.store.upsertAgentTab(*tab)
+		w.store.bump()
+		w.mu.Unlock()
+		w.requestRedraw()
+	})
+}
+
+func (w *Workbench) requestEndTerminal(tab protocol.AgentTab) {
+	message := fmt.Sprintf("将结束「%s」中的进程，标签仍可在侧栏找到。", tab.Title)
+	w.openConfirmDialog("结束终端？", message, "取消", "结束终端", func() {
+		w.runAction(func(ctx context.Context) {
+			updated, err := w.client.EndAgentTab(ctx, tab.ID)
+			if err != nil {
+				w.setNotice(fmt.Sprintf("结束终端失败：%v", err))
+				return
+			}
+			w.mu.Lock()
+			w.store.upsertAgentTab(*updated)
+			w.store.bump()
+			w.mu.Unlock()
+			w.requestRedraw()
 		})
 	})
 }
@@ -75,7 +112,7 @@ func (w *Workbench) createQuickAgentTab(wsPath, provider string) {
 		wsPath = w.activeWorkspacePath()
 	}
 	if wsPath == "" {
-		w.openConversationComposer("")
+		w.chooseTerminalDirectory()
 		return
 	}
 	wsPath, err := projectDirectory(wsPath)
@@ -129,8 +166,19 @@ func (w *Workbench) createAndOpenAgentTab(ctx context.Context, req protocol.Crea
 	if !workspaceKnown {
 		_, _, _, refreshErr = w.refreshTaskList(ctx)
 	}
-	if err := w.startTabPTY(ctx, *tab, argv); err != nil {
-		return tab, fmt.Errorf("终端打开失败：%w", err)
+	if started, err := w.startTabPTY(ctx, *tab, argv); err != nil {
+		if started || protocol.IsCode(err, protocol.ErrTimeout) || protocol.IsCode(err, protocol.ErrDaemonUnavailable) {
+			return tab, fmt.Errorf("终端打开失败：%w", err)
+		}
+		if cleanupErr := w.client.DeleteAgentTab(context.WithoutCancel(ctx), tab.ID); cleanupErr != nil {
+			return tab, fmt.Errorf("终端启动失败（%w），清理空标签失败：%v", err, cleanupErr)
+		}
+		w.mu.Lock()
+		w.store.removeAgentTab(tab.ID)
+		w.store.bump()
+		w.mu.Unlock()
+		w.requestRedraw()
+		return nil, fmt.Errorf("终端启动失败：%w", err)
 	}
 	if refreshErr != nil {
 		return tab, fmt.Errorf("已打开终端，刷新项目列表失败：%w", refreshErr)
@@ -226,6 +274,11 @@ func (w *Workbench) refreshTaskList(ctx context.Context) (tasks []protocol.Task,
 				break
 			}
 		}
+	}
+	if slices.ContainsFunc(s.agentTabs, func(tab protocol.AgentTab) bool {
+		return tab.ID == s.activeTabID && tab.ActiveTaskID == ""
+	}) {
+		selected = ""
 	}
 	s.tasks = slices.Clone(tasks)
 	s.workspaces = resp.Workspaces

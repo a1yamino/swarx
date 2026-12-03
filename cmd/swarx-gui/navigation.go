@@ -132,6 +132,16 @@ func (w *Workbench) pickProjectDir(current string, complete func(string, error))
 	}()
 }
 
+func (w *Workbench) chooseTerminalDirectory() {
+	w.pickProjectDir(w.activeWorkspacePath(), func(path string, err error) {
+		if err != nil {
+			w.setNotice(fmt.Sprintf("选择终端目录失败：%v", err))
+			return
+		}
+		w.createQuickAgentTab(path, "shell")
+	})
+}
+
 var (
 	welcomeIconOnce   sync.Once
 	welcomeIconBitmap *ui.Bitmap
@@ -186,10 +196,14 @@ func (w *Workbench) renderWelcome(c *ui.Context) {
 					}
 				})
 			}
-			btn := swarxPrimaryButton(c.Key("start"), p, "新对话").Padding(8, 24).Radius(9)
-			if btn.Clicked() {
-				w.openConversationComposer("")
-			}
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				if swarxPrimaryButton(c.Key("start"), p, "新对话").Padding(8, 24).Radius(9).Clicked() {
+					w.openConversationComposer("")
+				}
+				if swarxSecondaryButton(c.Key("start-terminal"), p, "新建终端", w.projectPickerOpen).Padding(8, 24).Radius(9).Clicked() {
+					w.chooseTerminalDirectory()
+				}
+			})
 			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
 				swarxKeycap(c, p, "⌘N")
 				ui.Text(c, "新对话").FontSize(11).TextColor(t.TextMuted)
@@ -298,6 +312,7 @@ func (s *workbenchStore) rememberTask(task protocol.Task) {
 // task so the user can retry opening the terminal without creating another task.
 func (w *Workbench) openCreatedTask(ctx context.Context, task protocol.Task) error {
 	w.mu.Lock()
+	w.store.activeTabID = ""
 	w.store.activeTaskID = task.ID
 	w.store.rememberTask(task)
 	w.mu.Unlock()
