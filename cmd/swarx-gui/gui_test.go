@@ -128,11 +128,19 @@ func TestBuildAppBundle(t *testing.T) {
 		"<key>CFBundleName</key>\n\t<string>Swarx Tray</string>",
 		"<key>CFBundleIdentifier</key>\n\t<string>io.swarx.test.workbench.tray</string>",
 		"<key>CFBundleExecutable</key>\n\t<string>swarx-gui</string>",
+		"<key>CFBundleIconFile</key>\n\t<string>AppIcon.icns</string>",
 		"<key>LSUIElement</key>\n\t<true/>",
 	} {
 		if !strings.Contains(string(trayPlist), want) {
 			t.Errorf("tray Info.plist missing %q", want)
 		}
+	}
+	trayIconBytes, err := os.ReadFile(filepath.Join(trayContents, "Resources", "AppIcon.icns"))
+	if err != nil {
+		t.Fatalf("read tray bundled AppIcon.icns: %v", err)
+	}
+	if !bytes.Equal(trayIconBytes, embeddedAppIconICNS) {
+		t.Fatalf("tray bundled AppIcon.icns bytes (%d) do not match embedded icon (%d)", len(trayIconBytes), len(embeddedAppIconICNS))
 	}
 	trayExec := filepath.Join(trayContents, "MacOS", "swarx-gui")
 	trayExecInfo, err := os.Stat(trayExec)
@@ -196,6 +204,20 @@ func TestBuildAppBundleCustomIconPath(t *testing.T) {
 	if !bytes.Equal(gotIcon, customContent) {
 		t.Fatalf("bundled custom icon mismatch: got %x want %x", gotIcon, customContent)
 	}
+	trayCustomPlist, err := os.ReadFile(filepath.Join(appDir, "Contents", "Helpers", "Swarx Tray.app", "Contents", "Info.plist"))
+	if err != nil {
+		t.Fatalf("read tray custom Info.plist: %v", err)
+	}
+	if !strings.Contains(string(trayCustomPlist), "<string>CustomSwarx.icns</string>") {
+		t.Fatalf("tray Info.plist did not reference custom icon: %s", string(trayCustomPlist))
+	}
+	trayCustomIcon, err := os.ReadFile(filepath.Join(appDir, "Contents", "Helpers", "Swarx Tray.app", "Contents", "Resources", "CustomSwarx.icns"))
+	if err != nil {
+		t.Fatalf("read tray custom icon: %v", err)
+	}
+	if !bytes.Equal(trayCustomIcon, customContent) {
+		t.Fatalf("tray bundled custom icon mismatch: got %x want %x", trayCustomIcon, customContent)
+	}
 
 	// Missing explicit IconPath must fail instead of silently falling back to embedded icon.
 	if _, err := BuildAppBundle(BundleOptions{
@@ -257,6 +279,36 @@ func TestEmbeddedAppIconGeometry(t *testing.T) {
 	if fillRatio < 0.79 || fillRatio > 0.83 {
 		t.Fatalf("icon opaque fill ratio %.4f outside macOS HIG squircle grid [0.79, 0.83] (bbox %d..%d x %d..%d in %dx%d)",
 			fillRatio, minX, maxX, minY, maxY, w, h)
+	}
+}
+
+func TestRenderTrayTemplatePNG(t *testing.T) {
+	data := renderTrayTemplatePNG()
+	img, err := png.Decode(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("decode tray template PNG: %v", err)
+	}
+	b := img.Bounds()
+	if b.Dx() != 36 || b.Dy() != 36 {
+		t.Fatalf("expected 36x36 (@2x 18pt) tray template PNG, got %dx%d", b.Dx(), b.Dy())
+	}
+	for _, pt := range [][2]int{{0, 0}, {35, 0}, {0, 35}, {35, 35}} {
+		_, _, _, a := img.At(pt[0], pt[1]).RGBA()
+		if a != 0 {
+			t.Fatalf("expected transparent corner at (%d,%d), got alpha=%d", pt[0], pt[1], a>>8)
+		}
+	}
+	var ink int
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			_, _, _, a := img.At(x, y).RGBA()
+			if a>>8 >= 128 {
+				ink++
+			}
+		}
+	}
+	if ink < 80 || ink > 600 {
+		t.Fatalf("unexpected tray template ink pixel count %d in 36x36 icon", ink)
 	}
 }
 

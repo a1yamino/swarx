@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -142,23 +141,6 @@ func (w *Workbench) chooseTerminalDirectory() {
 	})
 }
 
-var (
-	welcomeIconOnce   sync.Once
-	welcomeIconBitmap *ui.Bitmap
-)
-
-func loadWelcomeIconBitmap() *ui.Bitmap {
-	welcomeIconOnce.Do(func() {
-		if len(embeddedAppIconPNG) == 0 {
-			return
-		}
-		if bm, err := ui.DecodeBitmap(embeddedAppIconPNG); err == nil {
-			welcomeIconBitmap = bm
-		}
-	})
-	return welcomeIconBitmap
-}
-
 func (w *Workbench) renderWelcome(c *ui.Context) {
 	t := c.Theme()
 	p := swarxPaletteOf(c)
@@ -173,7 +155,7 @@ func (w *Workbench) renderWelcome(c *ui.Context) {
 			swarxGlassSurface(c, squircle, p, 18)
 			swarxApplyTilePose(c, squircle, true)
 			squircle.Children(func() {
-				ui.Icon(c, iconSwarxConstellation).FontSize(30).TextColor(t.Text)
+				ui.Icon(c, iconSwarxHive).FontSize(30).TextColor(t.Text)
 			})
 			ui.Column(c).AlignItems(ui.Center).Gap(5).Children(func() {
 				ui.Text(c, "Swarx").FontSize(24).FontWeight(700).TextColor(t.Text)

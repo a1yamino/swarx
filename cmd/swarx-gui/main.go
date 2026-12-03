@@ -499,7 +499,7 @@ func (s *guiShell) buildTrayMenu(ctx context.Context, attnCount int, topItems []
 }
 
 func renderTrayTemplatePNG() []byte {
-	img := iconSwarxConstellation.Image(32, 32, color.Black)
+	img := iconSwarxHive.Image(36, 36, color.Black)
 	var b bytes.Buffer
 	_ = png.Encode(&b, img)
 	return b.Bytes()

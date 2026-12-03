@@ -124,22 +124,29 @@ func BuildAppBundle(opts BundleOptions) (string, error) {
 	if err := os.WriteFile(plistPath, []byte(plist), 0o644); err != nil {
 		return "", fmt.Errorf("write Info.plist: %w", err)
 	}
-	if err := buildTrayBundle(appDir, opts); err != nil {
+	if err := buildTrayBundle(appDir, opts, iconName, filepath.Join(resDir, iconName)); err != nil {
 		return "", err
 	}
 	return appDir, nil
 }
 
-func buildTrayBundle(workbenchBundle string, opts BundleOptions) error {
+func buildTrayBundle(workbenchBundle string, opts BundleOptions, iconName, iconSrc string) error {
+	trayBundle := desktop.TrayBundlePath(workbenchBundle)
 	executable := desktop.TrayExecutablePath(workbenchBundle)
-	if err := os.MkdirAll(filepath.Dir(executable), 0o755); err != nil {
-		return fmt.Errorf("create tray bundle directory: %w", err)
+	trayResDir := filepath.Join(trayBundle, "Contents", "Resources")
+	for _, dir := range []string{filepath.Dir(executable), trayResDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("create tray bundle directory: %w", err)
+		}
 	}
 	if err := copyFile(opts.BinaryPath, executable, 0o755); err != nil {
 		return fmt.Errorf("copy binary into tray bundle: %w", err)
 	}
-	plist := renderInfoPlist(opts.BundleID+".tray", desktop.TrayAppName, filepath.Base(executable), opts.Version, "", true)
-	plistPath := filepath.Join(desktop.TrayBundlePath(workbenchBundle), "Contents", "Info.plist")
+	if err := copyFile(iconSrc, filepath.Join(trayResDir, iconName), 0o644); err != nil {
+		return fmt.Errorf("copy app icon into tray bundle resources: %w", err)
+	}
+	plist := renderInfoPlist(opts.BundleID+".tray", desktop.TrayAppName, filepath.Base(executable), opts.Version, iconName, true)
+	plistPath := filepath.Join(trayBundle, "Contents", "Info.plist")
 	if err := os.WriteFile(plistPath, []byte(plist), 0o644); err != nil {
 		return fmt.Errorf("write tray bundle Info.plist: %w", err)
 	}

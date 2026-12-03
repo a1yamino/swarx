@@ -106,8 +106,8 @@ var (
 	iconAgentPi     = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M3 9c1-2 2.5-3 5-3h13M9 6c0 6-1 10-3 13M16 6v9c0 2.5 1 4 3.5 4"/></svg>`))
 	iconAgentShell  = iconTerminal
 
-	// Swarx own constellation delta mark (3 nodes in an open triangle).
-	iconSwarxConstellation = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="2.2"/><circle cx="5.5" cy="17.5" r="2.2"/><circle cx="18.5" cy="17.5" r="2.2"/><path d="M10.8 7 6.8 15.4"/><path d="M13.2 7 17.2 15.4"/><path d="M7.9 17.5h8.2"/></svg>`))
+	// Swarx minimalist 3-cell honeycomb mark.
+	iconSwarxHive = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.55 16.68 5.25v5.4l4.67 2.7v5.4l-4.67 2.7L12 18.75l-4.68 2.7-4.67-2.7v-5.4l4.67-2.7v-5.4Z"/><path d="M7.32 10.65 12 13.35l4.68-2.7"/><path d="M12 13.35v5.4"/></svg>`))
 )
 
 // agentIconFor maps an agent, driver, or command string to its brand SVG icon.
@@ -128,7 +128,7 @@ func agentIconFor(agentOrCmd string) *ui.SVG {
 	case s == "" || s == "shell" || s == "终端" || s == "sh" || s == "zsh" || s == "bash" || s == "fish":
 		return iconAgentShell
 	default:
-		return iconSwarxConstellation
+		return iconSwarxHive
 	}
 }
 

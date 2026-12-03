@@ -286,7 +286,7 @@ func (w *Workbench) TrayView(c *ui.Context) {
 			ui.Column(c.Key("tray-list")).Gap(0).FillWidth().Children(func() {
 				if triage.Total == 0 {
 					ui.Column(c.Key("tray-calm")).Padding(18, 12).Gap(6).FillWidth().AlignItems(ui.Center).Children(func() {
-						ui.Icon(c, iconSwarxConstellation).FontSize(22).TextColor(t.TextMuted)
+						ui.Icon(c, iconSwarxHive).FontSize(22).TextColor(t.TextMuted)
 						ui.Text(c, "当前无待处理阻塞").FontSize(12).FontWeight(600).TextColor(t.Text)
 						ui.Text(c, fmt.Sprintf("活跃对话 %d", triage.ActiveTaskCount)).FontSize(11).TextColor(t.TextMuted)
 					})
