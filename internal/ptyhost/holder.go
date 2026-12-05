@@ -2,7 +2,6 @@ package ptyhost
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -20,10 +19,12 @@ import (
 
 // This version describes the IPC contract, independent of the CLI release.
 // Keep additive changes compatible so a newer daemon can adopt a live holder.
-const holderVersion = 1
-const holderAPI = "/internal/pty-holder/v1/"
-const holderIdentityHeader = "X-Swarx-PTY-Holder"
-const holderGrace = 30 * time.Second
+const (
+	holderVersion        = 1
+	holderAPI            = "/internal/pty-holder/v1/"
+	holderIdentityHeader = "X-Swarx-PTY-Holder"
+	holderGrace          = 30 * time.Second
+)
 
 type holderIdentity struct {
 	Version         int    `json:"version"`
@@ -83,6 +84,18 @@ func checkHolderDir(dir string) error {
 	return nil
 }
 
+// statHolderSocket verifies that an existing path is a Unix domain socket.
+func statHolderSocket(path string) error {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("PTY socket path %s is occupied by a non-socket", path)
+	}
+	return nil
+}
+
 // Never unlink a lock file: two open file descriptions must agree on the inode.
 // Closing the descriptor releases the advisory lock, including on process death.
 func holderLock(path string, create bool) (*os.File, error) {
@@ -102,19 +115,15 @@ func holderLock(path string, create bool) (*os.File, error) {
 }
 
 func listenHolder(ctx context.Context, path string) (*net.UnixListener, error) {
-	fi, err := os.Lstat(path)
-	if err == nil {
-		if fi.Mode()&os.ModeSocket == 0 {
-			return nil, fmt.Errorf("PTY socket path %s is occupied by a non-socket", path)
-		}
+	if err := statHolderSocket(path); err == nil {
 		var d net.Dialer
-		conn, err := d.DialContext(ctx, "unix", path)
-		if err == nil {
+		conn, derr := d.DialContext(ctx, "unix", path)
+		if derr == nil {
 			conn.Close()
 			return nil, fmt.Errorf("PTY socket %s is already in use", path)
 		}
-		if !errors.Is(err, syscall.ECONNREFUSED) {
-			return nil, err
+		if !errors.Is(derr, syscall.ECONNREFUSED) {
+			return nil, derr
 		}
 		// Our lifetime lock excludes other holders while we remove a stale
 		// socket left by SIGKILL. A live or unresponsive listener is preserved.
@@ -189,8 +198,7 @@ func (h *holder) retire(now time.Time) bool {
 		if now.Sub(since) < holderGrace {
 			continue
 		}
-		s, ok := h.manager.Get(id)
-		if ok {
+		if s, ok := h.manager.Get(id); ok {
 			select {
 			case <-s.readDone:
 				_ = h.manager.CloseSession(id)
@@ -207,10 +215,6 @@ func (h *holder) retire(now time.Time) bool {
 		h.stopping = true
 	}
 	return h.stopping
-}
-
-func isPTYPath(path string) bool {
-	return path == protocol.PathPTYSessions || strings.HasPrefix(path, protocol.PathPTYSessions+"/")
 }
 
 func (h *holder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -236,15 +240,9 @@ func (h *holder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, protocol.NewError(protocol.ErrConflict, "PTY holder instance changed; reconnect"))
 		return
 	}
-	if isPTYPath(r.URL.Path) {
-		rest := strings.TrimPrefix(r.URL.Path, protocol.PathPTYSessions+"/")
-		id, action, _ := strings.Cut(rest, "/")
+	if id, action, ok := parsePTYPath(r.URL.Path); ok {
 		if r.Method == http.MethodDelete && id != "" && action == "" {
-			if err := h.end(id); err != nil {
-				writeJSONError(w, err)
-			} else {
-				writeJSON(w, http.StatusOK, map[string]any{"closed": true, "id": id})
-			}
+			respondJSON(w, http.StatusOK, map[string]any{"closed": true, "id": id}, h.end(id))
 			return
 		}
 		if r.Method == http.MethodGet && action == "attach" {
@@ -257,21 +255,17 @@ func (h *holder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.manager.ServeHTTP(w, r)
 		return
 	}
-	if !strings.HasPrefix(r.URL.Path, holderAPI) || r.Method != http.MethodPost {
+	action, ok := strings.CutPrefix(r.URL.Path, holderAPI)
+	if !ok || r.Method != http.MethodPost {
 		http.NotFound(w, r)
 		return
 	}
-	var req holderCommand
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSONError(w, protocol.WrapError(protocol.ErrInvalidArgument, "invalid PTY holder request", err))
+	req, ok := decodeJSON[holderCommand](w, r, "invalid PTY holder request")
+	if !ok {
 		return
 	}
-	result, err := h.command(r.Context(), strings.TrimPrefix(r.URL.Path, holderAPI), req)
-	if err != nil {
-		writeJSONError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, result)
+	result, err := h.command(r.Context(), action, req)
+	respondJSON(w, http.StatusOK, result, err)
 }
 
 func (h *holder) end(id string) error {

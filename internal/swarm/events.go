@@ -238,14 +238,10 @@ func (b *EventBus) Wait(ctx context.Context, taskID string, sinceSeq int64, time
 		case <-notifyCh:
 			continue
 		case <-timer.C:
-			seq := sinceSeq
-			if lastSeq > seq {
-				seq = lastSeq
-			}
 			return protocol.WaitEvent{
 				Type:      protocol.EventHeartbeat,
 				TaskID:    taskID,
-				Seq:       seq,
+				Seq:       max(sinceSeq, lastSeq),
 				Timestamp: time.Now().UTC(),
 				Summary:   "heartbeat: no actionable swarm events within timeout",
 			}, nil
@@ -290,18 +286,15 @@ func postWaitEvent(post protocol.BoardPost, kind protocol.WaitEventType, workerI
 }
 
 func boardMessageWaitEvent(post protocol.BoardPost, workerID string) protocol.WaitEvent {
-	summary := fmt.Sprintf("%s -> @lead: %s", post.AuthorID, truncateOneLine(post.Body, 120))
-	return postWaitEvent(post, protocol.EventBoardMessage, workerID, post.AuthorID, summary)
+	return postWaitEvent(post, protocol.EventBoardMessage, workerID, post.AuthorID, fmt.Sprintf("%s -> @lead: %s", post.AuthorID, truncateOneLine(post.Body, 120)))
 }
 
 func clarificationWaitEvent(post protocol.BoardPost, workerID, workerName, question string) protocol.WaitEvent {
-	summary := fmt.Sprintf("worker %s asked @lead: %s", workerName, truncateOneLine(question, 100))
-	return postWaitEvent(post, protocol.EventClarificationRequested, workerID, workerName, summary)
+	return postWaitEvent(post, protocol.EventClarificationRequested, workerID, workerName, fmt.Sprintf("worker %s asked @lead: %s", workerName, truncateOneLine(question, 100)))
 }
 
 func reworkWaitEvent(post protocol.BoardPost, workerID, workerName, failure string, count, limit int) protocol.WaitEvent {
-	summary := fmt.Sprintf("worker %s hit rework limit (%d/%d); escalated to lead", nonEmpty(workerName, "worker"), count, limit)
-	ev := postWaitEvent(post, protocol.EventReworkEscalated, workerID, workerName, summary)
+	ev := postWaitEvent(post, protocol.EventReworkEscalated, workerID, workerName, fmt.Sprintf("worker %s hit rework limit (%d/%d); escalated to lead", nonEmpty(workerName, "worker"), count, limit))
 	ev.Rework = &protocol.ReworkEscalationInfo{
 		WorkerID: workerID, WorkerName: workerName, ReworkCount: count, ReworkLimit: limit,
 		LastRefSHA: post.RefSHA, LastFailure: failure, VerifierName: post.AuthorID, EscalationPost: post.Seq,
@@ -309,26 +302,24 @@ func reworkWaitEvent(post protocol.BoardPost, workerID, workerName, failure stri
 	return ev
 }
 
+func readyWaitEvent(post protocol.BoardPost, message string, ready protocol.ReadyForLeadInfo) protocol.WaitEvent {
+	ev := postWaitEvent(post, protocol.EventReadyForLead, ready.WorkerID, ready.WorkerName, message)
+	ev.Ready = &ready
+	return ev
+}
+
 func submissionWaitEvent(post protocol.BoardPost, workerID, workerName, branch, summary string, changed []string) protocol.WaitEvent {
-	message := fmt.Sprintf("worker %s submitted changes (no dedicated verifier); ready for lead review", workerName)
-	return readyWaitEvent(post, message, protocol.ReadyForLeadInfo{
+	return readyWaitEvent(post, fmt.Sprintf("worker %s submitted changes (no dedicated verifier); ready for lead review", workerName), protocol.ReadyForLeadInfo{
 		WorkerID: workerID, WorkerName: workerName, BranchName: branch,
 		HeadSHA: post.RefSHA, Merged: branch == "", Summary: summary, Changed: changed,
 	})
 }
 
 func verifiedWaitEvent(post protocol.BoardPost, workerID, workerName, branch, summary string) protocol.WaitEvent {
-	message := fmt.Sprintf("verification passed for %s (%s); ready for lead final review", nonEmpty(workerName, "worker"), nonEmpty(post.RefSHA, "shared workspace"))
-	return readyWaitEvent(post, message, protocol.ReadyForLeadInfo{
+	return readyWaitEvent(post, fmt.Sprintf("verification passed for %s (%s); ready for lead final review", nonEmpty(workerName, "worker"), nonEmpty(post.RefSHA, "shared workspace")), protocol.ReadyForLeadInfo{
 		WorkerID: workerID, WorkerName: workerName, BranchName: branch,
 		HeadSHA: post.RefSHA, Merged: true, Summary: summary,
 	})
-}
-
-func readyWaitEvent(post protocol.BoardPost, message string, ready protocol.ReadyForLeadInfo) protocol.WaitEvent {
-	ev := postWaitEvent(post, protocol.EventReadyForLead, ready.WorkerID, ready.WorkerName, message)
-	ev.Ready = &ready
-	return ev
 }
 
 func permissionWaitEvent(perm protocol.PermissionRequest, workerName string) protocol.WaitEvent {

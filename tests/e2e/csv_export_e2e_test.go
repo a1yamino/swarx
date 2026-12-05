@@ -101,24 +101,15 @@ func newE2ERig(t *testing.T, opts e2eRigOptions) *e2eRig {
 		handlers:    opts.Handlers,
 	}
 
-	// Build a deterministic LookPath that advertises agy, codex, codex-acp AND
-	// unauthorized pi/claude binaries so we can prove pi/claude are never
-	// auto-authorized or invoked.
+	bins := map[string]string{
+		"agy": "/opt/homebrew/bin/agy", "codex": "/opt/homebrew/bin/codex",
+		"codex-acp": "/opt/homebrew/bin/codex-acp", "pi": "/usr/local/bin/pi", "claude": "/usr/local/bin/claude",
+	}
 	lookPath := func(file string) (string, error) {
-		switch file {
-		case "agy":
-			return "/opt/homebrew/bin/agy", nil
-		case "codex":
-			return "/opt/homebrew/bin/codex", nil
-		case "codex-acp":
-			return "/opt/homebrew/bin/codex-acp", nil
-		case "pi":
-			return "/usr/local/bin/pi", nil
-		case "claude":
-			return "/usr/local/bin/claude", nil
-		default:
-			return "", errors.New("not found: " + file)
+		if p, ok := bins[file]; ok {
+			return p, nil
 		}
+		return "", errors.New("not found: " + file)
 	}
 
 	reg := acp.NewRegistry()
@@ -336,38 +327,20 @@ func (r *e2eRig) exportArtifacts(taskID, label string) string {
 		baseDir = r.t.TempDir()
 	}
 	outDir := filepath.Join(baseDir, label)
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
-		r.t.Fatalf("mkdir artifact dir: %v", err)
-	}
-
-	// Copy SQLite WAL DB snapshot (flush WAL via checkpoint first).
+	testutil.NoError(r.t, os.MkdirAll(outDir, 0o755), "mkdir artifact dir")
 	_, _ = r.srv.Coordinator().Store().DB().Exec("PRAGMA wal_checkpoint(TRUNCATE);")
 	dbBytes, err := os.ReadFile(r.srv.DBPath())
-	if err != nil {
-		r.t.Fatalf("read sqlite db: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(outDir, "state.db"), dbBytes, 0o644); err != nil {
-		r.t.Fatalf("write state.db artifact: %v", err)
-	}
-
+	testutil.NoError(r.t, err, "read sqlite db")
+	testutil.NoError(r.t, os.WriteFile(filepath.Join(outDir, "state.db"), dbBytes, 0o644), "write state.db")
 	board, err := r.cli.ListBoard(context.Background(), taskID, client.ListBoardOptions{})
-	if err != nil {
-		r.t.Fatalf("ListBoard for artifact: %v", err)
-	}
+	testutil.NoError(r.t, err, "ListBoard")
 	writeJSONFile(r.t, filepath.Join(outDir, "board.json"), board)
-
 	perms, err := r.cli.ListPermissions(context.Background(), taskID, false)
-	if err != nil {
-		r.t.Fatalf("ListPermissions for artifact: %v", err)
-	}
+	testutil.NoError(r.t, err, "ListPermissions")
 	writeJSONFile(r.t, filepath.Join(outDir, "permissions.json"), perms)
-
 	snap, err := r.cli.GetTask(context.Background(), taskID)
-	if err != nil {
-		r.t.Fatalf("GetTask for artifact: %v", err)
-	}
+	testutil.NoError(r.t, err, "GetTask")
 	writeJSONFile(r.t, filepath.Join(outDir, "snapshot.json"), snap)
-
 	return outDir
 }
 
@@ -557,6 +530,38 @@ func spawnArgs(taskID string, assignment e2eAssignment) map[string]any {
 func (m *mcpSession) spawn(taskID string, assignment e2eAssignment) protocol.SpawnWorkerResponse {
 	m.T.Helper()
 	return callMCP[protocol.SpawnWorkerResponse](m, "swarm_spawn", spawnArgs(taskID, assignment))
+}
+
+func (m *mcpSession) expectToolError(tool string, args map[string]any, wantSubstrings ...string) {
+	m.T.Helper()
+	raw := m.callRaw(tool, args)
+	res, ok := raw["result"].(map[string]any)
+	if !ok || res["isError"] != true {
+		m.T.Fatalf("expected MCP tool error for %s, got %+v", tool, raw)
+	}
+	content := fmt.Sprint(res["content"])
+	for _, sub := range wantSubstrings {
+		if !strings.Contains(content, sub) {
+			m.T.Fatalf("%s error missing %q: %+v", tool, sub, raw)
+		}
+	}
+}
+
+func readPTYUntil(t *testing.T, conn *client.PTYConn, snapOnly bool, marker string) {
+	t.Helper()
+	var buf strings.Builder
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		f, err := conn.ReadFrame()
+		testutil.NoError(t, err, "ReadFrame")
+		if f.Type == protocol.PTYFrameSnapshot || (!snapOnly && f.Type == protocol.PTYFrameOutput) {
+			buf.Write(f.Data)
+			if strings.Contains(buf.String(), marker) {
+				return
+			}
+		}
+	}
+	t.Fatalf("PTY did not emit %q (snapOnly=%v), got %q", marker, snapOnly, buf.String())
 }
 
 // --- E2E Tests ---
@@ -831,17 +836,10 @@ func TestE2ECSVExportFullLifecycleAndSafeMerge(t *testing.T) {
 
 	// 2) Create task with worktree_mode=on and allow_lead_merge=false (explicit user auth required to merge).
 	// Verify foreground MCP cannot escalate lead_approval_mode directly.
-	escResp := lead.callRaw("swarm_create_task", map[string]any{
-		"workspace_path":     rig.repoDir,
-		"title":              "Escalated",
-		"goal":               "Must be rejected",
-		"lead_agent":         "agy",
-		"lead_approval_mode": "lead_delegated",
+	lead.expectToolError("swarm_create_task", map[string]any{
+		"workspace_path": rig.repoDir, "title": "Escalated", "goal": "Must be rejected",
+		"lead_agent": "agy", "lead_approval_mode": "lead_delegated",
 	})
-	escResult, _ := escResp["result"].(map[string]any)
-	if isErr, _ := escResult["isError"].(bool); !isErr {
-		t.Fatalf("expected tool error when foreground sets lead_approval_mode, got %+v", escResp)
-	}
 	taskID := rig.createTask(lead, "Fix CSV Export",
 		"Fix empty-orders trailing newline and RFC 4180 CSV escaping", map[string]any{
 			"conventions":   []string{"Keep CGO_ENABLED=0", "Do not spawn private subagents"},
@@ -877,37 +875,32 @@ func TestE2ECSVExportFullLifecycleAndSafeMerge(t *testing.T) {
 
 	// Check the tools exposed to the actual worker session, including integration review.
 	mu.Lock()
-	if len(workerToolsSeen) != 7 || !slices.Contains(workerToolsSeen, "worker_diff") || !slices.Contains(workerToolsSeen, "worker_integration_snapshot") {
-		mu.Unlock()
-		t.Fatalf("expected seven worker tools including diff and integration snapshot, got %v", workerToolsSeen)
-	}
-	for _, wt := range workerToolsSeen {
-		if strings.HasPrefix(wt, "swarm_") {
-			mu.Unlock()
-			t.Fatalf("worker MCP leaked lead tool %q: %v", wt, workerToolsSeen)
-		}
-	}
-	// Assert rework loop happened in the SAME original fixer session and produced 2 distinct SHAs.
-	if len(fixerNativeSIDs) != 2 || fixerNativeSIDs[0] == "" || fixerNativeSIDs[0] != fixerNativeSIDs[1] {
-		mu.Unlock()
-		t.Fatalf("expected original fixer session woken for rework (same session ID across 2 turns), got %v", fixerNativeSIDs)
-	}
-	if len(submittedSHAs) != 2 || submittedSHAs[0] == submittedSHAs[1] {
-		mu.Unlock()
-		t.Fatalf("expected 2 distinct immutable commit SHAs across rework, got %v", submittedSHAs)
-	}
-	if len(submittedSeqs) != 2 || submittedSeqs[0] <= 0 || submittedSeqs[1] <= submittedSeqs[0] {
-		mu.Unlock()
-		t.Fatalf("expected 2 increasing submit_verify seqs, got %v", submittedSeqs)
-	}
-	if !strings.Contains(fixerTurn2Text, fmt.Sprintf("submit_post_seq: #%d", submittedSeqs[0])) {
-		mu.Unlock()
-		t.Fatalf("expected fixer turn 2 wakeup to cite submit_post_seq: #%d, got:\n%s", submittedSeqs[0], fixerTurn2Text)
-	}
-	firstSubmitSeq := submittedSeqs[0]
-	secondSubmitSeq := submittedSeqs[1]
-	finalSHA := submittedSHAs[1]
+	toolsCopy := slices.Clone(workerToolsSeen)
+	sidsCopy := slices.Clone(fixerNativeSIDs)
+	shasCopy := slices.Clone(submittedSHAs)
+	seqsCopy := slices.Clone(submittedSeqs)
+	turn2Copy := fixerTurn2Text
 	mu.Unlock()
+
+	if len(toolsCopy) != 7 || !slices.Contains(toolsCopy, "worker_diff") || !slices.Contains(toolsCopy, "worker_integration_snapshot") {
+		t.Fatalf("expected seven worker tools including diff and integration snapshot, got %v", toolsCopy)
+	}
+	if slices.ContainsFunc(toolsCopy, func(wt string) bool { return strings.HasPrefix(wt, "swarm_") }) {
+		t.Fatalf("worker MCP leaked lead tool: %v", toolsCopy)
+	}
+	if len(sidsCopy) != 2 || sidsCopy[0] == "" || sidsCopy[0] != sidsCopy[1] {
+		t.Fatalf("expected original fixer session woken for rework (same session ID across 2 turns), got %v", sidsCopy)
+	}
+	if len(shasCopy) != 2 || shasCopy[0] == shasCopy[1] {
+		t.Fatalf("expected 2 distinct immutable commit SHAs across rework, got %v", shasCopy)
+	}
+	if len(seqsCopy) != 2 || seqsCopy[0] <= 0 || seqsCopy[1] <= seqsCopy[0] {
+		t.Fatalf("expected 2 increasing submit_verify seqs, got %v", seqsCopy)
+	}
+	if !strings.Contains(turn2Copy, fmt.Sprintf("submit_post_seq: #%d", seqsCopy[0])) {
+		t.Fatalf("expected fixer turn 2 wakeup to cite submit_post_seq: #%d, got:\n%s", seqsCopy[0], turn2Copy)
+	}
+	firstSubmitSeq, secondSubmitSeq, finalSHA := seqsCopy[0], seqsCopy[1], shasCopy[1]
 
 	// Verify board contains verify_fail and verify_pass with submit_post_seq retained.
 	board, err := rig.cli.ListBoard(ctx, taskID, client.ListBoardOptions{})
@@ -1061,8 +1054,8 @@ func TestE2ECircuitBreakerClarificationPermissionsSwitchMonitorAndPTY(t *testing
 				"rework_limit":  3,
 			})
 
-		lead.callTool("swarm_spawn", spawnArgs(taskID, e2eAssignment{name: "verifier", role: "verifier", brief: "verify", worktree: "off"}), nil)
-		lead.callTool("swarm_spawn", spawnArgs(taskID, e2eAssignment{name: "fixer", role: "fixer", brief: "fix", worktree: "on"}), nil)
+		lead.spawn(taskID, e2eAssignment{name: "verifier", role: "verifier", brief: "verify", worktree: "off"})
+		lead.spawn(taskID, e2eAssignment{name: "fixer", role: "fixer", brief: "fix", worktree: "on"})
 
 		escEv, _ := lead.waitForEvent(taskID, protocol.EventReworkEscalated, 10*time.Second, 3, nil)
 		if escEv.Type != protocol.EventReworkEscalated || escEv.Rework == nil || escEv.Rework.ReworkCount != 3 || escEv.Rework.ReworkLimit != 3 {
@@ -1143,7 +1136,7 @@ func TestE2ECircuitBreakerClarificationPermissionsSwitchMonitorAndPTY(t *testing
 			})
 		rig.setUserApprovalMode(ctx, taskID, protocol.ApprovalLeadDelegated)
 
-		lead.callTool("swarm_spawn", spawnArgs(taskID, e2eAssignment{name: "perm-worker", role: "fixer", brief: "run perm steps"}), nil)
+		lead.spawn(taskID, e2eAssignment{name: "perm-worker", role: "fixer", brief: "run perm steps"})
 
 		// Wait for first `permission_requested` (git push origin feature).
 		req1 := lead.waitEvent(taskID, 0, 5)
@@ -1155,7 +1148,7 @@ func TestE2ECircuitBreakerClarificationPermissionsSwitchMonitorAndPTY(t *testing
 		}
 
 		// While perm-worker is blocked on RequestPermission, spawn fast-worker and confirm it completes unobstructed!
-		lead.callTool("swarm_spawn", spawnArgs(taskID, e2eAssignment{name: "fast-worker", role: "general", brief: "run immediately"}), nil)
+		lead.spawn(taskID, e2eAssignment{name: "fast-worker", role: "general", brief: "run immediately"})
 		waitUntilE2E(t, 5*time.Second, "fast-worker finishes while perm-worker waits", fastCompleted.Load)
 
 		// Lead approves #1 via swarm_approve (decided_by = lead_delegated).
@@ -1389,18 +1382,7 @@ func TestE2ECircuitBreakerClarificationPermissionsSwitchMonitorAndPTY(t *testing
 		c1, err := rig.cli.AttachPTY(ctx, ptyID, client.PTYAttachOptions{Mode: client.PTYAttachRaw})
 		testutil.NoError(t, err, "AttachPTY 1")
 		testutil.NoError(t, c1.WriteInput([]byte("echo E2E_PTY_ALIVE\n")), "WriteInput")
-		var outBuf strings.Builder
-		deadline := time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) && !strings.Contains(outBuf.String(), "E2E_PTY_ALIVE") {
-			f, err := c1.ReadFrame()
-			testutil.NoError(t, err, "ReadFrame 1")
-			if f.Type == protocol.PTYFrameOutput || f.Type == protocol.PTYFrameSnapshot {
-				outBuf.Write(f.Data)
-			}
-		}
-		if !strings.Contains(outBuf.String(), "E2E_PTY_ALIVE") {
-			t.Fatalf("PTY did not echo marker: %q", outBuf.String())
-		}
+		readPTYUntil(t, c1, false, "E2E_PTY_ALIVE")
 		_ = c1.Close()
 
 		// Verify PTY stays running after client detach, and second client sees snapshot!
@@ -1411,19 +1393,7 @@ func TestE2ECircuitBreakerClarificationPermissionsSwitchMonitorAndPTY(t *testing
 		c2, err := rig.cli.AttachPTY(ctx, ptyID, client.PTYAttachOptions{Mode: client.PTYAttachRaw})
 		testutil.NoError(t, err, "AttachPTY 2")
 		defer c2.Close()
-
-		var sawSnap bool
-		deadline = time.Now().Add(3 * time.Second)
-		for time.Now().Before(deadline) && !sawSnap {
-			f, err := c2.ReadFrame()
-			testutil.NoError(t, err, "ReadFrame 2")
-			if f.Type == protocol.PTYFrameSnapshot && strings.Contains(string(f.Data), "E2E_PTY_ALIVE") {
-				sawSnap = true
-			}
-		}
-		if !sawSnap {
-			t.Fatal("reattached PTY client did not receive snapshot containing E2E_PTY_ALIVE")
-		}
+		readPTYUntil(t, c2, true, "E2E_PTY_ALIVE")
 		testutil.NoError(t, rig.cli.DeletePTYSession(ctx, ptyID), "DeletePTYSession")
 	})
 }
@@ -1577,14 +1547,13 @@ func TestE2EMemberStallMonitorAndActivityIsolation(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("busy peer worker does not mask monitor_ping for idle verifier", func(t *testing.T) {
+		busyStarted := make(chan struct{})
+		closeBusyStarted := sync.OnceFunc(func() { close(busyStarted) })
+		releaseBusy := make(chan struct{})
+		closeReleaseBusy := sync.OnceFunc(func() { close(releaseBusy) })
+		verifierTurn1Done := make(chan struct{})
+		closeVerifierTurn1 := sync.OnceFunc(func() { close(verifierTurn1Done) })
 		var (
-			busyOnce          sync.Once
-			busyStarted       = make(chan struct{})
-			releaseBusyOnce   sync.Once
-			releaseBusy       = make(chan struct{})
-			closeReleaseBusy  = func() { releaseBusyOnce.Do(func() { close(releaseBusy) }) }
-			verifierInitOnce  sync.Once
-			verifierTurn1Done = make(chan struct{})
 			verifierVerified  atomic.Bool
 			submittedSeq      atomic.Int64
 			monitorPromptText atomic.Value
@@ -1595,7 +1564,7 @@ func TestE2EMemberStallMonitorAndActivityIsolation(t *testing.T) {
 			MonitorInterval: 120 * time.Millisecond,
 			Handlers: map[string]e2eWorkerHandler{
 				"busy-worker": func(ctx context.Context, tc *fakeacp.TurnContext, _ *mcpSession) (sdk.PromptResponse, error) {
-					busyOnce.Do(func() { close(busyStarted) })
+					closeBusyStarted()
 					ticker := time.NewTicker(20 * time.Millisecond)
 					defer ticker.Stop()
 					for {
@@ -1605,12 +1574,7 @@ func TestE2EMemberStallMonitorAndActivityIsolation(t *testing.T) {
 						case <-ctx.Done():
 							return sdk.PromptResponse{StopReason: sdk.StopReasonCancelled}, nil
 						case <-ticker.C:
-							if tc.Conn != nil {
-								_ = tc.Conn.SessionUpdate(ctx, sdk.SessionNotification{
-									SessionId: tc.SessionID,
-									Update:    sdk.UpdateAgentMessageText("busy-working..."),
-								})
-							}
+							tc.SendMessage(ctx, "busy-working...")
 						}
 					}
 				},
@@ -1624,7 +1588,7 @@ func TestE2EMemberStallMonitorAndActivityIsolation(t *testing.T) {
 				},
 				"verifier": func(ctx context.Context, tc *fakeacp.TurnContext, wmcp *mcpSession) (sdk.PromptResponse, error) {
 					if !strings.Contains(tc.PromptText, "[submit_verify]") && !strings.Contains(tc.PromptText, "[monitor_ping]") {
-						verifierInitOnce.Do(func() { close(verifierTurn1Done) })
+						closeVerifierTurn1()
 						return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
 					}
 					if strings.Contains(tc.PromptText, "[submit_verify]") && !strings.Contains(tc.PromptText, "[monitor_ping]") {
@@ -1721,33 +1685,14 @@ func TestE2EMemberStallMonitorAndActivityIsolation(t *testing.T) {
 	})
 
 	t.Run("chunk flood preserves peer tool_call and updates LastActivityAt and MemberCursors", func(t *testing.T) {
-		var (
-			floodOnce        sync.Once
-			floodSent        = make(chan struct{})
-			releaseFloodOnce sync.Once
-			releaseFlood     = make(chan struct{})
-			closeRelease     = func() { releaseFloodOnce.Do(func() { close(releaseFlood) }) }
-		)
+		floodSent := make(chan struct{})
+		closeFloodSent := sync.OnceFunc(func() { close(floodSent) })
+		releaseFlood := make(chan struct{})
+		closeRelease := sync.OnceFunc(func() { close(releaseFlood) })
 		defer closeRelease()
 
 		emitToolCall := func(ctx context.Context, tc *fakeacp.TurnContext, callID, name, title string) {
-			if tc.Conn == nil {
-				return
-			}
-			rawInput, _ := json.Marshal(map[string]any{"CommandLine": name, "Cwd": tc.Cwd})
-			_ = tc.Conn.SessionUpdate(ctx, sdk.SessionNotification{
-				SessionId: tc.SessionID,
-				Update: sdk.SessionUpdate{
-					ToolCall: &sdk.SessionUpdateToolCall{
-						ToolCallId: sdk.ToolCallId(callID),
-						Name:       sdk.Ptr(name),
-						Kind:       sdk.ToolKindExecute,
-						Title:      title,
-						Status:     sdk.ToolCallStatusCompleted,
-						RawInput:   rawInput,
-					},
-				},
-			})
+			tc.SendToolCall(ctx, callID, name, sdk.ToolKindExecute, title, map[string]any{"CommandLine": name, "Cwd": tc.Cwd})
 		}
 
 		rig := newE2ERig(t, e2eRigOptions{
@@ -1764,21 +1709,13 @@ func TestE2EMemberStallMonitorAndActivityIsolation(t *testing.T) {
 				},
 				"chunk-flooder": func(ctx context.Context, tc *fakeacp.TurnContext, _ *mcpSession) (sdk.PromptResponse, error) {
 					emitToolCall(ctx, tc, "cf-call-1", "read_file", "Inspect file before flood")
-					if tc.Conn != nil {
-						for i := 0; i < 50; i++ {
-							_ = tc.Conn.SessionUpdate(ctx, sdk.SessionNotification{
-								SessionId: tc.SessionID,
-								Update:    sdk.UpdateAgentThoughtText(fmt.Sprintf("thought-%02d-", i)),
-							})
-						}
-						for i := 0; i < 100; i++ {
-							_ = tc.Conn.SessionUpdate(ctx, sdk.SessionNotification{
-								SessionId: tc.SessionID,
-								Update:    sdk.UpdateAgentMessageText(fmt.Sprintf("中文流式输出-%02d-甲乙丙丁|", i)),
-							})
-						}
+					for i := 0; i < 50; i++ {
+						tc.SendThought(ctx, fmt.Sprintf("thought-%02d-", i))
 					}
-					floodOnce.Do(func() { close(floodSent) })
+					for i := 0; i < 100; i++ {
+						tc.SendMessage(ctx, fmt.Sprintf("中文流式输出-%02d-甲乙丙丁|", i))
+					}
+					closeFloodSent()
 					select {
 					case <-releaseFlood:
 						return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
@@ -1936,17 +1873,9 @@ func TestE2EKernelSafetyAndRoutingBoundaries(t *testing.T) {
 			}
 		}
 		for _, reserved := range []string{"all", "lead", "verifiers"} {
-			resp := lead.callRaw("swarm_spawn", map[string]any{
-				"task_id":    taskID,
-				"name":       reserved,
-				"role":       "fixer",
-				"profile_id": "self",
-				"brief":      "should fail",
+			lead.expectToolError("swarm_spawn", map[string]any{
+				"task_id": taskID, "name": reserved, "role": "fixer", "profile_id": "self", "brief": "should fail",
 			})
-			res, ok := resp["result"].(map[string]any)
-			if !ok || res["isError"] != true {
-				t.Fatalf("expected MCP tool error for reserved name %q, got %+v", reserved, resp)
-			}
 		}
 		snap, err := rig.cli.GetTask(ctx, taskID)
 		if err != nil || len(snap.Workers) != 0 {
@@ -2006,11 +1935,7 @@ func TestE2EKernelSafetyAndRoutingBoundaries(t *testing.T) {
 			if tc.tool == "swarm_post" {
 				args["task_id"] = taskID
 			}
-			raw := tc.session.callRaw(tc.tool, args)
-			result, ok := raw["result"].(map[string]any)
-			if !ok || result["isError"] != true || !strings.Contains(fmt.Sprint(result["content"]), "oai") || !strings.Contains(fmt.Sprint(result["content"]), "available recipients") {
-				t.Fatalf("%s error: %+v", tc.tool, raw)
-			}
+			tc.session.expectToolError(tc.tool, args, "oai", "available recipients")
 		}
 		snap, err := rig.cli.GetTask(ctx, taskID)
 		if err != nil || snap.LatestBoardSeq != note.Post.Seq {

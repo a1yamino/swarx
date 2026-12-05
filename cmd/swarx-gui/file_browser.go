@@ -348,10 +348,7 @@ func (w *Workbench) renderFileBrowserPreview(c *ui.Context, p swarxPalette, stat
 	})
 	switch {
 	case preview.loading:
-		ui.Row(c).Padding(10, 12).Gap(6).AlignItems(ui.Center).Children(func() {
-			ui.Spinner(c)
-			ui.Text(c, "正在读取文件…").FontSize(11.5).TextColor(t.TextMuted)
-		})
+		swarxLoadingRow(c, "正在读取文件…")
 	case preview.err != nil:
 		swarxEmptyState(c, p, iconBrowserFile, "无法预览文件", preview.err.Error(), nil)
 	case preview.editor == nil:

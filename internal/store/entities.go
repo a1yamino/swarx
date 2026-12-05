@@ -94,35 +94,26 @@ type TaskFilter struct {
 }
 
 func normalizeTask(task *protocol.Task) error {
-	if strings.TrimSpace(task.WorkspaceID) == "" {
-		return protocol.NewError(protocol.ErrInvalidArgument, "task workspace_id is required")
+	if err := requireNonEmpty(task.WorkspaceID, "task workspace_id is required"); err != nil {
+		return err
 	}
-	if strings.TrimSpace(task.Title) == "" {
-		return protocol.NewError(protocol.ErrInvalidArgument, "task title is required")
+	if err := requireNonEmpty(task.Title, "task title is required"); err != nil {
+		return err
 	}
-	if strings.TrimSpace(task.LeadAgent) == "" {
-		return protocol.NewError(protocol.ErrInvalidArgument, "task lead_agent is required")
+	if err := requireNonEmpty(task.LeadAgent, "task lead_agent is required"); err != nil {
+		return err
 	}
 	if task.LeadProfile == "" {
 		task.LeadProfile = "self"
 	}
-	if task.LeadApprovalMode == "" {
-		task.LeadApprovalMode = protocol.ApprovalManual
+	if err := defaultEnum(&task.LeadApprovalMode, protocol.ApprovalManual, "lead_approval_mode"); err != nil {
+		return err
 	}
-	if !task.LeadApprovalMode.Valid() {
-		return protocol.Errorf(protocol.ErrInvalidArgument, "invalid lead_approval_mode %q", task.LeadApprovalMode)
+	if err := defaultEnum(&task.Status, protocol.TaskActive, "task status"); err != nil {
+		return err
 	}
-	if task.Status == "" {
-		task.Status = protocol.TaskActive
-	}
-	if !task.Status.Valid() {
-		return protocol.Errorf(protocol.ErrInvalidArgument, "invalid task status %q", task.Status)
-	}
-	if task.ActiveWorktreeMode == "" {
-		task.ActiveWorktreeMode = protocol.WorktreeAuto
-	}
-	if !task.ActiveWorktreeMode.Valid() {
-		return protocol.Errorf(protocol.ErrInvalidArgument, "invalid active_worktree_mode %q", task.ActiveWorktreeMode)
+	if err := defaultEnum(&task.ActiveWorktreeMode, protocol.WorktreeAuto, "active_worktree_mode"); err != nil {
+		return err
 	}
 	if task.ReworkLimit <= 0 {
 		task.ReworkLimit = protocol.DefaultReworkLimit
@@ -149,7 +140,7 @@ func (s *Store) CreateTask(ctx context.Context, task protocol.Task) (protocol.Ta
 
 	err := s.execWrite(ctx, "INSERT INTO tasks("+taskColumns+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 		task.ID, task.WorkspaceID, task.Title, task.Goal, encodeStringSlice(task.Conventions), encodeStringSlice(task.AllowedProfiles),
-		task.LeadAgent, task.LeadProfile, string(task.LeadApprovalMode), boolToInt(task.AllowLeadMerge),
+		task.LeadAgent, task.LeadProfile, string(task.LeadApprovalMode), task.AllowLeadMerge,
 		string(task.Status), task.Round, string(task.ActiveWorktreeMode), task.ReworkLimit, task.LeadWaitSeq,
 		formatTime(task.CreatedAt), formatTime(task.UpdatedAt), task.LeadOwner, task.Archived)
 	if err != nil {
@@ -287,7 +278,7 @@ func (s *Store) UpdateTaskApprovalMode(ctx context.Context, taskID string, mode 
 }
 
 func (s *Store) UpdateTaskAllowLeadMerge(ctx context.Context, taskID string, allow bool) error {
-	return s.execExistingWrite(ctx, "task", taskID, "UPDATE tasks SET allow_lead_merge = ?, updated_at = ? WHERE id = ?", boolToInt(allow), formatTime(time.Now().UTC()), taskID)
+	return s.execExistingWrite(ctx, "task", taskID, "UPDATE tasks SET allow_lead_merge = ?, updated_at = ? WHERE id = ?", allow, formatTime(time.Now().UTC()), taskID)
 }
 
 // UpdateTaskLeadWaitSeq monotonically advances lead_wait_seq for a task.
@@ -296,6 +287,39 @@ func (s *Store) UpdateTaskLeadWaitSeq(ctx context.Context, taskID string, seq in
 		return nil
 	}
 	return s.execExistingWrite(ctx, "task", taskID, "UPDATE tasks SET lead_wait_seq = MAX(lead_wait_seq, ?) WHERE id = ?", seq, taskID)
+}
+
+// ChangeLeadOwner compares the owner's observed value inside the write transaction.
+// The empty value is the unclaimed state for GUI-created and pre-migration tasks.
+func (s *Store) ChangeLeadOwner(ctx context.Context, taskID, expected, next string) error {
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		if err := requireTaskOpen(ctx, conn, taskID); err != nil {
+			return err
+		}
+		res, err := conn.ExecContext(ctx, "UPDATE tasks SET lead_owner = ? WHERE id = ? AND lead_owner = ?", next, taskID, expected)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return protocol.Errorf(protocol.ErrConflict, "lead owner changed for %s; refresh status before taking over", taskID)
+		}
+		return nil
+	})
+}
+
+func (s *Store) AdvanceOwnedWait(ctx context.Context, taskID, owner string, seq int64) error {
+	res, err := s.db.ExecContext(ctx, "UPDATE tasks SET lead_wait_seq = MAX(lead_wait_seq, ?) WHERE id = ? AND lead_owner = ?", seq, taskID, owner)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return protocol.Errorf(protocol.ErrConflict, "lead owner changed while waiting on %s", taskID)
+	}
+	return nil
 }
 
 // UpdateTaskOnReuse updates an existing placeholder or completed task in-place
@@ -347,7 +371,7 @@ WHERE id = ?`
 		}
 		result, err := conn.ExecContext(ctx, query,
 			task.WorkspaceID, task.Title, task.Goal, convJSON, allowJSON,
-			task.LeadAgent, task.LeadProfile, string(task.LeadApprovalMode), boolToInt(task.AllowLeadMerge),
+			task.LeadAgent, task.LeadProfile, string(task.LeadApprovalMode), task.AllowLeadMerge,
 			string(task.Status), nextRound, string(task.ActiveWorktreeMode), task.ReworkLimit, formatTime(updatedAt), task.LeadOwner,
 			task.ID,
 		)
@@ -368,20 +392,15 @@ WHERE id = ?`
 
 func scanTask(sc scanner) (protocol.Task, error) {
 	var t protocol.Task
-	var convRaw, allowRaw, modeRaw, statusRaw, wtRaw, createdRaw, updatedRaw string
-	var allowMerge int
+	var convRaw, allowRaw, createdRaw, updatedRaw string
 	if err := sc.Scan(
 		&t.ID, &t.WorkspaceID, &t.Title, &t.Goal, &convRaw, &allowRaw,
-		&t.LeadAgent, &t.LeadProfile, &modeRaw, &allowMerge,
-		&statusRaw, &t.Round, &wtRaw, &t.ReworkLimit, &t.LeadWaitSeq, &createdRaw, &updatedRaw, &t.LeadOwner, &t.Archived,
+		&t.LeadAgent, &t.LeadProfile, &t.LeadApprovalMode, &t.AllowLeadMerge,
+		&t.Status, &t.Round, &t.ActiveWorktreeMode, &t.ReworkLimit, &t.LeadWaitSeq, &createdRaw, &updatedRaw, &t.LeadOwner, &t.Archived,
 	); err != nil {
 		return protocol.Task{}, err
 	}
 	t.Round = max(t.Round, 1)
-	t.LeadApprovalMode = protocol.ApprovalMode(modeRaw)
-	t.AllowLeadMerge = allowMerge != 0
-	t.Status = protocol.TaskStatus(statusRaw)
-	t.ActiveWorktreeMode = protocol.WorktreeMode(wtRaw)
 	var err error
 	if t.Conventions, err = unmarshalStringSlice(convRaw); err != nil {
 		return protocol.Task{}, err
@@ -407,28 +426,21 @@ const workerColumns = `id, task_id, round, name, role, profile_id, driver, model
 const workerSelect = "SELECT " + workerColumns + " FROM workers"
 
 func (s *Store) CreateWorker(ctx context.Context, w protocol.Worker) (protocol.Worker, error) {
-	if strings.TrimSpace(w.TaskID) == "" {
-		return protocol.Worker{}, protocol.NewError(protocol.ErrInvalidArgument, "worker task_id is required")
+	if err := requireNonEmpty(w.TaskID, "worker task_id is required"); err != nil {
+		return protocol.Worker{}, err
 	}
-	name := strings.TrimSpace(w.Name)
-	if name == "" {
+	w.Name = strings.TrimSpace(w.Name)
+	if w.Name == "" {
 		return protocol.Worker{}, protocol.NewError(protocol.ErrInvalidArgument, "worker name is required")
 	}
-	if protocol.IsReservedMemberName(name) {
-		return protocol.Worker{}, protocol.Errorf(protocol.ErrInvalidArgument, "worker name %q is reserved", name)
+	if protocol.IsReservedMemberName(w.Name) {
+		return protocol.Worker{}, protocol.Errorf(protocol.ErrInvalidArgument, "worker name %q is reserved", w.Name)
 	}
-	w.Name = name
-	if w.Role == "" {
-		w.Role = protocol.RoleGeneral
+	if err := defaultEnum(&w.Role, protocol.RoleGeneral, "worker role"); err != nil {
+		return protocol.Worker{}, err
 	}
-	if !w.Role.Valid() {
-		return protocol.Worker{}, protocol.Errorf(protocol.ErrInvalidArgument, "invalid worker role %q", w.Role)
-	}
-	if w.Status == "" {
-		w.Status = protocol.WorkerStarting
-	}
-	if !w.Status.Valid() {
-		return protocol.Worker{}, protocol.Errorf(protocol.ErrInvalidArgument, "invalid worker status %q", w.Status)
+	if err := defaultEnum(&w.Status, protocol.WorkerStarting, "worker status"); err != nil {
+		return protocol.Worker{}, err
 	}
 	if w.ID == "" {
 		w.ID = generateID("wrk")
@@ -512,12 +524,6 @@ func (s *Store) UpdateWorkerSession(ctx context.Context, workerID, nativeSession
 	)
 }
 
-func (s *Store) UpdateWorkerGitState(ctx context.Context, workerID, worktreePath, branchName, baseSHA, headSHA string) error {
-	return s.execWorkerUpdate(ctx, workerID, "worktree_path = ?, branch_name = ?, base_sha = ?, head_sha = ?",
-		worktreePath, branchName, baseSHA, headSHA,
-	)
-}
-
 // SetWorkerWorkspace records the prepared directory and its selection together.
 func (s *Store) SetWorkerWorkspace(ctx context.Context, worker protocol.Worker) error {
 	return s.execWorkerUpdate(ctx, worker.ID, `worktree_path = ?, branch_name = ?, base_sha = ?, head_sha = ?,
@@ -525,11 +531,6 @@ func (s *Store) SetWorkerWorkspace(ctx context.Context, worker protocol.Worker) 
 		worker.WorktreePath, worker.BranchName, worker.BaseSHA, worker.HeadSHA,
 		worker.WorktreeScope, worker.WorktreeReason, worker.TaskRootGitKind, worker.TaskRootBranch,
 	)
-}
-
-// UpdateWorkerVerifiedSHA records or clears the last verified commit SHA for workerID.
-func (s *Store) UpdateWorkerVerifiedSHA(ctx context.Context, workerID, sha string) error {
-	return s.execWorkerUpdate(ctx, workerID, "verified_sha = ?", strings.TrimSpace(sha))
 }
 
 // UpdateWorkerRound updates a worker's collaboration round when promoted into
@@ -543,8 +544,8 @@ func (s *Store) UpdateWorkerRound(ctx context.Context, workerID string, round in
 
 // UpdateWorkerLastActivity persists the worker's latest observed runtime activity timestamp.
 func (s *Store) UpdateWorkerLastActivity(ctx context.Context, workerID string, at time.Time) error {
-	if strings.TrimSpace(workerID) == "" {
-		return protocol.NewError(protocol.ErrInvalidArgument, "worker_id is required")
+	if err := requireNonEmpty(workerID, "worker_id is required"); err != nil {
+		return err
 	}
 	if at.IsZero() {
 		at = time.Now().UTC()
@@ -553,41 +554,33 @@ func (s *Store) UpdateWorkerLastActivity(ctx context.Context, workerID string, a
 }
 
 func (s *Store) UpdateWorkerVerificationOutputDir(ctx context.Context, workerID, dir string) error {
-	if strings.TrimSpace(workerID) == "" {
-		return protocol.NewError(protocol.ErrInvalidArgument, "worker_id is required")
+	if err := requireNonEmpty(workerID, "worker_id is required"); err != nil {
+		return err
 	}
 	return s.execExistingWrite(ctx, "worker", workerID, "UPDATE workers SET verification_output_dir = ? WHERE id = ?", strings.TrimSpace(dir), workerID)
 }
 
 func (s *Store) execWorkerUpdate(ctx context.Context, id, assignments string, args ...any) error {
-	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		return execExisting(ctx, conn, "worker", id, "UPDATE workers SET "+assignments+", updated_at = ? WHERE id = ?",
-			append(args, formatTime(time.Now().UTC()), id)...)
-	})
+	return s.execExistingWrite(ctx, "worker", id, "UPDATE workers SET "+assignments+", updated_at = ? WHERE id = ?",
+		append(args, formatTime(time.Now().UTC()), id)...)
 }
 
 func scanWorker(sc scanner) (protocol.Worker, error) {
 	var w protocol.Worker
-	var roleRaw, statusRaw, lastActivityRaw, updatedRaw string
+	var lastActivityRaw, updatedRaw string
 	if err := sc.Scan(
-		&w.ID, &w.TaskID, &w.Round, &w.Name, &roleRaw, &w.ProfileID, &w.Driver, &w.Model, &w.Thinking, &w.ForegroundModel, &w.NativeSessionID,
+		&w.ID, &w.TaskID, &w.Round, &w.Name, &w.Role, &w.ProfileID, &w.Driver, &w.Model, &w.Thinking, &w.ForegroundModel, &w.NativeSessionID,
 		&w.WorktreePath, &w.BranchName, &w.BaseSHA, &w.HeadSHA, &w.VerifiedSHA, &w.AssignedVerifier, &w.VerificationOutputDir,
-		&statusRaw, &w.ReworkCount, &w.LastError, &lastActivityRaw, &updatedRaw,
+		&w.Status, &w.ReworkCount, &w.LastError, &lastActivityRaw, &updatedRaw,
 		&w.WorktreeRequested, &w.WorktreeMode, &w.WorktreeScope, &w.WorktreeReason, &w.TaskRootGitKind, &w.TaskRootBranch,
 	); err != nil {
 		return protocol.Worker{}, err
 	}
 	w.WorktreeScope = w.WorkspaceScope()
 	w.Round = max(w.Round, 1)
-	w.Role = protocol.WorkerRole(roleRaw)
-	w.Status = protocol.WorkerStatus(statusRaw)
 	var err error
-	if strings.TrimSpace(lastActivityRaw) != "" {
-		ts, perr := parseTime(lastActivityRaw)
-		if perr != nil {
-			return protocol.Worker{}, perr
-		}
-		w.LastActivityAt = &ts
+	if w.LastActivityAt, err = parseOptionalTime(lastActivityRaw); err != nil {
+		return protocol.Worker{}, err
 	}
 	if w.UpdatedAt, err = parseTime(updatedRaw); err != nil {
 		return protocol.Worker{}, err
@@ -604,20 +597,17 @@ SELECT pty.id, pty.workspace_id, pty.task_id, pty.command, pty.cwd, pty.cols, pt
 FROM pty_sessions AS pty`
 
 func (s *Store) CreatePTYSession(ctx context.Context, sess protocol.PTYSession) (protocol.PTYSession, error) {
-	if strings.TrimSpace(sess.WorkspaceID) == "" {
-		return protocol.PTYSession{}, protocol.NewError(protocol.ErrInvalidArgument, "pty workspace_id is required")
+	if err := requireNonEmpty(sess.WorkspaceID, "pty workspace_id is required"); err != nil {
+		return protocol.PTYSession{}, err
 	}
-	if strings.TrimSpace(sess.Command) == "" {
-		return protocol.PTYSession{}, protocol.NewError(protocol.ErrInvalidArgument, "pty command is required")
+	if err := requireNonEmpty(sess.Command, "pty command is required"); err != nil {
+		return protocol.PTYSession{}, err
 	}
 	if sess.ID == "" {
 		sess.ID = generateID("pty")
 	}
-	if sess.Status == "" {
-		sess.Status = protocol.PTYRunning
-	}
-	if !sess.Status.Valid() {
-		return protocol.PTYSession{}, protocol.Errorf(protocol.ErrInvalidArgument, "invalid pty status %q", sess.Status)
+	if err := defaultEnum(&sess.Status, protocol.PTYRunning, "pty status"); err != nil {
+		return protocol.PTYSession{}, err
 	}
 	if sess.CreatedAt.IsZero() {
 		sess.CreatedAt = time.Now().UTC()
@@ -655,10 +645,6 @@ func (s *Store) ListRecentPTYs(ctx context.Context, workspaceID, taskID string, 
 		protocol.PTYExited, protocol.PTYLost, workspaceID, taskID, limit)
 }
 
-func (s *Store) UpdatePTYSessionStatus(ctx context.Context, id string, status protocol.PTYStatus) error {
-	return s.RecordTerminalState(ctx, protocol.PTYSession{ID: id, Status: status})
-}
-
 // RecordTerminalState updates a registered instance without modifying its task
 // binding. An exit can confirm a loss, and stale snapshots cannot reopen an instance.
 func (s *Store) RecordTerminalState(ctx context.Context, meta protocol.PTYSession) error {
@@ -669,8 +655,7 @@ func (s *Store) RecordTerminalState(ctx context.Context, meta protocol.PTYSessio
 	if meta.Cols > 0 && meta.Rows > 0 {
 		cols, rows = meta.Cols, meta.Rows
 	}
-	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		res, err := conn.ExecContext(ctx, `
+	return s.execExistingWrite(ctx, "pty_session", meta.ID, `
 UPDATE pty_sessions SET
 	status = CASE
 		WHEN status = 'exited' OR (status = 'lost' AND ?1 = 'running') THEN status
@@ -680,15 +665,6 @@ UPDATE pty_sessions SET
 	cols = COALESCE(?3, cols), rows = COALESCE(?4, rows),
 	last_local_cwd = COALESCE(NULLIF(?5, ''), last_local_cwd)
 WHERE id = ?6`, meta.Status, terminalExitCode(meta), cols, rows, meta.LastLocalCwd, meta.ID)
-		if err != nil {
-			return err
-		}
-		n, err := res.RowsAffected()
-		if err == nil && n == 0 {
-			return protocol.Errorf(protocol.ErrNotFound, "pty_session %q not found", meta.ID)
-		}
-		return err
-	})
 }
 
 func terminalExitCode(sess protocol.PTYSession) *int {
@@ -696,10 +672,6 @@ func terminalExitCode(sess protocol.PTYSession) *int {
 		return sess.Activity.ExitCode
 	}
 	return nil
-}
-
-func (s *Store) UpdatePTYSessionSize(ctx context.Context, id string, cols, rows int) error {
-	return s.execExistingWrite(ctx, "pty_session", id, "UPDATE pty_sessions SET cols = ?, rows = ? WHERE id = ?", cols, rows, id)
 }
 
 func (s *Store) UpdatePTYSessionTaskID(ctx context.Context, id, taskID string) error {
@@ -710,15 +682,14 @@ func scanPTYSession(sc scanner) (protocol.PTYSession, error) {
 	var sess protocol.PTYSession
 	var taskID sql.NullString
 	var exitCode *int
-	var statusRaw, createdRaw string
+	var createdRaw string
 	if err := sc.Scan(
 		&sess.ID, &sess.WorkspaceID, &taskID, &sess.Command, &sess.Cwd,
-		&sess.Cols, &sess.Rows, &statusRaw, &createdRaw, &exitCode, &sess.LastLocalCwd, &sess.TabID,
+		&sess.Cols, &sess.Rows, &sess.Status, &createdRaw, &exitCode, &sess.LastLocalCwd, &sess.TabID,
 	); err != nil {
 		return protocol.PTYSession{}, err
 	}
 	sess.TaskID = taskID.String
-	sess.Status = protocol.PTYStatus(statusRaw)
 	if exitCode != nil {
 		sess.Activity = &protocol.PTYActivity{SessionID: sess.ID, TabID: sess.TabID, ExitCode: exitCode}
 		if *exitCode == 0 {

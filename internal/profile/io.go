@@ -1,11 +1,11 @@
 package profile
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -42,50 +42,45 @@ func (fc *FileConfig) UnmarshalYAML(value *yaml.Node) error {
 		return fmt.Errorf("profiles.yaml root must be a YAML mapping")
 	}
 
+	var raw struct {
+		AllowProfiles []string  `yaml:"allow_profiles"`
+		Profiles      yaml.Node `yaml:"profiles"`
+	}
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+	fc.AllowProfiles = raw.AllowProfiles
 	fc.Profiles = make(map[string]Profile)
-	for i := 0; i+1 < len(value.Content); i += 2 {
-		k := value.Content[i].Value
-		v := value.Content[i+1]
-		switch k {
-		case "allow_profiles":
-			if err := v.Decode(&fc.AllowProfiles); err != nil {
-				return fmt.Errorf("decode allow_profiles: %w", err)
+
+	switch raw.Profiles.Kind {
+	case 0:
+	case yaml.MappingNode:
+		var m map[string]Profile
+		if err := raw.Profiles.Decode(&m); err != nil {
+			return fmt.Errorf("decode profiles map: %w", err)
+		}
+		for id, p := range m {
+			if id = strings.TrimSpace(id); id != "" {
+				p.ID = id
+				fc.Profiles[id] = p
 			}
-		case "profiles":
-			switch v.Kind {
-			case yaml.MappingNode:
-				var m map[string]Profile
-				if err := v.Decode(&m); err != nil {
-					return fmt.Errorf("decode profiles map: %w", err)
-				}
-				for id, p := range m {
-					id = strings.TrimSpace(id)
-					if id == "" {
-						continue
-					}
-					p.ID = id
-					fc.Profiles[id] = p
-				}
-			case yaml.SequenceNode:
-				var list []Profile
-				if err := v.Decode(&list); err != nil {
-					return fmt.Errorf("decode profiles list: %w", err)
-				}
-				for _, p := range list {
-					id := strings.TrimSpace(p.ID)
-					if id == "" {
-						return fmt.Errorf("profile list entry missing required id")
-					}
-					p.ID = id
-					fc.Profiles[id] = p
-				}
-			case 0:
-				// empty
-			default:
-				if v.Tag != "!!null" {
-					return fmt.Errorf("profiles field must be a mapping or sequence")
-				}
+		}
+	case yaml.SequenceNode:
+		var list []Profile
+		if err := raw.Profiles.Decode(&list); err != nil {
+			return fmt.Errorf("decode profiles list: %w", err)
+		}
+		for _, p := range list {
+			id := strings.TrimSpace(p.ID)
+			if id == "" {
+				return fmt.Errorf("profile list entry missing required id")
 			}
+			p.ID = id
+			fc.Profiles[id] = p
+		}
+	default:
+		if raw.Profiles.Tag != "!!null" {
+			return fmt.Errorf("profiles field must be a mapping or sequence")
 		}
 	}
 	return nil
@@ -95,14 +90,11 @@ func (fc *FileConfig) UnmarshalYAML(value *yaml.Node) error {
 // configuration (not an error).
 func LoadFile(path string) (FileConfig, error) {
 	data, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return FileConfig{Profiles: map[string]Profile{}}, nil
-		}
-		return FileConfig{}, err
-	}
-	if strings.TrimSpace(string(data)) == "" {
+	if errors.Is(err, os.ErrNotExist) || (err == nil && strings.TrimSpace(string(data)) == "") {
 		return FileConfig{Profiles: map[string]Profile{}}, nil
+	}
+	if err != nil {
+		return FileConfig{}, err
 	}
 	var cfg FileConfig
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
@@ -124,50 +116,21 @@ func SaveFile(path string, cfg FileConfig) error {
 		return fmt.Errorf("create profiles dir %q: %w", dir, err)
 	}
 
-	root := &yaml.Node{Kind: yaml.MappingNode}
-	if allow := normalizeIDList(cfg.AllowProfiles); len(allow) > 0 {
-		allowNode := &yaml.Node{Kind: yaml.SequenceNode}
-		for _, id := range allow {
-			allowNode.Content = append(allowNode.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: id})
-		}
-		root.Content = append(root.Content,
-			&yaml.Node{Kind: yaml.ScalarNode, Value: "allow_profiles"},
-			allowNode,
-		)
-	}
-
+	clean := FileConfig{AllowProfiles: normalizeIDList(cfg.AllowProfiles)}
 	if len(cfg.Profiles) > 0 {
-		ids := make([]string, 0, len(cfg.Profiles))
-		for id := range cfg.Profiles {
-			ids = append(ids, id)
-		}
-		sort.Strings(ids)
-
-		profMap := &yaml.Node{Kind: yaml.MappingNode}
-		for _, id := range ids {
-			p := cfg.Profiles[id]
-			p.ID = "" // IDs are the YAML mapping keys.
-			p.Agent = normalizeAgent(p.Agent)
-			p.Model = strings.TrimSpace(p.Model)
-			p.Thinking = strings.TrimSpace(p.Thinking)
-			p.BestFor = strings.TrimSpace(p.BestFor)
-			p.Fallback = strings.TrimSpace(p.Fallback)
-			var valNode yaml.Node
-			if err := valNode.Encode(p); err != nil {
-				return err
+		clean.Profiles = make(map[string]Profile, len(cfg.Profiles))
+		for id, p := range cfg.Profiles {
+			clean.Profiles[id] = Profile{
+				Agent:    normalizeAgent(p.Agent),
+				Model:    strings.TrimSpace(p.Model),
+				Thinking: strings.TrimSpace(p.Thinking),
+				BestFor:  strings.TrimSpace(p.BestFor),
+				Fallback: strings.TrimSpace(p.Fallback),
 			}
-			profMap.Content = append(profMap.Content,
-				&yaml.Node{Kind: yaml.ScalarNode, Value: id},
-				&valNode,
-			)
 		}
-		root.Content = append(root.Content,
-			&yaml.Node{Kind: yaml.ScalarNode, Value: "profiles"},
-			profMap,
-		)
 	}
 
-	out, err := yaml.Marshal(root)
+	out, err := yaml.Marshal(clean)
 	if err != nil {
 		return fmt.Errorf("marshal profiles yaml: %w", err)
 	}
@@ -179,17 +142,22 @@ func SaveFile(path string, cfg FileConfig) error {
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
 
-	if _, err := tmp.Write(out); err != nil {
-		_ = tmp.Close()
-		return err
+	if _, err = tmp.Write(out); err == nil {
+		err = tmp.Chmod(0o644)
 	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmpName, 0o644); err != nil {
+	if err = cmp.Or(err, tmp.Close()); err != nil {
 		return err
 	}
 	return os.Rename(tmpName, path)
+}
+
+func updateFile(path string, fn func(*FileConfig)) error {
+	cfg, err := LoadFile(path)
+	if err != nil {
+		return err
+	}
+	fn(&cfg)
+	return SaveFile(path, cfg)
 }
 
 // SetProfile adds or updates a single named profile in the YAML file at path.
@@ -203,36 +171,11 @@ func SetProfile(path string, p Profile) error {
 	if p.Agent == "" {
 		return protocol.NewError(protocol.ErrInvalidArgument, "profile agent must not be empty")
 	}
-
-	cfg, err := LoadFile(path)
-	if err != nil {
-		return err
-	}
-	cfg.Profiles[p.ID] = p
-	return SaveFile(path, cfg)
-}
-
-// RemoveProfile deletes a named profile from the YAML file at path.
-func RemoveProfile(path string, id string) error {
-	id = strings.TrimSpace(id)
-	if id == "" {
-		return protocol.NewError(protocol.ErrInvalidArgument, "profile id must not be empty")
-	}
-	cfg, err := LoadFile(path)
-	if err != nil {
-		return err
-	}
-	delete(cfg.Profiles, id)
-	return SaveFile(path, cfg)
+	return updateFile(path, func(cfg *FileConfig) { cfg.Profiles[p.ID] = p })
 }
 
 // SetAllowProfiles updates the allow_profiles narrowing list in the YAML file
 // at path (typically `<repo>/.swarx/profiles.yaml`).
 func SetAllowProfiles(path string, allow []string) error {
-	cfg, err := LoadFile(path)
-	if err != nil {
-		return err
-	}
-	cfg.AllowProfiles = normalizeIDList(allow)
-	return SaveFile(path, cfg)
+	return updateFile(path, func(cfg *FileConfig) { cfg.AllowProfiles = normalizeIDList(allow) })
 }

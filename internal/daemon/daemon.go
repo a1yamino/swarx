@@ -21,6 +21,7 @@ import (
 
 	"github.com/a1yamino/swarx/internal/acp"
 	"github.com/a1yamino/swarx/internal/buildinfo"
+	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/profile"
 	"github.com/a1yamino/swarx/internal/protocol"
 	"github.com/a1yamino/swarx/internal/ptyhost"
@@ -31,7 +32,7 @@ import (
 
 const (
 	// EnvSocketPath overrides the default Unix domain socket path.
-	EnvSocketPath = "SWARX_SOCKET"
+	EnvSocketPath = client.EnvSocketPath
 	// EnvStateDir overrides the default state directory (~/.local/state/swarx).
 	EnvStateDir = "SWARX_STATE_DIR"
 
@@ -153,23 +154,10 @@ func NewServer(cfg Config) (*Server, error) {
 		return nil, err
 	}
 
-	dbPath := strings.TrimSpace(cfg.DBPath)
-	if dbPath == "" {
-		dbPath = filepath.Join(stateDir, "state.db")
-	}
-
-	pidPath := strings.TrimSpace(cfg.PIDPath)
-	if pidPath == "" {
-		pidPath = socketPath + ".pid"
-	}
-	version := strings.TrimSpace(cfg.Version)
-	if version == "" {
-		version = defaultVersion
-	}
-	buildID := strings.TrimSpace(cfg.BuildID)
-	if buildID == "" {
-		buildID = buildinfo.Current()
-	}
+	dbPath := defaultStr(cfg.DBPath, filepath.Join(stateDir, "state.db"))
+	pidPath := defaultStr(cfg.PIDPath, socketPath+".pid")
+	version := defaultStr(cfg.Version, defaultVersion)
+	buildID := defaultStr(cfg.BuildID, buildinfo.Current())
 	keepalive := cfg.SSEKeepalive
 	if keepalive <= 0 {
 		keepalive = defaultSSEKeepalive
@@ -179,12 +167,8 @@ func NewServer(cfg Config) (*Server, error) {
 	globalPolicy := strings.TrimSpace(cfg.GlobalPolicyPath)
 	var workerCodexHomeConfig string
 	if cfg.ConfigDir != "" {
-		if globalProfiles == "" {
-			globalProfiles = filepath.Join(cfg.ConfigDir, "profiles.yaml")
-		}
-		if globalPolicy == "" {
-			globalPolicy = filepath.Join(cfg.ConfigDir, "policy.yaml")
-		}
+		globalProfiles = defaultStr(globalProfiles, filepath.Join(cfg.ConfigDir, "profiles.yaml"))
+		globalPolicy = defaultStr(globalPolicy, filepath.Join(cfg.ConfigDir, "policy.yaml"))
 		if !cfg.DisableGlobalConfig {
 			workerCodexHomeConfig = filepath.Join(cfg.ConfigDir, "worker-codex-home")
 		}
@@ -314,16 +298,16 @@ func (s *Server) Start(ctx context.Context) error {
 	return s.start(ctx, nil)
 }
 
+func defaultStr(val, fallback string) string {
+	if s := strings.TrimSpace(val); s != "" {
+		return s
+	}
+	return fallback
+}
+
 func daemonEndpoint(cfg Config) (socket, lock string) {
-	socket = strings.TrimSpace(cfg.SocketPath)
-	if socket == "" {
-		socket = DefaultSocketPath()
-	}
-	socket = filepath.Clean(socket)
-	lock = strings.TrimSpace(cfg.LockPath)
-	if lock == "" {
-		lock = socket + ".lock"
-	}
+	socket = filepath.Clean(defaultStr(cfg.SocketPath, DefaultSocketPath()))
+	lock = defaultStr(cfg.LockPath, socket+".lock")
 	return socket, lock
 }
 

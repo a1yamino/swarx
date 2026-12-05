@@ -12,7 +12,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -49,29 +48,13 @@ type Option func(*Manager)
 // checkouts are placed. Keeping this outside the main repository prevents
 // untracked directory noise in `git status`.
 func WithWorktreeRoot(dir string) Option {
-	return func(m *Manager) {
-		m.worktreeRoot = dir
-	}
+	return func(m *Manager) { m.worktreeRoot = dir }
 }
 
 // WithStateDir overrides the base Swarx state directory used to derive per-repo
 // worktree directories when WithWorktreeRoot is not explicitly set.
 func WithStateDir(dir string) Option {
-	return func(m *Manager) {
-		m.stateDir = strings.TrimSpace(dir)
-	}
-}
-
-// WithAuthor sets the identity passed to Git for commits made by the manager.
-func WithAuthor(name, email string) Option {
-	return func(m *Manager) {
-		if strings.TrimSpace(name) != "" {
-			m.authorName = strings.TrimSpace(name)
-		}
-		if strings.TrimSpace(email) != "" {
-			m.authorEmail = strings.TrimSpace(email)
-		}
-	}
+	return func(m *Manager) { m.stateDir = strings.TrimSpace(dir) }
 }
 
 // Manager coordinates workspace and Git worktree operations for a single
@@ -80,8 +63,6 @@ type Manager struct {
 	repoRoot     string
 	worktreeRoot string
 	stateDir     string
-	authorName   string
-	authorEmail  string
 
 	mergeMu sync.Mutex
 }
@@ -93,7 +74,6 @@ type PrepareOptions struct {
 	WorkerName            string
 	Mode                  protocol.WorktreeMode
 	ExistingActiveWriters int
-	BaseRef               string // optional; defaults to main repo HEAD
 }
 
 // Handle identifies a prepared working directory for a worker (either the
@@ -163,28 +143,19 @@ func NewManager(repoRoot string, opts ...Option) (*Manager, error) {
 	if strings.TrimSpace(repoRoot) == "" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "repo root path is required")
 	}
-	abs, err := filepath.Abs(repoRoot)
+	abs, err := canonicalPath(repoRoot)
 	if err != nil {
 		return nil, protocol.WrapError(protocol.ErrInvalidArgument, "resolve repo root", err)
 	}
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		abs = resolved
-	}
-
-	top, err := runGit(context.Background(), abs, "rev-parse", "--show-toplevel")
+	top, err := revParse(context.Background(), abs, "--show-toplevel")
 	if err != nil {
 		return nil, protocol.WrapError(protocol.ErrInvalidArgument, "not a git repository", err)
 	}
-	top = strings.TrimSpace(top)
-	if resolved, err := filepath.EvalSymlinks(top); err == nil {
+	if resolved, err := canonicalPath(top); err == nil {
 		top = resolved
 	}
 
-	m := &Manager{
-		repoRoot:    top,
-		authorName:  defaultAuthorName,
-		authorEmail: defaultAuthorEmail,
-	}
+	m := &Manager{repoRoot: top}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(m)
@@ -201,14 +172,7 @@ func NewManager(repoRoot string, opts ...Option) (*Manager, error) {
 }
 
 // RepoRoot returns the canonical repository root path.
-func (m *Manager) RepoRoot() string {
-	return m.repoRoot
-}
-
-// WorktreeRoot returns the base directory where isolated worktrees are created.
-func (m *Manager) WorktreeRoot() string {
-	return m.worktreeRoot
-}
+func (m *Manager) RepoRoot() string { return m.repoRoot }
 
 // ShouldIsolate determines whether a worker should receive an isolated Git
 // worktree based on mode and whether another active writer already exists.
@@ -216,8 +180,6 @@ func ShouldIsolate(mode protocol.WorktreeMode, existingActiveWriters int) bool {
 	switch mode {
 	case protocol.WorktreeOn:
 		return true
-	case protocol.WorktreeOff:
-		return false
 	case protocol.WorktreeAuto, "":
 		return existingActiveWriters > 0
 	default:
@@ -225,25 +187,17 @@ func ShouldIsolate(mode protocol.WorktreeMode, existingActiveWriters int) bool {
 	}
 }
 
-// BranchName computes the deterministic worker branch name:
-// `swarm/<task>/<worker>`.
-func BranchName(taskID, workerName string) string {
+func branchName(taskID, workerName string) string {
 	return fmt.Sprintf("swarm/%s/%s", sanitizeRefSegment(taskID, "task"), sanitizeRefSegment(workerName, "worker"))
 }
 
 // MainHeadSHA returns the current HEAD commit SHA of the main repository.
 func (m *Manager) MainHeadSHA(ctx context.Context) (string, error) {
-	out, err := runGit(ctx, m.repoRoot, "rev-parse", "HEAD")
+	sha, err := revParse(ctx, m.repoRoot, "HEAD")
 	if err != nil {
 		return "", protocol.WrapError(protocol.ErrInternal, "read main HEAD SHA", err)
 	}
-	return strings.TrimSpace(out), nil
-}
-
-// IsMainDirty reports whether the main working tree has any uncommitted or
-// untracked changes, along with the list of affected paths.
-func (m *Manager) IsMainDirty(ctx context.Context) (bool, []string, error) {
-	return isDirty(ctx, m.repoRoot)
+	return sha, nil
 }
 
 // Prepare returns either a shared workspace Handle or creates an on-demand
@@ -260,15 +214,10 @@ func (m *Manager) Prepare(ctx context.Context, opts PrepareOptions) (Handle, err
 		return Handle{}, protocol.Errorf(protocol.ErrInvalidArgument, "invalid worktree mode %q", mode)
 	}
 
-	baseRef := strings.TrimSpace(opts.BaseRef)
-	if baseRef == "" {
-		baseRef = "HEAD"
-	}
-	baseSHA, err := runGit(ctx, m.repoRoot, "rev-parse", "--verify", baseRef+"^{commit}")
+	baseSHA, err := revParse(ctx, m.repoRoot, "--verify", "HEAD^{commit}")
 	if err != nil {
-		return Handle{}, protocol.WrapError(protocol.ErrInvalidArgument, fmt.Sprintf("resolve base ref %q", baseRef), err)
+		return Handle{}, protocol.WrapError(protocol.ErrInvalidArgument, `resolve base ref "HEAD"`, err)
 	}
-	baseSHA = strings.TrimSpace(baseSHA)
 
 	rootKind, rootBranch := taskRootGitCheckout(ctx, m.repoRoot)
 	h := Handle{
@@ -281,53 +230,43 @@ func (m *Manager) Prepare(ctx context.Context, opts PrepareOptions) (Handle, err
 		HeadSHA:         baseSHA,
 	}
 	if !ShouldIsolate(mode, opts.ExistingActiveWriters) {
-		h.Mode = protocol.WorktreeOff
-		h.Shared = true
-		h.Path = m.repoRoot
+		h.Mode, h.Shared, h.Path = protocol.WorktreeOff, true, m.repoRoot
 		return h, nil
 	}
 
-	branch := BranchName(opts.TaskID, opts.WorkerName)
-	wtPath := filepath.Join(
-		m.worktreeRoot,
-		sanitizeRefSegment(opts.TaskID, "task"),
-		sanitizeRefSegment(opts.WorkerName, "worker"),
-	)
-	h.Mode = protocol.WorktreeOn
-	h.Path = wtPath
-	h.BranchName = branch
+	branch := branchName(opts.TaskID, opts.WorkerName)
+	wtPath := filepath.Join(m.worktreeRoot, sanitizeRefSegment(opts.TaskID, "task"), sanitizeRefSegment(opts.WorkerName, "worker"))
+	h.Mode, h.Path, h.BranchName = protocol.WorktreeOn, wtPath, branch
 	if err := os.MkdirAll(filepath.Dir(wtPath), 0o755); err != nil {
 		return Handle{}, protocol.WrapError(protocol.ErrInternal, "create worktree parent directory", err)
 	}
 
-	// If this worktree already exists on disk for the same branch, reuse it.
+	// Reuse existing worktree on disk if it is already checked out on this branch.
 	if info, statErr := os.Stat(wtPath); statErr == nil && info.IsDir() {
-		curBranch, brErr := runGit(ctx, wtPath, "rev-parse", "--abbrev-ref", "HEAD")
-		curHead, headErr := runGit(ctx, wtPath, "rev-parse", "HEAD")
-		if brErr == nil && headErr == nil && strings.TrimSpace(curBranch) == branch {
-			h.HeadSHA = strings.TrimSpace(curHead)
+		curBranch, brErr := revParse(ctx, wtPath, "--abbrev-ref", "HEAD")
+		curHead, headErr := revParse(ctx, wtPath, "HEAD")
+		if brErr == nil && headErr == nil && curBranch == branch {
+			h.HeadSHA = curHead
 			return h, nil
 		}
 		return Handle{}, protocol.Errorf(protocol.ErrConflict, "worktree path %q already exists and does not match branch %q", wtPath, branch)
 	}
 
-	// Check if branch already exists (e.g., resumed worker without checkout dir).
+	// Attach an existing branch (e.g. resumed worker without checkout dir) or create a new one.
 	if branchExists(ctx, m.repoRoot, branch) {
 		if _, err := runGit(ctx, m.repoRoot, "worktree", "add", wtPath, branch); err != nil {
 			return Handle{}, protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("attach existing branch %q worktree", branch), err)
 		}
-		curHead, err := runGit(ctx, wtPath, "rev-parse", "HEAD")
+		curHead, err := revParse(ctx, wtPath, "HEAD")
 		if err != nil {
 			return Handle{}, protocol.WrapError(protocol.ErrInternal, "read worktree HEAD SHA", err)
 		}
-		h.HeadSHA = strings.TrimSpace(curHead)
+		h.HeadSHA = curHead
 		return h, nil
 	}
-
 	if _, err := runGit(ctx, m.repoRoot, "worktree", "add", "-b", branch, wtPath, baseSHA); err != nil {
 		return Handle{}, protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("create worktree for branch %q", branch), err)
 	}
-
 	return h, nil
 }
 
@@ -360,76 +299,69 @@ func (m *Manager) CommitAnchor(ctx context.Context, handle Handle, commitMessage
 	if strings.TrimSpace(handle.Path) == "" {
 		return Anchor{}, protocol.NewError(protocol.ErrInvalidArgument, "worktree handle path is required")
 	}
+
+	var (
+		headSHA    string
+		committed  bool
+		diffHandle = handle
+		err        error
+	)
+
 	if handle.Shared {
-		anchor, err := sharedHandleAnchor(ctx, handle)
+		if headSHA, err = sharedHandleAnchor(ctx, handle); err != nil {
+			return Anchor{}, err
+		}
+	} else {
+		if handle.BranchName != "" {
+			curBranch, err := revParse(ctx, handle.Path, "--abbrev-ref", "HEAD")
+			if err != nil {
+				return Anchor{}, protocol.WrapError(protocol.ErrInternal, "read worktree branch", err)
+			}
+			if curBranch != handle.BranchName {
+				return Anchor{}, protocol.Errorf(protocol.ErrConflict, "worktree is on branch %q, expected %q", curBranch, handle.BranchName)
+			}
+		}
+
+		dirty, _, err := isDirty(ctx, handle.Path)
 		if err != nil {
 			return Anchor{}, err
 		}
-		diff, err := m.Diff(ctx, handle)
-		if err != nil {
-			return Anchor{}, err
+		if dirty {
+			if _, err := runGit(ctx, handle.Path, "add", "-A"); err != nil {
+				return Anchor{}, protocol.WrapError(protocol.ErrInternal, "stage worktree changes", err)
+			}
+			msg := strings.TrimSpace(commitMessage)
+			if msg == "" {
+				msg = fmt.Sprintf("swarm(%s): changes from %s", handle.TaskID, handle.WorkerName)
+			}
+			if _, err := runGit(ctx, handle.Path, gitCommitArgs("commit", "-m", msg)...); err != nil {
+				return Anchor{}, protocol.WrapError(protocol.ErrInternal, "commit worktree changes", err)
+			}
+			committed = true
 		}
-		return Anchor{
-			BaseSHA:      handle.BaseSHA,
-			HeadSHA:      anchor,
-			Committed:    false,
-			HasChanges:   len(diff.ChangedFiles) > 0 || (len(handle.VerifyPaths) == 0 && anchor != handle.BaseSHA),
-			ChangedFiles: diff.ChangedFiles,
-			Stat:         diff.Stat,
-			PatchSummary: truncateSummary(diff.Patch, 4096),
-		}, nil
+
+		if headSHA, err = revParse(ctx, handle.Path, "HEAD"); err != nil {
+			return Anchor{}, protocol.WrapError(protocol.ErrInternal, "read worktree HEAD SHA", err)
+		}
+		diffHandle.HeadSHA = headSHA
 	}
 
-	if handle.BranchName != "" {
-		curBranch, err := runGit(ctx, handle.Path, "rev-parse", "--abbrev-ref", "HEAD")
-		if err != nil {
-			return Anchor{}, protocol.WrapError(protocol.ErrInternal, "read worktree branch", err)
-		}
-		if strings.TrimSpace(curBranch) != handle.BranchName {
-			return Anchor{}, protocol.Errorf(protocol.ErrConflict, "worktree is on branch %q, expected %q", strings.TrimSpace(curBranch), handle.BranchName)
-		}
-	}
-
-	dirty, _, err := isDirty(ctx, handle.Path)
+	diff, err := m.Diff(ctx, diffHandle)
 	if err != nil {
 		return Anchor{}, err
 	}
-
-	committed := false
-	if dirty {
-		if _, err := runGit(ctx, handle.Path, "add", "-A"); err != nil {
-			return Anchor{}, protocol.WrapError(protocol.ErrInternal, "stage worktree changes", err)
-		}
-		msg := strings.TrimSpace(commitMessage)
-		if msg == "" {
-			msg = fmt.Sprintf("swarm(%s): changes from %s", handle.TaskID, handle.WorkerName)
-		}
-		args := m.gitCommitArgs("commit", "-m", msg)
-		if _, err := runGit(ctx, handle.Path, args...); err != nil {
-			return Anchor{}, protocol.WrapError(protocol.ErrInternal, "commit worktree changes", err)
-		}
-		committed = true
+	hasChanges := headSHA != handle.BaseSHA
+	branch := handle.BranchName
+	if handle.Shared {
+		branch = ""
+		hasChanges = len(diff.ChangedFiles) > 0 || (len(handle.VerifyPaths) == 0 && headSHA != handle.BaseSHA)
 	}
-
-	headSHA, err := runGit(ctx, handle.Path, "rev-parse", "HEAD")
-	if err != nil {
-		return Anchor{}, protocol.WrapError(protocol.ErrInternal, "read worktree HEAD SHA", err)
-	}
-	headSHA = strings.TrimSpace(headSHA)
-
-	updatedHandle := handle
-	updatedHandle.HeadSHA = headSHA
-	diff, err := m.Diff(ctx, updatedHandle)
-	if err != nil {
-		return Anchor{}, err
-	}
-
 	return Anchor{
-		BranchName:   handle.BranchName,
+		BranchName:   branch,
 		BaseSHA:      handle.BaseSHA,
 		HeadSHA:      headSHA,
 		Committed:    committed,
-		HasChanges:   headSHA != handle.BaseSHA,
+		HasChanges:   hasChanges,
 		ChangedFiles: diff.ChangedFiles,
 		Stat:         diff.Stat,
 		PatchSummary: truncateSummary(diff.Patch, 4096),
@@ -444,29 +376,22 @@ func (m *Manager) VerifyAnchor(ctx context.Context, handle Handle, expectedSHA s
 		return protocol.NewError(protocol.ErrInvalidArgument, "expected SHA is required")
 	}
 	if handle.Shared {
-		repoPath := strings.TrimSpace(handle.Path)
-		if repoPath == "" {
-			repoPath = m.repoRoot
+		if strings.TrimSpace(handle.Path) == "" {
+			handle.Path = m.repoRoot
 		}
-		handle.Path = repoPath
 		return VerifySharedAnchor(ctx, handle, expectedSHA)
 	}
 
 	if strings.TrimSpace(handle.BranchName) == "" {
 		return protocol.NewError(protocol.ErrInvalidArgument, "worktree branch name is required")
 	}
-	branchSHA, err := runGit(ctx, m.repoRoot, "rev-parse", "--verify", "refs/heads/"+handle.BranchName)
+	branchSHA, err := revParse(ctx, m.repoRoot, "--verify", "refs/heads/"+handle.BranchName)
 	if err != nil {
 		return protocol.WrapError(protocol.ErrNotFound, fmt.Sprintf("resolve branch %q", handle.BranchName), err)
 	}
-	branchSHA = strings.TrimSpace(branchSHA)
 	if branchSHA != expectedSHA {
 		return protocol.Errorf(protocol.ErrSHADrift, "branch %q drifted from verified SHA %s to %s", handle.BranchName, expectedSHA, branchSHA).
-			WithDetails(map[string]any{
-				"branch":       handle.BranchName,
-				"expected_sha": expectedSHA,
-				"actual_sha":   branchSHA,
-			})
+			WithDetails(map[string]any{"branch": handle.BranchName, "expected_sha": expectedSHA, "actual_sha": branchSHA})
 	}
 
 	if handle.Path != "" {
@@ -477,11 +402,7 @@ func (m *Manager) VerifyAnchor(ctx context.Context, handle Handle, expectedSHA s
 			}
 			if dirty {
 				return protocol.Errorf(protocol.ErrSHADrift, "worktree %q has uncommitted modifications after anchor %s", handle.Path, expectedSHA).
-					WithDetails(map[string]any{
-						"branch":       handle.BranchName,
-						"expected_sha": expectedSHA,
-						"dirty_files":  dirtyFiles,
-					})
+					WithDetails(map[string]any{"branch": handle.BranchName, "expected_sha": expectedSHA, "dirty_files": dirtyFiles})
 			}
 		}
 	}
@@ -494,29 +415,23 @@ func (m *Manager) Diff(ctx context.Context, handle Handle) (protocol.BranchDiff,
 	if strings.TrimSpace(handle.Path) == "" {
 		return protocol.BranchDiff{}, protocol.NewError(protocol.ErrInvalidArgument, "worktree handle path is required")
 	}
-
 	if handle.Shared {
-		headSHA, err := runGit(ctx, handle.Path, "rev-parse", "HEAD")
+		headSHA, err := revParse(ctx, handle.Path, "HEAD")
 		if err != nil {
 			return protocol.BranchDiff{}, protocol.WrapError(protocol.ErrInternal, "read HEAD SHA", err)
 		}
 		return readSharedDiff(func(args ...string) (string, error) {
 			return runGit(ctx, handle.Path, args...)
-		}, handle, strings.TrimSpace(headSHA), "HEAD")
+		}, handle, headSHA, "HEAD")
 	}
 
 	headRef := handle.HeadSHA
 	if headRef == "" && handle.BranchName != "" {
-		if out, err := runGit(ctx, m.repoRoot, "rev-parse", "--verify", "refs/heads/"+handle.BranchName); err == nil {
-			headRef = strings.TrimSpace(out)
-		}
+		headRef, _ = revParse(ctx, m.repoRoot, "--verify", "refs/heads/"+handle.BranchName)
 	}
 	if headRef == "" {
-		if out, err := runGit(ctx, handle.Path, "rev-parse", "HEAD"); err == nil {
-			headRef = strings.TrimSpace(out)
-		}
+		headRef, _ = revParse(ctx, handle.Path, "HEAD")
 	}
-
 	baseRef := handle.BaseSHA
 	if baseRef == "" {
 		baseRef = headRef
@@ -566,11 +481,7 @@ func (m *Manager) Merge(ctx context.Context, opts MergeOptions) (MergeResult, er
 		if err != nil {
 			return MergeResult{}, err
 		}
-		return MergeResult{
-			Merged:    true,
-			MergedSHA: headSHA,
-			Message:   "shared workspace already operates directly on main worktree",
-		}, nil
+		return MergeResult{Merged: true, MergedSHA: headSHA, Message: "shared workspace already operates directly on main worktree"}, nil
 	}
 	if strings.TrimSpace(h.BranchName) == "" {
 		return MergeResult{}, protocol.NewError(protocol.ErrInvalidArgument, "worktree branch name is required for merge")
@@ -580,23 +491,21 @@ func (m *Manager) Merge(ctx context.Context, opts MergeOptions) (MergeResult, er
 	if actor == "" {
 		actor = protocol.MemberLead
 	}
-
 	expectedSHA := strings.TrimSpace(opts.ExpectedSHA)
 	if expectedSHA == "" {
 		expectedSHA = strings.TrimSpace(h.HeadSHA)
 	}
 
 	makeConflict := func(reason string, code protocol.ErrorCode, msg string, files []string, actualHead string) (MergeResult, error) {
-		head := actualHead
-		if head == "" {
-			head = expectedSHA
+		if actualHead == "" {
+			actualHead = expectedSHA
 		}
 		info := &protocol.MergeConflictInfo{
 			WorkerID:        h.WorkerID,
 			WorkerName:      h.WorkerName,
 			BranchName:      h.BranchName,
 			BaseSHA:         h.BaseSHA,
-			HeadSHA:         head,
+			HeadSHA:         actualHead,
 			Reason:          reason,
 			ConflictedFiles: files,
 			Message:         msg,
@@ -606,85 +515,64 @@ func (m *Manager) Merge(ctx context.Context, opts MergeOptions) (MergeResult, er
 			"branch":           h.BranchName,
 			"conflicted_files": files,
 		})
-		return MergeResult{
-			Merged:          false,
-			BranchName:      h.BranchName,
-			Conflict:        info,
-			ConflictedFiles: files,
-			Message:         msg,
-		}, err
+		return MergeResult{BranchName: h.BranchName, Conflict: info, ConflictedFiles: files, Message: msg}, err
 	}
 
-	// 1. Authorization gate: lead can merge ONLY when allow_lead_merge is explicitly true.
+	// 1. Authorization gate.
 	if actor != protocol.MemberUser && !opts.AllowLeadMerge {
-		return makeConflict(
-			ReasonUnauthorized,
-			protocol.ErrMergeNotAuthorized,
+		return makeConflict(ReasonUnauthorized, protocol.ErrMergeNotAuthorized,
 			fmt.Sprintf("merge of branch %q requires explicit user authorization (allow_lead_merge=false)", h.BranchName),
-			nil,
-			expectedSHA,
-		)
+			nil, expectedSHA)
 	}
 
-	// 2. Immutable SHA drift gate: resolve expectedSHA if omitted, then ALWAYS
-	// verify anchor (catching both moved branch tips and dirty worker worktrees).
+	// 2. Immutable SHA drift gate.
 	if expectedSHA == "" {
-		out, err := runGit(ctx, m.repoRoot, "rev-parse", "--verify", "refs/heads/"+h.BranchName)
+		sha, err := revParse(ctx, m.repoRoot, "--verify", "refs/heads/"+h.BranchName)
 		if err != nil {
 			return MergeResult{}, protocol.WrapError(protocol.ErrNotFound, fmt.Sprintf("resolve branch %q", h.BranchName), err)
 		}
-		expectedSHA = strings.TrimSpace(out)
+		expectedSHA = sha
 	}
 	if err := m.VerifyAnchor(ctx, h, expectedSHA); err != nil {
 		if !protocol.IsCode(err, protocol.ErrSHADrift) {
 			return MergeResult{}, err
 		}
 		actualSHA := expectedSHA
-		if out, revErr := runGit(ctx, m.repoRoot, "rev-parse", "--verify", "refs/heads/"+h.BranchName); revErr == nil {
-			actualSHA = strings.TrimSpace(out)
+		if sha, revErr := revParse(ctx, m.repoRoot, "--verify", "refs/heads/"+h.BranchName); revErr == nil {
+			actualSHA = sha
 		}
 		var dirtyFiles []string
 		var pe *protocol.Error
 		if errors.As(err, &pe) && pe.Details != nil {
-			if df, ok := pe.Details["dirty_files"].([]string); ok {
-				dirtyFiles = df
-			}
+			dirtyFiles, _ = pe.Details["dirty_files"].([]string)
 		}
 		return makeConflict(ReasonSHADrift, protocol.ErrSHADrift, err.Error(), dirtyFiles, actualSHA)
 	}
 
-	// 3. Dirty main worktree gate: never touch or jeopardize uncommitted user edits.
+	// 3. Dirty main worktree gate.
 	dirty, dirtyFiles, err := isDirty(ctx, m.repoRoot)
 	if err != nil {
 		return MergeResult{}, err
 	}
 	if dirty {
-		return makeConflict(
-			ReasonDirtyWorktree,
-			protocol.ErrDirtyWorktree,
+		return makeConflict(ReasonDirtyWorktree, protocol.ErrDirtyWorktree,
 			fmt.Sprintf("main worktree has uncommitted changes (%s); paused safely without touching user edits", strings.Join(dirtyFiles, ", ")),
-			dirtyFiles,
-			expectedSHA,
-		)
+			dirtyFiles, expectedSHA)
 	}
 
-	// Record main HEAD before merge to detect fast-forward vs merge commit.
 	beforeHead, err := m.MainHeadSHA(ctx)
 	if err != nil {
 		return MergeResult{}, err
 	}
 
-	// 4. Attempt clean merge in the main repository using the verified immutable
-	// commit SHA directly (preventing TOCTOU drift between verify and merge).
+	// 4. Merge using the verified immutable commit SHA directly (no TOCTOU drift).
 	mergeMsg := strings.TrimSpace(opts.CommitMessage)
 	if mergeMsg == "" {
 		mergeMsg = fmt.Sprintf("Merge branch '%s' (verified %s)", h.BranchName, shortSHA(expectedSHA))
 	}
-	mergeArgs := m.gitCommitArgs("merge", "--no-edit", "-m", mergeMsg, expectedSHA)
-	if _, err := runGit(ctx, m.repoRoot, mergeArgs...); err != nil {
+	if _, err := runGit(ctx, m.repoRoot, gitCommitArgs("merge", "--no-edit", "-m", mergeMsg, expectedSHA)...); err != nil {
 		conflictedOut, _ := runGit(ctx, m.repoRoot, "diff", "--name-only", "--diff-filter=U")
 		conflicted := splitNonEmptyLines(conflictedOut)
-		// Abort immediately to restore the main working tree to its exact pre-merge state.
 		_, _ = runGit(ctx, m.repoRoot, "merge", "--abort")
 		msg := fmt.Sprintf("merge conflict while merging branch %q into main workspace", h.BranchName)
 		if len(conflicted) > 0 {
@@ -697,16 +585,13 @@ func (m *Manager) Merge(ctx context.Context, opts MergeOptions) (MergeResult, er
 	if err != nil {
 		return MergeResult{}, err
 	}
-	fastForward := afterHead == expectedSHA && beforeHead != afterHead
-
 	res := MergeResult{
 		Merged:      true,
 		BranchName:  h.BranchName,
 		MergedSHA:   afterHead,
-		FastForward: fastForward,
+		FastForward: afterHead == expectedSHA && beforeHead != afterHead,
 		Message:     fmt.Sprintf("merged branch %q at %s", h.BranchName, shortSHA(afterHead)),
 	}
-
 	if opts.CleanupAfter {
 		cleanupHandle := h
 		cleanupHandle.HeadSHA = expectedSHA
@@ -715,7 +600,6 @@ func (m *Manager) Merge(ctx context.Context, opts MergeOptions) (MergeResult, er
 		}
 		res.CleanedUp = true
 	}
-
 	return res, nil
 }
 
@@ -725,17 +609,13 @@ func (m *Manager) IsMerged(ctx context.Context, sha string) (bool, error) {
 	if sha == "" {
 		return false, protocol.NewError(protocol.ErrInvalidArgument, "sha is required")
 	}
-	cmd := exec.CommandContext(ctx, "git", "merge-base", "--is-ancestor", sha, "HEAD")
-	cmd.Dir = m.repoRoot
-	err := cmd.Run()
-	if err == nil {
+	if _, err := runGit(ctx, m.repoRoot, "merge-base", "--is-ancestor", sha, "HEAD"); err == nil {
 		return true, nil
-	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+	} else if gitExited(err, 1) {
 		return false, nil
+	} else {
+		return false, protocol.WrapError(protocol.ErrInternal, "check merge-base ancestry", err)
 	}
-	return false, protocol.WrapError(protocol.ErrInternal, "check merge-base ancestry", err)
 }
 
 // Cleanup removes an isolated worktree directory and deletes its branch ONLY
@@ -764,11 +644,11 @@ func (m *Manager) Cleanup(ctx context.Context, handle Handle, opts CleanupOption
 
 		var shasToVerify []string
 		if strings.TrimSpace(handle.BranchName) != "" && branchExists(ctx, m.repoRoot, handle.BranchName) {
-			tipOut, err := runGit(ctx, m.repoRoot, "rev-parse", "--verify", "refs/heads/"+handle.BranchName)
+			tip, err := revParse(ctx, m.repoRoot, "--verify", "refs/heads/"+handle.BranchName)
 			if err != nil {
 				return protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("resolve branch tip %q", handle.BranchName), err)
 			}
-			if tip := strings.TrimSpace(tipOut); tip != "" {
+			if tip != "" {
 				shasToVerify = append(shasToVerify, tip)
 			}
 		}
@@ -790,17 +670,11 @@ func (m *Manager) Cleanup(ctx context.Context, handle Handle, opts CleanupOption
 	}
 
 	if strings.TrimSpace(handle.Path) != "" {
-		// Guard against ever deleting the main repo root.
-		absPath, _ := filepath.Abs(handle.Path)
-		if resolved, err := filepath.EvalSymlinks(absPath); err == nil {
-			absPath = resolved
-		}
-		if absPath == m.repoRoot {
+		if absPath, err := canonicalPath(handle.Path); err == nil && absPath == m.repoRoot {
 			return protocol.NewError(protocol.ErrForbidden, "refusing to remove main repository root")
 		}
 		if _, err := os.Stat(handle.Path); err == nil {
 			if _, err := runGit(ctx, m.repoRoot, "worktree", "remove", "--force", handle.Path); err != nil {
-				// Fallback if git lost track of the checkout directory.
 				if rmErr := os.RemoveAll(handle.Path); rmErr != nil {
 					return protocol.WrapError(protocol.ErrInternal, "remove worktree directory", err)
 				}
@@ -814,16 +688,27 @@ func (m *Manager) Cleanup(ctx context.Context, handle Handle, opts CleanupOption
 			return protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("delete worktree branch %q", handle.BranchName), err)
 		}
 	}
-
 	return nil
 }
 
-func (m *Manager) gitCommitArgs(args ...string) []string {
-	prefix := []string{
-		"-c", "user.name=" + m.authorName,
-		"-c", "user.email=" + m.authorEmail,
+func gitCommitArgs(args ...string) []string {
+	return append([]string{"-c", "user.name=" + defaultAuthorName, "-c", "user.email=" + defaultAuthorEmail}, args...)
+}
+
+func canonicalPath(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
 	}
-	return append(prefix, args...)
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(resolved), nil
+	}
+	return filepath.Clean(abs), nil
+}
+
+func revParse(ctx context.Context, dir string, args ...string) (string, error) {
+	out, err := runGit(ctx, dir, append([]string{"rev-parse"}, args...)...)
+	return strings.TrimSpace(out), err
 }
 
 func repoSlug(repoRoot string) string {
@@ -833,7 +718,6 @@ func repoSlug(repoRoot string) string {
 
 func defaultWorktreeRoot(repoRoot string) string {
 	slug := repoSlug(repoRoot)
-
 	if stateDir := strings.TrimSpace(os.Getenv("SWARX_STATE_DIR")); stateDir != "" {
 		return filepath.Join(stateDir, "worktrees", slug)
 	}
@@ -847,15 +731,12 @@ func defaultWorktreeRoot(repoRoot string) string {
 }
 
 func sanitizeRefSegment(raw, fallback string) string {
-	s := strings.TrimSpace(raw)
-	s = invalidRefChars.ReplaceAllString(s, "-")
-	s = strings.Trim(s, "-./")
+	s := strings.Trim(invalidRefChars.ReplaceAllString(strings.TrimSpace(raw), "-"), "-./")
 	for strings.Contains(s, "..") {
 		s = strings.ReplaceAll(s, "..", "-")
 	}
 	for strings.HasSuffix(s, ".lock") {
-		s = strings.TrimSuffix(s, ".lock")
-		s = strings.Trim(s, "-./")
+		s = strings.Trim(strings.TrimSuffix(s, ".lock"), "-./")
 	}
 	if s == "" {
 		return fallback
@@ -886,8 +767,7 @@ func verificationGitArgs(args, paths []string) []string {
 	if len(paths) == 0 {
 		return args
 	}
-	scoped := append([]string{"--literal-pathspecs"}, args...)
-	return append(append(scoped, "--"), paths...)
+	return append(append(append([]string{"--literal-pathspecs"}, args...), "--"), paths...)
 }
 
 func isDirty(ctx context.Context, dir string, paths ...string) (bool, []string, error) {
@@ -912,11 +792,10 @@ func readDirtyFiles(git func(...string) (string, error), paths []string) (bool, 
 			continue
 		}
 		path := strings.TrimSpace(line[3:])
-		if idx := strings.Index(path, " -> "); idx >= 0 {
-			path = strings.TrimSpace(path[idx+4:])
+		if _, renamed, ok := strings.Cut(path, " -> "); ok {
+			path = strings.TrimSpace(renamed)
 		}
-		path = strings.Trim(path, `"`)
-		if path != "" {
+		if path = strings.Trim(path, `"`); path != "" {
 			files = append(files, path)
 		}
 	}
@@ -938,18 +817,15 @@ func splitNonEmptyLines(s string) []string {
 	return out
 }
 
-func sharedWorkspaceAnchor(ctx context.Context, repoPath string) (anchor string, headSHA string, err error) {
-	headBytes, err := runGitBytes(ctx, repoPath, "rev-parse", "HEAD")
+func sharedWorkspaceAnchor(ctx context.Context, repoPath string) (anchor, headSHA string, err error) {
+	headSHA, err = revParse(ctx, repoPath, "HEAD")
 	if err != nil {
 		return "", "", protocol.WrapError(protocol.ErrInternal, "read shared workspace HEAD", err)
 	}
-	headSHA = strings.TrimSpace(string(headBytes))
-
 	diffBytes, err := runGitBytes(ctx, repoPath, "diff", "--binary", "--no-ext-diff", "--no-color", "HEAD")
 	if err != nil {
 		return "", "", protocol.WrapError(protocol.ErrInternal, "read shared workspace diff", err)
 	}
-
 	untrackedRaw, err := runGitBytes(ctx, repoPath, "ls-files", "--others", "--exclude-standard", "-z")
 	if err != nil {
 		return "", "", protocol.WrapError(protocol.ErrInternal, "list shared workspace untracked files", err)
@@ -957,10 +833,9 @@ func sharedWorkspaceAnchor(ctx context.Context, repoPath string) (anchor string,
 
 	var untracked []string
 	for _, entry := range bytes.Split(untrackedRaw, []byte{0}) {
-		if len(entry) == 0 {
-			continue
+		if len(entry) > 0 {
+			untracked = append(untracked, string(entry))
 		}
-		untracked = append(untracked, string(entry))
 	}
 	slices.Sort(untracked)
 
@@ -968,20 +843,12 @@ func sharedWorkspaceAnchor(ctx context.Context, repoPath string) (anchor string,
 		return headSHA, headSHA, nil
 	}
 
-	sumHash := sha256.New()
-	var lenBuf [8]byte
-	writeChunk := func(data []byte) {
-		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(data)))
-		sumHash.Write(lenBuf[:])
-		sumHash.Write(data)
-	}
-
-	writeChunk([]byte(headSHA))
-	sumHash.Write([]byte("\x00diff\x00"))
-	writeChunk(diffBytes)
-	sumHash.Write([]byte("\x00untracked\x00"))
-	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(untracked)))
-	sumHash.Write(lenBuf[:])
+	hasher := newFramedHasher()
+	hasher.writeString(headSHA)
+	hasher.h.Write([]byte("\x00diff\x00"))
+	hasher.writeBytes(diffBytes)
+	hasher.h.Write([]byte("\x00untracked\x00"))
+	hasher.writeUint64(uint64(len(untracked)))
 
 	for _, relPath := range untracked {
 		fullPath := filepath.Join(repoPath, filepath.FromSlash(relPath))
@@ -989,7 +856,6 @@ func sharedWorkspaceAnchor(ctx context.Context, repoPath string) (anchor string,
 		if lstatErr != nil {
 			return "", "", protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("stat untracked file %q", relPath), lstatErr)
 		}
-
 		var entryType string
 		var payload []byte
 		switch {
@@ -998,8 +864,7 @@ func sharedWorkspaceAnchor(ctx context.Context, repoPath string) (anchor string,
 			if readlinkErr != nil {
 				return "", "", protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("read untracked symlink %q", relPath), readlinkErr)
 			}
-			entryType = "symlink"
-			payload = []byte(target)
+			entryType, payload = "symlink", []byte(target)
 		case info.IsDir():
 			entryType = "dir"
 		default:
@@ -1007,18 +872,14 @@ func sharedWorkspaceAnchor(ctx context.Context, repoPath string) (anchor string,
 			if readErr != nil {
 				return "", "", protocol.WrapError(protocol.ErrInternal, fmt.Sprintf("read untracked file %q", relPath), readErr)
 			}
-			entryType = "file"
-			payload = content
+			entryType, payload = "file", content
 		}
-
-		writeChunk([]byte(entryType))
-		writeChunk([]byte(relPath))
-		writeChunk(payload)
+		hasher.writeString(entryType)
+		hasher.writeString(relPath)
+		hasher.writeBytes(payload)
 	}
 
-	sum := sumHash.Sum(nil)
-	anchor = fmt.Sprintf("%s+patch:%s", headSHA, hex.EncodeToString(sum)[:16])
-	return anchor, headSHA, nil
+	return fmt.Sprintf("%s+patch:%s", headSHA, hasher.sumHex()[:16]), headSHA, nil
 }
 
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
@@ -1029,7 +890,6 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 func runGitBytes(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
-	// Prevent git from prompting interactively on stdin.
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	return runGitCommand(cmd)
 }

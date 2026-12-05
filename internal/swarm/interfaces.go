@@ -175,33 +175,10 @@ func (sharedOnlyWorktreeManager) Diff(_ context.Context, _ string, handle Worktr
 }
 
 func (sharedOnlyWorktreeManager) Merge(_ context.Context, _ string, opts WorktreeMergeOptions) (WorktreeMergeResult, error) {
-	if opts.Handle.Shared || opts.Handle.BranchName == "" {
-		return WorktreeMergeResult{
-			Merged:    true,
-			MergedSHA: opts.Handle.HeadSHA,
-			Message:   "shared workspace requires no branch merge",
-		}, nil
-	}
-	if opts.Actor != protocol.MemberUser && !opts.AllowLeadMerge {
-		return WorktreeMergeResult{
-			Merged:     false,
-			BranchName: opts.Handle.BranchName,
-			Conflict: &protocol.MergeConflictInfo{
-				WorkerID:   opts.Handle.WorkerID,
-				WorkerName: opts.Handle.WorkerName,
-				BranchName: opts.Handle.BranchName,
-				BaseSHA:    opts.Handle.BaseSHA,
-				HeadSHA:    opts.Handle.HeadSHA,
-				Reason:     "unauthorized",
-				Message:    "lead merge is not authorized by the user",
-			},
-			Message: "lead merge is not authorized by the user",
-		}, nil
-	}
 	return WorktreeMergeResult{
-		Merged:     true,
-		BranchName: opts.Handle.BranchName,
-		MergedSHA:  opts.Handle.HeadSHA,
+		Merged:    true,
+		MergedSHA: opts.Handle.HeadSHA,
+		Message:   "shared workspace requires no branch merge",
 	}, nil
 }
 

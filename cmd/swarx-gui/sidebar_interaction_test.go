@@ -208,19 +208,7 @@ func TestWorktreeProjectRailActions(t *testing.T) {
 	for _, path := range []string{mainPath, otherPath} {
 		testutil.NoError(t, os.Mkdir(path, 0o755))
 	}
-	git := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = mainPath
-		if output, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, output)
-		}
-	}
-	git("init", "--quiet")
-	git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "initial")
-	git("worktree", "add", "--quiet", "--detach", worktreePath)
-	git("worktree", "add", "--quiet", "--detach", secondPath)
-	git("worktree", "add", "--quiet", "--detach", historyPath)
+	initTestGitWorktrees(t, mainPath, nil, worktreePath, secondPath, historyPath)
 
 	cli := startStoredWorkbenchDaemon(t, ctx, state, func(string) (string, error) { return "", exec.ErrNotFound })
 

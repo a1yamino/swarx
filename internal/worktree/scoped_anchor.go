@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"io/fs"
 	"os"
@@ -17,6 +18,34 @@ import (
 	"github.com/a1yamino/swarx/internal/protocol"
 )
 
+type framedHasher struct {
+	h   hash.Hash
+	buf [8]byte
+}
+
+func newFramedHasher() *framedHasher {
+	return &framedHasher{h: sha256.New()}
+}
+
+func (f *framedHasher) writeUint64(n uint64) {
+	binary.BigEndian.PutUint64(f.buf[:], n)
+	f.h.Write(f.buf[:])
+}
+
+func (f *framedHasher) writeBytes(b []byte) {
+	f.writeUint64(uint64(len(b)))
+	f.h.Write(b)
+}
+
+func (f *framedHasher) writeString(s string) {
+	f.writeUint64(uint64(len(s)))
+	io.WriteString(f.h, s)
+}
+
+func (f *framedHasher) sumHex() string {
+	return hex.EncodeToString(f.h.Sum(nil))
+}
+
 // SharedInputAnchor hashes the declared working-tree inputs directly. HEAD, Git staging, ignore rules,
 // and unrelated commits do not change the bytes consumed by verification.
 func SharedInputAnchor(ctx context.Context, dir string, paths []string) (string, error) {
@@ -25,13 +54,7 @@ func SharedInputAnchor(ctx context.Context, dir string, paths []string) (string,
 		return "", err
 	}
 	defer root.Close()
-	hash := sha256.New()
-	write := func(value string) {
-		var size [8]byte
-		binary.BigEndian.PutUint64(size[:], uint64(len(value)))
-		hash.Write(size[:])
-		io.WriteString(hash, value)
-	}
+	hasher := newFramedHasher()
 	seen := map[string]bool{}
 	var visit func(string) error
 	visit = func(name string) error {
@@ -45,10 +68,10 @@ func SharedInputAnchor(ctx context.Context, dir string, paths []string) (string,
 			return nil
 		}
 		seen[name] = true
-		write(name)
+		hasher.writeString(name)
 		info, err := root.Lstat(name)
 		if errors.Is(err, fs.ErrNotExist) {
-			write("absent")
+			hasher.writeString("absent")
 			return nil
 		}
 		if err != nil {
@@ -60,8 +83,8 @@ func SharedInputAnchor(ctx context.Context, dir string, paths []string) (string,
 			if err != nil {
 				return err
 			}
-			write("symlink")
-			write(target)
+			hasher.writeString("symlink")
+			hasher.writeString(target)
 			if filepath.IsAbs(target) {
 				rel, err := filepath.Rel(dir, target)
 				if err != nil || !filepath.IsLocal(rel) {
@@ -71,7 +94,7 @@ func SharedInputAnchor(ctx context.Context, dir string, paths []string) (string,
 			}
 			return visit(filepath.Join(filepath.Dir(name), target))
 		case info.IsDir():
-			write("directory")
+			hasher.writeString("directory")
 			children, err := fs.ReadDir(root.FS(), name)
 			if err != nil {
 				return err
@@ -85,11 +108,11 @@ func SharedInputAnchor(ctx context.Context, dir string, paths []string) (string,
 				}
 			}
 		case info.Mode().IsRegular():
-			write("file")
+			hasher.writeString("file")
 			if info.Mode().Perm()&0111 != 0 {
-				write("executable")
+				hasher.writeString("executable")
 			} else {
-				write("regular")
+				hasher.writeString("regular")
 			}
 			file, err := root.Open(name)
 			if err != nil {
@@ -100,20 +123,20 @@ func SharedInputAnchor(ctx context.Context, dir string, paths []string) (string,
 			if _, err := io.Copy(digest, file); err != nil {
 				return err
 			}
-			write(string(digest.Sum(nil)))
+			hasher.writeBytes(digest.Sum(nil))
 		default:
 			return protocol.Errorf(protocol.ErrInvalidArgument, "unsupported verification input %q (%s)", name, info.Mode().Type())
 		}
 		return nil
 	}
 	for _, path := range paths {
-		write("input")
-		write(path)
+		hasher.writeString("input")
+		hasher.writeString(path)
 		if err := visit(path); err != nil {
 			return "", err
 		}
 	}
-	return "scope:" + hex.EncodeToString(hash.Sum(nil)), nil
+	return "scope:" + hasher.sumHex(), nil
 }
 
 func sharedHandleAnchor(ctx context.Context, h Handle) (string, error) {

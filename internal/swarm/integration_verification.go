@@ -67,7 +67,7 @@ func (c *Coordinator) IntegrationSnapshot(ctx context.Context, taskID, verifierI
 	if err != nil {
 		return protocol.PostMessageResponse{}, err
 	}
-	post, err := c.store.AppendOpenTaskBoardPost(ctx, protocol.BoardPost{
+	post, err := c.appendIntegrationPost(ctx, verifier.ID, protocol.BoardPost{
 		TaskID: taskID, Kind: protocol.PostIntegrationSnapshot, AuthorID: verifier.Name,
 		Body: "Shared workspace integration snapshot", RefSHA: ref,
 		Metadata: map[string]any{
@@ -80,9 +80,17 @@ func (c *Coordinator) IntegrationSnapshot(ctx context.Context, taskID, verifierI
 	if err != nil {
 		return protocol.PostMessageResponse{}, err
 	}
-	c.touchWorkerActivity(taskID, verifier.ID, post.CreatedAt, true)
-	c.events.PublishStream(protocol.StreamBoardPosted, taskID, post)
 	return protocol.PostMessageResponse{Post: post}, nil
+}
+
+func (c *Coordinator) appendIntegrationPost(ctx context.Context, verifierID string, post protocol.BoardPost) (protocol.BoardPost, error) {
+	created, err := c.store.AppendOpenTaskBoardPost(ctx, post)
+	if err != nil {
+		return protocol.BoardPost{}, err
+	}
+	c.touchWorkerActivity(created.TaskID, verifierID, created.CreatedAt, true)
+	c.events.PublishStream(protocol.StreamBoardPosted, created.TaskID, created)
+	return created, nil
 }
 
 func (c *Coordinator) integrationVerifier(ctx context.Context, taskID, verifierID string) (protocol.Worker, string, bool, error) {
@@ -96,16 +104,12 @@ func (c *Coordinator) integrationVerifier(ctx context.Context, taskID, verifierI
 	if verifier.Role != protocol.RoleVerifier {
 		return protocol.Worker{}, "", false, protocol.NewError(protocol.ErrForbidden, "integration verification requires the verifier role")
 	}
-	task, err := c.store.GetTask(ctx, taskID)
+	task, ws, err := c.loadTaskWorkspace(ctx, taskID)
 	if err != nil {
 		return protocol.Worker{}, "", false, err
 	}
 	if task.Status.Closed() {
 		return protocol.Worker{}, "", false, protocol.Errorf(protocol.ErrConflict, "cannot verify the integration of a %s task", task.Status)
-	}
-	ws, err := c.store.GetWorkspace(ctx, task.WorkspaceID)
-	if err != nil {
-		return protocol.Worker{}, "", false, err
 	}
 	root, isGit, err := integrationWorkspaceRoot(ws.RootPath)
 	if err != nil {
@@ -195,25 +199,19 @@ func (c *Coordinator) reportIntegrationVerify(ctx context.Context, taskID string
 	if req.ReproSteps != "" {
 		metadata["repro_steps"] = req.ReproSteps
 	}
-	post, err := c.store.AppendOpenTaskBoardPost(ctx, protocol.BoardPost{
+	post, err := c.appendIntegrationPost(ctx, verifier.ID, protocol.BoardPost{
 		TaskID: taskID, Kind: kind, AuthorID: verifier.Name, Recipients: []string{protocol.MemberLead},
 		RefSHA: snapshot.RefSHA, Body: strings.TrimSpace(req.Summary), Metadata: metadata,
 	})
 	if err != nil {
 		return protocol.ReportVerifyResponse{}, err
 	}
-	c.touchWorkerActivity(taskID, verifier.ID, post.CreatedAt, true)
-	c.events.PublishStream(protocol.StreamBoardPosted, taskID, post)
 	c.publishWaitEvent(ctx, integrationVerdictEvent(post))
 	return protocol.ReportVerifyResponse{Post: post}, nil
 }
 
 func integrationVerdictEvent(post protocol.BoardPost) protocol.WaitEvent {
-	return protocol.WaitEvent{
-		Type: protocol.EventBoardMessage, TaskID: post.TaskID, Seq: post.Seq, Timestamp: post.CreatedAt,
-		WorkerName: post.AuthorID, Post: &post,
-		Summary: fmt.Sprintf("shared workspace integration %s: %s", post.Kind, truncateOneLine(post.Body, 120)),
-	}
+	return postWaitEvent(post, protocol.EventBoardMessage, "", post.AuthorID, fmt.Sprintf("shared workspace integration %s: %s", post.Kind, truncateOneLine(post.Body, 120)))
 }
 
 func verifyIntegrationAnchor(ctx context.Context, root string, isGit bool, snapshot protocol.BoardPost) error {

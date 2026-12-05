@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"reflect"
@@ -9,16 +10,34 @@ import (
 	"github.com/a1yamino/swarx/internal/protocol"
 )
 
-func registerTool[Args any](s *Server, name, description string, handler func(context.Context, Args) (any, error)) {
-	schema, nonblank := toolSchema(reflect.TypeFor[Args](), s.cfg.Mode)
+func registerTool[Args, Res any](s *Server, name, description string, handler func(context.Context, Args) (Res, error)) {
+	registerToolImpl(s, name, description, false, func(ctx context.Context, _ string, args Args) (any, error) {
+		return handler(ctx, args)
+	})
+}
+
+func registerTaskTool[Args, Res any](s *Server, name, description string, handler func(context.Context, string, Args) (Res, error)) {
+	registerToolImpl(s, name, description, true, func(ctx context.Context, taskID string, args Args) (any, error) {
+		return handler(ctx, taskID, args)
+	})
+}
+
+func registerToolImpl[Args any](s *Server, name, description string, withTask bool, handler func(context.Context, string, Args) (any, error)) {
+	schema, nonblank := toolSchema(reflect.TypeFor[Args](), s.cfg.Mode, withTask)
 	tool := Tool{Name: name, Description: description, InputSchema: schema}
 	call := func(ctx context.Context, raw json.RawMessage) (any, error) {
+		var task leadTaskArgs
+		if withTask {
+			if err := decodeArgs(raw, &task); err != nil {
+				return nil, err
+			}
+		}
 		var args Args
 		if err := decodeArgs(raw, &args); err != nil {
 			return nil, err
 		}
-		if taskArgs, ok := any(&args).(interface{ resolveTask() error }); ok {
-			if err := taskArgs.resolveTask(); err != nil {
+		if withTask {
+			if err := task.resolveTask(); err != nil {
 				return nil, err
 			}
 		}
@@ -27,21 +46,36 @@ func registerTool[Args any](s *Server, name, description string, handler func(co
 				return nil, protocol.Errorf(protocol.ErrInvalidArgument, "%s is required", field.name)
 			}
 		}
-		return handler(ctx, args)
+		return handler(ctx, task.TaskID, args)
 	}
 	s.tools = append(s.tools, registeredTool{Tool: tool, call: call})
 }
 
-// The mcp tag describes fields advertised to callers. JSON fields without a tag
-// can still be decoded for aliases, older clients, or explicit permission checks.
-// The required tag lists fields in the schema. A value of "nonblank" also
-// validates text after task resolution, before tool-specific rules run.
-func toolSchema(args reflect.Type, mode Mode) (map[string]any, []textField) {
+// The mcp tag describes fields advertised to callers (mcpWorker overrides or
+// hides a field when empty in worker mode, and exposes worker-only fields when
+// mcp is absent). JSON fields without an active tag can still be decoded for
+// aliases, older clients, or explicit permission checks. The required tag lists
+// fields in the schema; "nonblank" also validates text before tool-specific rules.
+func toolSchema(args reflect.Type, mode Mode, withTask bool) (map[string]any, []textField) {
 	properties := map[string]any{}
 	var required []string
 	var nonblank []textField
+	if withTask {
+		properties["task_id"] = map[string]any{"type": "string", "description": "Task ID."}
+		required = append(required, "task_id")
+	}
 	for _, field := range reflect.VisibleFields(args) {
-		description, exposed := field.Tag.Lookup("mcp")
+		var description string
+		var exposed bool
+		if mode == ModeWorker {
+			if workerDesc, ok := field.Tag.Lookup("mcpWorker"); ok {
+				description, exposed = workerDesc, workerDesc != ""
+			} else {
+				description, exposed = field.Tag.Lookup("mcp")
+			}
+		} else {
+			description, exposed = field.Tag.Lookup("mcp")
+		}
 		if !exposed {
 			continue
 		}
@@ -51,9 +85,6 @@ func toolSchema(args reflect.Type, mode Mode) (map[string]any, []textField) {
 		}
 		enum := field.Tag.Get("enum")
 		if mode == ModeWorker {
-			if workerDescription, ok := field.Tag.Lookup("mcpWorker"); ok {
-				description = workerDescription
-			}
 			if workerEnum, ok := field.Tag.Lookup("workerEnum"); ok {
 				enum = workerEnum
 			}
@@ -101,4 +132,14 @@ func schemaType(t reflect.Type) map[string]any {
 	default:
 		panic("unsupported MCP schema type: " + t.String())
 	}
+}
+
+func decodeArgs(raw json.RawMessage, dst any) error {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return protocol.WrapError(protocol.ErrInvalidArgument, "invalid tool arguments", err)
+	}
+	return nil
 }

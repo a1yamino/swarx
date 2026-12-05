@@ -36,7 +36,7 @@ func (a *invocation) cmdProfiles(ctx context.Context, args []string) int {
 	case "validate":
 		return a.cmdProfilesValidate(ctx, subArgs)
 	default:
-		return a.fail(protocol.Errorf(protocol.ErrInvalidArgument, "unknown profiles subcommand %q (want list, set, allow, validate)", sub))
+		return a.failArg("unknown profiles subcommand %q (want list, set, allow, validate)", sub)
 	}
 }
 
@@ -92,19 +92,8 @@ func (a *invocation) cmdProfilesList(ctx context.Context, args []string) int {
 		} else {
 			fmt.Fprintln(w, "Authorized profiles:")
 			for _, p := range resp.Profiles {
-				avail := "available"
-				if !p.Available {
-					avail = "unavailable"
-				}
-				model := p.Model
-				if model == "" {
-					model = "(default)"
-				}
-				thinking := p.Thinking
-				if thinking == "" {
-					thinking = "(default)"
-				}
-				fmt.Fprintf(w, "  %-16s agent=%-8s model=%-16s thinking=%-10s [%s]", p.ID, p.Agent, model, thinking, avail)
+				fmt.Fprintf(w, "  %-16s agent=%-8s model=%-16s thinking=%-10s [%s]",
+					p.ID, p.Agent, fallback(p.Model, "(default)"), fallback(p.Thinking, "(default)"), labelIf(p.Available, "available", "unavailable"))
 				if p.BestFor != "" {
 					fmt.Fprintf(w, "  %s", p.BestFor)
 				}
@@ -125,20 +114,12 @@ func (a *invocation) cmdProfilesList(ctx context.Context, args []string) int {
 				fmt.Fprintln(w, "  Driver returned no selectable models.")
 			}
 			for _, m := range cat.Models {
-				suffix := ""
-				if m.ID == cat.DefaultModel {
-					suffix = " (default)"
-				}
-				fmt.Fprintf(w, "  %s  %s%s\n", m.ID, m.Name, suffix)
+				fmt.Fprintf(w, "  %s  %s%s\n", m.ID, m.Name, labelIf(m.ID == cat.DefaultModel, " (default)", ""))
 			}
 			if len(cat.Thinking) > 0 {
 				levels := make([]string, 0, len(cat.Thinking))
 				for _, level := range cat.Thinking {
-					id := level.ID
-					if id == cat.DefaultThinking {
-						id += " (default)"
-					}
-					levels = append(levels, id)
+					levels = append(levels, level.ID+labelIf(level.ID == cat.DefaultThinking, " (default)", ""))
 				}
 				fmt.Fprintf(w, "  Thinking: %s\n", strings.Join(levels, ", "))
 			}
@@ -146,11 +127,8 @@ func (a *invocation) cmdProfilesList(ctx context.Context, args []string) int {
 		if len(resp.Candidates) > 0 {
 			fmt.Fprintln(w, "\nDetected CLI candidates (not automatically authorized):")
 			for _, c := range resp.Candidates {
-				status := "not installed"
-				if c.Installed {
-					status = "installed"
-				}
-				fmt.Fprintf(w, "  %-10s binary=%-8s status=%-13s driver=%s authorized=%v\n", c.Agent, c.Binary, status, detectedDriverLabel(c), c.Authorized)
+				fmt.Fprintf(w, "  %-10s binary=%-8s status=%-13s driver=%s authorized=%v\n",
+					c.Agent, c.Binary, labelIf(c.Installed, "installed", "not installed"), detectedDriverLabel(c), c.Authorized)
 			}
 		}
 	})
@@ -172,14 +150,11 @@ func (a *invocation) cmdProfilesSet(ctx context.Context, args []string) int {
 		return code
 	}
 
-	if strings.TrimSpace(req.ID) == "" {
-		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--id is required"))
-	}
-	if strings.TrimSpace(req.Agent) == "" {
-		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--agent is required"))
+	if code, ok := a.requireNonEmpty("id", req.ID, "agent", req.Agent); !ok {
+		return code
 	}
 	if req.Scope != "global" && req.Scope != "repo" {
-		return a.fail(protocol.Errorf(protocol.ErrInvalidArgument, "invalid --scope %q (want global or repo)", req.Scope))
+		return a.failArg("invalid --scope %q (want global or repo)", req.Scope)
 	}
 	if req.Scope == "repo" {
 		req.WorkspacePath = a.defaultWorkspace(req.WorkspacePath)
@@ -208,7 +183,7 @@ func (a *invocation) cmdProfilesAllow(ctx context.Context, args []string) int {
 		_ = profiles.Set(pos)
 	}
 	if len(profiles) == 0 {
-		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "at least one profile ID is required"))
+		return a.failArg("at least one profile ID is required")
 	}
 
 	resp, err := a.client().AllowProfiles(ctx, protocol.AllowProfilesRequest{
@@ -262,4 +237,40 @@ func (a *invocation) cmdProfilesValidate(ctx context.Context, args []string) int
 		return 1
 	}
 	return code
+}
+
+func (a *invocation) cmdPolicy(ctx context.Context, args []string) int {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		fmt.Fprint(a.Stdout, `Usage:
+  swarx policy <subcommand> [flags]
+
+Subcommands:
+  show    Show effective default approval and merge policy for a workspace (repo > global > baseline)
+
+Config files (precedence: repo > global > baseline):
+  Global: ~/.config/swarx/policy.yaml (or $SWARX_CONFIG_DIR/policy.yaml)
+  Repo:   <repo>/.swarx/policy.yaml
+
+Keys:
+  default_approval_mode:    manual | lead_delegated | always_allow
+  default_allow_lead_merge: true | false
+  rules:                    custom allow / ask / deny rules (see docs/policy.md)
+`)
+		return 0
+	}
+	if args[0] != "show" {
+		return a.failArg("unknown policy subcommand %q (expected show)", args[0])
+	}
+	var workspace string
+	fs := a.newFlagSet("policy show")
+	fs.StringVar(&workspace, "workspace", "", "Workspace root path (defaults to cwd)")
+	if code, ok := a.parseFlags(fs, args[1:]); !ok {
+		return code
+	}
+	resp, err := a.client().GetPolicyDefaults(ctx, a.defaultWorkspace(workspace))
+	return a.result(resp, err, func(w io.Writer) {
+		fmt.Fprintf(w, "Workspace: %s\n", resp.WorkspacePath)
+		fmt.Fprintf(w, "Default approval mode: %s (source=%s)\n", resp.ApprovalMode, resp.ApprovalModeSource)
+		fmt.Fprintf(w, "Default allow_lead_merge: %v (source=%s)\n", resp.AllowLeadMerge, resp.AllowLeadMergeSource)
+	})
 }

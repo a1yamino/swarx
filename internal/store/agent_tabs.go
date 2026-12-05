@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"slices"
 	"strings"
 	"time"
@@ -51,7 +50,7 @@ INSERT INTO agent_tabs(
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		tab.ID, tab.WorkspaceID, tab.Title, tab.Provider, tab.Cwd, tab.PTYSessionID,
 		tab.ExternalSessionID, encodeStringSlice(tab.ResumeArgv), nullIfEmpty(strings.TrimSpace(tab.ActiveTaskID)),
-		boolToInt(tab.Pinned), boolToInt(tab.Archived), formatTime(tab.CreatedAt), formatTime(tab.UpdatedAt))
+		tab.Pinned, tab.Archived, formatTime(tab.CreatedAt), formatTime(tab.UpdatedAt))
 	if err != nil {
 		if isSQLiteConstraint(err) {
 			return protocol.AgentTab{}, protocol.WrapError(protocol.ErrInvalidArgument, "create agent tab constraint failed", err)
@@ -112,11 +111,11 @@ func (s *Store) UpdateAgentTab(ctx context.Context, id string, req protocol.Upda
 		}
 		if req.Pinned != nil {
 			sets = append(sets, "pinned = ?")
-			args = append(args, boolToInt(*req.Pinned))
+			args = append(args, *req.Pinned)
 		}
 		if req.Archived != nil {
 			sets = append(sets, "archived = ?")
-			args = append(args, boolToInt(*req.Archived))
+			args = append(args, *req.Archived)
 		}
 		args = append(args, id)
 		return execExisting(ctx, conn, "agent_tab", id, "UPDATE agent_tabs SET "+strings.Join(sets, ", ")+" WHERE id = ?", args...)
@@ -320,21 +319,16 @@ func scanAgentTab(sc scanner) (protocol.AgentTab, error) {
 	var tab protocol.AgentTab
 	var argvRaw, createdRaw, updatedRaw string
 	var activeTask sql.NullString
-	var pinned, archived int
 	if err := sc.Scan(
 		&tab.ID, &tab.WorkspaceID, &tab.Title, &tab.Provider, &tab.Cwd,
 		&tab.PTYSessionID, &tab.ExternalSessionID, &argvRaw, &activeTask,
-		&pinned, &archived, &tab.RecoveryPTYID, &tab.TerminalStatus, &tab.ExitCode, &createdRaw, &updatedRaw,
+		&tab.Pinned, &tab.Archived, &tab.RecoveryPTYID, &tab.TerminalStatus, &tab.ExitCode, &createdRaw, &updatedRaw,
 	); err != nil {
 		return protocol.AgentTab{}, err
 	}
 	tab.ActiveTaskID = activeTask.String
-	tab.Pinned = pinned != 0
-	tab.Archived = archived != 0
 	tab.KeepAfterLoss = true
-	if strings.TrimSpace(argvRaw) != "" {
-		_ = json.Unmarshal([]byte(argvRaw), &tab.ResumeArgv)
-	}
+	tab.ResumeArgv, _ = unmarshalStringSlice(argvRaw)
 	var err error
 	if tab.CreatedAt, err = parseTime(createdRaw); err != nil {
 		return protocol.AgentTab{}, err

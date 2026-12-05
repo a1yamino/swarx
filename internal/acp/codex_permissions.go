@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 
-	sdk "github.com/coder/acp-go-sdk"
-
 	"github.com/a1yamino/swarx/internal/protocol"
 )
 
@@ -24,7 +22,7 @@ const (
 func (s *ACPSession) routeCodexApprovals(ctx context.Context) error {
 	mode, ok := s.findConfigOption(codexModeConfigID, codexModeConfigID)
 	if !ok || mode.CurrentValue == "" {
-		s.recordWarning("Codex ACP did not report its permission mode. Swarx evaluates and audits only permission requests forwarded by the driver.")
+		s.recordWarning(string(s.sessionID), "Codex ACP did not report its permission mode. Swarx evaluates and audits only permission requests forwarded by the driver.")
 		return nil
 	}
 	switch mode.CurrentValue {
@@ -35,22 +33,15 @@ func (s *ACPSession) routeCodexApprovals(ctx context.Context) error {
 			return s.selectCodexWorkspaceMode(ctx, mode.ID)
 		}
 	}
-	s.recordWarning(fmt.Sprintf("Codex ACP retained permission mode %q. Swarx evaluates and audits only permission requests forwarded by the driver.", mode.CurrentValue))
+	s.recordWarning(string(s.sessionID), fmt.Sprintf("Codex ACP retained permission mode %q. Swarx evaluates and audits only permission requests forwarded by the driver.", mode.CurrentValue))
 	return nil
 }
 
 func (s *ACPSession) selectCodexWorkspaceMode(ctx context.Context, configID string) error {
-	resp, err := s.conn.SetSessionConfigOption(ctx, sdk.SetSessionConfigOptionRequest{
-		ValueId: &sdk.SetSessionConfigOptionValueId{
-			SessionId: s.sessionID,
-			ConfigId:  sdk.SessionConfigId(configID),
-			Value:     codexWorkspaceMode,
-		},
-	})
+	options, err := s.setConfigOption(ctx, configID, codexWorkspaceMode)
 	if err != nil {
 		return fmt.Errorf("select Codex workspace mode for Swarx approvals: %w", err)
 	}
-	options := convertConfigOptions(resp.ConfigOptions)
 	mode, ok := findConfigOption(options, codexModeConfigID, configID)
 	if !ok || mode.CurrentValue != codexWorkspaceMode {
 		return protocol.NewError(protocol.ErrDriverUnavailable, "Codex ACP did not confirm workspace-write mode for Swarx approvals")

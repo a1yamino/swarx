@@ -147,10 +147,6 @@ func latestReviewPasses(posts []protocol.BoardPost) map[int64]int64 {
 }
 
 // Compare the most recent checkpoint so A → B → A requests a fresh review of A.
-func (c *Coordinator) requestReviewRecheck(ctx context.Context, taskID string, assignmentSeq, observedSeq int64, root, currentRef string) (string, error) {
-	return c.enqueueReviewRecheck(ctx, taskID, assignmentSeq, observedSeq, root, currentRef, nil)
-}
-
 func (c *Coordinator) enqueueReviewRecheck(ctx context.Context, taskID string, assignmentSeq, observedSeq int64, root, currentRef string, check func([]protocol.Worker, []protocol.BoardPost) error) (string, error) {
 	alreadyQueued := errors.New("review checkpoint already queued")
 	var queuedSeq int64
@@ -171,12 +167,10 @@ func (c *Coordinator) enqueueReviewRecheck(ctx context.Context, taskID string, a
 			return protocol.NewError(protocol.ErrConflict, "review assignment no longer belongs to the open round")
 		}
 		assignment := posts[i]
-		roster := currentRoundWorkers(round, workers)
-		member := slices.IndexFunc(roster, func(w protocol.Worker) bool { return w.ID == assignment.MetaString("target_worker_id") })
-		if member < 0 {
+		w := indexWorkers(currentRoundWorkers(round, workers)).byID[assignment.MetaString("target_worker_id")]
+		if w == nil {
 			return protocol.NewError(protocol.ErrConflict, "reviewer no longer belongs to the open round")
 		}
-		w := roster[member]
 		reviewer = w.Name
 		checkpoint := reviewCheckpoints(posts)[assignmentSeq]
 		if checkpoint.Kind == protocol.PostMonitorPing && checkpoint.RefSHA == currentRef && checkpoint.MetaString("worktree_path") == root {

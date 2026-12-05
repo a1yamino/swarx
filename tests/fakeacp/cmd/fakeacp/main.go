@@ -21,8 +21,6 @@ func main() {
 		dialect    = flag.String("dialect", "", "override dialect (antigravity|codex|no_thinking)")
 		stateFile  = flag.String("state-file", os.Getenv("FAKEACP_STATE_FILE"), "persistent JSON session state file")
 		permCmd    = flag.String("permission-cmd", "", "override permission command")
-		failRounds = flag.Int("fail-rounds", 0, "override fail rounds")
-		quotaTurn  = flag.Int("quota-turn", 0, "override quota exhaustion turn")
 	)
 	flag.Parse()
 
@@ -44,7 +42,6 @@ func main() {
 			os.Exit(2)
 		}
 	}
-
 	if *scenario != "" {
 		cfg.Scenario = fakeacp.Scenario(*scenario)
 	}
@@ -57,16 +54,9 @@ func main() {
 	if *permCmd != "" {
 		cfg.PermissionCommand = *permCmd
 	}
-	if *failRounds > 0 {
-		cfg.FailRounds = *failRounds
-	}
-	if *quotaTurn > 0 {
-		cfg.QuotaTurn = *quotaTurn
-	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-
 	if err := fakeacp.ServeStdio(ctx, os.Stdin, os.Stdout, cfg); err != nil && ctx.Err() == nil {
 		fmt.Fprintf(os.Stderr, "fakeacp: serve error: %v\n", err)
 		os.Exit(1)

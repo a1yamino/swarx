@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 
@@ -56,16 +55,10 @@ func (s *EventStream) Close() error {
 
 // SubscribeEvents opens a Server-Sent Events stream against GET /v1/events.
 func (c *Client) SubscribeEvents(ctx context.Context, opts SubscribeOptions) (*EventStream, error) {
-	q := url.Values{}
-	if opts.TaskID != "" {
-		q.Set("task_id", opts.TaskID)
-	}
-	if opts.LastEventID != "" {
-		q.Set("last_event_id", opts.LastEventID)
-	}
+	q := queryValues("task_id", opts.TaskID, "last_event_id", opts.LastEventID)
 
 	streamCtx, cancel := context.WithCancel(ctx)
-	buildReq := func() (*http.Request, error) {
+	resp, err := withAutoStart(streamCtx, c, c.autoStart, func() (*http.Response, error) {
 		req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, buildURL(protocol.PathEvents, q), nil)
 		if err != nil {
 			return nil, protocol.WrapError(protocol.ErrInvalidArgument, "build SSE request", err)
@@ -76,31 +69,11 @@ func (c *Client) SubscribeEvents(ctx context.Context, opts SubscribeOptions) (*E
 			req.Header.Set("Last-Event-ID", opts.LastEventID)
 		}
 		c.applyAuthHeaders(req.Header)
-		return req, nil
-	}
-
-	req, err := buildReq()
+		return c.httpClient.Do(req)
+	})
 	if err != nil {
 		cancel()
 		return nil, err
-	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil && c.autoStart && isDaemonUnreachable(err) && streamCtx.Err() == nil {
-		if startErr := c.EnsureDaemon(streamCtx); startErr != nil {
-			cancel()
-			return nil, startErr
-		}
-		req, err = buildReq()
-		if err != nil {
-			cancel()
-			return nil, err
-		}
-		resp, err = c.httpClient.Do(req)
-	}
-	if err != nil {
-		cancel()
-		return nil, classifyTransportError(streamCtx, err, c.socketPath)
 	}
 
 	if resp.StatusCode >= 400 {

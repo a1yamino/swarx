@@ -3,109 +3,88 @@ package daemon
 import (
 	"context"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/worktree"
 )
 
-func (s *Server) handleConversationArchive(w http.ResponseWriter, r *http.Request, taskID string) {
-	if !requireMethod(w, r, http.MethodPut) {
-		return
-	}
-	if err := s.requireConversationUser(r); err != nil {
-		writeError(w, err)
-		return
-	}
+func (s *Server) handleConversationArchive(w http.ResponseWriter, r *http.Request) error {
 	var req protocol.SetTaskArchivedRequest
 	if err := decodeJSONBody(r, &req, false); err != nil {
-		writeError(w, err)
-		return
+		return err
 	}
 	if req.Archived == nil {
-		writeError(w, protocol.NewError(protocol.ErrInvalidArgument, "请用 archived 指定归档或恢复"))
-		return
+		return protocol.NewError(protocol.ErrInvalidArgument, "请用 archived 指定归档或恢复")
 	}
-	if err := s.coord.SetTaskArchived(r.Context(), taskID, *req.Archived); err != nil {
-		writeError(w, err)
-		return
+	if err := s.coord.SetTaskArchived(r.Context(), r.PathValue("taskID"), *req.Archived); err != nil {
+		return err
 	}
 	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
-func (s *Server) handleEnsureWorkspace(w http.ResponseWriter, r *http.Request) {
-	if !requireMethod(w, r, http.MethodPost) {
-		return
-	}
-	if err := s.requireConversationUser(r); err != nil {
-		writeError(w, err)
-		return
-	}
+func (s *Server) handleEnsureWorkspace(w http.ResponseWriter, r *http.Request) error {
 	var req protocol.EnsureWorkspaceRequest
 	if err := decodeJSONBody(r, &req, false); err != nil {
-		writeError(w, err)
-		return
+		return err
 	}
 	path := filepath.Clean(strings.TrimSpace(req.WorkspacePath))
 	if !filepath.IsAbs(path) {
-		writeError(w, protocol.NewError(protocol.ErrInvalidArgument, "请指定项目目录的绝对路径"))
-		return
+		return protocol.NewError(protocol.ErrInvalidArgument, "请指定项目目录的绝对路径")
 	}
 	if info, err := os.Stat(path); err != nil || !info.IsDir() {
-		writeError(w, protocol.NewError(protocol.ErrInvalidArgument, "请选择存在且可访问的项目目录"))
-		return
+		return protocol.NewError(protocol.ErrInvalidArgument, "请选择存在且可访问的项目目录")
 	}
 	ws, err := s.store.EnsureWorkspace(r.Context(), path)
 	if err != nil {
-		writeError(w, err)
-		return
+		return err
 	}
 	s.coord.Events().PublishStream(protocol.StreamTaskListUpdated, "", nil)
 	writeJSON(w, http.StatusOK, ws)
+	return nil
 }
 
-func (s *Server) handleWorkspaceDeletion(w http.ResponseWriter, r *http.Request) {
-	if !requireMethod(w, r, http.MethodDelete) {
-		return
+func (s *Server) handleWorkspaceDiff(w http.ResponseWriter, r *http.Request) error {
+	id := r.PathValue("workspaceID")
+	if strings.TrimSpace(id) == "" || strings.Contains(id, "/") {
+		return protocol.NewError(protocol.ErrInvalidArgument, "请指定项目 ID")
 	}
-	if err := s.requireConversationUser(r); err != nil {
-		writeError(w, err)
-		return
+	ws, err := s.store.GetWorkspace(r.Context(), id)
+	if err != nil {
+		return err
 	}
-	path := r.URL.EscapedPath()
-	base := protocol.PathWorkspaces + "/"
-	projectPath := protocol.PathProjects + "/"
-	scope := deleteWorkspaceScope
-	if strings.HasPrefix(path, projectPath) {
-		base = projectPath
-		scope = deleteProjectScope
+	resp, err := worktree.WorkspaceDiff(r.Context(), ws.RootPath)
+	if err != nil {
+		return err
 	}
-	segment := strings.TrimSuffix(strings.TrimPrefix(path, base), "/")
-	id, err := url.PathUnescape(segment)
-	if err != nil || strings.TrimSpace(id) == "" || strings.Contains(id, "/") {
-		writeError(w, protocol.NewError(protocol.ErrInvalidArgument, "请指定要删除的项目 ID"))
-		return
-	}
-	s.handleSidebarDeletion(w, r, id, scope)
+	writeJSON(w, http.StatusOK, resp)
+	return nil
 }
 
-func (s *Server) handleConversationDeletion(w http.ResponseWriter, r *http.Request, taskID string) {
-	if err := s.requireConversationUser(r); err != nil {
-		writeError(w, err)
-		return
+func (s *Server) deleteWorkspaceRoute(scope sidebarDeletionScope) apiFunc {
+	return func(w http.ResponseWriter, r *http.Request) error {
+		id := r.PathValue("workspaceID")
+		if strings.TrimSpace(id) == "" || strings.Contains(id, "/") {
+			return protocol.NewError(protocol.ErrInvalidArgument, "请指定要删除的项目 ID")
+		}
+		if err := s.deleteSidebarItem(r.Context(), id, scope); err != nil {
+			return err
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return nil
 	}
-	s.handleSidebarDeletion(w, r, taskID, deleteConversationScope)
 }
 
-func (s *Server) handleSidebarDeletion(w http.ResponseWriter, r *http.Request, id string, scope sidebarDeletionScope) {
-	if err := s.deleteSidebarItem(r.Context(), id, scope); err != nil {
-		writeError(w, err)
-		return
+func (s *Server) handleConversationDeletion(w http.ResponseWriter, r *http.Request) error {
+	if err := s.deleteSidebarItem(r.Context(), r.PathValue("taskID"), deleteConversationScope); err != nil {
+		return err
 	}
 	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 func (s *Server) requireConversationUser(r *http.Request) error {

@@ -3,7 +3,6 @@ package acp
 import (
 	"context"
 	"errors"
-	"slices"
 	"strings"
 	"sync"
 
@@ -15,14 +14,11 @@ import (
 type Registry struct {
 	mu      sync.RWMutex
 	drivers map[string]Driver
-	order   []string
 }
 
 // NewRegistry returns an empty driver Registry.
 func NewRegistry() *Registry {
-	return &Registry{
-		drivers: make(map[string]Driver),
-	}
+	return &Registry{drivers: make(map[string]Driver)}
 }
 
 // NewDefaultRegistry creates a Registry pre-populated with the built-in
@@ -49,13 +45,9 @@ func (r *Registry) Register(d Driver) error {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, existed := r.drivers[name]; !existed {
-		r.order = append(r.order, name)
-	}
 	r.drivers[name] = d
 	for _, alias := range d.Aliases() {
-		key := strings.ToLower(strings.TrimSpace(alias))
-		if key != "" {
+		if key := strings.ToLower(strings.TrimSpace(alias)); key != "" {
 			r.drivers[key] = d
 		}
 	}
@@ -75,15 +67,6 @@ func (r *Registry) Resolve(nameOrAlias string) (Driver, error) {
 		return nil, protocol.Errorf(protocol.ErrDriverUnavailable, "unknown driver %q", nameOrAlias)
 	}
 	return d, nil
-}
-
-// List returns the canonical names of all registered drivers.
-func (r *Registry) List() []string {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	out := make([]string, len(r.order))
-	copy(out, r.order)
-	return out
 }
 
 // ClientPool manages live worker Sessions across registered drivers.
@@ -109,9 +92,7 @@ func NewClientPool(registry *Registry) *ClientPool {
 }
 
 // Registry returns the pool's driver Registry.
-func (p *ClientPool) Registry() *Registry {
-	return p.registry
-}
+func (p *ClientPool) Registry() *Registry { return p.registry }
 
 // Open starts (or resumes via spec.ResumeSessionID) a Session for spec.WorkerID
 // using the named driver. If a prior session exists for the same WorkerID, it
@@ -124,7 +105,6 @@ func (p *ClientPool) Open(ctx context.Context, driverName string, spec SessionSp
 	if err != nil {
 		return nil, err
 	}
-
 	sess, err := driver.Open(ctx, spec)
 	if err != nil {
 		return nil, err
@@ -141,57 +121,14 @@ func (p *ClientPool) Open(ctx context.Context, driverName string, spec SessionSp
 	return sess, nil
 }
 
-// Get returns the active Session for workerID.
-func (p *ClientPool) Get(workerID string) (Session, bool) {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	s, ok := p.sessions[workerID]
-	return s, ok
-}
-
-// ActiveWorkers returns a sorted snapshot of worker IDs currently in the pool.
-func (p *ClientPool) ActiveWorkers() []string {
-	p.mu.RLock()
-	out := make([]string, 0, len(p.sessions))
-	for id := range p.sessions {
-		out = append(out, id)
-	}
-	p.mu.RUnlock()
-	slices.Sort(out)
-	return out
-}
-
-// Cancel sends a session cancellation to workerID.
-func (p *ClientPool) Cancel(ctx context.Context, workerID string) error {
-	sess, ok := p.Get(workerID)
-	if !ok {
-		return protocol.Errorf(protocol.ErrNotFound, "no active session for worker %q", workerID)
-	}
-	return sess.Cancel(ctx)
-}
-
-// Close closes and removes the Session for workerID.
-func (p *ClientPool) Close(workerID string) error {
-	p.mu.Lock()
-	sess, ok := p.sessions[workerID]
-	if ok {
-		delete(p.sessions, workerID)
-	}
-	p.mu.Unlock()
-	if !ok {
-		return nil
-	}
-	return sess.Close()
-}
-
 // CloseAll closes all active Sessions in the pool.
 func (p *ClientPool) CloseAll() error {
 	p.mu.Lock()
 	all := make([]Session, 0, len(p.sessions))
-	for id, s := range p.sessions {
+	for _, s := range p.sessions {
 		all = append(all, s)
-		delete(p.sessions, id)
 	}
+	clear(p.sessions)
 	p.mu.Unlock()
 
 	var errs []error

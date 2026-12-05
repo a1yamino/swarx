@@ -126,3 +126,23 @@ exec /bin/cat`
 		t.Fatalf("late evidence missing from running PTY: %+v", meta)
 	}
 }
+
+func TestParseAGYArgs(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		argv []string
+		want agyArgs
+	}{
+		{"resume and skip", []string{"/opt/bin/agy", "--conversation", "c1", "--log-file=out.log", "--dangerously-skip-permissions"}, agyArgs{"c1", "out.log", true}},
+		{"skip disabled inline", []string{"agy", "--conversation=c1", "--dangerously-skip-permissions=false"}, agyArgs{"c1", "", false}},
+		{"sandbox blocks skip only when inline", []string{"agy", "--sandbox=workspace-write", "--conversation", "c1", "--dangerously-skip-permissions"}, agyArgs{"c1", "", false}},
+		{"unknown flag blocks skip", []string{"agy", "--unknown-opt", "--dangerously-skip-permissions", "--conversation", "c1"}, agyArgs{"c1", "", false}},
+		{"double dash keeps skip drops resume", []string{"agy", "--dangerously-skip-permissions", "--", "--conversation", "c1"}, agyArgs{"", "", true}},
+		{"print disables both", []string{"agy", "--conversation", "c1", "--dangerously-skip-permissions", "--print"}, agyArgs{}},
+		{"prompt interactive skips value for skip", []string{"agy", "-i", "hi", "--dangerously-skip-permissions"}, agyArgs{"", "", true}},
+	} {
+		if got := parseAGYArgs(tc.argv); got != tc.want {
+			t.Fatalf("%s: parseAGYArgs(%q) = %+v, want %+v", tc.name, tc.argv, got, tc.want)
+		}
+	}
+}

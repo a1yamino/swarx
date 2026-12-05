@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/a1yamino/swarx/internal/acp"
+	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/policy"
 	"github.com/a1yamino/swarx/internal/protocol"
 	"github.com/a1yamino/swarx/internal/swarm"
@@ -23,12 +24,6 @@ type acpRuntimeAdapter struct {
 	pool                  *acp.ClientPool
 	workerCodexHomeConfig string
 	piSessionDir          string
-}
-
-// NewACPRuntime wraps an *acp.ClientPool to satisfy swarm.Runtime.
-// If pool is nil, a new ClientPool with the default registry is constructed.
-func NewACPRuntime(pool *acp.ClientPool) swarm.Runtime {
-	return newACPRuntime(pool, "", "")
 }
 
 func newACPRuntime(pool *acp.ClientPool, workerCodexHomeConfig, piSessionDir string) *acpRuntimeAdapter {
@@ -54,11 +49,19 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 	}
 
 	scopedWorkerMCP := hasScopedWorkerMCP(cfg, mcpServers)
-	if cfg.Profile.Agent == protocol.AgentPi && a.piSessionDir != "" {
+	needPiDir := cfg.Profile.Agent == protocol.AgentPi && a.piSessionDir != "" && strings.TrimSpace(env["SWARX_PI_SESSION_DIR"]) == ""
+	needCodexMCP := cfg.Profile.Agent == protocol.AgentCodex && scopedWorkerMCP
+	if needPiDir || needCodexMCP {
 		nextEnv := make(map[string]string, len(env)+1)
 		maps.Copy(nextEnv, env)
-		if strings.TrimSpace(nextEnv["SWARX_PI_SESSION_DIR"]) == "" {
+		if needPiDir {
 			nextEnv["SWARX_PI_SESSION_DIR"] = a.piSessionDir
+		}
+		if needCodexMCP {
+			// Codex ACP otherwise discards the restricted worker server when Codex
+			// already has a server with the same name. Scope the override to the
+			// worker subprocess and its single Swarx injection.
+			nextEnv["DISABLE_MCP_CONFIG_FILTERING"] = "true"
 		}
 		env = nextEnv
 	}
@@ -71,6 +74,8 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 		ResumeSessionID: cfg.ResumeSessionID,
 		MCPServers:      mcpServers,
 		Env:             env,
+		VerifySelection: cfg.Profile.Source == "catalog" ||
+			(cfg.Profile.Agent == protocol.AgentPi && (strings.TrimSpace(cfg.Profile.Model) != "" || strings.TrimSpace(cfg.Profile.Thinking) != "")),
 		OnEvent: func(ev acp.Event) {
 			if cfg.OnActivity != nil {
 				if act := ev.ToWorkerActivity(cfg.TaskID, cfg.WorkerID, cfg.WorkerName); act != nil {
@@ -114,22 +119,12 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 			return cfg.OnCatalog(catalogFromOptions(cfg.Profile.Agent, options))
 		}
 	}
-	spec.VerifySelection = cfg.Profile.Source == "catalog" ||
-		(cfg.Profile.Agent == protocol.AgentPi && (strings.TrimSpace(cfg.Profile.Model) != "" || strings.TrimSpace(cfg.Profile.Thinking) != ""))
-	// Codex ACP otherwise discards the restricted worker server when Codex
-	// already has a server with the same name. Scope the override to the
-	// worker subprocess and its single Swarx injection.
-	if cfg.Profile.Agent == protocol.AgentCodex && scopedWorkerMCP {
-		spec.Env = make(map[string]string, len(env)+1)
-		maps.Copy(spec.Env, env)
-		spec.Env["DISABLE_MCP_CONFIG_FILTERING"] = "true"
-	}
 
 	sess, err := a.pool.Open(ctx, cfg.Profile.Agent, spec)
 	if err != nil {
 		return nil, err
 	}
-	return &acpSessionAdapter{sess: sess}, nil
+	return &acpSessionAdapter{Session: sess}, nil
 }
 
 func hasScopedWorkerMCP(cfg swarm.SessionConfig, servers []acp.MCPServerConfig) bool {
@@ -137,8 +132,8 @@ func hasScopedWorkerMCP(cfg swarm.SessionConfig, servers []acp.MCPServerConfig) 
 		return false
 	}
 	server := servers[0]
-	socketPath := server.Env["SWARX_SOCKET"]
-	return server.Name == "swarx" && server.Command != "" && socketPath != "" && server.Env["SWARX_WORKER_TOKEN"] != "" &&
+	socketPath := server.Env[client.EnvSocketPath]
+	return server.Name == "swarx" && server.Command != "" && socketPath != "" && server.Env[client.EnvWorkerToken] != "" &&
 		slices.Equal(server.Args, swarxWorkerMCPArgs(socketPath, cfg.TaskID, cfg.WorkerID))
 }
 
@@ -156,20 +151,16 @@ func workerUserApprovalReasons(req acp.PermissionPrompt, scopedWorkerMCP bool) (
 }
 
 type acpSessionAdapter struct {
-	sess acp.Session
+	acp.Session
 }
 
-func (s *acpSessionAdapter) NativeSessionID() string { return s.sess.NativeSessionID() }
-func (s *acpSessionAdapter) DriverName() string      { return s.sess.DriverName() }
 func (s *acpSessionAdapter) Prompt(ctx context.Context, text string) (swarm.TurnResult, error) {
-	res, err := s.sess.Prompt(ctx, text)
+	res, err := s.Session.Prompt(ctx, text)
 	if err != nil {
 		return swarm.TurnResult{}, err
 	}
 	return swarm.TurnResult{StopReason: res.StopReason, Text: res.Text}, nil
 }
-func (s *acpSessionAdapter) Cancel(ctx context.Context) error { return s.sess.Cancel(ctx) }
-func (s *acpSessionAdapter) Close() error                     { return s.sess.Close() }
 
 func classifyNormalizedAction(tc acp.NormalizedToolCall) policy.ActionKind {
 	name := strings.ToLower(strings.TrimSpace(tc.ToolName))
@@ -350,8 +341,8 @@ func DefaultWorkerMCPConfig(socketPath string, binaryPath string) swarm.WorkerMC
 				Command: binaryPath,
 				Args:    swarxWorkerMCPArgs(socketPath, taskID, workerID),
 				Env: map[string]string{
-					"SWARX_SOCKET":       socketPath,
-					"SWARX_WORKER_TOKEN": workerToken,
+					client.EnvSocketPath:  socketPath,
+					client.EnvWorkerToken: workerToken,
 				},
 			},
 		}

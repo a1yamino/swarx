@@ -40,14 +40,15 @@ func (s *Session) managedBindingCandidate(taskID string, evidence protocol.Manag
 	binding := protocol.SessionBinding{TaskID: taskID, PTYSessionID: s.id, Cwd: s.cwd}
 	switch filepath.Base(argv[0]) {
 	case "agy", "antigravity":
+		parsed := parseAGYArgs(argv)
 		id := evidence.AGYID
 		if !evidence.HasAGYContext && id == "" {
-			id, _ = agyResumeTarget(argv)
+			id = parsed.conversationID
 		}
 		binding.Provider = protocol.AgentAntigravity
 		binding.ExternalSessionID = id
 		binding.ResumeArgv = []string{"agy", "--conversation", id}
-		if agySkipFlag(argv) {
+		if parsed.skipPermissions {
 			binding.ResumeArgv = append(binding.ResumeArgv, "--dangerously-skip-permissions")
 		}
 	default:

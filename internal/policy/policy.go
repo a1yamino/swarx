@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -42,7 +43,6 @@ type Request struct {
 	Cwd           string
 	WorkspaceRoot string
 	WorktreePath  string
-	RawParams     map[string]any
 	// DefaultUserApprovalReason applies only when no repo or global rule
 	// matches and the baseline does not hard-deny the request.
 	DefaultUserApprovalReason string
@@ -60,16 +60,13 @@ type Evaluation struct {
 	ResolvedPath string
 }
 
-func baselineAllow(rule, reason string) Evaluation {
-	return Evaluation{Verdict: protocol.VerdictAllow, MatchedRule: "baseline:" + rule, Reason: reason}
-}
-
-func baselineAsk(rule, reason string) Evaluation {
-	return Evaluation{Verdict: protocol.VerdictAsk, MatchedRule: "baseline:" + rule, Reason: reason}
-}
-
-func baselineDeny(rule, reason string) Evaluation {
-	return Evaluation{Verdict: protocol.VerdictDeny, MatchedRule: "baseline:" + rule, Reason: reason, NonDelegable: true}
+func baseline(verdict protocol.Verdict, rule, reason string) Evaluation {
+	return Evaluation{
+		Verdict:      verdict,
+		MatchedRule:  "baseline:" + rule,
+		Reason:       reason,
+		NonDelegable: verdict == protocol.VerdictDeny,
+	}
 }
 
 func (e Evaluation) withPath(resolved string) Evaluation {
@@ -107,7 +104,6 @@ func defaultPolicyDefaults() PolicyDefaults {
 	return PolicyDefaults{
 		ApprovalMode:         protocol.ApprovalManual,
 		ApprovalModeSource:   "baseline",
-		AllowLeadMerge:       false,
 		AllowLeadMergeSource: "baseline",
 	}
 }
@@ -166,64 +162,51 @@ func Load(opts LoadOptions) (*Engine, error) {
 		homeDir, _ = os.UserHomeDir()
 	}
 
-	defaults := defaultPolicyDefaults()
-	var historyExcludes []string
+	eng := &Engine{homeDir: homeDir, defaults: defaultPolicyDefaults()}
 
-	var globalRules []Rule
 	if !opts.DisableGlobal {
 		gp := opts.GlobalPath
 		if gp == "" {
 			var err error
-			gp, err = DefaultGlobalPath()
-			if err != nil {
+			if gp, err = DefaultGlobalPath(); err != nil {
 				return nil, err
 			}
 		}
-		pf, err := LoadFile(gp, "global")
-		if err != nil {
-			return nil, fmt.Errorf("load global policy %q: %w", gp, err)
-		}
-		globalRules = pf.Rules
-		historyExcludes = append(historyExcludes, pf.HistoryExcludePaths...)
-		if pf.DefaultApprovalMode != nil {
-			defaults.ApprovalMode = *pf.DefaultApprovalMode
-			defaults.ApprovalModeSource = "global"
-		}
-		if pf.DefaultAllowLeadMerge != nil {
-			defaults.AllowLeadMerge = *pf.DefaultAllowLeadMerge
-			defaults.AllowLeadMergeSource = "global"
+		var err error
+		if eng.globalRules, err = eng.loadLayer(gp, "global"); err != nil {
+			return nil, err
 		}
 	}
 
-	var repoRules []Rule
 	rp := opts.RepoPath
 	if rp == "" && strings.TrimSpace(opts.RepoRoot) != "" {
 		rp = RepoConfigPath(opts.RepoRoot)
 	}
 	if rp != "" {
-		pf, err := LoadFile(rp, "repo")
-		if err != nil {
-			return nil, fmt.Errorf("load repo policy %q: %w", rp, err)
-		}
-		repoRules = pf.Rules
-		historyExcludes = append(historyExcludes, pf.HistoryExcludePaths...)
-		if pf.DefaultApprovalMode != nil {
-			defaults.ApprovalMode = *pf.DefaultApprovalMode
-			defaults.ApprovalModeSource = "repo"
-		}
-		if pf.DefaultAllowLeadMerge != nil {
-			defaults.AllowLeadMerge = *pf.DefaultAllowLeadMerge
-			defaults.AllowLeadMergeSource = "repo"
+		var err error
+		if eng.repoRules, err = eng.loadLayer(rp, "repo"); err != nil {
+			return nil, err
 		}
 	}
 
-	return &Engine{
-		repoRules:           repoRules,
-		globalRules:         globalRules,
-		homeDir:             homeDir,
-		defaults:            defaults,
-		historyExcludePaths: historyExcludes,
-	}, nil
+	return eng, nil
+}
+
+func (e *Engine) loadLayer(path, source string) ([]Rule, error) {
+	pf, err := LoadFile(path, source)
+	if err != nil {
+		return nil, fmt.Errorf("load %s policy %q: %w", source, path, err)
+	}
+	e.historyExcludePaths = append(e.historyExcludePaths, pf.HistoryExcludePaths...)
+	if pf.DefaultApprovalMode != nil {
+		e.defaults.ApprovalMode = *pf.DefaultApprovalMode
+		e.defaults.ApprovalModeSource = source
+	}
+	if pf.DefaultAllowLeadMerge != nil {
+		e.defaults.AllowLeadMerge = *pf.DefaultAllowLeadMerge
+		e.defaults.AllowLeadMergeSource = source
+	}
+	return pf.Rules, nil
 }
 
 // NewDefault returns an Engine using only the Option A default baseline.
@@ -260,7 +243,7 @@ func (e *Engine) HistoryExcludePaths() []string {
 
 // LoadFile parses and compiles a single policy.yaml file. Missing files return
 // an empty PolicyFile without error.
-func LoadFile(path string, source string) (PolicyFile, error) {
+func LoadFile(path, source string) (PolicyFile, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -287,8 +270,8 @@ func LoadFile(path string, source string) (PolicyFile, error) {
 		if !r.Verdict.Valid() {
 			return PolicyFile{}, protocol.Errorf(protocol.ErrInvalidArgument, "policy rule %q has invalid verdict %q", r.ID, r.Verdict)
 		}
-		if strings.HasPrefix(r.CommandPattern, "re:") {
-			re, err := regexp.Compile(strings.TrimPrefix(r.CommandPattern, "re:"))
+		if expr, ok := strings.CutPrefix(r.CommandPattern, "re:"); ok {
+			re, err := regexp.Compile(expr)
 			if err != nil {
 				return PolicyFile{}, fmt.Errorf("compile regex in rule %q: %w", r.ID, err)
 			}
@@ -302,15 +285,7 @@ func LoadFile(path string, source string) (PolicyFile, error) {
 // for req using rule precedence: repo policy -> global policy -> Option A
 // default baseline.
 func (e *Engine) Evaluate(req Request) Evaluation {
-	baseDir := req.Cwd
-	if baseDir == "" {
-		if req.WorktreePath != "" {
-			baseDir = req.WorktreePath
-		} else {
-			baseDir = req.WorkspaceRoot
-		}
-	}
-
+	baseDir := firstNonEmpty(req.Cwd, req.WorktreePath, req.WorkspaceRoot)
 	allowedRoots := e.resolveAllowedRoots(req.WorkspaceRoot, req.WorktreePath)
 
 	// Invariant: background workers may never invoke foreground swarm_* tools,
@@ -321,18 +296,17 @@ func (e *Engine) Evaluate(req Request) Evaluation {
 		}
 	}
 
-	// 1) Repo rules (highest priority).
-	if ev, ok := e.matchRules(e.repoRules, req, baseDir); ok {
-		return ev
+	// 1) Repo rules (highest priority), 2) Global rules.
+	for _, rules := range [][]Rule{e.repoRules, e.globalRules} {
+		if ev, ok := e.matchRules(rules, req, baseDir); ok {
+			return ev
+		}
 	}
-	// 2) Global rules.
-	if ev, ok := e.matchRules(e.globalRules, req, baseDir); ok {
-		return ev
-	}
+
 	// 3) Option A default baseline.
-	baseline := e.evaluateBaseline(req, baseDir, allowedRoots)
-	if req.DefaultUserApprovalReason == "" || baseline.Verdict == protocol.VerdictDeny {
-		return baseline
+	ev := e.evaluateBaseline(req, baseDir, allowedRoots)
+	if req.DefaultUserApprovalReason == "" || ev.Verdict == protocol.VerdictDeny {
+		return ev
 	}
 	return Evaluation{
 		Verdict:      protocol.VerdictAsk,
@@ -406,7 +380,6 @@ func (e *Engine) matchRules(rules []Rule, req Request, baseDir string) (Evaluati
 		if r.source != "" && !strings.HasPrefix(ruleName, r.source+":") {
 			ruleName = r.source + ":" + ruleName
 		}
-		nonDelegable := r.NonDelegable || r.Verdict == protocol.VerdictDeny
 		reason := r.Reason
 		if reason == "" {
 			reason = fmt.Sprintf("matched rule %s (%s)", ruleName, r.Verdict)
@@ -416,7 +389,7 @@ func (e *Engine) matchRules(rules []Rule, req Request, baseDir string) (Evaluati
 			MatchedRule:  ruleName,
 			RuleSource:   r.source,
 			Reason:       reason,
-			NonDelegable: nonDelegable,
+			NonDelegable: r.NonDelegable || r.Verdict == protocol.VerdictDeny,
 			ResolvedPath: resolvedPath,
 		}, true
 	}
@@ -430,69 +403,48 @@ func (e *Engine) ruleMatches(r Rule, req Request, baseDir string) (bool, string)
 	if r.Tool != "" && !matchGlobOrExact(r.Tool, req.ToolName) {
 		return false, ""
 	}
-	if r.CommandPrefix != "" {
-		cmd := strings.TrimSpace(req.Command)
-		if cmd == "" || (cmd != r.CommandPrefix && !strings.HasPrefix(cmd, r.CommandPrefix+" ") && !strings.HasPrefix(cmd, r.CommandPrefix+"\t")) {
-			return false, ""
-		}
-		if r.Verdict == protocol.VerdictAllow && !isSingleCleanCommand(cmd) {
-			return false, ""
-		}
-	}
-	if r.CommandPattern != "" {
+	if r.CommandPrefix != "" || r.CommandPattern != "" {
 		cmd := strings.TrimSpace(req.Command)
 		if cmd == "" {
 			return false, ""
 		}
-		if r.cmdRe != nil {
-			if !r.cmdRe.MatchString(cmd) {
+		if r.CommandPrefix != "" && cmd != r.CommandPrefix && !strings.HasPrefix(cmd, r.CommandPrefix+" ") && !strings.HasPrefix(cmd, r.CommandPrefix+"\t") {
+			return false, ""
+		}
+		if r.CommandPattern != "" {
+			if r.cmdRe != nil && !r.cmdRe.MatchString(cmd) {
 				return false, ""
 			}
-		} else if !matchGlobOrExact(r.CommandPattern, cmd) {
-			return false, ""
+			if r.cmdRe == nil && !matchGlobOrExact(r.CommandPattern, cmd) {
+				return false, ""
+			}
 		}
 		if r.Verdict == protocol.VerdictAllow && !isSingleCleanCommand(cmd) {
 			return false, ""
 		}
 	}
 
-	var matchedResolvedPath string
-	if r.PathPrefix != "" || r.PathGlob != "" {
-		paths := collectRequestPaths(req)
-		if len(paths) == 0 {
-			return false, ""
+	if r.PathPrefix == "" && r.PathGlob == "" {
+		return true, ""
+	}
+	prefixBase := firstNonEmpty(req.WorkspaceRoot, baseDir)
+	for _, p := range collectRequestPaths(req) {
+		resolved, err := ResolvePath(p, baseDir, e.homeDir)
+		if err != nil {
+			continue
 		}
-		anyMatched := false
-		for _, p := range paths {
-			resolved, err := ResolvePath(p, baseDir, e.homeDir)
-			if err != nil {
+		if r.PathPrefix != "" {
+			resolvedPrefix, err := ResolvePath(r.PathPrefix, prefixBase, e.homeDir)
+			if err != nil || !isWithinPath(resolved, resolvedPrefix) {
 				continue
 			}
-			if r.PathPrefix != "" {
-				prefixBase := req.WorkspaceRoot
-				if prefixBase == "" {
-					prefixBase = baseDir
-				}
-				resolvedPrefix, err := ResolvePath(r.PathPrefix, prefixBase, e.homeDir)
-				if err != nil || !isWithinPath(resolved, resolvedPrefix) {
-					continue
-				}
-			}
-			if r.PathGlob != "" {
-				if !matchGlobOrExact(r.PathGlob, resolved) && !matchGlobOrExact(r.PathGlob, p) {
-					continue
-				}
-			}
-			anyMatched = true
-			matchedResolvedPath = resolved
-			break
 		}
-		if !anyMatched {
-			return false, ""
+		if r.PathGlob != "" && !matchGlobOrExact(r.PathGlob, resolved) && !matchGlobOrExact(r.PathGlob, p) {
+			continue
 		}
+		return true, resolved
 	}
-
-	return true, matchedResolvedPath
+	return false, ""
 }
 
 func (e *Engine) evaluateBaseline(req Request, baseDir string, allowedRoots []string) Evaluation {
@@ -504,47 +456,57 @@ func (e *Engine) evaluateBaseline(req Request, baseDir string, allowedRoots []st
 	case ActionMCPTool:
 		return evaluateBaselineMCPTool(req.ToolName)
 	default:
-		// If a command or path was provided despite unknown ActionKind, still
-		// inspect it defensively so credential dirs and destructive ops are caught.
+		// Inspect defensively even for unknown ActionKind so credential dirs and
+		// destructive ops are still caught.
 		if strings.TrimSpace(req.Command) != "" {
 			return e.evaluateBaselineCommand(req.Command, baseDir, allowedRoots)
 		}
 		if len(collectRequestPaths(req)) > 0 {
 			return e.evaluateBaselineFile(req, baseDir, allowedRoots)
 		}
-		return baselineAsk("unknown-action", fmt.Sprintf("unknown tool action %q requires confirmation", req.ToolName))
+		return baseline(protocol.VerdictAsk, "unknown-action", fmt.Sprintf("unknown tool action %q requires confirmation", req.ToolName))
 	}
 }
 
 func (e *Engine) evaluateBaselineFile(req Request, baseDir string, allowedRoots []string) Evaluation {
 	paths := collectRequestPaths(req)
 	if len(paths) == 0 {
-		return baselineAsk("missing-path", "file operation without target path requires confirmation")
+		return baseline(protocol.VerdictAsk, "missing-path", "file operation without target path requires confirmation")
 	}
 
-	combined := baselineAllow("workspace-file-rw", "file operation confined to workspace/worktree")
-
+	combined := baseline(protocol.VerdictAllow, "workspace-file-rw", "file operation confined to workspace/worktree")
 	for _, p := range paths {
-		resolved, err := ResolvePath(p, baseDir, e.homeDir)
-		if err != nil {
-			return baselineDeny("unresolvable-path", fmt.Sprintf("cannot safely resolve path %q: %v", p, err))
-		}
-
-		if cred, label := isCredentialPath(resolved, e.homeDir); cred {
-			return baselineDeny("credential-dir", fmt.Sprintf("path %q resolves into sensitive credential directory %s", p, label)).withPath(resolved)
-		}
-
-		if len(allowedRoots) == 0 || !isWithinAnyRoot(resolved, allowedRoots) {
-			ev := baselineAsk("out-of-workspace-path", fmt.Sprintf("path %q resolves to %q outside workspace/worktree", p, resolved)).withPath(resolved)
-			combined = strictestEvaluation(combined, ev)
+		resolved, ev := e.checkPath(p, baseDir, allowedRoots, true, true)
+		if ev.Verdict != "" {
+			if combined.merge(ev) {
+				return combined
+			}
 			continue
 		}
 		if combined.Verdict == protocol.VerdictAllow {
 			combined.ResolvedPath = resolved
 		}
 	}
-
 	return combined
+}
+
+// checkPath resolves rawPath against baseDir and enforces unresolvable-path,
+// credential-directory, and allowed-root containment checks.
+func (e *Engine) checkPath(rawPath, baseDir string, allowedRoots []string, strictErr, requireRoot bool) (string, Evaluation) {
+	resolved, err := ResolvePath(rawPath, baseDir, e.homeDir)
+	if err != nil {
+		if strictErr || errors.Is(err, ErrSymlinkLoop) {
+			return "", baseline(protocol.VerdictDeny, "unresolvable-path", fmt.Sprintf("cannot safely resolve path %q: %v", rawPath, err))
+		}
+		return "", Evaluation{}
+	}
+	if cred, label := isCredentialPath(resolved, e.homeDir); cred {
+		return resolved, baseline(protocol.VerdictDeny, "credential-dir", fmt.Sprintf("path %q resolves into sensitive credential directory %s", rawPath, label)).withPath(resolved)
+	}
+	if (requireRoot || len(allowedRoots) > 0) && !slices.ContainsFunc(allowedRoots, func(r string) bool { return isWithinPath(resolved, r) }) {
+		return resolved, baseline(protocol.VerdictAsk, "out-of-workspace-path", fmt.Sprintf("path %q resolves to %q outside workspace/worktree", rawPath, resolved)).withPath(resolved)
+	}
+	return resolved, Evaluation{}
 }
 
 var allowedWorkerMCPTools = map[string]bool{
@@ -560,7 +522,7 @@ var allowedWorkerMCPTools = map[string]bool{
 func checkForbiddenWorkerMCPTool(toolName string) (Evaluation, bool) {
 	name := strings.ToLower(strings.TrimSpace(toolName))
 	if strings.HasPrefix(name, "swarm_") || strings.Contains(name, "_swarm_") || strings.Contains(name, ".swarm_") {
-		return baselineDeny("forbidden-worker-tool", fmt.Sprintf("background workers are not allowed to invoke %q", toolName)), true
+		return baseline(protocol.VerdictDeny, "forbidden-worker-tool", fmt.Sprintf("background workers are not allowed to invoke %q", toolName)), true
 	}
 	return Evaluation{}, false
 }
@@ -577,9 +539,9 @@ func evaluateBaselineMCPTool(toolName string) Evaluation {
 		}
 	}
 	if allowedWorkerMCPTools[name] {
-		return baselineAllow("worker-mcp-tool", fmt.Sprintf("worker coordination tool %q allowed", toolName))
+		return baseline(protocol.VerdictAllow, "worker-mcp-tool", fmt.Sprintf("worker coordination tool %q allowed", toolName))
 	}
-	return baselineAsk("unknown-mcp-tool", fmt.Sprintf("MCP tool %q requires confirmation", toolName))
+	return baseline(protocol.VerdictAsk, "unknown-mcp-tool", fmt.Sprintf("MCP tool %q requires confirmation", toolName))
 }
 
 func (e *Engine) resolveAllowedRoots(workspaceRoot, worktreePath string) []string {
@@ -596,24 +558,6 @@ func (e *Engine) resolveAllowedRoots(workspaceRoot, worktreePath string) []strin
 		}
 	}
 	return roots
-}
-
-func isWithinAnyRoot(resolved string, roots []string) bool {
-	for _, r := range roots {
-		if isWithinPath(resolved, r) {
-			return true
-		}
-	}
-	return false
-}
-
-func isStrictlyInsideAnyRoot(resolved string, roots []string) bool {
-	for _, r := range roots {
-		if isStrictlyInside(resolved, r) {
-			return true
-		}
-	}
-	return false
 }
 
 func collectRequestPaths(req Request) []string {
@@ -635,4 +579,13 @@ func matchGlobOrExact(pattern, value string) bool {
 	}
 	ok, err := filepath.Match(pattern, value)
 	return err == nil && ok
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }

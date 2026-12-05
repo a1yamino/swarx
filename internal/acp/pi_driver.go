@@ -2,6 +2,7 @@ package acp
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/rand"
 	_ "embed"
@@ -35,40 +36,16 @@ const (
 // PiDriverOption customizes a PiDriver.
 type PiDriverOption func(*PiDriver)
 
-// WithPiLookPath overrides PATH lookup for resolving the `pi` executable.
-func WithPiLookPath(fn LookPathFunc) PiDriverOption {
-	return func(d *PiDriver) {
-		d.lookPath = fn
-	}
-}
-
-// WithPiTransportFactory overrides subprocess spawning with a custom Transport
-// factory for in-process testing.
+func WithPiLookPath(fn LookPathFunc) PiDriverOption { return func(d *PiDriver) { d.lookPath = fn } }
 func WithPiTransportFactory(fn TransportFactory) PiDriverOption {
-	return func(d *PiDriver) {
-		d.transportFactory = fn
-	}
+	return func(d *PiDriver) { d.transportFactory = fn }
 }
-
-// WithPiSessionDir configures the default directory where Pi worker sessions
-// are persisted.
 func WithPiSessionDir(dir string) PiDriverOption {
-	return func(d *PiDriver) {
-		d.sessionDir = strings.TrimSpace(dir)
-	}
+	return func(d *PiDriver) { d.sessionDir = strings.TrimSpace(dir) }
 }
-
-// WithPiSourceAgentDir overrides the user's ~/.pi/agent directory used as the
-// read-only source for auth.json, models.json, models-store.json, and default
-// model/thinking settings when constructing an isolated PI_CODING_AGENT_DIR.
 func WithPiSourceAgentDir(dir string) PiDriverOption {
-	return func(d *PiDriver) {
-		d.sourceAgentDir = strings.TrimSpace(dir)
-	}
+	return func(d *PiDriver) { d.sourceAgentDir = strings.TrimSpace(dir) }
 }
-
-// WithPiBridgeReadyTimeout overrides how long Open waits for the embedded
-// Swarx Pi bridge extension to emit its ready handshake.
 func WithPiBridgeReadyTimeout(timeout time.Duration) PiDriverOption {
 	return func(d *PiDriver) {
 		if timeout > 0 {
@@ -76,9 +53,6 @@ func WithPiBridgeReadyTimeout(timeout time.Duration) PiDriverOption {
 		}
 	}
 }
-
-// WithPiCommandTimeout overrides the default per-command RPC timeout used when
-// callers pass a context without a deadline.
 func WithPiCommandTimeout(timeout time.Duration) PiDriverOption {
 	return func(d *PiDriver) {
 		if timeout > 0 {
@@ -150,17 +124,9 @@ func (d *PiDriver) Open(ctx context.Context, spec SessionSpec) (Session, error) 
 		}
 	}()
 
-	var sessionDir string
-	var resumeFile string
-	var expectedResumeUUID string
+	var sessionDir, resumeFile, expectedResumeUUID string
 	if !isProbe {
-		sessionDir = strings.TrimSpace(spec.Env["SWARX_PI_SESSION_DIR"])
-		if sessionDir == "" {
-			sessionDir = d.sessionDir
-		}
-		if sessionDir == "" {
-			sessionDir = filepath.Join(isolatedDir, "sessions")
-		}
+		sessionDir = cmp.Or(strings.TrimSpace(spec.Env["SWARX_PI_SESSION_DIR"]), d.sessionDir, filepath.Join(isolatedDir, "sessions"))
 		if err := os.MkdirAll(sessionDir, 0o700); err != nil {
 			return nil, ClassifyError(d.Name(), fmt.Errorf("create pi session dir: %w", err), "")
 		}
@@ -178,40 +144,22 @@ func (d *PiDriver) Open(ctx context.Context, spec SessionSpec) (Session, error) 
 	}
 
 	args := buildPiArgs(isProbe, needsBridge, sessionDir, bridgePath, resumeFile)
-
-	childEnv := make(map[string]string, len(spec.Env)+3)
+	childEnv := make(map[string]string, len(spec.Env)+2)
 	maps.Copy(childEnv, spec.Env)
 	childEnv["PI_CODING_AGENT_DIR"] = isolatedDir
 	if needsBridge {
 		childEnv["SWARX_PI_BRIDGE_CONFIG"] = bridgeCfgPath
 	}
 
-	var transport Transport
-	if d.transportFactory != nil {
-		specCopy := spec
-		specCopy.Env = childEnv
-		transport, err = d.transportFactory(ctx, specCopy)
-	} else {
-		lp := d.lookPath
-		if lp == nil {
-			lp = exec.LookPath
-		}
-		bin, lpErr := lp("pi")
+	transport, err := openTransport(ctx, d.Name(), d.transportFactory, spec, func() (CommandSpec, error) {
+		bin, lpErr := resolveBinary(d.lookPath, "pi", `pi binary not found in PATH`)
 		if lpErr != nil {
-			return nil, protocol.WrapError(protocol.ErrDriverUnavailable, `pi binary not found in PATH`, lpErr)
+			return CommandSpec{}, lpErr
 		}
-		transport, err = startProcessTransport(CommandSpec{
-			Binary: bin,
-			Args:   args,
-		}, spec.Cwd, childEnv)
-	}
+		return CommandSpec{Binary: bin, Args: args}, nil
+	}, childEnv)
 	if err != nil {
-		return nil, ClassifyError(d.Name(), err, "")
-	}
-
-	cmdTimeout := d.commandTimeout
-	if cmdTimeout <= 0 {
-		cmdTimeout = defaultPiRPCCommandTimeout
+		return nil, err
 	}
 
 	s := &PiSession{
@@ -221,7 +169,7 @@ func (d *PiDriver) Open(ctx context.Context, spec SessionSpec) (Session, error) 
 		bridgePath:     bridgePath,
 		bridgeNonce:    bridgeNonce,
 		needsBridge:    needsBridge,
-		commandTimeout: cmdTimeout,
+		commandTimeout: cmp.Or(d.commandTimeout, defaultPiRPCCommandTimeout),
 		writeCh:        make(chan []byte, 64),
 		pending:        make(map[string]chan piRPCResponse),
 		bridgeReadyCh:  make(chan struct{}),
@@ -235,7 +183,7 @@ func (d *PiDriver) Open(ctx context.Context, spec SessionSpec) (Session, error) 
 
 	fail := func(cause error) (Session, error) {
 		_ = s.Close()
-		return nil, ClassifyError(d.Name(), cause, transport.Stderr())
+		return nil, s.classifyErr(cause)
 	}
 
 	// Fetch initial session state with bounded startup timeout.
@@ -267,10 +215,7 @@ func (d *PiDriver) Open(ctx context.Context, spec SessionSpec) (Session, error) 
 	if err != nil {
 		return fail(err)
 	}
-	thinkingLevels, err := s.getAvailableThinkingLevels(ctx)
-	if err != nil {
-		thinkingLevels = nil
-	}
+	thinkingLevels, _ := s.getAvailableThinkingLevels(ctx)
 	s.setCatalogSnapshot(state, models, thinkingLevels)
 
 	if resumeID == "" && spec.OnNewSessionConfig != nil {
@@ -282,11 +227,7 @@ func (d *PiDriver) Open(ctx context.Context, spec SessionSpec) (Session, error) 
 	// Apply requested model / thinking. When omitted, preserve Pi's own defaults (L1).
 	// Avoid redundant set_model when the session is already on the requested model
 	// because Pi's set_model recalculates thinking level and would clobber resumed history.
-	foregroundModel := strings.TrimSpace(spec.ForegroundModel)
-	requestedModel := strings.TrimSpace(spec.Model)
-	if foregroundModel != "" {
-		requestedModel = foregroundModel
-	}
+	requestedModel := cmp.Or(strings.TrimSpace(spec.ForegroundModel), strings.TrimSpace(spec.Model))
 	if requestedModel != "" && formatPiModelID(state.Model) != requestedModel {
 		if err := s.SetModel(ctx, requestedModel); err != nil {
 			return fail(err)
@@ -306,17 +247,14 @@ func (d *PiDriver) Open(ctx context.Context, spec SessionSpec) (Session, error) 
 		}
 		s.updateStateOptions(finalState)
 		if requestedModel != "" {
-			actualModel := formatPiModelID(finalState.Model)
-			if actualModel != requestedModel {
+			if actualModel := formatPiModelID(finalState.Model); actualModel != requestedModel {
 				return fail(protocol.Errorf(protocol.ErrDriverUnavailable,
 					"driver reported model %q after selecting %q", actualModel, requestedModel))
 			}
 		}
-		if requestedThinking != "" {
-			if !strings.EqualFold(strings.TrimSpace(finalState.ThinkingLevel), requestedThinking) {
-				return fail(protocol.Errorf(protocol.ErrDriverUnavailable,
-					"driver reported thinking %q after selecting %q", finalState.ThinkingLevel, requestedThinking))
-			}
+		if requestedThinking != "" && !strings.EqualFold(strings.TrimSpace(finalState.ThinkingLevel), requestedThinking) {
+			return fail(protocol.Errorf(protocol.ErrDriverUnavailable,
+				"driver reported thinking %q after selecting %q", finalState.ThinkingLevel, requestedThinking))
 		}
 	}
 
@@ -327,12 +265,7 @@ func buildPiArgs(isProbe, needsBridge bool, sessionDir, bridgePath, resumeFile s
 	if isProbe {
 		return []string{"--mode", "rpc", "--no-session", "--no-extensions", "--no-approve", "--offline"}
 	}
-	args := []string{
-		"--mode", "rpc",
-		"--no-extensions",
-		"--no-approve",
-		"--session-dir", sessionDir,
-	}
+	args := []string{"--mode", "rpc", "--no-extensions", "--no-approve", "--session-dir", sessionDir}
 	if needsBridge {
 		args = append(args, "-e", "builtin:mcp", "-e", bridgePath)
 	}
@@ -343,22 +276,21 @@ func buildPiArgs(isProbe, needsBridge bool, sessionDir, bridgePath, resumeFile s
 }
 
 func (d *PiDriver) prepareIsolatedAgentDir(spec SessionSpec, needsBridge bool) (dir, bridgePath, cfgPath, nonce string, err error) {
-	isolatedDir, err := os.MkdirTemp("", "swarx-pi-agent-*")
+	dir, err = os.MkdirTemp("", "swarx-pi-agent-*")
 	if err != nil {
 		return "", "", "", "", fmt.Errorf("create isolated pi agent dir: %w", err)
 	}
-	if err := os.Chmod(isolatedDir, 0o700); err != nil {
-		_ = os.RemoveAll(isolatedDir)
+	defer func() {
+		if err != nil && dir != "" {
+			_ = os.RemoveAll(dir)
+			dir, bridgePath, cfgPath, nonce = "", "", "", ""
+		}
+	}()
+	if err = os.Chmod(dir, 0o700); err != nil {
 		return "", "", "", "", fmt.Errorf("chmod isolated pi agent dir: %w", err)
 	}
 
-	sourceDir := d.sourceAgentDir
-	if sourceDir == "" {
-		sourceDir = strings.TrimSpace(spec.Env["PI_CODING_AGENT_DIR"])
-	}
-	if sourceDir == "" {
-		sourceDir = strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR"))
-	}
+	sourceDir := cmp.Or(d.sourceAgentDir, strings.TrimSpace(spec.Env["PI_CODING_AGENT_DIR"]), strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR")))
 	if sourceDir == "" {
 		if home, hErr := os.UserHomeDir(); hErr == nil && home != "" {
 			sourceDir = filepath.Join(home, ".pi", "agent")
@@ -370,12 +302,11 @@ func (d *PiDriver) prepareIsolatedAgentDir(spec SessionSpec, needsBridge bool) (
 		for _, name := range []string{"auth.json", "models.json", "models-store.json"} {
 			src := filepath.Join(sourceDir, name)
 			if _, statErr := os.Stat(src); statErr == nil {
-				_ = os.Symlink(src, filepath.Join(isolatedDir, name))
+				_ = os.Symlink(src, filepath.Join(dir, name))
 			}
 		}
 		// Copy only safe default model/thinking settings from settings.json, including per-model thinking defaults.
-		srcSettings := filepath.Join(sourceDir, "settings.json")
-		if raw, readErr := os.ReadFile(srcSettings); readErr == nil {
+		if raw, readErr := os.ReadFile(filepath.Join(sourceDir, "settings.json")); readErr == nil {
 			var parsed map[string]any
 			if json.Unmarshal(raw, &parsed) == nil && len(parsed) > 0 {
 				safe := make(map[string]any, 4)
@@ -386,7 +317,7 @@ func (d *PiDriver) prepareIsolatedAgentDir(spec SessionSpec, needsBridge bool) (
 				}
 				if len(safe) > 0 {
 					if encoded, mErr := json.Marshal(safe); mErr == nil {
-						_ = os.WriteFile(filepath.Join(isolatedDir, "settings.json"), encoded, 0o600)
+						_ = os.WriteFile(filepath.Join(dir, "settings.json"), encoded, 0o600)
 					}
 				}
 			}
@@ -394,18 +325,15 @@ func (d *PiDriver) prepareIsolatedAgentDir(spec SessionSpec, needsBridge bool) (
 	}
 
 	if !needsBridge {
-		return isolatedDir, "", "", "", nil
+		return dir, "", "", "", nil
 	}
 
-	nonce, err = randomHexNonce(16)
-	if err != nil {
-		_ = os.RemoveAll(isolatedDir)
+	if nonce, err = randomHexNonce(16); err != nil {
 		return "", "", "", "", fmt.Errorf("generate pi bridge nonce: %w", err)
 	}
 
-	bridgePath = filepath.Join(isolatedDir, "swarx-pi-bridge.js")
-	if err := os.WriteFile(bridgePath, piBridgeScript, 0o600); err != nil {
-		_ = os.RemoveAll(isolatedDir)
+	bridgePath = filepath.Join(dir, "swarx-pi-bridge.js")
+	if err = os.WriteFile(bridgePath, piBridgeScript, 0o600); err != nil {
 		return "", "", "", "", fmt.Errorf("write pi bridge script: %w", err)
 	}
 
@@ -415,33 +343,26 @@ func (d *PiDriver) prepareIsolatedAgentDir(spec SessionSpec, needsBridge bool) (
 	}
 	servers := make([]bridgeMCPServer, 0, len(spec.MCPServers))
 	for _, server := range spec.MCPServers {
-		server.Args = append([]string(nil), server.Args...)
-		server.Env = cloneStringMap(server.Env)
+		server.Args = slices.Clone(server.Args)
+		server.Env = maps.Clone(server.Env)
 		servers = append(servers, bridgeMCPServer{
 			MCPServerConfig: server,
 			Description:     "Swarx worker coordination MCP server",
 		})
 	}
 
-	cfgPayload := struct {
+	rawCfg, err := json.Marshal(struct {
 		Nonce      string            `json:"nonce"`
 		MCPServers []bridgeMCPServer `json:"mcpServers,omitempty"`
-	}{
-		Nonce:      nonce,
-		MCPServers: servers,
-	}
-	rawCfg, err := json.Marshal(cfgPayload)
+	}{Nonce: nonce, MCPServers: servers})
 	if err != nil {
-		_ = os.RemoveAll(isolatedDir)
 		return "", "", "", "", fmt.Errorf("marshal pi bridge config: %w", err)
 	}
-	cfgPath = filepath.Join(isolatedDir, "swarx-bridge-config.json")
-	if err := os.WriteFile(cfgPath, rawCfg, 0o600); err != nil {
-		_ = os.RemoveAll(isolatedDir)
+	cfgPath = filepath.Join(dir, "swarx-bridge-config.json")
+	if err = os.WriteFile(cfgPath, rawCfg, 0o600); err != nil {
 		return "", "", "", "", fmt.Errorf("write pi bridge config: %w", err)
 	}
-
-	return isolatedDir, bridgePath, cfgPath, nonce, nil
+	return dir, bridgePath, cfgPath, nonce, nil
 }
 
 func randomHexNonce(nBytes int) (string, error) {
@@ -461,9 +382,7 @@ func canonicalPath(p string) string {
 }
 
 func pathWithinDir(rootDir, targetPath string) bool {
-	realRoot := canonicalPath(rootDir)
-	realTarget := canonicalPath(targetPath)
-	rel, err := filepath.Rel(realRoot, realTarget)
+	rel, err := filepath.Rel(canonicalPath(rootDir), canonicalPath(targetPath))
 	if err != nil {
 		return false
 	}
@@ -522,11 +441,7 @@ func inspectPiSessionFile(path string) (piTranscriptMeta, error) {
 			break
 		}
 	}
-	return piTranscriptMeta{
-		ID:       strings.TrimSpace(hdr.ID),
-		Cwd:      strings.TrimSpace(hdr.Cwd),
-		Messages: msgCount,
-	}, nil
+	return piTranscriptMeta{ID: strings.TrimSpace(hdr.ID), Cwd: strings.TrimSpace(hdr.Cwd), Messages: msgCount}, nil
 }
 
 // resolvePiResumeSessionFile validates that the requested session exists inside
@@ -542,46 +457,25 @@ func resolvePiResumeSessionFile(sessionDir, resumeID, expectedCwd string) (strin
 		return "", "", fmt.Errorf("legacy path resume %q lacks an independent session UUID", resumeID)
 	}
 	wantCwd := canonicalPath(expectedCwd)
-	checkMeta := func(path string, wantUUID string) (string, error) {
-		if !pathWithinDir(sessionDir, path) {
-			return "", fmt.Errorf("session file %q is outside managed session dir", path)
-		}
-		meta, err := inspectPiSessionFile(path)
-		if err != nil {
-			return "", err
-		}
-		if meta.ID != wantUUID {
-			return "", fmt.Errorf("session file id %q does not match %q", meta.ID, wantUUID)
-		}
-		if meta.Cwd == "" {
-			return "", errors.New("session header missing cwd")
-		}
-		if wantCwd != "" && canonicalPath(meta.Cwd) != wantCwd {
-			return "", fmt.Errorf("session file cwd %q does not match workspace %q", meta.Cwd, wantCwd)
-		}
-		if meta.Messages == 0 {
-			return "", errors.New("session transcript contains no message history")
-		}
-		return meta.ID, nil
-	}
-
 	var matchedPath string
-	var matchedUUID string
 	_ = filepath.WalkDir(sessionDir, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
+		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") || !pathWithinDir(sessionDir, path) {
 			return nil
 		}
-		if uuid, verr := checkMeta(path, resumeID); verr == nil {
-			matchedPath = path
-			matchedUUID = uuid
-			return filepath.SkipAll
+		meta, err := inspectPiSessionFile(path)
+		if err != nil || meta.ID != resumeID || meta.Cwd == "" || meta.Messages == 0 {
+			return nil
 		}
-		return nil
+		if wantCwd != "" && canonicalPath(meta.Cwd) != wantCwd {
+			return nil
+		}
+		matchedPath = path
+		return filepath.SkipAll
 	})
 	if matchedPath == "" {
 		return "", "", fmt.Errorf("no valid session transcript found for %q in %q", resumeID, sessionDir)
 	}
-	return matchedPath, matchedUUID, nil
+	return matchedPath, resumeID, nil
 }
 
 func piResumeMatches(wantUUID, wantFile string, state piState) bool {
@@ -589,12 +483,7 @@ func piResumeMatches(wantUUID, wantFile string, state piState) bool {
 		return false
 	}
 	if wantFile != "" && filepath.IsAbs(wantFile) {
-		if strings.TrimSpace(state.SessionFile) == "" {
-			return false
-		}
-		if canonicalPath(wantFile) != canonicalPath(state.SessionFile) {
-			return false
-		}
+		return strings.TrimSpace(state.SessionFile) != "" && canonicalPath(wantFile) == canonicalPath(state.SessionFile)
 	}
 	return true
 }
@@ -636,21 +525,15 @@ type piTurnState struct {
 	settleOnce      sync.Once
 }
 
-func newPiTurnState() *piTurnState {
-	return &piTurnState{
-		settled: make(chan struct{}),
-	}
-}
+func newPiTurnState() *piTurnState { return &piTurnState{settled: make(chan struct{})} }
 
 func (t *piTurnState) markSettled(aborted bool) {
-	t.mu.Lock()
 	if aborted {
+		t.mu.Lock()
 		t.aborted = true
+		t.mu.Unlock()
 	}
-	t.mu.Unlock()
-	t.settleOnce.Do(func() {
-		close(t.settled)
-	})
+	t.settleOnce.Do(func() { close(t.settled) })
 }
 
 func (s *PiSession) NativeSessionID() string {
@@ -661,55 +544,13 @@ func (s *PiSession) NativeSessionID() string {
 
 func (s *PiSession) setNativeSessionID(state piState) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	// Prefer the immutable session UUID for resume validation.
-	s.nativeID = strings.TrimSpace(state.SessionID)
-	if s.nativeID == "" {
-		s.nativeID = strings.TrimSpace(state.SessionFile)
-	}
-}
-
-func (s *PiSession) ConfigOptions() []ConfigOption {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]ConfigOption, len(s.configOptions))
-	for i, opt := range s.configOptions {
-		copied := opt
-		if len(opt.Choices) > 0 {
-			copied.Choices = make([]ConfigChoice, len(opt.Choices))
-			for j, ch := range opt.Choices {
-				copied.Choices[j] = ch
-				if len(ch.ThinkingLevels) > 0 {
-					copied.Choices[j].ThinkingLevels = append([]string(nil), ch.ThinkingLevels...)
-				}
-			}
-		}
-		out[i] = copied
-	}
-	return out
-}
-
-func (s *PiSession) addWarning(msg string) {
-	msg = strings.TrimSpace(msg)
-	if msg == "" {
-		return
-	}
-	s.mu.Lock()
-	s.warnings = append(s.warnings, msg)
+	s.nativeID = cmp.Or(strings.TrimSpace(state.SessionID), strings.TrimSpace(state.SessionFile))
 	s.mu.Unlock()
-	s.emit(Event{
-		Type:      EventWarning,
-		SessionID: s.NativeSessionID(),
-		Timestamp: time.Now().UTC(),
-		Warning:   msg,
-	})
 }
 
 func (s *PiSession) waitBridgeReady(ctx context.Context, timeout time.Duration) error {
-	if timeout <= 0 {
-		timeout = defaultPiBridgeReadyTimeout
-	}
-	timer := time.NewTimer(timeout)
+	timer := time.NewTimer(cmp.Or(timeout, defaultPiBridgeReadyTimeout))
 	defer timer.Stop()
 	select {
 	case <-s.bridgeReadyCh:
@@ -875,30 +716,24 @@ func (s *PiSession) readRPC(ctx context.Context, command string, result any) err
 
 func (s *PiSession) getState(ctx context.Context) (piState, error) {
 	var state piState
-	if err := s.readRPC(ctx, "get_state", &state); err != nil {
-		return piState{}, err
-	}
-	return state, nil
+	err := s.readRPC(ctx, "get_state", &state)
+	return state, err
 }
 
 func (s *PiSession) getAvailableModels(ctx context.Context) ([]piModelInfo, error) {
 	var data struct {
 		Models []piModelInfo `json:"models"`
 	}
-	if err := s.readRPC(ctx, "get_available_models", &data); err != nil {
-		return nil, err
-	}
-	return data.Models, nil
+	err := s.readRPC(ctx, "get_available_models", &data)
+	return data.Models, err
 }
 
 func (s *PiSession) getAvailableThinkingLevels(ctx context.Context) ([]string, error) {
 	var data struct {
 		Levels []string `json:"levels"`
 	}
-	if err := s.readRPC(ctx, "get_available_thinking_levels", &data); err != nil {
-		return nil, err
-	}
-	return data.Levels, nil
+	err := s.readRPC(ctx, "get_available_thinking_levels", &data)
+	return data.Levels, err
 }
 
 func (s *PiSession) setCatalogSnapshot(state piState, models []piModelInfo, thinkingLevels []string) {
@@ -908,99 +743,76 @@ func (s *PiSession) setCatalogSnapshot(state piState, models []piModelInfo, thin
 		if fullID == "" {
 			continue
 		}
-		displayName := strings.TrimSpace(m.Name)
-		if displayName == "" {
-			displayName = fullID
-		}
 		modelChoices = append(modelChoices, ConfigChoice{
 			Value:          fullID,
-			Name:           displayName,
+			Name:           cmp.Or(strings.TrimSpace(m.Name), fullID),
 			Group:          m.Provider,
 			ThinkingLevels: derivePiModelThinkingLevels(m),
 		})
 	}
-
-	curModel := formatPiModelID(state.Model)
 	if len(thinkingLevels) == 0 && state.Model != nil {
 		thinkingLevels = derivePiModelThinkingLevels(*state.Model)
 	}
+	s.setConfigOptions([]ConfigOption{
+		{ID: "model", Name: "Model", Category: "model", CurrentValue: formatPiModelID(state.Model), Choices: modelChoices},
+		{ID: "thought_level", Name: "Thinking Level", Category: "thought_level", CurrentValue: strings.TrimSpace(state.ThinkingLevel), Choices: piThinkingChoices(thinkingLevels)},
+	})
+}
 
-	opts := []ConfigOption{
-		{
-			ID:           "model",
-			Name:         "Model",
-			Category:     "model",
-			CurrentValue: curModel,
-			Choices:      modelChoices,
-		},
-		{
-			ID:           "thought_level",
-			Name:         "Thinking Level",
-			Category:     "thought_level",
-			CurrentValue: strings.TrimSpace(state.ThinkingLevel),
-			Choices:      piThinkingChoices(thinkingLevels),
-		},
-	}
-
+func (s *PiSession) mutateConfigOptions(fn func(*ConfigOption)) {
 	s.mu.Lock()
-	s.configOptions = opts
+	for i := range s.configOptions {
+		fn(&s.configOptions[i])
+	}
 	s.mu.Unlock()
 }
 
 func (s *PiSession) updateStateOptions(state piState) {
-	curModel := formatPiModelID(state.Model)
-	curThinking := strings.TrimSpace(state.ThinkingLevel)
-	s.mu.Lock()
-	for i := range s.configOptions {
-		switch s.configOptions[i].Category {
+	curModel, curThinking := formatPiModelID(state.Model), strings.TrimSpace(state.ThinkingLevel)
+	s.mutateConfigOptions(func(opt *ConfigOption) {
+		switch opt.Category {
 		case "model":
-			s.configOptions[i].CurrentValue = curModel
+			opt.CurrentValue = curModel
 		case "thought_level":
-			s.configOptions[i].CurrentValue = curThinking
+			opt.CurrentValue = curThinking
 		}
-	}
-	s.mu.Unlock()
+	})
 }
 
 func piThinkingChoices(levels []string) []ConfigChoice {
 	choices := make([]ConfigChoice, 0, len(levels))
 	for _, lvl := range levels {
-		lvl = strings.TrimSpace(lvl)
-		if lvl == "" {
-			continue
+		if lvl = strings.TrimSpace(lvl); lvl != "" {
+			choices = append(choices, ConfigChoice{Value: lvl, Name: lvl})
 		}
-		choices = append(choices, ConfigChoice{Value: lvl, Name: lvl})
 	}
 	return choices
 }
 
 func (s *PiSession) updateThinkingChoices(levels []string, current string) {
 	choices := piThinkingChoices(levels)
-	s.mu.Lock()
-	for i := range s.configOptions {
-		if s.configOptions[i].Category == "thought_level" {
-			s.configOptions[i].Choices = choices
+	s.mutateConfigOptions(func(opt *ConfigOption) {
+		if opt.Category == "thought_level" {
+			opt.Choices = choices
 			if current != "" {
-				s.configOptions[i].CurrentValue = current
+				opt.CurrentValue = current
 			}
 		}
-	}
-	s.mu.Unlock()
+	})
 }
 
 func formatPiModelID(m *piModelInfo) string {
 	if m == nil {
 		return ""
 	}
-	provider := strings.TrimSpace(m.Provider)
 	id := strings.TrimSpace(m.ID)
 	if id == "" {
 		return ""
 	}
-	if provider == "" {
-		return id
+	if provider := strings.TrimSpace(m.Provider); provider != "" {
+		return provider + "/" + id
 	}
-	return provider + "/" + id
+	return id
 }
 
 func splitPiModelID(full string) (provider, modelID string, err error) {
@@ -1009,8 +821,7 @@ func splitPiModelID(full string) (provider, modelID string, err error) {
 		return "", "", protocol.NewError(protocol.ErrInvalidArgument, "pi model id is required")
 	}
 	provider, modelID, ok := strings.Cut(full, "/")
-	provider = strings.TrimSpace(provider)
-	modelID = strings.TrimSpace(modelID)
+	provider, modelID = strings.TrimSpace(provider), strings.TrimSpace(modelID)
 	if !ok || provider == "" || modelID == "" {
 		return "", "", protocol.Errorf(protocol.ErrInvalidArgument, "pi model %q must be formatted as <provider>/<model_id>", full)
 	}
@@ -1029,14 +840,11 @@ func derivePiModelThinkingLevels(m piModelInfo) []string {
 	}
 	var levels []string
 	for _, lvl := range []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"} {
-		mapped, exists := m.ThinkingLevelMap[lvl]
-		if exists {
+		if mapped, exists := m.ThinkingLevelMap[lvl]; exists {
 			if mapped != nil && strings.TrimSpace(*mapped) != "" {
 				levels = append(levels, lvl)
 			}
-			continue
-		}
-		if slices.Contains(baseOrder, lvl) {
+		} else if slices.Contains(baseOrder, lvl) {
 			levels = append(levels, lvl)
 		}
 	}
@@ -1054,13 +862,9 @@ func (s *PiSession) SetModel(ctx context.Context, model string) error {
 	if err != nil {
 		return err
 	}
-	resp, err := s.callRPC(ctx, map[string]any{
-		"type":     "set_model",
-		"provider": provider,
-		"modelId":  modelID,
-	})
+	resp, err := s.callRPC(ctx, map[string]any{"type": "set_model", "provider": provider, "modelId": modelID})
 	if err != nil {
-		return ClassifyError(s.driverName, err, s.transport.Stderr())
+		return s.classifyErr(err)
 	}
 	if !resp.Success {
 		return protocol.Errorf(protocol.ErrInvalidArgument, "pi set_model %q failed: %s", model, resp.Error)
@@ -1069,10 +873,9 @@ func (s *PiSession) SetModel(ctx context.Context, model string) error {
 	levels, _ := s.getAvailableThinkingLevels(ctx)
 	state, err := s.getState(ctx)
 	if err != nil {
-		return ClassifyError(s.driverName, err, s.transport.Stderr())
+		return s.classifyErr(err)
 	}
-	actual := formatPiModelID(state.Model)
-	if actual != provider+"/"+modelID {
+	if actual := formatPiModelID(state.Model); actual != provider+"/"+modelID {
 		return protocol.Errorf(protocol.ErrDriverUnavailable,
 			"pi reported model %q after set_model %q", actual, provider+"/"+modelID)
 	}
@@ -1090,8 +893,7 @@ func (s *PiSession) SetThinking(ctx context.Context, level string) error {
 	if level == "" {
 		return nil
 	}
-	levels, err := s.getAvailableThinkingLevels(ctx)
-	if err == nil && len(levels) > 0 {
+	if levels, err := s.getAvailableThinkingLevels(ctx); err == nil && len(levels) > 0 {
 		s.updateThinkingChoices(levels, "")
 		if !slices.Contains(levels, level) {
 			return protocol.Errorf(protocol.ErrInvalidArgument,
@@ -1099,19 +901,16 @@ func (s *PiSession) SetThinking(ctx context.Context, level string) error {
 				level, strings.Join(levels, ", "))
 		}
 	}
-	resp, err := s.callRPC(ctx, map[string]any{
-		"type":  "set_thinking_level",
-		"level": level,
-	})
+	resp, err := s.callRPC(ctx, map[string]any{"type": "set_thinking_level", "level": level})
 	if err != nil {
-		return ClassifyError(s.driverName, err, s.transport.Stderr())
+		return s.classifyErr(err)
 	}
 	if !resp.Success {
 		return protocol.Errorf(protocol.ErrInvalidArgument, "pi set_thinking_level %q failed: %s", level, resp.Error)
 	}
 	state, err := s.getState(ctx)
 	if err != nil {
-		return ClassifyError(s.driverName, err, s.transport.Stderr())
+		return s.classifyErr(err)
 	}
 	s.updateStateOptions(state)
 	if !strings.EqualFold(strings.TrimSpace(state.ThinkingLevel), level) {
@@ -1130,7 +929,7 @@ func (s *PiSession) Prompt(ctx context.Context, text string) (PromptResult, erro
 
 	select {
 	case <-s.done:
-		return PromptResult{}, ClassifyError(s.driverName, io.EOF, s.transport.Stderr())
+		return PromptResult{}, s.classifyErr(io.EOF)
 	default:
 	}
 
@@ -1148,79 +947,63 @@ func (s *PiSession) Prompt(ctx context.Context, text string) (PromptResult, erro
 
 	abortAndDrain := func() {
 		s.cancelAllPermissions()
-		abortTimeout := min(s.commandTimeout, 3*time.Second)
-		abortCtx, cancel := context.WithTimeout(context.Background(), abortTimeout)
+		abortCtx, cancel := context.WithTimeout(context.Background(), min(s.commandTimeout, 3*time.Second))
 		_, abortErr := s.callRPC(abortCtx, map[string]any{"type": "abort"})
 		cancel()
 		if abortErr != nil {
 			_ = s.Close()
 			return
 		}
-		drainTimeout := min(s.commandTimeout, 2*time.Second)
 		select {
 		case <-turn.settled:
 		case <-s.done:
-		case <-time.After(drainTimeout):
+		case <-time.After(min(s.commandTimeout, 2*time.Second)):
 			// Could not confirm the aborted turn settled; tear down the process
 			// so late events cannot be misattributed to a future Prompt.
 			_ = s.Close()
 		}
 	}
 
-	resp, err := s.callRPC(ctx, map[string]any{
-		"type":    "prompt",
-		"message": text,
-	})
+	resp, err := s.callRPC(ctx, map[string]any{"type": "prompt", "message": text})
 	if err != nil {
 		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			abortAndDrain()
 		}
-		return PromptResult{}, ClassifyError(s.driverName, err, s.transport.Stderr())
+		return PromptResult{}, s.classifyErr(err)
 	}
 	if !resp.Success {
-		return PromptResult{}, ClassifyError(s.driverName, errors.New(resp.Error), s.transport.Stderr())
+		return PromptResult{}, s.classifyErr(errors.New(resp.Error))
 	}
 	var promptData struct {
 		Disposition string `json:"disposition"`
 	}
 	_ = json.Unmarshal(resp.Data, &promptData)
 	if promptData.Disposition == "handled" {
-		return PromptResult{}, ClassifyError(s.driverName, errors.New("pi prompt was handled without starting a model run"), s.transport.Stderr())
+		return PromptResult{}, s.classifyErr(errors.New("pi prompt was handled without starting a model run"))
 	}
 
 	select {
 	case <-turn.settled:
 	case <-s.done:
-		return PromptResult{Text: turn.resultText()}, ClassifyError(s.driverName, io.EOF, s.transport.Stderr())
+		return PromptResult{Text: turn.resultText()}, s.classifyErr(io.EOF)
 	case <-ctx.Done():
 		abortAndDrain()
-		return PromptResult{Text: turn.resultText()}, ClassifyError(s.driverName, ctx.Err(), s.transport.Stderr())
+		return PromptResult{Text: turn.resultText()}, s.classifyErr(ctx.Err())
 	}
 
 	turn.mu.Lock()
-	aborted := turn.aborted
-	stopReason := turn.finalStopReason
-	finalErr := turn.finalError
+	aborted, stopReason, finalErr := turn.aborted, turn.finalStopReason, turn.finalError
 	turn.mu.Unlock()
 	outText := turn.resultText()
 
 	if aborted {
-		return PromptResult{Text: outText}, ClassifyError(s.driverName, context.Canceled, s.transport.Stderr())
+		return PromptResult{Text: outText}, s.classifyErr(context.Canceled)
 	}
 	if stopReason == "error" || stopReason == "aborted" {
-		msg := finalErr
-		if msg == "" {
-			msg = fmt.Sprintf("pi assistant turn ended with stopReason=%q", stopReason)
-		}
-		return PromptResult{Text: outText}, ClassifyError(s.driverName, errors.New(msg), s.transport.Stderr())
+		msg := cmp.Or(finalErr, fmt.Sprintf("pi assistant turn ended with stopReason=%q", stopReason))
+		return PromptResult{Text: outText}, s.classifyErr(errors.New(msg))
 	}
-	if stopReason == "" {
-		stopReason = "end_turn"
-	}
-	return PromptResult{
-		StopReason: stopReason,
-		Text:       outText,
-	}, nil
+	return PromptResult{StopReason: cmp.Or(stopReason, "end_turn"), Text: outText}, nil
 }
 
 func (t *piTurnState) resultText() string {
@@ -1236,12 +1019,10 @@ func (t *piTurnState) resultText() string {
 // a bounded deadline even if the caller passes context.Background().
 func (s *PiSession) Cancel(ctx context.Context) error {
 	s.cancelAllPermissions()
-	timeout := min(s.commandTimeout, defaultPiCancelTimeout)
-	cancelCtx, cancel := s.withCommandDeadline(ctx, timeout)
+	cancelCtx, cancel := s.withCommandDeadline(ctx, min(s.commandTimeout, defaultPiCancelTimeout))
 	defer cancel()
-	_, err := s.callRPC(cancelCtx, map[string]any{"type": "abort"})
-	if err != nil && !errors.Is(err, io.EOF) {
-		return ClassifyError(s.driverName, err, s.transport.Stderr())
+	if _, err := s.callRPC(cancelCtx, map[string]any{"type": "abort"}); err != nil && !errors.Is(err, io.EOF) {
+		return s.classifyErr(err)
 	}
 	return nil
 }
@@ -1249,17 +1030,12 @@ func (s *PiSession) Cancel(ctx context.Context) error {
 // Close gracefully terminates the Pi RPC process and cleans up its isolated
 // PI_CODING_AGENT_DIR.
 func (s *PiSession) Close() error {
-	var closeErr error
-	s.closeOnce.Do(func() {
-		s.sessionCancel()
-		s.cancelAllPermissions()
-		closeErr = s.transport.Close()
+	return s.close(func() {
 		<-s.done
 		if s.isolatedDir != "" {
 			_ = os.RemoveAll(s.isolatedDir)
 		}
 	})
-	return closeErr
 }
 
 // readLoop strictly splits stdout on LF (0x0A) only, accepting optional CR and
@@ -1268,10 +1044,10 @@ func (s *PiSession) readLoop() {
 	defer func() {
 		s.cancelAllPermissions()
 		s.pendingMu.Lock()
-		for id, ch := range s.pending {
+		for _, ch := range s.pending {
 			close(ch)
-			delete(s.pending, id)
 		}
+		clear(s.pending)
 		s.pendingMu.Unlock()
 		close(s.done)
 	}()
@@ -1292,17 +1068,14 @@ func (s *PiSession) handleRawLine(line []byte) {
 	var envelope struct {
 		Type string `json:"type"`
 	}
-	if err := json.Unmarshal(line, &envelope); err != nil {
+	if json.Unmarshal(line, &envelope) != nil {
 		return
 	}
 
 	switch envelope.Type {
 	case "response":
 		var resp piRPCResponse
-		if json.Unmarshal(line, &resp) != nil {
-			return
-		}
-		if resp.ID == "" {
+		if json.Unmarshal(line, &resp) != nil || resp.ID == "" {
 			return
 		}
 		s.pendingMu.Lock()
@@ -1316,10 +1089,9 @@ func (s *PiSession) handleRawLine(line []byte) {
 		}
 	case "extension_ui_request":
 		var req piExtensionUIRequest
-		if json.Unmarshal(line, &req) != nil {
-			return
+		if json.Unmarshal(line, &req) == nil {
+			s.handleExtensionUIRequest(req)
 		}
-		s.handleExtensionUIRequest(req)
 	default:
 		s.handleSessionEvent(line, envelope.Type)
 	}
@@ -1334,14 +1106,12 @@ func (s *PiSession) handleExtensionUIRequest(req piExtensionUIRequest) {
 		}
 		if json.Unmarshal([]byte(req.Message), &marker) == nil && marker.Kind == "swarx_pi_bridge_ready" {
 			if s.needsBridge && marker.Nonce != "" && marker.Nonce == s.bridgeNonce {
-				s.bridgeReadyOnce.Do(func() {
-					close(s.bridgeReadyCh)
-				})
+				s.bridgeReadyOnce.Do(func() { close(s.bridgeReadyCh) })
 			}
 			return
 		}
 		if req.NotifyType == "warning" || req.NotifyType == "error" {
-			s.addWarning(req.Message)
+			s.recordWarning(s.NativeSessionID(), req.Message)
 		}
 	case "confirm":
 		if req.Title == "swarx_pi_perm" {
@@ -1375,22 +1145,14 @@ func (s *PiSession) handlePermissionRequest(req piExtensionUIRequest) {
 		return
 	}
 
-	cwd := strings.TrimSpace(payload.Cwd)
-	if cwd == "" {
-		cwd = s.cwd
-	}
-	norm, valid := normalizePiToolCallStrict(payload.ToolCallID, payload.ToolName, payload.Input, cwd)
+	norm, valid := normalizePiToolCallStrict(payload.ToolCallID, payload.ToolName, payload.Input, cmp.Or(strings.TrimSpace(payload.Cwd), s.cwd))
 	if !valid {
 		s.sendExtensionUIResponse(req.ID, PermissionRejectOnce)
 		return
 	}
 
-	pctx, cancel := context.WithCancel(s.sessionCtx)
-	s.registerPermCancel(req.ID, cancel)
-	defer func() {
-		cancel()
-		s.unregisterPermCancel(req.ID)
-	}()
+	pctx, release := s.withPermCancel(s.sessionCtx, req.ID)
+	defer release()
 
 	res, err := s.onPermission(pctx, PermissionPrompt{
 		SessionID:  s.NativeSessionID(),
@@ -1415,6 +1177,34 @@ func (s *PiSession) currentTurn() *piTurnState {
 	return s.activeTurn
 }
 
+type piToolEvent struct {
+	ToolCallID    string          `json:"toolCallId"`
+	ToolName      string          `json:"toolName"`
+	Args          map[string]any  `json:"args"`
+	PartialResult json.RawMessage `json:"partialResult"`
+	Result        json.RawMessage `json:"result"`
+	IsError       bool            `json:"isError"`
+}
+
+func (s *PiSession) emitToolEvent(evType string, raw []byte, sid string, now time.Time) {
+	var ev piToolEvent
+	if json.Unmarshal(raw, &ev) != nil {
+		return
+	}
+	typ, status, out := EventToolCallUpdate, "in_progress", ev.PartialResult
+	switch evType {
+	case "tool_execution_start":
+		typ, out = EventToolCall, nil
+	case "tool_execution_end":
+		ev.Args, out, status = nil, ev.Result, "completed"
+		if ev.IsError {
+			status = "failed"
+		}
+	}
+	norm := NormalizePiToolCall(ev.ToolCallID, ev.ToolName, ev.Args, s.cwd)
+	s.emit(Event{Type: typ, SessionID: sid, Timestamp: now, ToolCall: &norm, ToolStatus: status, RawOutput: out})
+}
+
 func (s *PiSession) handleSessionEvent(raw []byte, evType string) {
 	now := time.Now().UTC()
 	sid := s.NativeSessionID()
@@ -1427,13 +1217,10 @@ func (s *PiSession) handleSessionEvent(raw []byte, evType string) {
 				Delta string `json:"delta"`
 			} `json:"assistantMessageEvent"`
 		}
-		if json.Unmarshal(raw, &ev) != nil {
+		if json.Unmarshal(raw, &ev) != nil || ev.AssistantMessageEvent.Delta == "" {
 			return
 		}
 		delta := ev.AssistantMessageEvent.Delta
-		if delta == "" {
-			return
-		}
 		chunk := Event{SessionID: sid, Timestamp: now, Text: delta}
 		switch ev.AssistantMessageEvent.Type {
 		case "text_delta":
@@ -1471,8 +1258,7 @@ func (s *PiSession) handleSessionEvent(raw []byte, evType string) {
 				parts = append(parts, block.Text)
 			}
 		}
-		turn := s.currentTurn()
-		if turn != nil {
+		if turn := s.currentTurn(); turn != nil {
 			turn.mu.Lock()
 			turn.finalStopReason = strings.TrimSpace(ev.Message.StopReason)
 			turn.finalError = strings.TrimSpace(ev.Message.ErrorMessage)
@@ -1483,67 +1269,8 @@ func (s *PiSession) handleSessionEvent(raw []byte, evType string) {
 			turn.mu.Unlock()
 		}
 
-	case "tool_execution_start":
-		var ev struct {
-			ToolCallID string         `json:"toolCallId"`
-			ToolName   string         `json:"toolName"`
-			Args       map[string]any `json:"args"`
-		}
-		if json.Unmarshal(raw, &ev) != nil {
-			return
-		}
-		norm := NormalizePiToolCall(ev.ToolCallID, ev.ToolName, ev.Args, s.cwd)
-		s.emit(Event{
-			Type:       EventToolCall,
-			SessionID:  sid,
-			Timestamp:  now,
-			ToolCall:   &norm,
-			ToolStatus: "in_progress",
-		})
-
-	case "tool_execution_update":
-		var ev struct {
-			ToolCallID    string          `json:"toolCallId"`
-			ToolName      string          `json:"toolName"`
-			Args          map[string]any  `json:"args"`
-			PartialResult json.RawMessage `json:"partialResult"`
-		}
-		if json.Unmarshal(raw, &ev) != nil {
-			return
-		}
-		norm := NormalizePiToolCall(ev.ToolCallID, ev.ToolName, ev.Args, s.cwd)
-		s.emit(Event{
-			Type:       EventToolCallUpdate,
-			SessionID:  sid,
-			Timestamp:  now,
-			ToolCall:   &norm,
-			ToolStatus: "in_progress",
-			RawOutput:  ev.PartialResult,
-		})
-
-	case "tool_execution_end":
-		var ev struct {
-			ToolCallID string          `json:"toolCallId"`
-			ToolName   string          `json:"toolName"`
-			Result     json.RawMessage `json:"result"`
-			IsError    bool            `json:"isError"`
-		}
-		if json.Unmarshal(raw, &ev) != nil {
-			return
-		}
-		status := "completed"
-		if ev.IsError {
-			status = "failed"
-		}
-		norm := NormalizePiToolCall(ev.ToolCallID, ev.ToolName, nil, s.cwd)
-		s.emit(Event{
-			Type:       EventToolCallUpdate,
-			SessionID:  sid,
-			Timestamp:  now,
-			ToolCall:   &norm,
-			ToolStatus: status,
-			RawOutput:  ev.Result,
-		})
+	case "tool_execution_start", "tool_execution_update", "tool_execution_end":
+		s.emitToolEvent(evType, raw, sid, now)
 
 	case "auto_retry_start":
 		var ev struct {
@@ -1552,7 +1279,7 @@ func (s *PiSession) handleSessionEvent(raw []byte, evType string) {
 			ErrorMessage string `json:"errorMessage"`
 		}
 		if json.Unmarshal(raw, &ev) == nil {
-			s.addWarning(fmt.Sprintf("pi auto-retry %d/%d: %s", ev.Attempt, ev.MaxAttempts, ev.ErrorMessage))
+			s.recordWarning(sid, fmt.Sprintf("pi auto-retry %d/%d: %s", ev.Attempt, ev.MaxAttempts, ev.ErrorMessage))
 		}
 
 	case "auto_retry_end":
@@ -1561,15 +1288,10 @@ func (s *PiSession) handleSessionEvent(raw []byte, evType string) {
 			FinalError string `json:"finalError"`
 		}
 		if json.Unmarshal(raw, &ev) == nil && !ev.Success && ev.FinalError != "" {
-			turn := s.currentTurn()
-			if turn != nil {
+			if turn := s.currentTurn(); turn != nil {
 				turn.mu.Lock()
-				if turn.finalError == "" {
-					turn.finalError = ev.FinalError
-				}
-				if turn.finalStopReason == "" {
-					turn.finalStopReason = "error"
-				}
+				turn.finalError = cmp.Or(turn.finalError, ev.FinalError)
+				turn.finalStopReason = cmp.Or(turn.finalStopReason, "error")
 				turn.mu.Unlock()
 			}
 		}
@@ -1582,7 +1304,7 @@ func (s *PiSession) handleSessionEvent(raw []byte, evType string) {
 		}
 		if json.Unmarshal(raw, &ev) == nil {
 			msg := fmt.Sprintf("pi extension error (%s %s): %s", ev.ExtensionPath, ev.Event, ev.Error)
-			s.addWarning(msg)
+			s.recordWarning(sid, msg)
 			if s.needsBridge && (ev.ExtensionPath == s.bridgePath || strings.Contains(ev.ExtensionPath, "swarx-pi-bridge.js")) {
 				select {
 				case s.bridgeErrCh <- protocol.NewError(protocol.ErrDriverUnavailable, msg):
@@ -1596,8 +1318,7 @@ func (s *PiSession) handleSessionEvent(raw []byte, evType string) {
 			Aborted bool `json:"aborted"`
 		}
 		_ = json.Unmarshal(raw, &ev)
-		turn := s.currentTurn()
-		if turn != nil {
+		if turn := s.currentTurn(); turn != nil {
 			turn.markSettled(ev.Aborted)
 		}
 	}

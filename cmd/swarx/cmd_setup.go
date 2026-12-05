@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -45,7 +46,7 @@ func (a *invocation) cmdSetup(ctx context.Context, args []string) int {
 	case "tray":
 		return a.cmdSetupTray(rest)
 	default:
-		return a.fail(protocol.Errorf(protocol.ErrInvalidArgument, "unknown setup target %q (supported: codex, agy, claude, tray)", target))
+		return a.failArg("unknown setup target %q (supported: codex, agy, claude, tray)", target)
 	}
 }
 
@@ -86,17 +87,12 @@ func (a *invocation) cmdSetupTray(args []string) int {
 		return code
 	}
 	if enable && disable {
-		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--enable and --disable cannot be used together"))
+		return a.failArg("--enable and --disable cannot be used together")
 	}
 
-	customDir := false
-	dir := strings.TrimSpace(plistDir)
-	if dir == "" {
-		dir = strings.TrimSpace(os.Getenv("SWARX_LAUNCH_AGENTS_DIR"))
-	}
-	if dir != "" {
-		customDir = true
-	} else {
+	dir := firstNonEmpty(plistDir, os.Getenv("SWARX_LAUNCH_AGENTS_DIR"))
+	customDir := dir != ""
+	if !customDir {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return a.fail(err)
@@ -104,6 +100,16 @@ func (a *invocation) cmdSetupTray(args []string) int {
 		dir = filepath.Join(home, "Library", "LaunchAgents")
 	}
 	plistPath := filepath.Join(dir, trayLaunchAgentLabel+".plist")
+	launchctl := func(subcmds ...string) {
+		if runtime.GOOS != "darwin" || customDir {
+			return
+		}
+		domain := fmt.Sprintf("gui/%d", os.Getuid())
+		for _, sub := range subcmds {
+			_ = exec.Command("launchctl", sub, domain, plistPath).Run()
+		}
+	}
+	payload := map[string]any{"target": "tray", "plist_path": plistPath}
 
 	if enable {
 		targetBin := strings.TrimSpace(guiBin)
@@ -140,38 +146,23 @@ func (a *invocation) cmdSetupTray(args []string) int {
 		if err := os.WriteFile(plistPath, []byte(plistBody), 0o644); err != nil {
 			return a.fail(err)
 		}
-		if runtime.GOOS == "darwin" && !customDir {
-			domain := fmt.Sprintf("gui/%d", os.Getuid())
-			_ = exec.Command("launchctl", "bootout", domain, plistPath).Run()
-			_ = exec.Command("launchctl", "bootstrap", domain, plistPath).Run()
-		}
-		return a.succeed(map[string]any{
-			"target":     "tray",
-			"enabled":    true,
-			"plist_path": plistPath,
-			"gui_bin":    targetBin,
-		}, func(w io.Writer) {
+		launchctl("bootout", "bootstrap")
+		payload["enabled"], payload["gui_bin"] = true, targetBin
+		return a.succeed(payload, func(w io.Writer) {
 			fmt.Fprintf(w, "Enabled Swarx tray LaunchAgent: %s (%s --tray)\n", plistPath, targetBin)
 		})
 	}
 
 	if disable {
-		if runtime.GOOS == "darwin" && !customDir {
-			domain := fmt.Sprintf("gui/%d", os.Getuid())
-			_ = exec.Command("launchctl", "bootout", domain, plistPath).Run()
-		}
+		launchctl("bootout")
 		existed := false
 		if err := os.Remove(plistPath); err == nil {
 			existed = true
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return a.fail(err)
 		}
-		return a.succeed(map[string]any{
-			"target":     "tray",
-			"enabled":    false,
-			"removed":    existed,
-			"plist_path": plistPath,
-		}, func(w io.Writer) {
+		payload["enabled"], payload["removed"] = false, existed
+		return a.succeed(payload, func(w io.Writer) {
 			if existed {
 				fmt.Fprintf(w, "Disabled Swarx tray LaunchAgent: removed %s\n", plistPath)
 			} else {
@@ -182,16 +173,9 @@ func (a *invocation) cmdSetupTray(args []string) int {
 
 	_, err := os.Stat(plistPath)
 	enabled := err == nil
-	return a.succeed(map[string]any{
-		"target":     "tray",
-		"enabled":    enabled,
-		"plist_path": plistPath,
-	}, func(w io.Writer) {
-		state := "disabled"
-		if enabled {
-			state = "enabled"
-		}
-		fmt.Fprintf(w, "Swarx tray LaunchAgent is %s (%s)\n", state, plistPath)
+	payload["enabled"] = enabled
+	return a.succeed(payload, func(w io.Writer) {
+		fmt.Fprintf(w, "Swarx tray LaunchAgent is %s (%s)\n", labelIf(enabled, "enabled", "disabled"), plistPath)
 	})
 }
 
@@ -202,21 +186,11 @@ func resolveTrayBinaryForPlist(goos, exePath string, lookPath func(string) (stri
 		}
 	}
 	appBin := filepath.Join(macOSAppBundlePath, "Contents", "MacOS", "swarx-gui")
-	if info, err := os.Stat(appBin); err == nil && !info.IsDir() {
+	if fileExists(appBin) {
 		return appBin
 	}
-	if exePath != "" {
-		cand := filepath.Join(filepath.Dir(exePath), "swarx-gui")
-		if info, statErr := os.Stat(cand); statErr == nil && !info.IsDir() {
-			return cand
-		}
-	}
-	if lookPath != nil {
-		if p, err := lookPath("swarx-gui"); err == nil && strings.TrimSpace(p) != "" {
-			return p
-		}
-	}
-	return ""
+	found, _ := findGUIBinary(goos, exePath, os.Stat, lookPath)
+	return found
 }
 
 func (a *App) resolveSkillSourceDir(explicit string) (string, error) {
@@ -253,15 +227,26 @@ func (a *App) resolveSkillSourceDir(explicit string) (string, error) {
 	return "", protocol.NewError(protocol.ErrNotFound, "could not locate skills/swarx (keep the complete release package or pass --skill-dir)")
 }
 
-func ensureSkillSymlink(linkPath, skillDir string) (string, error) {
+func checkSkillSymlink(linkPath, skillDir string) (bool, error) {
 	if _, err := os.Lstat(linkPath); err == nil {
 		resolved, rerr := filepath.EvalSymlinks(linkPath)
 		if rerr != nil || resolved != skillDir {
-			return "", protocol.Errorf(protocol.ErrConflict, "existing skill at %s points elsewhere; preserved", linkPath)
+			return false, protocol.Errorf(protocol.ErrConflict, "existing skill at %s points elsewhere; preserved", linkPath)
 		}
-		return "unchanged", nil
+		return true, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	return false, nil
+}
+
+func ensureSkillSymlink(linkPath, skillDir string) (string, error) {
+	exists, err := checkSkillSymlink(linkPath, skillDir)
+	if err != nil {
 		return "", err
+	}
+	if exists {
+		return "unchanged", nil
 	}
 	if err := os.MkdirAll(filepath.Dir(linkPath), 0o755); err != nil {
 		return "", err
@@ -272,6 +257,22 @@ func ensureSkillSymlink(linkPath, skillDir string) (string, error) {
 	return "linked", nil
 }
 
+func (a *App) prepareSkillLink(explicitDir string, relParts ...string) (string, string, error) {
+	skillDir, err := a.resolveSkillSourceDir(explicitDir)
+	if err != nil {
+		return "", "", err
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", "", err
+	}
+	linkPath := filepath.Join(append([]string{home}, relParts...)...)
+	if _, err := checkSkillSymlink(linkPath, skillDir); err != nil {
+		return "", "", err
+	}
+	return skillDir, linkPath, nil
+}
+
 func (a *invocation) cmdSetupAgy(args []string) int {
 	var skillDirFlag string
 	fs := a.newFlagSet("setup agy")
@@ -279,15 +280,10 @@ func (a *invocation) cmdSetupAgy(args []string) int {
 	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
 	}
-	skillDir, err := a.resolveSkillSourceDir(skillDirFlag)
+	skillDir, linkPath, err := a.prepareSkillLink(skillDirFlag, ".gemini", "config", "skills", "swarx")
 	if err != nil {
 		return a.fail(err)
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return a.fail(err)
-	}
-	linkPath := filepath.Join(home, ".gemini", "config", "skills", "swarx")
 	action, err := ensureSkillSymlink(linkPath, skillDir)
 	if err != nil {
 		return a.fail(err)
@@ -322,36 +318,17 @@ func (a *invocation) cmdSetupClaude(args []string) int {
 		})
 	}
 
-	var (
-		skillDir  string
-		skillLink string
-		err       error
-	)
+	var skillDir, skillLink string
+	var err error
 	if !noSkill {
-		skillDir, err = a.resolveSkillSourceDir(skillDirFlag)
-		if err != nil {
+		if skillDir, skillLink, err = a.prepareSkillLink(skillDirFlag, ".claude", "skills", "swarx"); err != nil {
 			return a.fail(err)
-		}
-		home, herr := os.UserHomeDir()
-		if herr != nil {
-			return a.fail(herr)
-		}
-		skillLink = filepath.Join(home, ".claude", "skills", "swarx")
-		if _, statErr := os.Lstat(skillLink); statErr == nil {
-			if resolved, rerr := filepath.EvalSymlinks(skillLink); rerr != nil || resolved != skillDir {
-				return a.fail(protocol.Errorf(protocol.ErrConflict, "existing skill at %s points elsewhere; preserved", skillLink))
-			}
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return a.fail(statErr)
 		}
 	}
 
 	var results []sessionhook.Result
 	if !noHook {
-		results, err = sessionhook.Install(sessionhook.Options{
-			BinaryPath: binaryPath,
-			LookPath:   a.LookPath,
-		}, "claude")
+		results, err = sessionhook.Install(sessionhook.Options{BinaryPath: binaryPath, LookPath: a.LookPath}, "claude")
 		if err != nil {
 			return a.fail(err)
 		}
@@ -359,16 +336,12 @@ func (a *invocation) cmdSetupClaude(args []string) int {
 
 	skillAction := "skipped"
 	if !noSkill {
-		skillAction, err = ensureSkillSymlink(skillLink, skillDir)
-		if err != nil {
+		if skillAction, err = ensureSkillSymlink(skillLink, skillDir); err != nil {
 			return a.fail(err)
 		}
 	}
 
-	payload := map[string]any{
-		"target":       "claude",
-		"skill_action": skillAction,
-	}
+	payload := map[string]any{"target": "claude", "skill_action": skillAction}
 	if skillLink != "" {
 		payload["skill_link"] = skillLink
 	}
@@ -405,35 +378,22 @@ func (a *invocation) cmdSetupCodex(ctx context.Context, args []string) int {
 	if err != nil {
 		return a.fail(protocol.NewError(protocol.ErrDriverUnavailable, "codex CLI not found in PATH"))
 	}
-	skillDir, err := a.resolveSkillSourceDir(skillDirFlag)
+	skillDir, skillLink, err := a.prepareSkillLink(skillDirFlag, ".agents", "skills", "swarx")
 	if err != nil {
 		return a.fail(err)
 	}
 
 	exePath := strings.TrimSpace(binaryPath)
 	if exePath == "" {
-		exePath, err = os.Executable()
-		if err != nil {
+		if exePath, err = os.Executable(); err != nil {
 			return a.fail(err)
 		}
 	}
-	exePath, err = filepath.Abs(exePath)
-	if err != nil {
+	if exePath, err = filepath.Abs(exePath); err != nil {
 		return a.fail(err)
 	}
 	if resolved, rerr := filepath.EvalSymlinks(exePath); rerr == nil {
 		exePath = resolved
-	}
-
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return a.fail(err)
-	}
-	skillLink := filepath.Join(home, ".agents", "skills", "swarx")
-	if _, err := os.Lstat(skillLink); err == nil {
-		if resolved, rerr := filepath.EvalSymlinks(skillLink); rerr != nil || resolved != skillDir {
-			return a.fail(protocol.Errorf(protocol.ErrConflict, "existing skill at %s points elsewhere; preserved", skillLink))
-		}
 	}
 
 	// Check running daemon compatibility before registering MCP (C06).
@@ -577,25 +537,14 @@ func matchesCodexLeadArgs(args []string) bool {
 	if len(args) == 0 || args[0] != "mcp" {
 		return false
 	}
-	opts := map[string]string{"mode": "lead"}
-	for i := 1; i < len(args); i++ {
-		arg := args[i]
-		flagName, val, hasEq := strings.Cut(arg, "=")
-		switch flagName {
-		case "--mode", "-mode", "--lead-agent", "-lead-agent":
-			if !hasEq {
-				if i+1 >= len(args) {
-					return false
-				}
-				i++
-				val = args[i]
-			}
-			opts[strings.TrimLeft(flagName, "-")] = val
-		default:
-			return false
-		}
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	mode := fs.String("mode", "lead", "")
+	leadAgent := fs.String("lead-agent", "", "")
+	if fs.Parse(args[1:]) != nil || fs.NArg() != 0 {
+		return false
 	}
-	return opts["mode"] == "lead" && opts["lead-agent"] == "codex"
+	return *mode == "lead" && *leadAgent == "codex"
 }
 
 func hasSwarxContextEnv(env map[string]string) bool {

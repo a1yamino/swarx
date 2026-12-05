@@ -123,6 +123,17 @@ func resolveGUILaunchCommand(
 		}
 	}
 
+	if found, guiBinName := findGUIBinary(goos, exePath, statFn, lookPathFn); found != "" {
+		return found, guiArgs, nil
+	} else {
+		return "", nil, protocol.Errorf(protocol.ErrNotFound, "could not locate %s or %s", guiBinName, macOSAppBundlePath)
+	}
+}
+
+func findGUIBinary(goos, exePath string, statFn func(string) (os.FileInfo, error), lookPathFn func(string) (string, error)) (string, string) {
+	if statFn == nil {
+		statFn = os.Stat
+	}
 	guiBinName := "swarx-gui"
 	if goos == "windows" {
 		guiBinName += ".exe"
@@ -130,16 +141,15 @@ func resolveGUILaunchCommand(
 	if strings.TrimSpace(exePath) != "" {
 		sibling := filepath.Join(filepath.Dir(exePath), guiBinName)
 		if info, err := statFn(sibling); err == nil && !info.IsDir() {
-			return sibling, guiArgs, nil
+			return sibling, guiBinName
 		}
 	}
 	if lookPathFn != nil {
 		if found, err := lookPathFn(guiBinName); err == nil && strings.TrimSpace(found) != "" {
-			return found, guiArgs, nil
+			return found, guiBinName
 		}
 	}
-
-	return "", nil, protocol.Errorf(protocol.ErrNotFound, "could not locate %s or %s", guiBinName, macOSAppBundlePath)
+	return "", guiBinName
 }
 
 func enclosingAppBundle(exePath string) string {

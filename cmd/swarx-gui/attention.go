@@ -87,24 +87,8 @@ func ComputeDiffStats(diffs []protocol.BranchDiff) DiffLineStats {
 
 func computeSingleDiffStats(d protocol.BranchDiff) DiffLineStats {
 	if strings.TrimSpace(d.Patch) != "" {
-		var st DiffLineStats
-		for _, line := range strings.Split(d.Patch, "\n") {
-			if line == "" {
-				continue
-			}
-			if strings.HasPrefix(line, "+++") || strings.HasPrefix(line, "---") ||
-				strings.HasPrefix(line, "diff --git ") || strings.HasPrefix(line, "index ") ||
-				strings.HasPrefix(line, "@@") {
-				continue
-			}
-			switch line[0] {
-			case '+':
-				st.Added++
-			case '-':
-				st.Deleted++
-			}
-		}
-		return st
+		a, del := countPatchLines(strings.Split(d.Patch, "\n"))
+		return DiffLineStats{Added: a, Deleted: del}
 	}
 	return parseStatSummary(d.Stat)
 }
@@ -203,10 +187,13 @@ func taskAttention(task protocol.Task, kind AttentionKind, severity AttentionSev
 	}
 }
 
+func mergeHasConflict(m protocol.MergeConflictInfo) bool {
+	return len(m.ConflictedFiles) > 0 || m.Reason == "merge_conflict" || m.Reason == "dirty_worktree" || m.Reason == "sha_drift"
+}
+
 func mergeAttention(task protocol.Task, merge protocol.MergeConflictInfo) *AttentionItem {
 	severity := SeverityWarning
-	switch merge.Reason {
-	case "merge_conflict", "dirty_worktree", "sha_drift":
+	if mergeHasConflict(merge) {
 		severity = SeverityDanger
 	}
 	item := taskAttention(task, AttentionWaitingMerge, severity,

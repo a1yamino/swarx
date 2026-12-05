@@ -15,42 +15,88 @@ type agyResume struct {
 	historical  bool
 }
 
-// Recognize native interactive resume commands, including the --conversation
-// argv recorded by Swarx. A shell or another provider keeps its usual PTY.
-func agyResumeTarget(argv []string) (id, logFile string) {
-	if len(argv) < 2 || filepath.Base(argv[0]) != "agy" {
-		return "", ""
+type agyArgs struct {
+	conversationID  string
+	logFile         string
+	skipPermissions bool
+}
+
+// parseAGYArgs parses native interactive `agy` argv once for both resume
+// detection and --dangerously-skip-permissions inference.
+func parseAGYArgs(argv []string) agyArgs {
+	if len(argv) == 0 || filepath.Base(argv[0]) != "agy" {
+		return agyArgs{}
 	}
+	var out agyArgs
+	resumeOK, skipOK := true, true
 	for i := 1; i < len(argv); i++ {
 		key, value, inline := strings.Cut(argv[i], "=")
 		switch key {
+		case "--dangerously-skip-permissions":
+			out.skipPermissions = !inline || value == "true"
 		case "--conversation", "--resume", "-r", "--log-file", "--project", "--model", "--agent", "--mode", "--effort", "--settings", "--add-dir":
 			if !inline {
 				i++
 				if i >= len(argv) {
-					return "", ""
+					resumeOK = false
+					break
 				}
 				value = argv[i]
 			}
 			switch key {
 			case "--conversation", "--resume", "-r":
-				id = value
+				out.conversationID = value
 			case "--log-file":
-				logFile = value
+				out.logFile = value
 			}
-		case "--print", "-p", "--prompt", "--remote-agent", "--":
-			return "", ""
+		case "--prompt-interactive", "-i":
+			if !inline {
+				resumeOK = false
+				i++
+			}
+		case "--sandbox":
+			skipOK = false
+			if !inline {
+				resumeOK = false
+			}
+		case "--print", "-p", "--prompt", "--remote-agent":
+			return agyArgs{}
+		case "--":
+			if !skipOK {
+				return agyArgs{}
+			}
+			return agyArgs{skipPermissions: out.skipPermissions}
+		case "-c", "--continue", "--new-project":
 		default:
+			// Unknown options can consume a value. Never mistake that value for authorization.
+			skipOK = false
 			if !strings.HasPrefix(key, "-") {
-				return "", ""
+				resumeOK = false
 			}
 		}
 	}
-	return id, logFile
+	if !resumeOK {
+		out.conversationID, out.logFile = "", ""
+	}
+	if !skipOK {
+		out.skipPermissions = false
+	}
+	return out
+}
+
+// AGYSkipsPermissions reads the current foreground job, including agy launched
+// inside an interactive shell. The PTY display command loses argv boundaries.
+func (s *Session) AGYSkipsPermissions(taskID string) bool {
+	if taskID == "" || s.TaskID() != taskID {
+		return false
+	}
+	_, argv := s.foregroundProgram()
+	return parseAGYArgs(argv).skipPermissions
 }
 
 func (m *Manager) prepareAGYResume(argv []string, cwd string, env map[string]string) (*agyResume, error) {
-	id, logFile := agyResumeTarget(argv)
+	parsed := parseAGYArgs(argv)
+	id, logFile := parsed.conversationID, parsed.logFile
 	if id == "" {
 		return nil, nil
 	}

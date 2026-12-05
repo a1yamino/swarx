@@ -1,8 +1,11 @@
 package acp
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
 	"os/exec"
+	"slices"
 	"strings"
 
 	sdk "github.com/coder/acp-go-sdk"
@@ -33,6 +36,17 @@ type Adapter interface {
 	NormalizeToolCall(tc sdk.ToolCallUpdate) NormalizedToolCall
 }
 
+func resolveBinary(lookPath LookPathFunc, bin, errMsg string) (string, error) {
+	if lookPath == nil {
+		lookPath = exec.LookPath
+	}
+	resolved, err := lookPath(bin)
+	if err != nil {
+		return "", protocol.WrapError(protocol.ErrDriverUnavailable, errMsg, err)
+	}
+	return resolved, nil
+}
+
 // AntigravityOptions customizes the built-in Antigravity (`agy acp`) adapter.
 type AntigravityOptions struct {
 	Binary            string // defaults to "agy"
@@ -57,16 +71,10 @@ func (a *AntigravityAdapter) ModelConfigID() string   { return "model" }
 func (a *AntigravityAdapter) ThoughtConfigID() string { return "thought_level" }
 
 func (a *AntigravityAdapter) ResolveCommand(lookPath LookPathFunc) (CommandSpec, error) {
-	if lookPath == nil {
-		lookPath = exec.LookPath
-	}
-	bin := strings.TrimSpace(a.opts.Binary)
-	if bin == "" {
-		bin = protocol.AgentAntigravity
-	}
-	resolved, err := lookPath(bin)
+	bin := cmp.Or(strings.TrimSpace(a.opts.Binary), protocol.AgentAntigravity)
+	resolved, err := resolveBinary(lookPath, bin, fmt.Sprintf("antigravity CLI %q not found in PATH", bin))
 	if err != nil {
-		return CommandSpec{}, protocol.WrapError(protocol.ErrDriverUnavailable, fmt.Sprintf("antigravity CLI %q not found in PATH", bin), err)
+		return CommandSpec{}, err
 	}
 	args := []string{"acp", "--stdio"}
 	if s := strings.TrimSpace(a.opts.Sandbox); s != "" {
@@ -75,8 +83,7 @@ func (a *AntigravityAdapter) ResolveCommand(lookPath LookPathFunc) (CommandSpec,
 	if a.opts.ProcessPerSession {
 		args = append(args, "--process-per-session")
 	}
-	args = append(args, a.opts.ExtraArgs...)
-	return CommandSpec{Binary: resolved, Args: args}, nil
+	return CommandSpec{Binary: resolved, Args: append(args, a.opts.ExtraArgs...)}, nil
 }
 
 func (a *AntigravityAdapter) NormalizeToolCall(tc sdk.ToolCallUpdate) NormalizedToolCall {
@@ -108,45 +115,18 @@ func (c *CodexAdapter) ModelConfigID() string   { return "model" }
 func (c *CodexAdapter) ThoughtConfigID() string { return "reasoning_effort" }
 
 func (c *CodexAdapter) ResolveCommand(lookPath LookPathFunc) (CommandSpec, error) {
-	if lookPath == nil {
-		lookPath = exec.LookPath
+	bin := cmp.Or(strings.TrimSpace(c.opts.Binary), "codex-acp")
+	if resolved, err := resolveBinary(lookPath, bin, ""); err == nil {
+		return CommandSpec{Binary: resolved, Args: slices.Clone(c.opts.ExtraArgs)}, nil
 	}
-	bin := strings.TrimSpace(c.opts.Binary)
-	if bin == "" {
-		bin = "codex-acp"
-	}
-	if resolved, err := lookPath(bin); err == nil {
-		args := append([]string(nil), c.opts.ExtraArgs...)
-		return CommandSpec{
-			Binary:      resolved,
-			Args:        args,
-			ViaFallback: false,
-		}, nil
-	}
-
-	npxBin := strings.TrimSpace(c.opts.NPXBinary)
-	if npxBin == "" {
-		npxBin = "npx"
-	}
-	npxPath, err := lookPath(npxBin)
+	npxBin := cmp.Or(strings.TrimSpace(c.opts.NPXBinary), "npx")
+	npxPath, err := resolveBinary(lookPath, npxBin, "neither codex-acp nor npx found in PATH")
 	if err != nil {
-		return CommandSpec{}, protocol.WrapError(
-			protocol.ErrDriverUnavailable,
-			"neither codex-acp nor npx found in PATH",
-			err,
-		)
+		return CommandSpec{}, err
 	}
-	pkg := strings.TrimSpace(c.opts.FallbackPackage)
-	if pkg == "" {
-		pkg = "@agentclientprotocol/codex-acp"
-	}
-	args := []string{"-y", "--package=" + pkg, "--", "codex-acp"}
-	args = append(args, c.opts.ExtraArgs...)
-	return CommandSpec{
-		Binary:      npxPath,
-		Args:        args,
-		ViaFallback: true,
-	}, nil
+	pkg := cmp.Or(strings.TrimSpace(c.opts.FallbackPackage), "@agentclientprotocol/codex-acp")
+	args := append([]string{"-y", "--package=" + pkg, "--", "codex-acp"}, c.opts.ExtraArgs...)
+	return CommandSpec{Binary: npxPath, Args: args, ViaFallback: true}, nil
 }
 
 func (c *CodexAdapter) NormalizeToolCall(tc sdk.ToolCallUpdate) NormalizedToolCall {
@@ -177,36 +157,27 @@ func NewCustomAdapter(cfg CustomAdapterConfig) *CustomAdapter {
 }
 
 func (a *CustomAdapter) Name() string      { return strings.TrimSpace(a.cfg.Name) }
-func (a *CustomAdapter) Aliases() []string { return append([]string(nil), a.cfg.Aliases...) }
+func (a *CustomAdapter) Aliases() []string { return slices.Clone(a.cfg.Aliases) }
 func (a *CustomAdapter) ModelConfigID() string {
-	if strings.TrimSpace(a.cfg.ModelConfigID) != "" {
-		return strings.TrimSpace(a.cfg.ModelConfigID)
-	}
-	return "model"
+	return cmp.Or(strings.TrimSpace(a.cfg.ModelConfigID), "model")
 }
 func (a *CustomAdapter) ThoughtConfigID() string {
-	if strings.TrimSpace(a.cfg.ThoughtConfigID) != "" {
-		return strings.TrimSpace(a.cfg.ThoughtConfigID)
-	}
-	return "thought_level"
+	return cmp.Or(strings.TrimSpace(a.cfg.ThoughtConfigID), "thought_level")
 }
 
 func (a *CustomAdapter) ResolveCommand(lookPath LookPathFunc) (CommandSpec, error) {
-	if lookPath == nil {
-		lookPath = exec.LookPath
-	}
 	bin := strings.TrimSpace(a.cfg.Binary)
 	if bin == "" {
 		return CommandSpec{}, protocol.Errorf(protocol.ErrDriverUnavailable, "custom adapter %q has no binary configured", a.Name())
 	}
-	resolved, err := lookPath(bin)
+	resolved, err := resolveBinary(lookPath, bin, fmt.Sprintf("custom adapter %q binary %q not found", a.Name(), bin))
 	if err != nil {
-		return CommandSpec{}, protocol.WrapError(protocol.ErrDriverUnavailable, fmt.Sprintf("custom adapter %q binary %q not found", a.Name(), bin), err)
+		return CommandSpec{}, err
 	}
 	return CommandSpec{
 		Binary: resolved,
-		Args:   append([]string(nil), a.cfg.Args...),
-		Env:    cloneStringMap(a.cfg.Env),
+		Args:   slices.Clone(a.cfg.Args),
+		Env:    maps.Clone(a.cfg.Env),
 	}, nil
 }
 
@@ -215,15 +186,4 @@ func (a *CustomAdapter) NormalizeToolCall(tc sdk.ToolCallUpdate) NormalizedToolC
 		return a.cfg.NormalizeFunc(tc)
 	}
 	return NormalizeToolCallUpdate(a.Name(), tc)
-}
-
-func cloneStringMap(in map[string]string) map[string]string {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(in))
-	for k, v := range in {
-		out[k] = v
-	}
-	return out
 }

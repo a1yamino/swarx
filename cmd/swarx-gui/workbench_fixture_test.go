@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -12,6 +14,31 @@ import (
 	"github.com/a1yamino/swarx/internal/swarm"
 	"github.com/a1yamino/swarx/internal/testutil"
 )
+
+func initTestGitWorktrees(t *testing.T, root string, initialFile map[string]string, linkedPaths ...string) {
+	t.Helper()
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = root
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	git("init", "--quiet")
+	if len(initialFile) > 0 {
+		for name, content := range initialFile {
+			testutil.NoError(t, os.WriteFile(filepath.Join(root, name), []byte(content), 0o644))
+			git("add", name)
+		}
+		git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "initial")
+	} else {
+		git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "initial")
+	}
+	for _, p := range linkedPaths {
+		git("worktree", "add", "--quiet", "--detach", p)
+	}
+}
 
 func newTestDaemonClient(t *testing.T, socket string) *client.Client {
 	t.Helper()

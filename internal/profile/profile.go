@@ -5,11 +5,11 @@
 package profile
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"os/exec"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/a1yamino/swarx/internal/protocol"
@@ -52,6 +52,10 @@ type DriverCapability struct {
 	ThinkingLevels   map[string]bool
 }
 
+var defaultThinkingLevels = map[string]bool{
+	"minimal": true, "low": true, "medium": true, "high": true, "xhigh": true, "max": true,
+}
+
 var knownDrivers = map[string]DriverCapability{
 	protocol.AgentAntigravity: {
 		Agent:            protocol.AgentAntigravity,
@@ -60,9 +64,7 @@ var knownDrivers = map[string]DriverCapability{
 		ACPArgs:          []string{"acp", "--stdio"},
 		DefaultCatalog:   true,
 		SupportsThinking: true,
-		ThinkingLevels: map[string]bool{
-			"minimal": true, "low": true, "medium": true, "high": true, "xhigh": true, "max": true,
-		},
+		ThinkingLevels:   defaultThinkingLevels,
 	},
 	protocol.AgentCodex: {
 		Agent:            protocol.AgentCodex,
@@ -72,9 +74,7 @@ var knownDrivers = map[string]DriverCapability{
 		FallbackBinary:   "npx",
 		FallbackArgs:     []string{"-y", "--package=@agentclientprotocol/codex-acp", "--", "codex-acp"},
 		SupportsThinking: true,
-		ThinkingLevels: map[string]bool{
-			"minimal": true, "low": true, "medium": true, "high": true, "xhigh": true, "max": true,
-		},
+		ThinkingLevels:   defaultThinkingLevels,
 	},
 	protocol.AgentPi: {
 		Agent:            protocol.AgentPi,
@@ -225,8 +225,7 @@ func Resolve(opts ResolveOptions) (*ResolvedSet, error) {
 	effective := maps.Clone(defined)
 	for _, allow := range [][]string{repoAllow, taskAllow} {
 		if len(allow) > 0 {
-			allowed := toSet(allow)
-			maps.DeleteFunc(effective, func(id string, _ Profile) bool { return !allowed[id] })
+			maps.DeleteFunc(effective, func(id string, _ Profile) bool { return !slices.Contains(allow, id) })
 		}
 	}
 
@@ -354,14 +353,13 @@ func (r *ResolvedSet) Validate() protocol.ValidateProfilesResponse {
 		}
 	}
 
-	for _, id := range sortedProfileIDs(r.ByID) {
+	ids := sortedProfileIDs(r.ByID)
+	views := make([]protocol.ProfileView, 0, len(ids))
+	for _, id := range ids {
 		p := r.ByID[id]
-		if strings.TrimSpace(p.Agent) == "" {
-			report(id, "error", "missing_agent", fmt.Sprintf("profile %q must specify a non-empty agent", id))
-			continue
-		}
-
-		if p.Fallback != "" {
+		view, profIssues := inspectProfile(id, p, lookPath)
+		views = append(views, view)
+		if strings.TrimSpace(p.Agent) != "" && p.Fallback != "" {
 			_, allowed := r.ByID[p.Fallback]
 			switch {
 			case p.Fallback == id:
@@ -372,132 +370,99 @@ func (r *ResolvedSet) Validate() protocol.ValidateProfilesResponse {
 				report(id, "error", "fallback_cycle", fmt.Sprintf("profile %q fallback chain contains a cycle", id))
 			}
 		}
-
-		spec, known := knownDrivers[p.Agent]
-		thinking := strings.ToLower(strings.TrimSpace(p.Thinking))
-		if !known {
-			if _, err := lookPath(p.Agent); err != nil {
-				report(id, "error", "driver_unavailable", fmt.Sprintf("profile %q references unknown agent %q not found in PATH", id, p.Agent))
-			}
-			if thinking != "" {
-				report(id, "warning", "thinking_unsupported", fmt.Sprintf("profile %q sets thinking=%q, but driver %q does not declare thinking support", id, p.Thinking, p.Agent))
-			}
-			continue
-		}
-
-		avail, _, viaFallback, _ := probeDriver(spec, lookPath)
-		if !avail {
-			msg := fmt.Sprintf("driver %q (%s) not found in PATH", p.Agent, spec.ACPBinary)
-			if spec.FallbackBinary != "" {
-				msg = fmt.Sprintf("driver %q (%s) and fallback (%s) not found in PATH", p.Agent, spec.ACPBinary, spec.FallbackBinary)
-			}
-			report(id, "error", "driver_unavailable", msg)
-		} else if viaFallback {
-			report(id, "warning", "driver_npx_fallback", fmt.Sprintf("%s not found in PATH; will fall back to `%s %s` (slower cold start)", spec.ACPBinary, spec.FallbackBinary, strings.Join(spec.FallbackArgs, " ")))
-		}
-
-		if thinking != "" {
-			if !spec.SupportsThinking {
-				report(id, "warning", "thinking_unsupported", fmt.Sprintf("profile %q sets thinking=%q, which is not supported by driver %q and will be ignored", id, p.Thinking, p.Agent))
-			} else if len(spec.ThinkingLevels) > 0 && !spec.ThinkingLevels[thinking] {
-				report(id, "warning", "thinking_unknown_level", fmt.Sprintf("profile %q sets unrecognized thinking level %q for driver %q", id, p.Thinking, p.Agent))
-			}
-		}
+		issues = append(issues, profIssues...)
 	}
 
 	return protocol.ValidateProfilesResponse{
 		Valid:    !slices.ContainsFunc(issues, func(issue protocol.ProfileIssue) bool { return issue.Severity == "error" }),
-		Profiles: buildProfileViews(r.ByID, lookPath),
+		Profiles: views,
 		Issues:   issues,
 	}
 }
 
-// ResolveACPCommand returns the binary and arguments needed to launch the ACP
-// server for an agent using PATH-first detection and codex-acp npx fallback.
-func ResolveACPCommand(agent string, lookPath LookPathFunc) (bin string, args []string, viaFallback bool, err error) {
-	if lookPath == nil {
-		lookPath = exec.LookPath
-	}
-	norm := normalizeAgent(agent)
-	spec, ok := knownDrivers[norm]
-	if !ok {
-		p, lpErr := lookPath(norm)
-		if lpErr != nil {
-			return "", nil, false, protocol.Errorf(protocol.ErrDriverUnavailable, "agent binary %q not found in PATH", agent)
-		}
-		return p, nil, false, nil
-	}
-
-	avail, foundPath, fb, _ := probeDriver(spec, lookPath)
-	if !avail {
-		if spec.FallbackBinary != "" {
-			return "", nil, false, protocol.Errorf(protocol.ErrDriverUnavailable, "neither %q nor fallback %q found in PATH", spec.ACPBinary, spec.FallbackBinary)
-		}
-		return "", nil, false, protocol.Errorf(protocol.ErrDriverUnavailable, "%q not found in PATH", spec.ACPBinary)
-	}
-	if fb {
-		return foundPath, append([]string(nil), spec.FallbackArgs...), true, nil
-	}
-	return foundPath, append([]string(nil), spec.ACPArgs...), false, nil
-}
-
 func probeDriver(spec DriverCapability, lookPath LookPathFunc) (available bool, path string, viaFallback bool, hint string) {
 	if p, err := lookPath(spec.ACPBinary); err == nil && p != "" {
-		cmdHint := p
-		if len(spec.ACPArgs) > 0 {
-			cmdHint += " " + strings.Join(spec.ACPArgs, " ")
-		}
-		return true, p, false, cmdHint
+		return true, p, false, formatCmdHint(p, spec.ACPArgs)
 	}
 	if spec.FallbackBinary != "" {
 		if p, err := lookPath(spec.FallbackBinary); err == nil && p != "" {
-			cmdHint := p
-			if len(spec.FallbackArgs) > 0 {
-				cmdHint += " " + strings.Join(spec.FallbackArgs, " ")
-			}
-			return true, p, true, cmdHint
+			return true, p, true, formatCmdHint(p, spec.FallbackArgs)
 		}
 	}
 	return false, "", false, ""
+}
+
+func formatCmdHint(bin string, args []string) string {
+	if len(args) == 0 {
+		return bin
+	}
+	return bin + " " + strings.Join(args, " ")
+}
+
+func inspectProfile(id string, p Profile, lookPath LookPathFunc) (protocol.ProfileView, []protocol.ProfileIssue) {
+	view := protocol.ProfileView{
+		ID:       p.ID,
+		Agent:    p.Agent,
+		Model:    p.Model,
+		Thinking: p.Thinking,
+		BestFor:  p.BestFor,
+		Fallback: p.Fallback,
+		Source:   p.Source,
+	}
+	var issues []protocol.ProfileIssue
+	report := func(severity, code, message string) {
+		issues = append(issues, protocol.ProfileIssue{ProfileID: id, Severity: severity, Code: code, Message: message})
+	}
+	if strings.TrimSpace(p.Agent) == "" {
+		report("error", "missing_agent", fmt.Sprintf("profile %q must specify a non-empty agent", id))
+		return view, issues
+	}
+
+	thinking := strings.ToLower(strings.TrimSpace(p.Thinking))
+	spec, known := knownDrivers[p.Agent]
+	if !known {
+		if found, err := lookPath(p.Agent); err == nil && found != "" {
+			view.Available, view.CommandHint = true, found
+		} else {
+			report("error", "driver_unavailable", fmt.Sprintf("profile %q references unknown agent %q not found in PATH", id, p.Agent))
+		}
+		if thinking != "" {
+			view.Warnings = append(view.Warnings, fmt.Sprintf("driver %q does not declare thinking support", p.Agent))
+			report("warning", "thinking_unsupported", fmt.Sprintf("profile %q sets thinking=%q, but driver %q does not declare thinking support", id, p.Thinking, p.Agent))
+		}
+		return view, issues
+	}
+
+	avail, _, viaFB, hint := probeDriver(spec, lookPath)
+	view.Available, view.CommandHint = avail, hint
+	if !avail {
+		msg := fmt.Sprintf("driver %q (%s) not found in PATH", p.Agent, spec.ACPBinary)
+		if spec.FallbackBinary != "" {
+			msg = fmt.Sprintf("driver %q (%s) and fallback (%s) not found in PATH", p.Agent, spec.ACPBinary, spec.FallbackBinary)
+		}
+		report("error", "driver_unavailable", msg)
+	} else if viaFB {
+		view.Warnings = append(view.Warnings, fmt.Sprintf("using %s fallback for %s", spec.FallbackBinary, spec.ACPBinary))
+		report("warning", "driver_npx_fallback", fmt.Sprintf("%s not found in PATH; will fall back to `%s %s` (slower cold start)", spec.ACPBinary, spec.FallbackBinary, strings.Join(spec.FallbackArgs, " ")))
+	}
+
+	if thinking != "" {
+		if !spec.SupportsThinking {
+			view.Warnings = append(view.Warnings, fmt.Sprintf("driver %q does not support thinking=%q", p.Agent, p.Thinking))
+			report("warning", "thinking_unsupported", fmt.Sprintf("profile %q sets thinking=%q, which is not supported by driver %q and will be ignored", id, p.Thinking, p.Agent))
+		} else if len(spec.ThinkingLevels) > 0 && !spec.ThinkingLevels[thinking] {
+			view.Warnings = append(view.Warnings, fmt.Sprintf("unrecognized thinking level %q", p.Thinking))
+			report("warning", "thinking_unknown_level", fmt.Sprintf("profile %q sets unrecognized thinking level %q for driver %q", id, p.Thinking, p.Agent))
+		}
+	}
+	return view, issues
 }
 
 func buildProfileViews(profiles map[string]Profile, lookPath LookPathFunc) []protocol.ProfileView {
 	ids := sortedProfileIDs(profiles)
 	views := make([]protocol.ProfileView, 0, len(ids))
 	for _, id := range ids {
-		p := profiles[id]
-		view := protocol.ProfileView{
-			ID:       p.ID,
-			Agent:    p.Agent,
-			Model:    p.Model,
-			Thinking: p.Thinking,
-			BestFor:  p.BestFor,
-			Fallback: p.Fallback,
-			Source:   p.Source,
-		}
-		if spec, ok := knownDrivers[p.Agent]; ok {
-			avail, _, viaFB, hint := probeDriver(spec, lookPath)
-			view.Available = avail
-			view.CommandHint = hint
-			if viaFB {
-				view.Warnings = append(view.Warnings, fmt.Sprintf("using %s fallback for %s", spec.FallbackBinary, spec.ACPBinary))
-			}
-			if thinking := strings.ToLower(strings.TrimSpace(p.Thinking)); thinking != "" {
-				if !spec.SupportsThinking {
-					view.Warnings = append(view.Warnings, fmt.Sprintf("driver %q does not support thinking=%q", p.Agent, p.Thinking))
-				} else if len(spec.ThinkingLevels) > 0 && !spec.ThinkingLevels[thinking] {
-					view.Warnings = append(view.Warnings, fmt.Sprintf("unrecognized thinking level %q", p.Thinking))
-				}
-			}
-		} else if p.Agent != "" {
-			if found, err := lookPath(p.Agent); err == nil && found != "" {
-				view.Available = true
-				view.CommandHint = found
-			}
-			if strings.TrimSpace(p.Thinking) != "" {
-				view.Warnings = append(view.Warnings, fmt.Sprintf("driver %q does not declare thinking support", p.Agent))
-			}
-		}
+		view, _ := inspectProfile(id, profiles[id], lookPath)
 		views = append(views, view)
 	}
 	return views
@@ -505,8 +470,7 @@ func buildProfileViews(profiles map[string]Profile, lookPath LookPathFunc) []pro
 
 func hasFallbackCycle(profiles map[string]Profile, start string) bool {
 	seen := map[string]bool{start: true}
-	cur := profiles[start].Fallback
-	for cur != "" {
+	for cur := profiles[start].Fallback; cur != ""; {
 		if seen[cur] {
 			return true
 		}
@@ -521,40 +485,28 @@ func hasFallbackCycle(profiles map[string]Profile, start string) bool {
 }
 
 func sortedProfileIDs(m map[string]Profile) []string {
-	ids := make([]string, 0, len(m))
-	for id := range m {
-		ids = append(ids, id)
-	}
-	sort.Slice(ids, func(i, j int) bool {
-		if ids[i] == "self" {
-			return true
+	return slices.SortedFunc(maps.Keys(m), func(a, b string) int {
+		if a == b {
+			return 0
 		}
-		if ids[j] == "self" {
-			return false
+		if a == "self" {
+			return -1
 		}
-		return ids[i] < ids[j]
+		if b == "self" {
+			return 1
+		}
+		return cmp.Compare(a, b)
 	})
-	return ids
 }
 
 func normalizeIDList(items []string) []string {
 	seen := make(map[string]bool, len(items))
 	var out []string
 	for _, it := range items {
-		it = strings.TrimSpace(it)
-		if it == "" || seen[it] {
-			continue
+		if it = strings.TrimSpace(it); it != "" && !seen[it] {
+			seen[it] = true
+			out = append(out, it)
 		}
-		seen[it] = true
-		out = append(out, it)
 	}
 	return out
-}
-
-func toSet(items []string) map[string]bool {
-	s := make(map[string]bool, len(items))
-	for _, it := range items {
-		s[it] = true
-	}
-	return s
 }

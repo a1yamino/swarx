@@ -6,10 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -30,25 +30,12 @@ const (
 type ACPDriverOption func(*ACPDriver)
 
 // WithLookPath overrides PATH lookup for command resolution.
-func WithLookPath(fn LookPathFunc) ACPDriverOption {
-	return func(d *ACPDriver) {
-		d.lookPath = fn
-	}
-}
+func WithLookPath(fn LookPathFunc) ACPDriverOption { return func(d *ACPDriver) { d.lookPath = fn } }
 
 // WithTransportFactory replaces OS subprocess spawning with a custom Transport
 // factory (used by in-process tests and custom transports).
 func WithTransportFactory(fn TransportFactory) ACPDriverOption {
-	return func(d *ACPDriver) {
-		d.transportFactory = fn
-	}
-}
-
-// WithLogger configures the slog.Logger attached to underlying ACP connections.
-func WithLogger(l *slog.Logger) ACPDriverOption {
-	return func(d *ACPDriver) {
-		d.logger = l
-	}
+	return func(d *ACPDriver) { d.transportFactory = fn }
 }
 
 // ACPDriver implements Driver on top of github.com/coder/acp-go-sdk@v0.20.0.
@@ -56,15 +43,11 @@ type ACPDriver struct {
 	adapter          Adapter
 	lookPath         LookPathFunc
 	transportFactory TransportFactory
-	logger           *slog.Logger
 }
 
 // NewACPDriver creates an ACP Driver backed by adapter.
 func NewACPDriver(adapter Adapter, opts ...ACPDriverOption) *ACPDriver {
-	d := &ACPDriver{
-		adapter:  adapter,
-		lookPath: exec.LookPath,
-	}
+	d := &ACPDriver{adapter: adapter, lookPath: exec.LookPath}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(d)
@@ -77,9 +60,6 @@ func (d *ACPDriver) Name() string      { return d.adapter.Name() }
 func (d *ACPDriver) Aliases() []string { return d.adapter.Aliases() }
 func (d *ACPDriver) Kind() DriverKind  { return DriverKindACP }
 
-// Adapter returns the underlying Adapter for inspection or command resolution.
-func (d *ACPDriver) Adapter() Adapter { return d.adapter }
-
 // Open launches or connects to the ACP server, performs Initialize and
 // NewSession / LoadSession, and applies optional Model / Thinking config
 // options via standard ACP SetSessionConfigOption.
@@ -88,36 +68,18 @@ func (d *ACPDriver) Open(ctx context.Context, spec SessionSpec) (Session, error)
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "session cwd is required")
 	}
 
-	var (
-		transport Transport
-		err       error
-	)
-	if d.transportFactory != nil {
-		transport, err = d.transportFactory(ctx, spec)
-		if err != nil {
-			return nil, ClassifyError(d.Name(), err, "")
-		}
-	} else {
-		cmdSpec, resolveErr := d.adapter.ResolveCommand(d.lookPath)
-		if resolveErr != nil {
-			return nil, resolveErr
-		}
-		transport, err = startProcessTransport(cmdSpec, spec.Cwd, spec.Env)
-		if err != nil {
-			return nil, ClassifyError(d.Name(), err, "")
-		}
+	transport, err := openTransport(ctx, d.Name(), d.transportFactory, spec, func() (CommandSpec, error) {
+		return d.adapter.ResolveCommand(d.lookPath)
+	}, nil)
+	if err != nil {
+		return nil, err
 	}
 
 	s := &ACPSession{
 		sessionState: newSessionState(d.Name(), transport, spec),
 		adapter:      d.adapter,
 	}
-
-	bridge := &clientBridge{session: s}
-	conn := sdk.NewClientSideConnection(bridge, transport.Stdin(), transport.Stdout())
-	if d.logger != nil {
-		conn.SetLogger(d.logger)
-	}
+	conn := sdk.NewClientSideConnection(&clientBridge{session: s}, transport.Stdin(), transport.Stdout())
 	s.conn = conn
 
 	// Close s.done when the underlying ACP connection terminates.
@@ -129,15 +91,12 @@ func (d *ACPDriver) Open(ctx context.Context, spec SessionSpec) (Session, error)
 
 	fail := func(cause error) (Session, error) {
 		_ = s.Close()
-		return nil, ClassifyError(d.Name(), cause, transport.Stderr())
+		return nil, s.classifyErr(cause)
 	}
 
 	initResp, err := conn.Initialize(ctx, sdk.InitializeRequest{
 		ProtocolVersion: sdk.ProtocolVersionNumber,
-		ClientInfo: &sdk.Implementation{
-			Name:    clientInfoName,
-			Version: clientInfoVersion,
-		},
+		ClientInfo:      &sdk.Implementation{Name: clientInfoName, Version: clientInfoVersion},
 	})
 	if err != nil {
 		return fail(err)
@@ -154,41 +113,34 @@ func (d *ACPDriver) Open(ctx context.Context, spec SessionSpec) (Session, error)
 	s.caps = caps
 
 	mcpServers := buildMCPServers(spec.MCPServers)
-
 	if resumeID := strings.TrimSpace(spec.ResumeSessionID); resumeID != "" {
+		var rawOpts []sdk.SessionConfigOption
 		switch {
 		case caps.LoadSession:
 			resp, loadErr := conn.LoadSession(ctx, sdk.LoadSessionRequest{
-				SessionId:  sdk.SessionId(resumeID),
-				Cwd:        spec.Cwd,
-				McpServers: mcpServers,
+				SessionId: sdk.SessionId(resumeID), Cwd: spec.Cwd, McpServers: mcpServers,
 			})
 			if loadErr != nil {
 				return fail(loadErr)
 			}
-			s.sessionID = sdk.SessionId(resumeID)
-			s.setConfigOptions(convertConfigOptions(resp.ConfigOptions))
+			rawOpts = resp.ConfigOptions
 		case caps.ResumeSession:
 			resp, resErr := conn.ResumeSession(ctx, sdk.ResumeSessionRequest{
-				SessionId:  sdk.SessionId(resumeID),
-				Cwd:        spec.Cwd,
-				McpServers: mcpServers,
+				SessionId: sdk.SessionId(resumeID), Cwd: spec.Cwd, McpServers: mcpServers,
 			})
 			if resErr != nil {
 				return fail(resErr)
 			}
-			s.sessionID = sdk.SessionId(resumeID)
-			s.setConfigOptions(convertConfigOptions(resp.ConfigOptions))
+			rawOpts = resp.ConfigOptions
 		default:
 			_ = s.Close()
 			return nil, protocol.Errorf(protocol.ErrDriverUnavailable, "driver %q does not support session/load or session/resume", d.Name()).
 				WithDetails(map[string]any{"driver": d.Name(), "resume_unsupported": true})
 		}
+		s.sessionID = sdk.SessionId(resumeID)
+		s.setConfigOptions(convertConfigOptions(rawOpts))
 	} else {
-		resp, newErr := conn.NewSession(ctx, sdk.NewSessionRequest{
-			Cwd:        spec.Cwd,
-			McpServers: mcpServers,
-		})
+		resp, newErr := conn.NewSession(ctx, sdk.NewSessionRequest{Cwd: spec.Cwd, McpServers: mcpServers})
 		if newErr != nil {
 			return fail(newErr)
 		}
@@ -232,13 +184,11 @@ func (d *ACPDriver) Open(ctx context.Context, spec SessionSpec) (Session, error)
 		}
 	}
 	if spec.VerifySelection {
-		selected, _ := s.findConfigOption("model", s.adapter.ModelConfigID())
-		if selected.CurrentValue != spec.Model {
+		if selected, _ := s.findConfigOption("model", s.adapter.ModelConfigID()); selected.CurrentValue != spec.Model {
 			return fail(protocol.Errorf(protocol.ErrDriverUnavailable, "driver reported model %q after selecting %q", selected.CurrentValue, spec.Model))
 		}
 		if spec.Thinking != "" {
-			selected, _ := s.findConfigOption("thought_level", s.adapter.ThoughtConfigID())
-			if selected.CurrentValue != spec.Thinking {
+			if selected, _ := s.findConfigOption("thought_level", s.adapter.ThoughtConfigID()); selected.CurrentValue != spec.Thinking {
 				return fail(protocol.Errorf(protocol.ErrDriverUnavailable, "driver reported thinking %q after selecting %q", selected.CurrentValue, spec.Thinking))
 			}
 		}
@@ -264,14 +214,6 @@ type ACPSession struct {
 }
 
 func (s *ACPSession) NativeSessionID() string { return string(s.sessionID) }
-
-func (s *ACPSession) ConfigOptions() []ConfigOption {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]ConfigOption, len(s.configOptions))
-	copy(out, s.configOptions)
-	return out
-}
 
 // Prompt sends one user turn to the ACP session and returns the stop reason
 // plus accumulated streamed agent text.
@@ -302,12 +244,26 @@ func (s *ACPSession) Prompt(ctx context.Context, text string) (PromptResult, err
 	s.mu.Unlock()
 
 	if err != nil {
-		return PromptResult{Text: outText}, ClassifyError(s.driverName, err, s.transport.Stderr())
+		return PromptResult{Text: outText}, s.classifyErr(err)
 	}
-	return PromptResult{
-		StopReason: string(resp.StopReason),
-		Text:       outText,
-	}, nil
+	return PromptResult{StopReason: string(resp.StopReason), Text: outText}, nil
+}
+
+func (s *ACPSession) setConfigOption(ctx context.Context, configID, value string) ([]ConfigOption, error) {
+	resp, err := s.conn.SetSessionConfigOption(ctx, sdk.SetSessionConfigOptionRequest{
+		ValueId: &sdk.SetSessionConfigOptionValueId{
+			SessionId: s.sessionID,
+			ConfigId:  sdk.SessionConfigId(configID),
+			Value:     sdk.SessionConfigValueId(value),
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(resp.ConfigOptions) == 0 {
+		return nil, nil
+	}
+	return convertConfigOptions(resp.ConfigOptions), nil
 }
 
 // SetModel updates the session's active model via ACP SetSessionConfigOption
@@ -317,23 +273,16 @@ func (s *ACPSession) SetModel(ctx context.Context, model string) error {
 	if model == "" {
 		return nil
 	}
-	opt, found := s.findConfigOption(string(sdk.SessionConfigOptionCategoryModel), s.adapter.ModelConfigID())
 	configID := s.adapter.ModelConfigID()
-	if found {
+	if opt, found := s.findConfigOption(string(sdk.SessionConfigOptionCategoryModel), configID); found {
 		configID = opt.ID
 	}
-	resp, err := s.conn.SetSessionConfigOption(ctx, sdk.SetSessionConfigOptionRequest{
-		ValueId: &sdk.SetSessionConfigOptionValueId{
-			SessionId: s.sessionID,
-			ConfigId:  sdk.SessionConfigId(configID),
-			Value:     sdk.SessionConfigValueId(model),
-		},
-	})
+	opts, err := s.setConfigOption(ctx, configID, model)
 	if err != nil {
-		return ClassifyError(s.driverName, err, s.transport.Stderr())
+		return s.classifyErr(err)
 	}
-	if len(resp.ConfigOptions) > 0 {
-		s.setConfigOptions(convertConfigOptions(resp.ConfigOptions))
+	if len(opts) > 0 {
+		s.setConfigOptions(opts)
 	}
 	return nil
 }
@@ -343,7 +292,7 @@ func (s *ACPSession) selectForegroundModel(ctx context.Context, model string) er
 		return nil
 	}
 	if err := s.SetModel(ctx, model); err != nil {
-		classified := ClassifyError(s.driverName, err, s.transport.Stderr())
+		classified := s.classifyErr(err)
 		classified.Message = fmt.Sprintf("could not select foreground model %q: %s", model, classified.Message)
 		return classified
 	}
@@ -395,7 +344,7 @@ func (s *ACPSession) SetThinking(ctx context.Context, level string) error {
 	}
 	opt, found := s.findConfigOption(string(sdk.SessionConfigOptionCategoryThoughtLevel), s.adapter.ThoughtConfigID())
 	if !found {
-		s.recordWarning(fmt.Sprintf(
+		s.recordWarning(string(s.sessionID), fmt.Sprintf(
 			"driver %q does not advertise a thinking config option (expected category %q or id %q); requested thinking=%q will use driver default",
 			s.driverName, sdk.SessionConfigOptionCategoryThoughtLevel, s.adapter.ThoughtConfigID(), level,
 		))
@@ -403,30 +352,23 @@ func (s *ACPSession) SetThinking(ctx context.Context, level string) error {
 	}
 
 	if len(opt.Choices) > 0 && !choiceSupported(opt.Choices, level) {
-		supported := make([]string, 0, len(opt.Choices))
-		for _, ch := range opt.Choices {
-			supported = append(supported, ch.Value)
+		supported := make([]string, len(opt.Choices))
+		for i, ch := range opt.Choices {
+			supported[i] = ch.Value
 		}
-		s.recordWarning(fmt.Sprintf(
+		s.recordWarning(string(s.sessionID), fmt.Sprintf(
 			"driver %q option %q does not list thinking=%q (supported: %s)",
 			s.driverName, opt.ID, level, strings.Join(supported, ", "),
 		))
 	}
 
-	resp, err := s.conn.SetSessionConfigOption(ctx, sdk.SetSessionConfigOptionRequest{
-		ValueId: &sdk.SetSessionConfigOptionValueId{
-			SessionId: s.sessionID,
-			ConfigId:  sdk.SessionConfigId(opt.ID),
-			Value:     sdk.SessionConfigValueId(level),
-		},
-	})
+	opts, err := s.setConfigOption(ctx, opt.ID, level)
 	if err != nil {
-		// Record a clear warning if the driver rejects an unsupported thinking value.
-		s.recordWarning(fmt.Sprintf("driver %q rejected thinking=%q on config %q: %v", s.driverName, level, opt.ID, err))
-		return ClassifyError(s.driverName, err, s.transport.Stderr())
+		s.recordWarning(string(s.sessionID), fmt.Sprintf("driver %q rejected thinking=%q on config %q: %v", s.driverName, level, opt.ID, err))
+		return s.classifyErr(err)
 	}
-	if len(resp.ConfigOptions) > 0 {
-		s.setConfigOptions(convertConfigOptions(resp.ConfigOptions))
+	if len(opts) > 0 {
+		s.setConfigOptions(opts)
 	}
 	return nil
 }
@@ -442,23 +384,7 @@ func (s *ACPSession) Cancel(ctx context.Context) error {
 }
 
 // Close shuts down the transport and cancels any pending permission waits.
-func (s *ACPSession) Close() error {
-	var closeErr error
-	s.closeOnce.Do(func() {
-		s.cancelAllPermissions()
-		s.sessionCancel()
-		if s.transport != nil {
-			closeErr = s.transport.Close()
-		}
-	})
-	return closeErr
-}
-
-func (s *ACPSession) setConfigOptions(opts []ConfigOption) {
-	s.mu.Lock()
-	s.configOptions = opts
-	s.mu.Unlock()
-}
+func (s *ACPSession) Close() error { return s.close(nil) }
 
 func (s *ACPSession) findConfigOption(category, preferredID string) (ConfigOption, bool) {
 	s.mu.RLock()
@@ -480,20 +406,6 @@ func findConfigOption(options []ConfigOption, category, preferredID string) (Con
 	return ConfigOption{}, false
 }
 
-func (s *ACPSession) recordWarning(msg string) {
-	s.mu.Lock()
-	if !slices.Contains(s.warnings, msg) {
-		s.warnings = append(s.warnings, msg)
-	}
-	s.mu.Unlock()
-	s.emit(Event{
-		Type:      EventWarning,
-		SessionID: string(s.sessionID),
-		Timestamp: time.Now().UTC(),
-		Warning:   msg,
-	})
-}
-
 // clientBridge implements sdk.Client for a single ACPSession.
 type clientBridge struct {
 	session *ACPSession
@@ -508,19 +420,15 @@ func (b *clientBridge) RequestPermission(ctx context.Context, params sdk.Request
 			call, ok = s.lookupCodexMCPCall(string(params.ToolCall.ToolCallId))
 		}
 		if !ok || params.SessionId != s.sessionID {
-			s.recordWarning("Codex ACP approval cancelled because the request lacks a matching MCP tool identity.")
+			s.recordWarning(string(s.sessionID), "Codex ACP approval cancelled because the request lacks a matching MCP tool identity.")
 			return selectPermissionResponse(params.Options, PermissionResolution{Outcome: PermissionCancelled}), nil
 		}
 		norm = call
 	}
 
-	opts := make([]PermissionOptionView, 0, len(params.Options))
-	for _, o := range params.Options {
-		opts = append(opts, PermissionOptionView{
-			OptionID: string(o.OptionId),
-			Kind:     string(o.Kind),
-			Name:     o.Name,
-		})
+	opts := make([]PermissionOptionView, len(params.Options))
+	for i, o := range params.Options {
+		opts[i] = PermissionOptionView{OptionID: string(o.OptionId), Kind: string(o.Kind), Name: o.Name}
 	}
 
 	prompt := PermissionPrompt{
@@ -537,29 +445,17 @@ func (b *clientBridge) RequestPermission(ctx context.Context, params sdk.Request
 		return selectPermissionResponse(params.Options, PermissionResolution{Outcome: PermissionRejectOnce}), nil
 	}
 
-	permCtx, cancel := context.WithCancel(ctx)
-	key := fmt.Sprintf("%s:%d", prompt.ToolCallID, time.Now().UnixNano())
-	s.registerPermCancel(key, cancel)
-	defer func() {
-		s.unregisterPermCancel(key)
-		cancel()
-	}()
+	permCtx, release := s.withPermCancel(ctx, fmt.Sprintf("%s:%d", prompt.ToolCallID, time.Now().UnixNano()))
+	defer release()
 
-	// The callback context may outlive the session.
-	stop := context.AfterFunc(s.sessionCtx, cancel)
-	defer stop()
 	res, err := s.onPermission(permCtx, prompt)
-
 	if err != nil {
 		if errors.Is(err, context.Canceled) || permCtx.Err() != nil {
-			return sdk.RequestPermissionResponse{
-				Outcome: sdk.NewRequestPermissionOutcomeCancelled(),
-			}, nil
+			return sdk.RequestPermissionResponse{Outcome: sdk.NewRequestPermissionOutcomeCancelled()}, nil
 		}
 		// Non-cancellation error fails closed (reject once).
 		return selectPermissionResponse(params.Options, PermissionResolution{Outcome: PermissionRejectOnce}), nil
 	}
-
 	return selectPermissionResponse(params.Options, res), nil
 }
 
@@ -578,71 +474,54 @@ func (b *clientBridge) SessionUpdate(_ context.Context, params sdk.SessionNotifi
 			}
 			s.mu.Unlock()
 		}
-		event.Type = EventMessageChunk
-		event.Text = text
+		event.Type, event.Text = EventMessageChunk, text
 
 	case u.AgentThoughtChunk != nil:
-		event.Type = EventThoughtChunk
-		event.Text = contentBlockText(u.AgentThoughtChunk.Content)
+		event.Type, event.Text = EventThoughtChunk, contentBlockText(u.AgentThoughtChunk.Content)
 
 	case u.ToolCall != nil:
-		tcUpdate := sdk.ToolCallUpdate{
+		norm := s.adapter.NormalizeToolCall(sdk.ToolCallUpdate{
 			ToolCallId: u.ToolCall.ToolCallId,
 			Name:       sdk.PatchFromPtr(u.ToolCall.Name),
 			Kind:       sdk.PatchSet(u.ToolCall.Kind),
 			Title:      sdk.PatchSet(u.ToolCall.Title),
 			RawInput:   sdk.PatchSet(u.ToolCall.RawInput),
 			Locations:  sdk.PatchSet(u.ToolCall.Locations),
-		}
-		norm := s.adapter.NormalizeToolCall(tcUpdate)
+		})
 		if _, isCodex := s.adapter.(*CodexAdapter); isCodex && params.SessionId == s.sessionID {
 			if call, ok := normalizeCodexMCPCall(norm); ok {
 				norm = call
 				s.rememberCodexMCPCall(call)
 			}
 		}
-		event.Type = EventToolCall
-		event.ToolCall = &norm
-		event.ToolStatus = string(u.ToolCall.Status)
-		event.RawOutput = u.ToolCall.RawOutput
+		event.Type, event.ToolCall, event.ToolStatus, event.RawOutput = EventToolCall, &norm, string(u.ToolCall.Status), u.ToolCall.RawOutput
 
 	case u.ToolCallUpdate != nil:
-		tcUpdate := sdk.ToolCallUpdate{
+		norm := s.adapter.NormalizeToolCall(sdk.ToolCallUpdate{
 			ToolCallId: u.ToolCallUpdate.ToolCallId,
 			Name:       u.ToolCallUpdate.Name,
 			Kind:       u.ToolCallUpdate.Kind,
 			Title:      u.ToolCallUpdate.Title,
 			RawInput:   u.ToolCallUpdate.RawInput,
 			Locations:  u.ToolCallUpdate.Locations,
-		}
-		norm := s.adapter.NormalizeToolCall(tcUpdate)
-		var status string
-		if st, ok := u.ToolCallUpdate.Status.Value(); ok {
-			status = string(st)
-		}
-		if status == string(sdk.ToolCallStatusCompleted) || status == string(sdk.ToolCallStatusFailed) {
+		})
+		st, _ := u.ToolCallUpdate.Status.Value()
+		status := string(st)
+		if st == sdk.ToolCallStatusCompleted || st == sdk.ToolCallStatusFailed {
 			s.mu.Lock()
 			delete(s.codexMCPCalls, string(u.ToolCallUpdate.ToolCallId))
 			s.mu.Unlock()
 		}
-		var rawOut []byte
-		if ro, ok := u.ToolCallUpdate.RawOutput.Value(); ok {
-			rawOut = ro
-		}
-		event.Type = EventToolCallUpdate
-		event.ToolCall = &norm
-		event.ToolStatus = status
-		event.RawOutput = rawOut
+		rawOut, _ := u.ToolCallUpdate.RawOutput.Value()
+		event.Type, event.ToolCall, event.ToolStatus, event.RawOutput = EventToolCallUpdate, &norm, status, rawOut
 
 	case u.ConfigOptionUpdate != nil:
 		opts := convertConfigOptions(u.ConfigOptionUpdate.ConfigOptions)
 		s.setConfigOptions(opts)
-		event.Type = EventConfigUpdate
-		event.ConfigOptions = opts
+		event.Type, event.ConfigOptions = EventConfigUpdate, opts
 
 	case u.CurrentModeUpdate != nil:
-		event.Type = EventModeUpdate
-		event.ModeID = string(u.CurrentModeUpdate.CurrentModeId)
+		event.Type, event.ModeID = EventModeUpdate, string(u.CurrentModeUpdate.CurrentModeId)
 	default:
 		return nil
 	}
@@ -650,52 +529,38 @@ func (b *clientBridge) SessionUpdate(_ context.Context, params sdk.SessionNotifi
 	return nil
 }
 
-func (b *clientBridge) CompleteElicitation(context.Context, sdk.CompleteElicitationNotification) error {
-	return nil
-}
-
+func (b *clientBridge) CompleteElicitation(context.Context, sdk.CompleteElicitationNotification) error { return nil }
 func (b *clientBridge) CreateElicitation(context.Context, sdk.CreateElicitationRequest) (sdk.CreateElicitationResponse, error) {
 	return sdk.CreateElicitationResponse{}, sdk.NewMethodNotFound(sdk.ClientMethodElicitationCreate)
 }
-
 func (b *clientBridge) ReadTextFile(context.Context, sdk.ReadTextFileRequest) (sdk.ReadTextFileResponse, error) {
 	return sdk.ReadTextFileResponse{}, sdk.NewMethodNotFound(sdk.ClientMethodFsReadTextFile)
 }
-
 func (b *clientBridge) WriteTextFile(context.Context, sdk.WriteTextFileRequest) (sdk.WriteTextFileResponse, error) {
 	return sdk.WriteTextFileResponse{}, sdk.NewMethodNotFound(sdk.ClientMethodFsWriteTextFile)
 }
-
 func (b *clientBridge) CreateTerminal(context.Context, sdk.CreateTerminalRequest) (sdk.CreateTerminalResponse, error) {
 	return sdk.CreateTerminalResponse{}, sdk.NewMethodNotFound(sdk.ClientMethodTerminalCreate)
 }
-
 func (b *clientBridge) KillTerminal(context.Context, sdk.KillTerminalRequest) (sdk.KillTerminalResponse, error) {
 	return sdk.KillTerminalResponse{}, sdk.NewMethodNotFound(sdk.ClientMethodTerminalKill)
 }
-
 func (b *clientBridge) TerminalOutput(context.Context, sdk.TerminalOutputRequest) (sdk.TerminalOutputResponse, error) {
 	return sdk.TerminalOutputResponse{}, sdk.NewMethodNotFound(sdk.ClientMethodTerminalOutput)
 }
-
 func (b *clientBridge) ReleaseTerminal(context.Context, sdk.ReleaseTerminalRequest) (sdk.ReleaseTerminalResponse, error) {
 	return sdk.ReleaseTerminalResponse{}, sdk.NewMethodNotFound(sdk.ClientMethodTerminalRelease)
 }
-
 func (b *clientBridge) WaitForTerminalExit(context.Context, sdk.WaitForTerminalExitRequest) (sdk.WaitForTerminalExitResponse, error) {
 	return sdk.WaitForTerminalExitResponse{}, sdk.NewMethodNotFound(sdk.ClientMethodTerminalWaitForExit)
 }
 
 func selectPermissionResponse(options []sdk.PermissionOption, res PermissionResolution) sdk.RequestPermissionResponse {
 	if res.Outcome == PermissionCancelled {
-		return sdk.RequestPermissionResponse{
-			Outcome: sdk.NewRequestPermissionOutcomeCancelled(),
-		}
+		return sdk.RequestPermissionResponse{Outcome: sdk.NewRequestPermissionOutcomeCancelled()}
 	}
 	if strings.TrimSpace(res.OptionID) != "" {
-		return sdk.RequestPermissionResponse{
-			Outcome: sdk.NewRequestPermissionOutcomeSelected(sdk.PermissionOptionId(res.OptionID)),
-		}
+		return sdk.RequestPermissionResponse{Outcome: sdk.NewRequestPermissionOutcomeSelected(sdk.PermissionOptionId(res.OptionID))}
 	}
 
 	var preferredKinds []sdk.PermissionOptionKind
@@ -713,16 +578,12 @@ func selectPermissionResponse(options []sdk.PermissionOption, res PermissionReso
 	for _, want := range preferredKinds {
 		for _, o := range options {
 			if o.Kind == want {
-				return sdk.RequestPermissionResponse{
-					Outcome: sdk.NewRequestPermissionOutcomeSelected(o.OptionId),
-				}
+				return sdk.RequestPermissionResponse{Outcome: sdk.NewRequestPermissionOutcomeSelected(o.OptionId)}
 			}
 		}
 	}
 	// If the server offered no matching option, cancel rather than guessing allow.
-	return sdk.RequestPermissionResponse{
-		Outcome: sdk.NewRequestPermissionOutcomeCancelled(),
-	}
+	return sdk.RequestPermissionResponse{Outcome: sdk.NewRequestPermissionOutcomeCancelled()}
 }
 
 func buildMCPServers(configs []MCPServerConfig) []sdk.McpServer {
@@ -737,12 +598,7 @@ func buildMCPServers(configs []MCPServerConfig) []sdk.McpServer {
 			env = append(env, sdk.EnvVariable{Name: k, Value: v})
 		}
 		out = append(out, sdk.McpServer{
-			Stdio: &sdk.McpServerStdio{
-				Name:    cfg.Name,
-				Command: cfg.Command,
-				Args:    args,
-				Env:     env,
-			},
+			Stdio: &sdk.McpServerStdio{Name: cfg.Name, Command: cfg.Command, Args: args, Env: env},
 		})
 	}
 	return out
@@ -751,48 +607,34 @@ func buildMCPServers(configs []MCPServerConfig) []sdk.McpServer {
 func convertConfigOptions(raw []sdk.SessionConfigOption) []ConfigOption {
 	out := make([]ConfigOption, 0, len(raw))
 	for _, item := range raw {
-		if item.Select != nil {
+		switch {
+		case item.Select != nil:
 			sel := item.Select
-			opt := ConfigOption{
-				ID:           string(sel.Id),
-				Name:         sel.Name,
-				CurrentValue: string(sel.CurrentValue),
-			}
+			opt := ConfigOption{ID: string(sel.Id), Name: sel.Name, CurrentValue: string(sel.CurrentValue)}
 			if sel.Category != nil {
 				opt.Category = string(*sel.Category)
 			}
-			if sel.Options.Ungrouped != nil {
-				for _, ch := range *sel.Options.Ungrouped {
-					c := ConfigChoice{Value: string(ch.Value), Name: ch.Name}
+			appendChoices := func(group string, list []sdk.SessionConfigSelectOption) {
+				for _, ch := range list {
+					c := ConfigChoice{Value: string(ch.Value), Name: ch.Name, Group: group}
 					if ch.Description != nil {
 						c.Description = *ch.Description
 					}
 					opt.Choices = append(opt.Choices, c)
 				}
 			}
+			if sel.Options.Ungrouped != nil {
+				appendChoices("", *sel.Options.Ungrouped)
+			}
 			if sel.Options.Grouped != nil {
 				for _, grp := range *sel.Options.Grouped {
-					for _, ch := range grp.Options {
-						c := ConfigChoice{Value: string(ch.Value), Name: ch.Name, Group: grp.Name}
-						if ch.Description != nil {
-							c.Description = *ch.Description
-						}
-						opt.Choices = append(opt.Choices, c)
-					}
+					appendChoices(grp.Name, grp.Options)
 				}
 			}
 			out = append(out, opt)
-		} else if item.Boolean != nil {
+		case item.Boolean != nil:
 			b := item.Boolean
-			val := "false"
-			if b.CurrentValue {
-				val = "true"
-			}
-			opt := ConfigOption{
-				ID:           string(b.Id),
-				Name:         b.Name,
-				CurrentValue: val,
-			}
+			opt := ConfigOption{ID: string(b.Id), Name: b.Name, CurrentValue: strconv.FormatBool(b.CurrentValue)}
 			if b.Category != nil {
 				opt.Category = string(*b.Category)
 			}
@@ -803,12 +645,7 @@ func convertConfigOptions(raw []sdk.SessionConfigOption) []ConfigOption {
 }
 
 func choiceSupported(choices []ConfigChoice, value string) bool {
-	for _, ch := range choices {
-		if ch.Value == value {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(choices, func(ch ConfigChoice) bool { return ch.Value == value })
 }
 
 func contentBlockText(cb sdk.ContentBlock) string {
@@ -832,12 +669,11 @@ type processTransport struct {
 func startProcessTransport(cmdSpec CommandSpec, cwd string, extraEnv map[string]string) (*processTransport, error) {
 	cmd := exec.Command(cmdSpec.Binary, cmdSpec.Args...)
 	cmd.Dir = cwd
-	env := append([]string(nil), os.Environ()...)
-	for k, v := range cmdSpec.Env {
-		env = append(env, k+"="+v)
-	}
-	for k, v := range extraEnv {
-		env = append(env, k+"="+v)
+	env := os.Environ()
+	for _, m := range []map[string]string{cmdSpec.Env, extraEnv} {
+		for k, v := range m {
+			env = append(env, k+"="+v)
+		}
 	}
 	cmd.Env = env
 
@@ -850,7 +686,7 @@ func startProcessTransport(cmdSpec CommandSpec, cwd string, extraEnv map[string]
 		_ = stdin.Close()
 		return nil, err
 	}
-	stderrBuf := newBoundedBuffer(maxStderrBytes)
+	stderrBuf := &boundedBuffer{max: maxStderrBytes}
 	cmd.Stderr = stderrBuf
 
 	if err := cmd.Start(); err != nil {
@@ -859,11 +695,7 @@ func startProcessTransport(cmdSpec CommandSpec, cwd string, extraEnv map[string]
 	}
 
 	pt := &processTransport{
-		cmd:       cmd,
-		stdin:     stdin,
-		stdout:    stdout,
-		stderrBuf: stderrBuf,
-		waitDone:  make(chan struct{}),
+		cmd: cmd, stdin: stdin, stdout: stdout, stderrBuf: stderrBuf, waitDone: make(chan struct{}),
 	}
 	go func() {
 		_ = cmd.Wait()
@@ -904,16 +736,11 @@ type boundedBuffer struct {
 	max int
 }
 
-func newBoundedBuffer(max int) *boundedBuffer {
-	return &boundedBuffer{max: max}
-}
-
 func (b *boundedBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	n := len(p)
-	if b.buf.Len()+len(p) > b.max {
-		excess := b.buf.Len() + len(p) - b.max
+	if excess := b.buf.Len() + len(p) - b.max; excess > 0 {
 		if excess >= b.buf.Len() {
 			b.buf.Reset()
 		} else {

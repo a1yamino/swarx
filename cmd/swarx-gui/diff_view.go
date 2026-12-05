@@ -398,10 +398,7 @@ func (w *Workbench) renderDiffTab(c *ui.Context) {
 			}
 
 			if selectedBranch && preview.loading {
-				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Spinner(c)
-					ui.Text(c, "正在读取分支 Diff…").TextColor(t.TextMuted).FontSize(11.5)
-				})
+				swarxLoadingRow(c, "正在读取分支 Diff…").Padding(0)
 				return
 			}
 			if selectedBranch && preview.problem != "" {
@@ -446,31 +443,9 @@ func (w *Workbench) renderDiffTab(c *ui.Context) {
 							Disabled(w.diffRejectPending).
 							Grow(1)
 						rejectDisabled := w.diffRejectPending || strings.TrimSpace(w.diffRejectDraft) == ""
-						rejectBtn := ui.ButtonBase(c.Key("diff-reject-send")).
-							Label("发送打回意见").
-							Padding(5, 9).Radius(7).
-							Disabled(rejectDisabled)
-						rejBg := p.DangerTint
-						rejBorder := t.Danger.Alpha(0.28)
-						rejFg := t.Danger
-						switch {
-						case rejectDisabled:
-							rejBg = p.SurfaceSubtle
-							rejBorder = p.Hairline
-							rejFg = t.TextMuted
-						case rejectBtn.Pressed():
-							rejBg = t.Danger.Alpha(0.28)
-						case rejectBtn.Hovered():
-							rejBg = t.Danger.Alpha(0.22)
-						}
-						rejBg = swarxAnimateColor(c, rejectBtn, "rej-bg", rejBg)
-						rejBorder = swarxAnimateColor(c, rejectBtn, "rej-bd", rejBorder)
-						rejFg = swarxAnimateColor(c, rejectBtn, "rej-fg", rejFg)
-						rejectBtn.Background(rejBg).Border(1, rejBorder)
-						swarxApplyPressScale(c, rejectBtn)
-						rejectBtn.Children(func() {
-							ui.Text(c, "打回修改").FontSize(11).FontWeight(500).SingleLine().TextColor(rejFg)
-						})
+						rejectBtn := swarxTintedButton(c.Key("diff-reject-send"), "打回修改",
+							pickColor(rejectDisabled, t.TextMuted, t.Danger), pickColor(rejectDisabled, p.SurfaceSubtle, p.DangerTint), 7, 5, 9, rejectDisabled).
+							Label("发送打回意见")
 						if rejectBtn.Clicked() || in.Submitted() {
 							w.sendDiffRejection(w.uiTaskID, targetWorker, branchName, headSHA, w.diffRejectDraft)
 						}
@@ -524,22 +499,8 @@ func (w *Workbench) renderDiffFileList(c *ui.Context, scope string, diffs []prot
 									if file.Markdown != "" {
 										chipLabel = fmt.Sprintf("%s (+%d/-%d)", file.Path, file.Added, file.Deleted)
 									}
-									chip := ui.ButtonBase(dc.Key(fmt.Sprintf("chip-%d", fi))).
-										Label(chipLabel).
-										Padding(2, 7).Radius(5)
-									chipBg := p.SurfaceSubtle
-									chipBorder := p.Hairline
-									if chip.Pressed() {
-										chipBg = t.SurfacePressed
-										chipBorder = p.BorderStrong
-									} else if chip.Hovered() {
-										chipBg = t.SurfaceHover
-										chipBorder = p.BorderStrong
-									}
-									chip.Background(swarxAnimateColor(dc, chip, "chip-bg", chipBg)).
-										Border(1, swarxAnimateColor(dc, chip, "chip-bd", chipBorder))
-									swarxApplyPressScale(dc, chip)
-									chip.Children(func() {
+									chip, _ := swarxInteractiveChip(dc.Key(fmt.Sprintf("chip-%d", fi)), p, chipLabel, false)
+									chip.Padding(2, 7).Radius(5).Children(func() {
 										ui.Text(dc, chipLabel).Font("monospace").FontSize(10.5).SingleLine().TextColor(t.Text)
 									})
 									if chip.Clicked() {

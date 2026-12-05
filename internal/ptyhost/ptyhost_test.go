@@ -1,12 +1,15 @@
 package ptyhost
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,27 +28,17 @@ func TestRingBufferWrapAndCopy(t *testing.T) {
 	if got := rb.Bytes(); got != nil {
 		t.Fatalf("empty ring returned %q, want nil", got)
 	}
-
-	rb.Write([]byte("abcd"))
-	if got := string(rb.Bytes()); got != "abcd" {
-		t.Fatalf("partial write = %q, want abcd", got)
+	for _, tc := range []struct{ write, want string }{
+		{"abcd", "abcd"},
+		{"efgh", "abcdefgh"},
+		{"123", "defgh123"},
+		{"0123456789XY", "456789XY"},
+	} {
+		rb.Write([]byte(tc.write))
+		if got := string(rb.Bytes()); got != tc.want {
+			t.Fatalf("after Write(%q) = %q, want %q", tc.write, got, tc.want)
+		}
 	}
-
-	rb.Write([]byte("efgh"))
-	if got := string(rb.Bytes()); got != "abcdefgh" {
-		t.Fatalf("exact full write = %q, want abcdefgh", got)
-	}
-
-	rb.Write([]byte("123"))
-	if got := string(rb.Bytes()); got != "defgh123" {
-		t.Fatalf("wrapped write = %q, want defgh123", got)
-	}
-
-	rb.Write([]byte("0123456789XY"))
-	if got := string(rb.Bytes()); got != "456789XY" {
-		t.Fatalf("oversized write = %q, want 456789XY", got)
-	}
-
 	rb.Reset()
 	if got := rb.Bytes(); got != nil {
 		t.Fatalf("after Reset got %q, want nil", got)
@@ -59,8 +52,13 @@ type testPipeConn struct {
 	closed bool
 }
 
-func newTestPipeConn() *testPipeConn {
-	return &testPipeConn{notify: make(chan struct{}, 1)}
+func newTestPipeConn() *testPipeConn { return &testPipeConn{notify: make(chan struct{}, 1)} }
+
+func (p *testPipeConn) signal() {
+	select {
+	case p.notify <- struct{}{}:
+	default:
+	}
 }
 
 func (p *testPipeConn) push(b []byte) {
@@ -70,10 +68,7 @@ func (p *testPipeConn) push(b []byte) {
 	p.mu.Lock()
 	p.buf.Write(b)
 	p.mu.Unlock()
-	select {
-	case p.notify <- struct{}{}:
-	default:
-	}
+	p.signal()
 }
 
 func (p *testPipeConn) Read(dst []byte) (int, error) {
@@ -84,11 +79,11 @@ func (p *testPipeConn) Read(dst []byte) (int, error) {
 			p.mu.Unlock()
 			return n, err
 		}
-		if p.closed {
-			p.mu.Unlock()
+		closed := p.closed
+		p.mu.Unlock()
+		if closed {
 			return 0, io.EOF
 		}
-		p.mu.Unlock()
 		<-p.notify
 	}
 }
@@ -99,10 +94,7 @@ func (p *testPipeConn) Close() error {
 	p.mu.Lock()
 	p.closed = true
 	p.mu.Unlock()
-	select {
-	case p.notify <- struct{}{}:
-	default:
-	}
+	p.signal()
 	return nil
 }
 
@@ -117,132 +109,161 @@ func waitUntil(t *testing.T, timeout time.Duration, desc string, fn func() bool)
 	}
 }
 
+func writeInput(t *testing.T, w interface{ WriteInput([]byte) (int, error) }, data string) {
+	t.Helper()
+	if _, err := w.WriteInput([]byte(data)); err != nil {
+		t.Fatalf("WriteInput(%q): %v", data, err)
+	}
+}
+
+func startTestShell(t *testing.T, mgr *Manager, ps1 string, opts StartOptions) *Session {
+	t.Helper()
+	if opts.Command == "" {
+		opts.Command = "/bin/sh"
+	}
+	if opts.Env == nil {
+		opts.Env = map[string]string{}
+	}
+	if ps1 != "" {
+		opts.Env["PS1"] = ps1
+		opts.Env["ENV"] = ""
+	}
+	sess, err := mgr.Start(opts)
+	testutil.NoError(t, err, "mgr.Start")
+	return sess
+}
+
+type testMirror struct {
+	client   *Client
+	term     *terminal.Terminal
+	done     chan struct{}
+	exitedCh chan int
+
+	mu       sync.Mutex
+	order    []protocol.PTYFrameType
+	lastSize [4]int
+}
+
+func attachTestMirror(t *testing.T, sess *Session) *testMirror {
+	t.Helper()
+	c, err := sess.Attach(AttachModeMirror)
+	testutil.NoError(t, err, "Attach mirror")
+	pipe := newTestPipeConn()
+	term, err := terminal.New(terminal.Options{Conn: pipe, ResizeByConn: true, NoExitMessage: true})
+	testutil.NoError(t, err, "client terminal")
+
+	tm := &testMirror{client: c, term: term, done: make(chan struct{}), exitedCh: make(chan int, 1)}
+	go func() {
+		defer close(tm.done)
+		for f := range c.Frames() {
+			tm.mu.Lock()
+			tm.order = append(tm.order, f.Type)
+			tm.mu.Unlock()
+			switch f.Type {
+			case protocol.PTYFrameResize:
+				term.ResizePixels(f.Cols, f.Rows, f.CellW, f.CellH)
+				tm.mu.Lock()
+				tm.lastSize = [4]int{f.Cols, f.Rows, f.CellW, f.CellH}
+				tm.mu.Unlock()
+			case protocol.PTYFrameMirrorFrame:
+				pipe.push(f.Data)
+			case protocol.PTYFrameExited:
+				if f.ExitCode != nil {
+					tm.exitedCh <- *f.ExitCode
+				}
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		_ = c.Close()
+		<-tm.done
+		_ = term.Close()
+	})
+	return tm
+}
+
+func dialAttach(ctx context.Context, dialFn func(context.Context) (net.Conn, error), sessionID string, mode AttachMode) (*FrameConn, error) {
+	conn, err := dialFn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	target := fmt.Sprintf("%s/%s/attach?mode=%s", protocol.PathPTYSessions, url.PathEscape(sessionID), url.QueryEscape(string(mode)))
+	if _, err := fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: swarxd\r\nConnection: Upgrade\r\nUpgrade: %s\r\n\r\n", target, UpgradeProtocol); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	br := bufio.NewReader(conn)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	resp, err := http.ReadResponse(br, req)
+	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		_ = conn.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("unexpected attach upgrade status %d", resp.StatusCode)
+	}
+	return NewFrameConn(conn, br), nil
+}
+
 func TestSessionMirrorAttachDetachReattach(t *testing.T) {
 	mgr := NewManager()
 	defer mgr.Shutdown()
 
-	sess, err := mgr.Start(StartOptions{
-		WorkspaceID: "ws_1",
-		TaskID:      "task_1",
-		Command:     "/bin/sh",
-		Env:         map[string]string{"PS1": "HOST$ ", "ENV": ""},
-		Cols:        80,
-		Rows:        24,
-	})
-	testutil.NoError(t, err, "mgr.Start failed")
-
-	// Client 1 attaches in Mirror mode and feeds a real Ghostty client terminal
-	// configured with ResizeByConn: true.
-	c1, err := sess.Attach(AttachModeMirror)
-	testutil.NoError(t, err, "Attach #1 failed")
-
-	pipe1 := newTestPipeConn()
-	term1, err := terminal.New(terminal.Options{Conn: pipe1, ResizeByConn: true, NoExitMessage: true})
-	testutil.NoError(t, err, "client terminal #1 failed")
-
-	var (
-		mu1        sync.Mutex
-		order1     []protocol.PTYFrameType
-		lastSize1  [4]int
-		sawResize2 bool
-	)
-	pumpDone1 := make(chan struct{})
-	go func() {
-		defer close(pumpDone1)
-		for f := range c1.Frames() {
-			mu1.Lock()
-			order1 = append(order1, f.Type)
-			mu1.Unlock()
-			switch f.Type {
-			case protocol.PTYFrameResize:
-				term1.ResizePixels(f.Cols, f.Rows, f.CellW, f.CellH)
-				mu1.Lock()
-				lastSize1 = [4]int{f.Cols, f.Rows, f.CellW, f.CellH}
-				if f.Cols == 104 && f.Rows == 30 {
-					sawResize2 = true
-				}
-				mu1.Unlock()
-			case protocol.PTYFrameMirrorFrame:
-				pipe1.push(f.Data)
-			}
-		}
-	}()
+	sess := startTestShell(t, mgr, "HOST$ ", StartOptions{WorkspaceID: "ws_1", TaskID: "task_1"})
+	m1 := attachTestMirror(t, sess)
 
 	waitUntil(t, 8*time.Second, "initial shell prompt in mirror #1", func() bool {
-		return strings.Contains(term1.Text(), "HOST$")
+		return strings.Contains(m1.term.Text(), "HOST$")
 	})
-
-	mu1.Lock()
-	if len(order1) < 2 || order1[0] != protocol.PTYFrameResize || order1[1] != protocol.PTYFrameMirrorFrame {
-		t.Fatalf("expected in-band resize before first mirror frame, got order %v", order1)
+	m1.mu.Lock()
+	if len(m1.order) < 2 || m1.order[0] != protocol.PTYFrameResize || m1.order[1] != protocol.PTYFrameMirrorFrame {
+		t.Fatalf("expected in-band resize before first mirror frame, got order %v", m1.order)
 	}
-	mu1.Unlock()
+	m1.mu.Unlock()
 
-	if _, err := c1.WriteInput([]byte("printf '中文镜像测试_OK\\n'\n")); err != nil {
-		t.Fatalf("WriteInput failed: %v", err)
-	}
+	writeInput(t, m1.client, "printf '中文镜像测试_OK\\n'\n")
 	waitUntil(t, 8*time.Second, "chinese output on mirror #1", func() bool {
-		return strings.Contains(term1.Text(), "中文镜像测试_OK")
+		return strings.Contains(m1.term.Text(), "中文镜像测试_OK")
 	})
 
 	// ResizePixels must emit in-band PTYFrameResize before emitting new-size Mirror frames.
-	testutil.NoError(t, c1.Resize(104, 30, 9, 18), "Resize failed")
+	testutil.NoError(t, m1.client.Resize(104, 30, 9, 18), "Resize")
 	waitUntil(t, 5*time.Second, "in-band resize 104x30", func() bool {
-		mu1.Lock()
-		defer mu1.Unlock()
-		return sawResize2 && lastSize1 == [4]int{104, 30, 9, 18}
+		m1.mu.Lock()
+		defer m1.mu.Unlock()
+		return m1.lastSize == [4]int{104, 30, 9, 18}
 	})
-	if cols, rows := term1.Size(); cols != 104 || rows != 30 {
+	if cols, rows := m1.term.Size(); cols != 104 || rows != 30 {
 		t.Fatalf("client term1 size = %dx%d, want 104x30", cols, rows)
 	}
 
 	// Detach client 1: underlying PTY process MUST stay alive.
-	_ = c1.Close()
-	<-pumpDone1
-	_ = term1.Close()
+	_ = m1.client.Close()
+	<-m1.done
 	time.Sleep(60 * time.Millisecond)
 	if !sess.IsAlive() {
 		t.Fatal("closing mirror client killed underlying PTY process")
 	}
 
 	// Background TUI draws while no client is attached.
-	sess.FeedVT([]byte("\x1b[2;1H\x1b[33m[后台继续]\x1b[0m 相对光标重绘_PASS\r\n"))
+	sess.feedOutput([]byte("\x1b[2;1H\x1b[33m[后台继续]\x1b[0m 相对光标重绘_PASS\r\n"), false)
 
 	// Client 2 attaches and receives exact server size + complete mirrored state.
-	c2, err := sess.Attach(AttachModeMirror)
-	testutil.NoError(t, err, "Attach #2 failed")
-	defer c2.Close()
-
-	pipe2 := newTestPipeConn()
-	term2, err := terminal.New(terminal.Options{Conn: pipe2, ResizeByConn: true, NoExitMessage: true})
-	testutil.NoError(t, err, "client terminal #2 failed")
-	defer term2.Close()
-
-	go func() {
-		for f := range c2.Frames() {
-			switch f.Type {
-			case protocol.PTYFrameResize:
-				term2.ResizePixels(f.Cols, f.Rows, f.CellW, f.CellH)
-			case protocol.PTYFrameMirrorFrame:
-				pipe2.push(f.Data)
-			}
-		}
-	}()
-
+	m2 := attachTestMirror(t, sess)
 	waitUntil(t, 8*time.Second, "reattached mirror #2 state", func() bool {
-		txt := term2.Text()
+		txt := m2.term.Text()
 		return strings.Contains(txt, "中文镜像测试_OK") && strings.Contains(txt, "相对光标重绘_PASS")
 	})
-	if cols, rows := term2.Size(); cols != 104 || rows != 30 {
+	if cols, rows := m2.term.Size(); cols != 104 || rows != 30 {
 		t.Fatalf("reattached client term2 size = %dx%d, want 104x30", cols, rows)
 	}
 
-	// Interactive input still works on reattached session.
-	if _, err := c2.WriteInput([]byte("echo REATTACH_INPUT_OK\n")); err != nil {
-		t.Fatalf("WriteInput on #2 failed: %v", err)
-	}
+	writeInput(t, m2.client, "echo REATTACH_INPUT_OK\n")
 	waitUntil(t, 8*time.Second, "reattached input output", func() bool {
-		return strings.Contains(term2.Text(), "REATTACH_INPUT_OK")
+		return strings.Contains(m2.term.Text(), "REATTACH_INPUT_OK")
 	})
 }
 
@@ -250,56 +271,30 @@ func TestSessionMode2026SyncOutputDueFlush(t *testing.T) {
 	mgr := NewManager()
 	defer mgr.Shutdown()
 
-	sess, err := mgr.Start(StartOptions{
-		Command: "/bin/sh",
-		Env:     map[string]string{"PS1": "SYNC$ ", "ENV": ""},
-		Cols:    80,
-		Rows:    24,
-	})
-	testutil.NoError(t, err, "mgr.Start failed")
-
-	c, err := sess.Attach(AttachModeMirror)
-	testutil.NoError(t, err, "Attach failed")
-	defer c.Close()
-
-	pipe := newTestPipeConn()
-	term, err := terminal.New(terminal.Options{Conn: pipe, ResizeByConn: true, NoExitMessage: true})
-	testutil.NoError(t, err, "client terminal failed")
-	defer term.Close()
-
-	go func() {
-		for f := range c.Frames() {
-			switch f.Type {
-			case protocol.PTYFrameResize:
-				term.ResizePixels(f.Cols, f.Rows, f.CellW, f.CellH)
-			case protocol.PTYFrameMirrorFrame:
-				pipe.push(f.Data)
-			}
-		}
-	}()
+	sess := startTestShell(t, mgr, "SYNC$ ", StartOptions{})
+	m := attachTestMirror(t, sess)
 
 	waitUntil(t, 5*time.Second, "initial sync prompt", func() bool {
-		return strings.Contains(term.Text(), "SYNC$")
+		return strings.Contains(m.term.Text(), "SYNC$")
 	})
 
 	// Hold synchronized output (mode 2026): frame must be held back until released.
-	sess.FeedVT([]byte("\x1b[?2026hSYNC_PART_A_"))
+	sess.feedOutput([]byte("\x1b[?2026hSYNC_PART_A_"), false)
 	time.Sleep(120 * time.Millisecond)
-	if strings.Contains(term.Text(), "SYNC_PART_A_") {
-		t.Fatalf("expected mirror frame to be held while mode 2026 is active, got %q", term.Text())
+	if strings.Contains(m.term.Text(), "SYNC_PART_A_") {
+		t.Fatalf("expected mirror frame held while mode 2026 active, got %q", m.term.Text())
 	}
 
 	// Release synchronized output: both parts flush immediately.
-	sess.FeedVT([]byte("SYNC_PART_B\x1b[?2026l\r\n"))
+	sess.feedOutput([]byte("SYNC_PART_B\x1b[?2026l\r\n"), false)
 	waitUntil(t, 5*time.Second, "released mode 2026 batch", func() bool {
-		return strings.Contains(term.Text(), "SYNC_PART_A_SYNC_PART_B")
+		return strings.Contains(m.term.Text(), "SYNC_PART_A_SYNC_PART_B")
 	})
 
-	// Unreleased mode 2026 hold must still flush automatically via the due retry
-	// timer once Ghostty's 1-second hold limit expires.
-	sess.FeedVT([]byte("\x1b[?2026hSYNC_TIMEOUT_AUTORELEASE\r\n"))
+	// Unreleased mode 2026 hold must still flush automatically via the due retry timer.
+	sess.feedOutput([]byte("\x1b[?2026hSYNC_TIMEOUT_AUTORELEASE\r\n"), false)
 	waitUntil(t, 4*time.Second, "due timer flush after 1s hold", func() bool {
-		return strings.Contains(term.Text(), "SYNC_TIMEOUT_AUTORELEASE")
+		return strings.Contains(m.term.Text(), "SYNC_TIMEOUT_AUTORELEASE")
 	})
 }
 
@@ -307,30 +302,19 @@ func TestSessionRawAttachRingBufferAndDetach(t *testing.T) {
 	mgr := NewManager()
 	defer mgr.Shutdown()
 
-	sess, err := mgr.Start(StartOptions{
-		Command: "/bin/sh",
-		Env:     map[string]string{"PS1": "RAW$ ", "ENV": ""},
-		Cols:    80,
-		Rows:    24,
-	})
-	testutil.NoError(t, err, "mgr.Start failed")
-
-	if _, err := sess.WriteInput([]byte("echo BEFORE_RAW_ATTACH\n")); err != nil {
-		t.Fatalf("WriteInput failed: %v", err)
-	}
+	sess := startTestShell(t, mgr, "RAW$ ", StartOptions{})
+	writeInput(t, sess, "echo BEFORE_RAW_ATTACH\n")
 	waitUntil(t, 5*time.Second, "history buffered in ring", func() bool {
 		return strings.Contains(string(sess.ring.Bytes()), "BEFORE_RAW_ATTACH")
 	})
 
 	rawClient, err := sess.Attach(AttachModeRaw)
-	testutil.NoError(t, err, "Attach raw failed")
+	testutil.NoError(t, err, "Attach raw")
 
-	var (
-		mu        sync.Mutex
-		sawResize bool
-		snapData  string
-		liveData  strings.Builder
-	)
+	var mu sync.Mutex
+	var sawResize bool
+	var snapData string
+	var liveData strings.Builder
 	rawDone := make(chan struct{})
 	go func() {
 		defer close(rawDone)
@@ -354,9 +338,7 @@ func TestSessionRawAttachRingBufferAndDetach(t *testing.T) {
 		return sawResize && strings.Contains(snapData, "BEFORE_RAW_ATTACH")
 	})
 
-	if _, err := rawClient.WriteInput([]byte("echo LIVE_RAW_OK\n")); err != nil {
-		t.Fatalf("raw WriteInput failed: %v", err)
-	}
+	writeInput(t, rawClient, "echo LIVE_RAW_OK\n")
 	waitUntil(t, 5*time.Second, "live raw output", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
@@ -374,66 +356,30 @@ func TestSessionClearScreenAndExitCode(t *testing.T) {
 	mgr := NewManager()
 	defer mgr.Shutdown()
 
-	sess, err := mgr.Start(StartOptions{
-		Command: "/bin/sh",
-		Env:     map[string]string{"PS1": "CLR$ ", "ENV": ""},
-		Cols:    80,
-		Rows:    24,
-	})
-	testutil.NoError(t, err, "mgr.Start failed")
+	sess := startTestShell(t, mgr, "CLR$ ", StartOptions{})
+	m := attachTestMirror(t, sess)
 
-	c, err := sess.Attach(AttachModeMirror)
-	testutil.NoError(t, err, "Attach failed")
-	defer c.Close()
-
-	pipe := newTestPipeConn()
-	term, err := terminal.New(terminal.Options{Conn: pipe, ResizeByConn: true, NoExitMessage: true})
-	testutil.NoError(t, err, "client terminal failed")
-	defer term.Close()
-
-	exitedCh := make(chan int, 1)
-	go func() {
-		for f := range c.Frames() {
-			switch f.Type {
-			case protocol.PTYFrameResize:
-				term.ResizePixels(f.Cols, f.Rows, f.CellW, f.CellH)
-			case protocol.PTYFrameMirrorFrame:
-				pipe.push(f.Data)
-			case protocol.PTYFrameExited:
-				if f.ExitCode != nil {
-					exitedCh <- *f.ExitCode
-				}
-			}
-		}
-	}()
-
-	if _, err := c.WriteInput([]byte("echo OLD_LINE_TO_CLEAR\n")); err != nil {
-		t.Fatalf("WriteInput failed: %v", err)
-	}
+	writeInput(t, m.client, "echo OLD_LINE_TO_CLEAR\n")
 	waitUntil(t, 5*time.Second, "OLD_LINE_TO_CLEAR visible", func() bool {
-		return strings.Contains(term.Text(), "OLD_LINE_TO_CLEAR")
+		return strings.Contains(m.term.Text(), "OLD_LINE_TO_CLEAR")
 	})
 
-	if !c.ClearScreen() {
+	if !m.client.ClearScreen() {
 		t.Fatal("ClearScreen returned false on main screen")
 	}
 	waitUntil(t, 5*time.Second, "OLD_LINE_TO_CLEAR cleared from mirror", func() bool {
-		return !strings.Contains(term.Text(), "OLD_LINE_TO_CLEAR")
+		return !strings.Contains(m.term.Text(), "OLD_LINE_TO_CLEAR")
 	})
 
-	if _, err := c.WriteInput([]byte("exit 7\n")); err != nil {
-		t.Fatalf("exit command failed: %v", err)
-	}
-
+	writeInput(t, m.client, "exit 7\n")
 	select {
-	case code := <-exitedCh:
+	case code := <-m.exitedCh:
 		if code != 7 {
 			t.Fatalf("PTYFrameExited code = %d, want 7", code)
 		}
 	case <-time.After(8 * time.Second):
 		t.Fatal("timed out waiting for PTYFrameExited")
 	}
-
 	waitUntil(t, 5*time.Second, "session metadata status exited", func() bool {
 		return sess.Metadata().Status == protocol.PTYExited
 	})
@@ -453,29 +399,23 @@ func TestUnixSocketHTTPUpgradeAttachEndToEnd(t *testing.T) {
 	}
 	httpClient := &http.Client{
 		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return dialUnix(ctx)
-			},
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return dialUnix(ctx) },
 		},
 	}
 
 	// 1. Create PTY session over REST.
 	createBody, _ := json.Marshal(protocol.CreatePTYRequest{
-		WorkspacePath: t.TempDir(),
-		TaskID:        "task_e2e",
-		Command:       "/bin/sh",
-		Env:           map[string]string{"PS1": "UDS$ ", "ENV": ""},
-		Cols:          80,
-		Rows:          24,
+		WorkspacePath: t.TempDir(), TaskID: "task_e2e", Command: "/bin/sh",
+		Env: map[string]string{"PS1": "UDS$ ", "ENV": ""}, Cols: 80, Rows: 24,
 	})
 	resp, err := httpClient.Post("http://unix"+protocol.PathPTYSessions, "application/json", bytes.NewReader(createBody))
-	testutil.NoError(t, err, "POST /v1/pty/sessions failed")
+	testutil.NoError(t, err, "POST /v1/pty/sessions")
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("POST status = %d, want 201", resp.StatusCode)
 	}
 	var created protocol.CreatePTYResponse
-	testutil.NoError(t, json.NewDecoder(resp.Body).Decode(&created), "decode create response failed")
+	testutil.NoError(t, json.NewDecoder(resp.Body).Decode(&created), "decode create response")
 	sid := created.Session.ID
 	if sid == "" || created.Session.Status != protocol.PTYRunning {
 		t.Fatalf("unexpected session: %+v", created.Session)
@@ -484,29 +424,27 @@ func TestUnixSocketHTTPUpgradeAttachEndToEnd(t *testing.T) {
 	// 2. Sync theme over REST.
 	themeBody, _ := json.Marshal(ThemePayloadFrom(terminal.DarkTheme()))
 	themeResp, err := httpClient.Post("http://unix"+protocol.PathPTYSessions+"/"+sid+"/theme", "application/json", bytes.NewReader(themeBody))
-	testutil.NoError(t, err, "POST theme failed")
+	testutil.NoError(t, err, "POST theme")
 	_ = themeResp.Body.Close()
 	if themeResp.StatusCode != http.StatusOK {
 		t.Fatalf("theme status = %d, want 200", themeResp.StatusCode)
 	}
 
 	// 3. Attach over Unix socket HTTP Upgrade (mirror mode).
-	fc, err := DialAttach(context.Background(), dialUnix, sid, AttachModeMirror)
-	testutil.NoError(t, err, "DialAttach failed")
+	fc, err := dialAttach(context.Background(), dialUnix, sid, AttachModeMirror)
+	testutil.NoError(t, err, "dialAttach")
 
-	testutil.NoError(t, fc.WriteFrame(protocol.PTYFrame{Type: protocol.PTYFramePing}), "WriteFrame ping failed")
-	testutil.NoError(t, fc.WriteFrame(protocol.PTYFrame{Type: protocol.PTYFrameResize, Cols: 96, Rows: 28, CellW: 8, CellH: 16}), "WriteFrame resize failed")
-	testutil.NoError(t, fc.WriteFrame(protocol.PTYFrame{Type: protocol.PTYFrameInput, Data: []byte("echo SOCKET_MIRROR_OK\n")}), "WriteFrame input failed")
+	testutil.NoError(t, fc.WriteFrame(protocol.PTYFrame{Type: protocol.PTYFramePing}), "ping")
+	testutil.NoError(t, fc.WriteFrame(protocol.PTYFrame{Type: protocol.PTYFrameResize, Cols: 96, Rows: 28, CellW: 8, CellH: 16}), "resize")
+	testutil.NoError(t, fc.WriteFrame(protocol.PTYFrame{Type: protocol.PTYFrameInput, Data: []byte("echo SOCKET_MIRROR_OK\n")}), "input")
 
 	pipe := newTestPipeConn()
 	clientTerm, err := terminal.New(terminal.Options{Conn: pipe, ResizeByConn: true, NoExitMessage: true})
-	testutil.NoError(t, err, "clientTerm failed")
+	testutil.NoError(t, err, "clientTerm")
 	defer clientTerm.Close()
 
-	var (
-		mu      sync.Mutex
-		sawPong bool
-	)
+	var mu sync.Mutex
+	var sawPong bool
 	readDone := make(chan struct{})
 	go func() {
 		defer close(readDone)
@@ -541,15 +479,14 @@ func TestUnixSocketHTTPUpgradeAttachEndToEnd(t *testing.T) {
 	// 4. Close socket connection -> session stays alive in manager.
 	_ = fc.Close()
 	<-readDone
-	sess, ok := mgr.Get(sid)
-	if !ok || !sess.IsAlive() {
+	if sess, ok := mgr.Get(sid); !ok || !sess.IsAlive() {
 		t.Fatal("expected PTY session to remain alive after Unix socket detach")
 	}
 
 	// 5. Explicitly delete session over REST.
 	delReq, _ := http.NewRequest(http.MethodDelete, "http://unix"+protocol.PathPTYSessions+"/"+sid, nil)
 	delResp, err := httpClient.Do(delReq)
-	testutil.NoError(t, err, "DELETE session failed")
+	testutil.NoError(t, err, "DELETE session")
 	_ = delResp.Body.Close()
 	if delResp.StatusCode != http.StatusOK {
 		t.Fatalf("DELETE status = %d, want 200", delResp.StatusCode)
@@ -560,58 +497,40 @@ func TestUnixSocketHTTPUpgradeAttachEndToEnd(t *testing.T) {
 }
 
 func TestBuildPTYEnvStripsNoColorAndHeadlessVars(t *testing.T) {
-	t.Setenv("NO_COLOR", "1")
-	t.Setenv("CI", "1")
-	t.Setenv("CODEX_CI", "1")
-	t.Setenv("CODEX_SHELL", "1")
-	t.Setenv("CODEX_TOOL_CALL_ID", "call_123")
-	t.Setenv("CODEX_THREAD_ID", "parent-codex")
-	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "parent-agy")
-	t.Setenv("ANTIGRAVITY_SOURCE_METADATA", `{"tool":{"conversationId":"parent-agy"}}`)
-	t.Setenv("FORCE_COLOR", "0")
-	t.Setenv("CLICOLOR_FORCE", "0")
-	t.Setenv("TERM_PROGRAM", "headless")
+	stripped := map[string]string{
+		"NO_COLOR": "1", "CI": "1", "CODEX_CI": "1", "CODEX_SHELL": "1",
+		"CODEX_TOOL_CALL_ID": "call_123", "CODEX_THREAD_ID": "parent-codex",
+		"ANTIGRAVITY_CONVERSATION_ID": "parent-agy", "ANTIGRAVITY_SOURCE_METADATA": `{"tool":{"conversationId":"parent-agy"}}`,
+		"FORCE_COLOR": "0", "CLICOLOR_FORCE": "0", "TERM_PROGRAM": "headless",
+	}
+	for k, v := range stripped {
+		t.Setenv(k, v)
+	}
 	t.Setenv("CLICOLOR", "0")
 
-	env := buildPTYEnv(map[string]string{"SWARX_TASK_ID": "task_abc"})
-	got := make(map[string]string, len(env))
-	for _, entry := range env {
-		k, v, ok := strings.Cut(entry, "=")
-		if ok {
+	got := map[string]string{}
+	for _, entry := range buildPTYEnv(map[string]string{"SWARX_TASK_ID": "task_abc"}) {
+		if k, v, ok := strings.Cut(entry, "="); ok {
 			got[k] = v
 		}
 	}
-
-	for _, stripped := range []string{
-		"NO_COLOR", "CI", "CODEX_CI", "CODEX_SHELL", "CODEX_TOOL_CALL_ID", "CODEX_THREAD_ID",
-		"ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_SOURCE_METADATA", "FORCE_COLOR", "CLICOLOR_FORCE", "TERM_PROGRAM",
-	} {
-		if _, exists := got[stripped]; exists {
-			t.Fatalf("expected %s to be stripped from PTY env, got %q", stripped, got[stripped])
+	for k := range stripped {
+		if _, exists := got[k]; exists {
+			t.Fatalf("expected %s stripped from PTY env, got %q", k, got[k])
 		}
 	}
-	if got["TERM"] != "xterm-256color" {
-		t.Fatalf("TERM = %q, want xterm-256color", got["TERM"])
-	}
-	if got["COLORTERM"] != "truecolor" {
-		t.Fatalf("COLORTERM = %q, want truecolor", got["COLORTERM"])
-	}
-	if got["CLICOLOR"] != "1" {
-		t.Fatalf("CLICOLOR = %q, want 1", got["CLICOLOR"])
-	}
-	if got["SWARX_TASK_ID"] != "task_abc" {
-		t.Fatalf("SWARX_TASK_ID = %q, want task_abc", got["SWARX_TASK_ID"])
+	for k, want := range map[string]string{"TERM": "xterm-256color", "COLORTERM": "truecolor", "CLICOLOR": "1", "SWARX_TASK_ID": "task_abc"} {
+		if got[k] != want {
+			t.Fatalf("%s = %q, want %q", k, got[k], want)
+		}
 	}
 }
 
 func TestSessionInjectsSwarxPTYAndTaskEnv(t *testing.T) {
 	mgr := NewManager()
-
 	outFile := filepath.Join(t.TempDir(), "pty-env.txt")
 	sess, err := mgr.Start(StartOptions{
-		WorkspaceID:   "ws_1",
-		TaskID:        "task_env_1",
-		Command:       "/bin/sh",
+		WorkspaceID: "ws_1", TaskID: "task_env_1", Command: "/bin/sh",
 		Args:          []string{"-c", `printf '%s|%s\n' "$SWARX_PTY_SESSION_ID" "$SWARX_TASK_ID" > ` + outFile},
 		Cwd:           t.TempDir(),
 		DisableMirror: true,
@@ -624,88 +543,68 @@ func TestSessionInjectsSwarxPTYAndTaskEnv(t *testing.T) {
 	})
 	raw, err := os.ReadFile(outFile)
 	testutil.NoError(t, err, "ReadFile")
-	want := sess.ID() + "|task_env_1"
-	if got := strings.TrimSpace(string(raw)); got != want {
+	if got, want := strings.TrimSpace(string(raw)), sess.ID()+"|task_env_1"; got != want {
 		t.Fatalf("PTY child env = %q, want %q", got, want)
 	}
 }
 
 func TestSessionActivityTwoLayerStateMachine(t *testing.T) {
-	var (
-		mu     sync.Mutex
-		events []protocol.PTYActivity
-	)
-	mgr := NewManager(
-		WithSilenceDuration(120*time.Millisecond),
-		WithActivityCallback(func(act protocol.PTYActivity) {
-			mu.Lock()
-			events = append(events, act)
-			mu.Unlock()
-		}),
-	)
+	var mu sync.Mutex
+	var events []protocol.PTYActivity
+	mgr := NewManager(WithActivityCallback(func(act protocol.PTYActivity) {
+		mu.Lock()
+		events = append(events, act)
+		mu.Unlock()
+	}))
+	mgr.silenceDuration = 120 * time.Millisecond
 	defer mgr.Shutdown()
 
-	sess, err := mgr.Start(StartOptions{
-		TabID:         "tab_act_1",
-		WorkspaceID:   "ws_1",
-		Command:       "/bin/sh",
-		Env:           map[string]string{"PS1": "ACT$ ", "ENV": ""},
-		Cols:          80,
-		Rows:          24,
-		DisableMirror: true,
-	})
-	testutil.NoError(t, err, "Start")
+	sess := startTestShell(t, mgr, "ACT$ ", StartOptions{TabID: "tab_act_1", WorkspaceID: "ws_1", DisableMirror: true})
 	id := sess.ID()
 
 	// Layer-2 output burst transitions idle -> working, then silence reverts to idle.
-	if _, err := sess.WriteInput([]byte("echo BURST_ACTIVITY_1\n")); err != nil {
-		t.Fatalf("WriteInput: %v", err)
-	}
+	writeInput(t, sess, "echo BURST_ACTIVITY_1\n")
 	waitUntil(t, 3*time.Second, "layer-2 burst working and silence idle", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		var sawWork, sawIdleAfter bool
 		for _, ev := range events {
-			if ev.SessionID != id {
+			if ev.SessionID != id || ev.HookDriven {
 				continue
 			}
-			if ev.State == protocol.AgentTabWorking && !ev.HookDriven {
+			if ev.State == protocol.AgentTabWorking {
 				sawWork = true
-			} else if sawWork && ev.State == protocol.AgentTabIdle && !ev.HookDriven {
+			} else if sawWork && ev.State == protocol.AgentTabIdle {
 				sawIdleAfter = true
 			}
 		}
 		return sawWork && sawIdleAfter
 	})
 
-	// Layer-1 hook transitions take precedence: silence timer must not revert HookDriven=true working.
-	if _, err := mgr.ReportActivity(id, protocol.AgentTabWorking, "UserPromptSubmit"); err != nil {
-		t.Fatalf("ReportActivity UserPromptSubmit: %v", err)
-	}
+	// Layer-1 hook transitions take precedence over silence timer.
+	_, err := mgr.ReportActivity(id, protocol.AgentTabWorking, "UserPromptSubmit")
+	testutil.NoError(t, err, "UserPromptSubmit")
 	time.Sleep(220 * time.Millisecond)
-	snap := sess.Metadata()
-	if snap.Activity == nil || snap.Activity.State != protocol.AgentTabWorking || !snap.Activity.HookDriven {
-		t.Fatalf("expected hook-driven working to resist silence timer, got %+v", snap.Activity)
+	if act := sess.Metadata().Activity; act == nil || act.State != protocol.AgentTabWorking || !act.HookDriven {
+		t.Fatalf("expected hook-driven working to resist silence timer, got %+v", act)
 	}
 
-	// Hook PermissionRequest -> waiting; Hook Stop -> idle.
-	if _, err := mgr.ReportActivity(id, protocol.AgentTabWaiting, "PermissionRequest"); err != nil {
-		t.Fatalf("ReportActivity PermissionRequest: %v", err)
-	}
-	if snap = sess.Metadata(); snap.Activity == nil || snap.Activity.State != protocol.AgentTabWaiting {
-		t.Fatalf("expected waiting state, got %+v", snap.Activity)
-	}
-	if _, err := mgr.ReportActivity(id, protocol.AgentTabIdle, "Stop"); err != nil {
-		t.Fatalf("ReportActivity Stop: %v", err)
-	}
-	if snap = sess.Metadata(); snap.Activity == nil || snap.Activity.State != protocol.AgentTabIdle {
-		t.Fatalf("expected idle state after Stop hook, got %+v", snap.Activity)
+	for _, tc := range []struct {
+		state  protocol.AgentTabStatus
+		source string
+	}{
+		{protocol.AgentTabWaiting, "PermissionRequest"},
+		{protocol.AgentTabIdle, "Stop"},
+	} {
+		_, err := mgr.ReportActivity(id, tc.state, tc.source)
+		testutil.NoError(t, err, tc.source)
+		if act := sess.Metadata().Activity; act == nil || act.State != tc.state {
+			t.Fatalf("after %s got %+v, want %s", tc.source, act, tc.state)
+		}
 	}
 
 	// Clean exit 0 -> idle with ExitCode == 0.
-	if _, err := sess.WriteInput([]byte("exit 0\n")); err != nil {
-		t.Fatalf("WriteInput exit 0: %v", err)
-	}
+	writeInput(t, sess, "exit 0\n")
 	waitUntil(t, 3*time.Second, "exit 0 -> idle", func() bool {
 		s := sess.Metadata()
 		return s.Status == protocol.PTYExited && s.Activity != nil && s.Activity.State == protocol.AgentTabIdle &&
@@ -714,11 +613,7 @@ func TestSessionActivityTwoLayerStateMachine(t *testing.T) {
 
 	// Non-zero exit 1 -> error with ExitCode == 1.
 	sessErr, err := mgr.Start(StartOptions{
-		TabID:         "tab_act_err",
-		WorkspaceID:   "ws_1",
-		Command:       "/bin/sh",
-		Args:          []string{"-c", "exit 1"},
-		DisableMirror: true,
+		TabID: "tab_act_err", WorkspaceID: "ws_1", Command: "/bin/sh", Args: []string{"-c", "exit 1"}, DisableMirror: true,
 	})
 	testutil.NoError(t, err, "Start failing pty")
 	waitUntil(t, 3*time.Second, "exit 1 -> error", func() bool {

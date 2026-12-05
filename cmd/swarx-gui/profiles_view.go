@@ -102,43 +102,47 @@ func (w *Workbench) openProfileEditor(workspace, lead string) {
 	w.loadProfileEditor()
 }
 
+func (w *Workbench) runProfileOp(fn func(ctx context.Context) func(e *profileEditor)) {
+	e := &w.profileEditor
+	e.request++
+	reqID := e.request
+	e.busy = true
+	w.runAction(func(ctx context.Context) {
+		apply := fn(ctx)
+		w.postUI(func() {
+			e := &w.profileEditor
+			if e.request != reqID {
+				return
+			}
+			e.busy = false
+			if apply != nil {
+				apply(e)
+			}
+		})
+	})
+}
+
 func (w *Workbench) loadProfileEditor() {
 	e := &w.profileEditor
-	e.checked = protocol.ValidateProfilesResponse{}
-	e.loaded = false
-	e.problem = ""
+	e.checked, e.loaded, e.problem = protocol.ValidateProfilesResponse{}, false, ""
 	req := e.validationRequest()
 	if e.scope == profileScopeProject && req.WorkspacePath == "" {
 		return
 	}
-	e.request++
-	request := e.request
-	e.busy = true
-	w.runAction(func(ctx context.Context) {
+	w.runProfileOp(func(ctx context.Context) func(*profileEditor) {
 		checked, err := w.client.ValidateProfiles(ctx, req)
 		if profResp, pErr := w.client.ListProfiles(ctx, protocol.ListProfilesRequest{
-			WorkspacePath: req.WorkspacePath,
-			LeadAgent:     req.LeadAgent,
-			IncludeDetect: true,
+			WorkspacePath: req.WorkspacePath, LeadAgent: req.LeadAgent, IncludeDetect: true,
 		}); pErr == nil && profResp != nil && len(profResp.Candidates) > 0 {
-			w.mu.Lock()
-			w.store.candidates = profResp.Candidates
-			w.store.bump()
-			w.mu.Unlock()
+			w.mutateStore(func() { w.store.candidates = profResp.Candidates })
 		}
-		w.postUI(func() {
-			e := &w.profileEditor
-			if e.request != request {
-				return
-			}
-			e.busy = false
+		return func(e *profileEditor) {
 			if err != nil || checked == nil {
 				e.problem = fmt.Sprintf("读取成员预设失败：%v", err)
 				return
 			}
-			e.checked = *checked
-			e.loaded = true
-		})
+			e.checked, e.loaded = *checked, true
+		}
 	})
 }
 
@@ -159,59 +163,42 @@ func (w *Workbench) saveProfileEditor() {
 		e.problem = "此作用域已有同名预设，请从列表打开编辑。"
 		return
 	}
-
 	validation := e.validationRequest()
-	req.Scope = e.scopeName()
-	req.WorkspacePath = validation.WorkspacePath
+	req.Scope, req.WorkspacePath = e.scopeName(), validation.WorkspacePath
 	w.persistProfileEditor(req, validation, false)
 }
 
 func (w *Workbench) persistProfileEditor(req protocol.SetProfileRequest, validation protocol.ValidateProfilesRequest, recommended bool) {
-	e := &w.profileEditor
-	e.problem, e.notice = "", ""
-	e.request++
-	request := e.request
-	e.busy = true
-	saveError := "保存预设失败"
-	saved := "已保存预设"
+	w.profileEditor.problem, w.profileEditor.notice = "", ""
+	saveError, saved := "保存预设失败", "已保存预设"
 	if recommended {
-		saveError = "授权添加预设失败"
-		saved = "已授权添加预设"
+		saveError, saved = "授权添加预设失败", "已授权添加预设"
 	}
-	w.runAction(func(ctx context.Context) {
+	w.runProfileOp(func(ctx context.Context) func(*profileEditor) {
 		_, saveErr := w.client.SetProfile(ctx, req)
 		var checked *protocol.ValidateProfilesResponse
 		var checkErr error
 		if saveErr == nil {
 			checked, checkErr = w.client.ValidateProfiles(ctx, validation)
-			if recommended && req.Scope == "repo" && checkErr == nil &&
-				checked.RepoAllowlist != nil && len(*checked.RepoAllowlist) > 0 {
+			if recommended && req.Scope == "repo" && checkErr == nil && checked.RepoAllowlist != nil && len(*checked.RepoAllowlist) > 0 {
 				if authorized, err := authorizeProjectProfile(ctx, w.client, validation, req.ID); err == nil {
 					checked = &authorized
 				}
 			}
+			w.refreshActiveTaskProfiles(ctx)
 		}
-		w.postUI(func() {
-			e := &w.profileEditor
-			if e.request != request {
-				return
-			}
-			e.busy = false
+		return func(e *profileEditor) {
 			if saveErr != nil {
 				e.problem = fmt.Sprintf("%s：%v", saveError, saveErr)
 				return
 			}
-			e.editing, e.draft = req.ID, req
-			e.notice = saved + " " + req.ID
+			e.editing, e.draft, e.notice = req.ID, req, saved+" "+req.ID
 			if checkErr != nil {
 				e.loaded = false
 				e.problem = fmt.Sprintf("保存后的校验未完成：%v", checkErr)
 				return
 			}
 			e.checked, e.loaded = *checked, true
-		})
-		if saveErr == nil {
-			w.refreshActiveTaskProfiles(ctx)
 		}
 	})
 }
@@ -229,36 +216,40 @@ func (w *Workbench) allowSelectedProjectProfile() {
 	e := &w.profileEditor
 	validation, id := e.validationRequest(), e.editing
 	e.problem, e.notice = "", ""
-	e.request++
-	request := e.request
-	e.busy = true
-	w.runAction(func(ctx context.Context) {
+	w.runProfileOp(func(ctx context.Context) func(*profileEditor) {
 		checked, err := authorizeProjectProfile(ctx, w.client, validation, id)
-		w.postUI(func() {
-			e := &w.profileEditor
-			if e.request != request {
-				return
-			}
-			e.busy = false
+		if err == nil {
+			w.refreshActiveTaskProfiles(ctx)
+		}
+		return func(e *profileEditor) {
 			if err != nil {
 				e.problem = fmt.Sprintf("授权项目预设失败：%v", err)
 				return
 			}
 			e.checked = checked
 			e.notice = fmt.Sprintf("项目已允许派工 %s", id)
-		})
-		if err == nil {
-			w.refreshActiveTaskProfiles(ctx)
 		}
 	})
 }
 
 type recommendedDriverPreset struct {
-	ID      string
-	Agent   string
-	BestFor string
-	Title   string
-	Detail  string
+	ID, Agent, BestFor, Title, Detail string
+	requireInstalled                  bool
+}
+
+var builtinDriverPresets = map[string]recommendedDriverPreset{
+	protocol.AgentCodex: {
+		ID: "codex-verify", Agent: protocol.AgentCodex, BestFor: "独立审查与回归测试（沿用本机 Codex 默认配置）",
+		Title: "授权添加 codex-verify", Detail: "检测到本机已可用 Codex ACP 驱动，点击即显式授权添加验证员预设。",
+	},
+	protocol.AgentAntigravity: {
+		ID: "agy-worker", Agent: protocol.AgentAntigravity, BestFor: "代码定位与模块修复（沿用本机 Antigravity 默认配置）",
+		Title: "授权添加 agy-worker", Detail: "检测到本机已可用 Antigravity ACP 驱动，点击即显式授权添加执行预设。",
+	},
+	protocol.AgentPi: {
+		ID: "pi-worker", Agent: protocol.AgentPi, requireInstalled: true,
+		Title: "授权添加 pi-worker", Detail: "点击授权使用本机 Pi 驱动，沿用 Pi 默认模型。",
+	},
 }
 
 func (w *Workbench) recommendedDriverPresets() []recommendedDriverPreset {
@@ -266,64 +257,19 @@ func (w *Workbench) recommendedDriverPresets() []recommendedDriverPreset {
 	if !e.loaded || len(w.uiCandidates) == 0 {
 		return nil
 	}
-	hasAgentInScope := func(agent string) bool {
-		for _, p := range e.checked.Profiles {
-			if p.Source == e.scopeName() && strings.EqualFold(p.Agent, agent) {
-				return true
-			}
-		}
-		return false
-	}
-	hasIDInScope := func(id string) bool {
-		for _, p := range e.checked.Profiles {
-			if p.Source == e.scopeName() && p.ID == id {
-				return true
-			}
-		}
-		return false
-	}
+	scope := e.scopeName()
 	var out []recommendedDriverPreset
 	for _, cand := range w.uiCandidates {
-		if !supportedMemberAgent(cand.Agent) || (!cand.Installed && !cand.ACPAvailable) {
+		rec, ok := builtinDriverPresets[cand.Agent]
+		if !ok || (!cand.Installed && !cand.ACPAvailable) || (rec.requireInstalled && !cand.Installed) {
 			continue
 		}
-		if hasAgentInScope(cand.Agent) {
+		if slices.ContainsFunc(e.checked.Profiles, func(p protocol.ProfileView) bool {
+			return p.Source == scope && (strings.EqualFold(p.Agent, cand.Agent) || p.ID == rec.ID)
+		}) {
 			continue
 		}
-		switch cand.Agent {
-		case protocol.AgentCodex:
-			if hasIDInScope("codex-verify") {
-				continue
-			}
-			out = append(out, recommendedDriverPreset{
-				ID:      "codex-verify",
-				Agent:   protocol.AgentCodex,
-				BestFor: "独立审查与回归测试（沿用本机 Codex 默认配置）",
-				Title:   "授权添加 codex-verify",
-				Detail:  "检测到本机已可用 Codex ACP 驱动，点击即显式授权添加验证员预设。",
-			})
-		case protocol.AgentAntigravity:
-			if hasIDInScope("agy-worker") {
-				continue
-			}
-			out = append(out, recommendedDriverPreset{
-				ID:      "agy-worker",
-				Agent:   protocol.AgentAntigravity,
-				BestFor: "代码定位与模块修复（沿用本机 Antigravity 默认配置）",
-				Title:   "授权添加 agy-worker",
-				Detail:  "检测到本机已可用 Antigravity ACP 驱动，点击即显式授权添加执行预设。",
-			})
-		case protocol.AgentPi:
-			if !cand.Installed || hasIDInScope("pi-worker") {
-				continue
-			}
-			out = append(out, recommendedDriverPreset{
-				ID:     "pi-worker",
-				Agent:  protocol.AgentPi,
-				Title:  "授权添加 pi-worker",
-				Detail: "点击授权使用本机 Pi 驱动，沿用 Pi 默认模型。",
-			})
-		}
+		out = append(out, rec)
 	}
 	return out
 }
@@ -401,16 +347,10 @@ func (w *Workbench) renderProfileEditor(c *ui.Context) {
 						ui.Text(c, "正在处理预设…").FontSize(11).TextColor(t.TextMuted)
 					}
 					if e.notice != "" {
-						ui.Row(c.Key("profile-notice")).Padding(6, 10).Radius(8).Background(p.SuccessTint).FillWidth().
-							Transition(swarxBannerTransition()).Children(func() {
-							ui.Text(c, e.notice).FontSize(12).TextColor(t.Success).Wrap()
-						})
+						swarxInlineBanner(c.Key("profile-notice"), e.notice, t.Success, p.SuccessTint)
 					}
 					if e.problem != "" {
-						ui.Row(c.Key("profile-problem")).Padding(6, 10).Radius(8).Background(p.DangerTint).FillWidth().
-							Transition(swarxBannerTransition()).Children(func() {
-							ui.Text(c, e.problem).FontSize(12).TextColor(t.Danger).Wrap()
-						})
+						swarxInlineBanner(c.Key("profile-problem"), e.problem, t.Danger, p.DangerTint)
 					}
 					if !e.loaded {
 						if e.problem != "" && swarxSecondaryButton(c.Key("profile-reload"), p, "重新读取", e.busy).Clicked() {
@@ -431,28 +371,7 @@ func (w *Workbench) renderProfileEditor(c *ui.Context) {
 								r := rec
 								ui.Row(c.Key("rec-" + r.ID)).Gap(8).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
 									ui.Text(c, r.Detail).FontSize(11).TextColor(t.TextMuted).Wrap().Grow(1)
-									authBtn := ui.ButtonBase(c.Key("auth-"+r.ID)).
-										Label(r.Title).
-										Padding(4, 10).Radius(6).
-										Disabled(e.busy)
-									authBg := p.AccentTint
-									authBorder := t.Accent.Alpha(0.25)
-									if !e.busy {
-										if authBtn.Pressed() {
-											authBg = t.Accent.Alpha(0.28)
-											authBorder = t.Accent.Alpha(0.45)
-										} else if authBtn.Hovered() {
-											authBg = t.Accent.Alpha(0.22)
-											authBorder = t.Accent.Alpha(0.38)
-										}
-									}
-									authBtn.Background(swarxAnimateColor(c, authBtn, "auth-bg", authBg)).
-										Border(1, swarxAnimateColor(c, authBtn, "auth-bd", authBorder))
-									swarxApplyPressScale(c, authBtn)
-									authBtn.Children(func() {
-										ui.Text(c, r.Title).FontSize(11).FontWeight(500).SingleLine().TextColor(t.Accent)
-									})
-									if authBtn.Clicked() {
+									if swarxTintedButton(c.Key("auth-"+r.ID), r.Title, t.Accent, p.AccentTint, 6, 4, 10, e.busy).Clicked() {
 										w.quickAuthorizeDriverPreset(r)
 									}
 								})
@@ -510,26 +429,8 @@ func (w *Workbench) renderDriverTileStrip(c *ui.Context) {
 			dt := tile
 			led, sub, _ := candidateStatus(dt.agent)
 			active := dt.selectAgent != "" && strings.EqualFold(e.draft.Agent, dt.selectAgent)
-			btn := ui.ButtonBase(c.Key("tile-"+dt.id)).
-				Label("驱动 "+dt.label).
-				Grow(1).Padding(8, 10).Radius(9).
-				Disabled(e.busy)
-			bg := p.CardBg
-			border := p.Hairline
-			if active {
-				bg = p.SelectionBg
-				border = t.Accent
-			} else if btn.Pressed() && !e.busy {
-				bg = t.SurfacePressed
-				border = p.BorderStrong
-			} else if btn.Hovered() && !e.busy {
-				bg = t.SurfaceHover
-				border = p.BorderStrong
-			}
-			bg = swarxAnimateColor(c, btn, "tile-bg", bg)
-			border = swarxAnimateColor(c, btn, "tile-bd", border)
-			btn.Background(bg).Border(1, border)
-			swarxApplyTilePose(c, btn, !e.busy && dt.selectAgent != "")
+			btn := swarxSelectableTile(c.Key("tile-"+dt.id), p, active, e.busy).
+				Label("驱动 "+dt.label).Grow(1).Padding(8, 10).Radius(9)
 			btn.Children(func() {
 				ui.Column(c).Gap(4).FillWidth().Children(func() {
 					ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
@@ -557,30 +458,8 @@ func (w *Workbench) renderProfileDefinitions(c *ui.Context) {
 			if prof.Source != e.scopeName() {
 				continue
 			}
-			active := prof.ID == e.editing
-			btn := ui.ButtonBase(c.Key(prof.ID)).
-				Label("编辑预设 "+prof.ID).
-				Padding(4, 10).Radius(6).
-				Disabled(e.busy)
-			bg := p.SurfaceSubtle
-			fg := t.Text
-			border := p.Hairline
-			switch {
-			case active:
-				bg = p.SelectionBg
-				fg = t.Accent
-				border = t.Accent
-			case btn.Pressed() && !e.busy:
-				bg = t.SurfacePressed
-			case btn.Hovered() && !e.busy:
-				bg = t.SurfaceHover
-			}
-			bg = swarxAnimateColor(c, btn, "prof-bg", bg)
-			fg = swarxAnimateColor(c, btn, "prof-fg", fg)
-			border = swarxAnimateColor(c, btn, "prof-bd", border)
-			btn.Background(bg).Border(1, border).TextColor(fg)
-			swarxApplyPressScale(c, btn)
-			btn.Children(func() {
+			btn, fg := swarxInteractiveChip(c.Key(prof.ID), p, "编辑预设 "+prof.ID, prof.ID == e.editing, e.busy)
+			btn.Padding(4, 10).Radius(6).Children(func() {
 				ui.Text(c, prof.ID).FontSize(12).FontWeight(500).SingleLine().TextColor(fg)
 			})
 			if btn.Clicked() {

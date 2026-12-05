@@ -30,10 +30,6 @@ type catalogCache struct {
 	flights map[catalogKey]*catalogFlight
 }
 
-func catalogRestricted(set *profile.ResolvedSet) bool {
-	return len(set.RepoAllowlist) > 0 || len(set.TaskAllowlist) > 0
-}
-
 func (c *Coordinator) saveCatalog(ctx context.Context, cwd string, entry protocol.ModelCatalog) error {
 	c.catalog.mu.Lock()
 	defer c.catalog.mu.Unlock()
@@ -118,17 +114,17 @@ func (c *Coordinator) catalogEntry(ctx context.Context, cwd string, candidate pr
 	return entry, err
 }
 
-func findChoice(options []protocol.CatalogChoice, id string) (protocol.CatalogChoice, bool) {
-	for _, opt := range options {
-		if opt.ID == id {
-			return opt, true
+func resolveCatalogThinking(entry protocol.ModelCatalog, model protocol.CatalogChoice, thinking string) (protocol.CatalogChoice, bool) {
+	if len(model.ThinkingLevels) > 0 {
+		if slices.Contains(model.ThinkingLevels, thinking) {
+			return protocol.CatalogChoice{ID: thinking, Name: thinking}, true
 		}
+		return protocol.CatalogChoice{}, false
+	}
+	if i := slices.IndexFunc(entry.Thinking, func(c protocol.CatalogChoice) bool { return c.ID == thinking }); i >= 0 {
+		return entry.Thinking[i], true
 	}
 	return protocol.CatalogChoice{}, false
-}
-
-func matchesCatalogPreset(p protocol.ProfileView, agent, model, thinking string) bool {
-	return p.Agent == agent && p.Model == model && p.Thinking == thinking
 }
 
 func (c *Coordinator) listCatalogs(ctx context.Context, cwd string, set *profile.ResolvedSet, refresh bool) ([]protocol.ModelCatalog, error) {
@@ -137,10 +133,9 @@ func (c *Coordinator) listCatalogs(ctx context.Context, cwd string, set *profile
 	}
 	var candidates []protocol.DetectedCLI
 	for _, candidate := range set.Candidates {
-		if !set.CatalogDriverAllowed(candidate.Agent) {
-			continue
+		if set.CatalogDriverAllowed(candidate.Agent) {
+			candidates = append(candidates, candidate)
 		}
-		candidates = append(candidates, candidate)
 	}
 	entries := make([]protocol.ModelCatalog, len(candidates))
 	errs := make([]error, len(candidates))
@@ -152,7 +147,7 @@ func (c *Coordinator) listCatalogs(ctx context.Context, cwd string, set *profile
 	if err := errors.Join(errs...); err != nil {
 		return nil, err
 	}
-	if !catalogRestricted(set) {
+	if len(set.RepoAllowlist) == 0 && len(set.TaskAllowlist) == 0 {
 		return entries, nil
 	}
 	var scoped []protocol.ModelCatalog
@@ -162,22 +157,16 @@ func (c *Coordinator) listCatalogs(ctx context.Context, cwd string, set *profile
 				continue
 			}
 			selected := protocol.ModelCatalog{Agent: p.Agent, ProfileID: p.ID, ObservedAt: entry.ObservedAt, Error: entry.Error}
-			if model, ok := findChoice(entry.Models, p.Model); ok {
+			if i := slices.IndexFunc(entry.Models, func(c protocol.CatalogChoice) bool { return c.ID == p.Model }); i >= 0 {
+				model := entry.Models[i]
 				selected.Models = []protocol.CatalogChoice{model}
 				if entry.DefaultModel == p.Model {
 					selected.DefaultModel = p.Model
 				}
 				if p.Thinking != "" {
-					if len(model.ThinkingLevels) > 0 {
-						if slices.Contains(model.ThinkingLevels, p.Thinking) {
-							selected.Thinking = []protocol.CatalogChoice{{ID: p.Thinking, Name: p.Thinking}}
-							if entry.DefaultModel == p.Model && entry.DefaultThinking == p.Thinking {
-								selected.DefaultThinking = p.Thinking
-							}
-						}
-					} else if effort, ok := findChoice(entry.Thinking, p.Thinking); ok {
-						selected.Thinking = []protocol.CatalogChoice{effort}
-						if entry.DefaultThinking == p.Thinking {
+					if choice, ok := resolveCatalogThinking(entry, model, p.Thinking); ok {
+						selected.Thinking = []protocol.CatalogChoice{choice}
+						if entry.DefaultThinking == p.Thinking && (len(model.ThinkingLevels) == 0 || entry.DefaultModel == p.Model) {
 							selected.DefaultThinking = p.Thinking
 						}
 					}
@@ -212,8 +201,10 @@ func (c *Coordinator) resolveSelection(ctx context.Context, cwd string, set *pro
 		return profile.Profile{}, protocol.Errorf(protocol.ErrProfileNotAllowed, "driver %q is not authorized for model discovery", agent)
 	}
 	prof := profile.Profile{Agent: agent, Model: model, Thinking: thinking, Source: "catalog"}
-	if catalogRestricted(set) {
-		i := slices.IndexFunc(set.Profiles, func(p protocol.ProfileView) bool { return matchesCatalogPreset(p, agent, model, thinking) })
+	if len(set.RepoAllowlist) > 0 || len(set.TaskAllowlist) > 0 {
+		i := slices.IndexFunc(set.Profiles, func(p protocol.ProfileView) bool {
+			return p.Agent == agent && p.Model == model && p.Thinking == thinking
+		})
 		if i < 0 {
 			return profile.Profile{}, protocol.NewError(protocol.ErrProfileNotAllowed, "the requested model and thinking do not match an allowed preset; use profiles list --task")
 		}
@@ -231,20 +222,15 @@ func (c *Coordinator) resolveSelection(ctx context.Context, cwd string, set *pro
 		if entry.Error != "" {
 			return profile.Profile{}, protocol.NewError(protocol.ErrDriverUnavailable, entry.Error)
 		}
-		chosenModel, ok := findChoice(entry.Models, model)
-		if !ok {
+		mi := slices.IndexFunc(entry.Models, func(c protocol.CatalogChoice) bool { return c.ID == model })
+		if mi < 0 {
 			return profile.Profile{}, protocol.Errorf(protocol.ErrInvalidArgument, "unknown model %q for %s; refresh the catalog with profiles list --refresh", model, agent)
 		}
-		if thinking != "" {
-			if len(chosenModel.ThinkingLevels) > 0 {
-				if !slices.Contains(chosenModel.ThinkingLevels, thinking) {
-					return profile.Profile{}, protocol.Errorf(protocol.ErrInvalidArgument, "unknown thinking level %q for %s", thinking, model)
-				}
-			} else if model == entry.DefaultModel {
-				// Thought options describe the current model when per-model levels are absent.
-				if _, ok := findChoice(entry.Thinking, thinking); !ok {
-					return profile.Profile{}, protocol.Errorf(protocol.ErrInvalidArgument, "unknown thinking level %q for %s", thinking, model)
-				}
+		chosenModel := entry.Models[mi]
+		// Thought options describe the current model when per-model levels are absent.
+		if thinking != "" && (len(chosenModel.ThinkingLevels) > 0 || model == entry.DefaultModel) {
+			if _, ok := resolveCatalogThinking(entry, chosenModel, thinking); !ok {
+				return profile.Profile{}, protocol.Errorf(protocol.ErrInvalidArgument, "unknown thinking level %q for %s", thinking, model)
 			}
 		}
 		return prof, nil

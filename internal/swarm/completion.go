@@ -21,16 +21,12 @@ func (c *Coordinator) CompleteTask(ctx context.Context, taskID string, req proto
 	} else if req.Reason != "" {
 		return protocol.Task{}, protocol.NewError(protocol.ErrInvalidArgument, "reason requires accept_submits or interrupt")
 	}
-	task, err := c.store.GetTask(ctx, taskID)
+	task, ws, err := c.loadTaskWorkspace(ctx, taskID)
 	if err != nil {
 		return protocol.Task{}, err
 	}
 	if task.Status == protocol.TaskCompleted {
 		return task, nil
-	}
-	ws, err := c.store.GetWorkspace(ctx, task.WorkspaceID)
-	if err != nil {
-		return protocol.Task{}, err
 	}
 	posts, err := c.store.ListBoardPosts(ctx, taskID, 0, 0)
 	if err != nil {
@@ -82,16 +78,17 @@ func (c *Coordinator) CompleteTask(ctx context.Context, taskID string, req proto
 			return protocol.NewError(protocol.ErrConflict, "the integration verdict changed during completion; read the board and retry")
 		}
 		covering := completionWorkspaceAnchors(req, posts, workers, ws.RootPath, integration)
+		workersByID := indexWorkers(workers).byID
 		coverage := make(map[int64]int64)
-		if err := reviewTaskCompletion(req, post, workers, posts, integration, func(sub protocol.CompletionSubmit, worker protocol.Worker) error {
+		if err := evaluateTaskCompletion(req, post, workers, posts, integration, pendingAssignments(posts), func(sub protocol.CompletionSubmit, worker protocol.Worker) error {
 			before := checkedAnchors[sub.Seq]
 			anchor := covering[sub.Seq]
 			if !sameWorkerAnchor(before.submitter, worker) || before.coveringSeq != anchor.Seq {
 				return protocol.Errorf(protocol.ErrSHADrift, "worker @%s changed while checking submission #%d; read the board and retry", worker.Name, sub.Seq)
 			}
 			if anchor.Seq > 0 {
-				i := slices.IndexFunc(workers, func(w protocol.Worker) bool { return w.ID == before.anchorWorker.ID })
-				if i < 0 || !sameWorkerAnchor(before.anchorWorker, workers[i]) {
+				anchorW := workersByID[before.anchorWorker.ID]
+				if anchorW == nil || !sameWorkerAnchor(before.anchorWorker, *anchorW) {
 					return protocol.Errorf(protocol.ErrSHADrift, "workspace anchor #%d changed while checking submission #%d; read the board and retry", anchor.Seq, sub.Seq)
 				}
 				coverage[sub.Seq] = anchor.Seq
@@ -126,13 +123,7 @@ func (c *Coordinator) CompleteTask(ctx context.Context, taskID string, req proto
 		}
 	}
 	c.clearTaskTracking(taskID)
-
-	updated, err := c.store.GetTask(ctx, taskID)
-	if err != nil {
-		return protocol.Task{}, err
-	}
-	c.events.PublishStream(protocol.StreamTaskUpdated, taskID, updated)
-	return updated, nil
+	return c.publishTaskUpdated(ctx, taskID)
 }
 
 // Queue only reviews of the final candidate. Both the initial preflight and
@@ -186,18 +177,18 @@ func (c *Coordinator) verifyCompletionAnchors(ctx context.Context, taskID, repoR
 		return nil, err
 	}
 	covering := completionWorkspaceAnchors(req, posts, workers, repoRoot, integration)
+	workersByID := indexWorkers(workers).byID
 	checked := make(map[int64]checkedCompletionAnchor, len(req.AcceptSubmits))
 	verified := make(map[int64]bool)
 	err = evaluateTaskCompletion(req, &protocol.BoardPost{}, workers, posts, integration, pendingImplementations(posts), func(sub protocol.CompletionSubmit, worker protocol.Worker) error {
 		acceptedSeq := sub.Seq
 		check := checkedCompletionAnchor{submitter: worker}
 		if anchor := covering[sub.Seq]; anchor.Seq > 0 {
-			anchorWorkerID := anchor.MetaString("author_worker_id")
-			i := slices.IndexFunc(workers, func(w protocol.Worker) bool { return w.ID == anchorWorkerID })
-			if i < 0 {
+			anchorW := workersByID[anchor.MetaString("author_worker_id")]
+			if anchorW == nil {
 				return protocol.Errorf(protocol.ErrConflict, "cannot find the worker for workspace anchor #%d", anchor.Seq)
 			}
-			worker = workers[i]
+			worker = *anchorW
 			check.coveringSeq = anchor.Seq
 			check.anchorWorker = worker
 			sub.Seq, sub.RefSHA = anchor.Seq, anchor.RefSHA
@@ -236,10 +227,7 @@ func completionWorkspaceAnchors(req protocol.CompleteTaskRequest, posts []protoc
 		return nil
 	}
 	posts = currentRoundPosts(posts)
-	workersByID := make(map[string]protocol.Worker, len(workers))
-	for _, w := range workers {
-		workersByID[w.ID] = w
-	}
+	workersByID := indexWorkers(workers).byID
 	latest := make(map[string]protocol.BoardPost)
 	var covered map[int64]protocol.BoardPost
 	for _, post := range slices.Backward(posts) {
@@ -247,7 +235,7 @@ func completionWorkspaceAnchors(req protocol.CompleteTaskRequest, posts []protoc
 		path := post.MetaString("worktree_path")
 		paths := post.MetaStrings("verify_paths")
 		if post.Kind != protocol.PostSubmitVerify || post.RefSHA == "" ||
-			worker.ID == "" || !worktreeHandleFromWorker(worker, root).Shared || !integrationWorkerUsesWorkspace(worker, path) ||
+			worker == nil || !worktreeHandleFromWorker(*worker, root).Shared || !integrationWorkerUsesWorkspace(*worker, path) ||
 			post.MetaString("branch_name") != "" || (len(paths) > 0 && !slices.Equal(paths, []string{"."})) {
 			continue
 		}
@@ -267,8 +255,11 @@ func completionWorkspaceAnchors(req protocol.CompleteTaskRequest, posts []protoc
 		if !slices.Contains(req.AcceptSubmits, post.Seq) || !slices.Equal(paths, newest.MetaStrings("verify_paths")) {
 			continue
 		}
-		newestWorker := workersByID[newest.MetaString("author_worker_id")]
-		verdict := latestSubmissionVerdict(posts, newest, newestWorker.ID, newestWorker.Name)
+		var newestID, newestName string
+		if nw := workersByID[newest.MetaString("author_worker_id")]; nw != nil {
+			newestID, newestName = nw.ID, nw.Name
+		}
+		verdict := latestSubmissionVerdict(posts, newest, newestID, newestName)
 		if slices.Contains(req.AcceptSubmits, newest.Seq) || verdict.Kind == protocol.PostVerifyPass ||
 			(!req.Interrupt && integration.resolves(unverifiedSubmit{Post: newest, Failed: verdict.Kind == protocol.PostVerifyFail, VerdictSeq: verdict.Seq})) {
 			if covered == nil {
@@ -278,10 +269,6 @@ func completionWorkspaceAnchors(req protocol.CompleteTaskRequest, posts []protoc
 		}
 	}
 	return covered
-}
-
-func reviewTaskCompletion(req protocol.CompleteTaskRequest, post *protocol.BoardPost, workers []protocol.Worker, posts []protocol.BoardPost, integration integrationReview, verifyAnchor func(protocol.CompletionSubmit, protocol.Worker) error) error {
-	return evaluateTaskCompletion(req, post, workers, posts, integration, pendingAssignments(posts), verifyAnchor)
 }
 
 func evaluateTaskCompletion(req protocol.CompleteTaskRequest, post *protocol.BoardPost, workers []protocol.Worker, posts []protocol.BoardPost, integration integrationReview, assignments []protocol.BoardPost, verifyAnchor func(protocol.CompletionSubmit, protocol.Worker) error) error {
@@ -346,21 +333,21 @@ func evaluateTaskCompletion(req protocol.CompleteTaskRequest, post *protocol.Boa
 		return protocol.NewError(protocol.ErrConflict, "cannot complete task: "+strings.Join(blockers, "; ")+". Wait for reports or read the listed submissions and record an explicit decision.").WithDetails(details)
 	}
 
+	idx := indexWorkers(workers)
 	for _, sub := range accepted {
 		if sub.RefSHA == "" || verifyAnchor == nil {
 			continue
 		}
-		workerID := acceptedWorkerIDs[sub.Seq]
-		idx := slices.IndexFunc(workers, func(w protocol.Worker) bool {
-			if workerID != "" {
-				return w.ID == workerID
-			}
-			return w.Name == sub.Author
-		})
-		if idx == -1 {
+		var w *protocol.Worker
+		if workerID := acceptedWorkerIDs[sub.Seq]; workerID != "" {
+			w = idx.byID[workerID]
+		} else {
+			w = idx.byName[sub.Author]
+		}
+		if w == nil {
 			return protocol.Errorf(protocol.ErrConflict, "cannot find worker @%s for submission #%d", sub.Author, sub.Seq)
 		}
-		if err := verifyAnchor(sub, workers[idx]); err != nil {
+		if err := verifyAnchor(sub, *w); err != nil {
 			return err
 		}
 	}
@@ -374,8 +361,8 @@ func evaluateTaskCompletion(req protocol.CompleteTaskRequest, post *protocol.Boa
 			"reason":                 req.Reason,
 		}
 		if len(accepted) > 0 {
-			var seqs []int64
-			var labels []string
+			seqs := make([]int64, 0, len(accepted))
+			labels := make([]string, 0, len(accepted))
 			for _, entry := range accepted {
 				seqs = append(seqs, entry.Seq)
 				labels = append(labels, fmt.Sprintf("#%d @%s", entry.Seq, entry.Author))
@@ -387,13 +374,15 @@ func evaluateTaskCompletion(req protocol.CompleteTaskRequest, post *protocol.Boa
 			post.Body += "\nLead explicitly ended the task with interruption."
 			if len(assignments) > 0 {
 				post.Metadata["pending_assignments"] = assignments
-				post.Body += "\nOutstanding assignments: " + assignmentLabels(assignments)
 			}
-			if len(active) > 0 {
-				post.Body += "\nMembers working or waiting: " + strings.Join(active, ", ")
-			}
-			if len(pendingLabels) > 0 {
-				post.Body += "\nUnresolved submissions: " + strings.Join(pendingLabels, ", ")
+			for _, item := range []struct{ label, text string }{
+				{"Outstanding assignments", assignmentLabels(assignments)},
+				{"Members working or waiting", strings.Join(active, ", ")},
+				{"Unresolved submissions", strings.Join(pendingLabels, ", ")},
+			} {
+				if item.text != "" {
+					post.Body += "\n" + item.label + ": " + item.text
+				}
 			}
 		}
 		post.Body += "\nReason: " + req.Reason

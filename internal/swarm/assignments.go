@@ -39,18 +39,11 @@ func (c *Coordinator) appendAssignment(ctx context.Context, task protocol.Task, 
 	}
 	return c.store.AppendWorkflowPost(ctx, post, func(post *protocol.BoardPost, round int, workers []protocol.Worker, posts []protocol.BoardPost) error {
 		workers = currentRoundWorkers(round, workers)
-		i := slices.IndexFunc(workers, func(w protocol.Worker) bool {
-			return w.ID == target
-		})
-		if i < 0 {
-			i = slices.IndexFunc(workers, func(w protocol.Worker) bool {
-				return w.Name == target
-			})
-		}
-		if i < 0 {
+		member := indexWorkers(workers).lookup(target)
+		if member == nil {
 			return protocol.Errorf(protocol.ErrInvalidArgument, "assignment recipient %q is not a worker in the current round", target)
 		}
-		worker := workers[i]
+		worker := *member
 		if !worker.Status.Active() && worker.Status != protocol.WorkerIdle {
 			return protocol.Errorf(protocol.ErrConflict, "worker @%s is %s. Resolve the blocker or retry the worker before assigning work", worker.Name, worker.Status)
 		}
@@ -96,14 +89,14 @@ func checkImplementationWorkspace(posts []protocol.BoardPost, workers []protocol
 		return nil
 	}
 	path := canonicalWorkspacePath(handle.Path)
+	idx := indexWorkers(workers)
 	usingWorkspace := func(ownerID string) bool {
-		return slices.ContainsFunc(workers, func(w protocol.Worker) bool {
-			if w.ID != ownerID {
-				return false
-			}
-			owner := worktreeHandleFromWorker(w, root)
-			return owner.Shared && canonicalWorkspacePath(owner.Path) == path
-		})
+		w := idx.byID[ownerID]
+		if w == nil {
+			return false
+		}
+		owner := worktreeHandleFromWorker(*w, root)
+		return owner.Shared && canonicalWorkspacePath(owner.Path) == path
 	}
 	submitted := make(map[int64]bool)
 	for _, post := range currentRoundPosts(posts) {

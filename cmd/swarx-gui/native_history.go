@@ -108,17 +108,8 @@ func loadConfiguredHistoryExcludes() []string {
 
 func isExcludedHistoryPath(rawPath, home string, extraExcludes []string) bool {
 	cleanPath := func(path string) string {
-		path = strings.TrimSpace(path)
-		if path == "" {
+		if path = expandHomePath(path, home); path == "" {
 			return ""
-		}
-		if home != "" {
-			if path == "~" {
-				return filepath.Clean(home)
-			}
-			if rest, ok := strings.CutPrefix(path, "~/"); ok {
-				return filepath.Join(home, rest)
-			}
 		}
 		return filepath.Clean(path)
 	}
@@ -523,5 +514,3 @@ func (w *Workbench) launchNativeHistoryEntry(entry nativeSessionEntry) {
 		})
 	})
 }
-
-var _ = slices.Contains[[]string, string]

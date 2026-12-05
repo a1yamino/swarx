@@ -12,13 +12,24 @@ import (
 	"github.com/a1yamino/swarx/internal/testutil"
 )
 
+func assertSingleAction(t *testing.T, res []Result, err error, wantProvider, wantAction, wantPath string) {
+	t.Helper()
+	testutil.NoError(t, err)
+	if len(res) != 1 || res[0].Provider != wantProvider || res[0].Action != wantAction || (wantPath != "" && res[0].ConfigPath != wantPath) {
+		t.Fatalf("got %+v, want provider=%q action=%q path=%q", res, wantProvider, wantAction, wantPath)
+	}
+}
+
+func writeFakeBin(t *testing.T, name string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), name)
+	testutil.NoError(t, os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755))
+	return p
+}
+
 func TestInstallUpdateAndUninstallPreserveExistingHooks(t *testing.T) {
 	home := t.TempDir()
-	bin1 := filepath.Join(t.TempDir(), "swarx-v1")
-	bin2 := filepath.Join(t.TempDir(), "swarx-v2")
-	for _, b := range []string{bin1, bin2} {
-		testutil.NoError(t, os.WriteFile(b, []byte("#!/bin/sh\nexit 0\n"), 0o755))
-	}
+	bin1, bin2 := writeFakeBin(t, "swarx-v1"), writeFakeBin(t, "swarx-v2")
 
 	codexDir := filepath.Join(home, ".codex")
 	testutil.NoError(t, os.MkdirAll(codexDir, 0o755))
@@ -27,19 +38,10 @@ func TestInstallUpdateAndUninstallPreserveExistingHooks(t *testing.T) {
   "customTopLevel": true,
   "hooks": {
     "SessionStart": [
-      {
-        "matcher": "startup",
-        "hooks": [{"type": "command", "command": "/usr/bin/python3 /tmp/user-title.py"}]
-      },
-      {
-        "hooks": [{"type": "command", "command": ": orca-agent-hook-form=1; true"}]
-      }
+      {"matcher": "startup", "hooks": [{"type": "command", "command": "/usr/bin/python3 /tmp/user-title.py"}]},
+      {"hooks": [{"type": "command", "command": ": orca-agent-hook-form=1; true"}]}
     ],
-    "Stop": [
-      {
-        "hooks": [{"type": "command", "command": "echo keep-stop"}]
-      }
-    ]
+    "Stop": [{"hooks": [{"type": "command", "command": "echo keep-stop"}]}]
   }
 }
 `
@@ -54,10 +56,7 @@ func TestInstallUpdateAndUninstallPreserveExistingHooks(t *testing.T) {
 
 	// 1. Install appends Swarx hook without touching existing hooks or top-level keys.
 	res, err := Install(opts, "codex")
-	testutil.NoError(t, err, "Install(codex)")
-	if len(res) != 1 || res[0].Action != "installed" || res[0].ConfigPath != hooksPath {
-		t.Fatalf("unexpected install result: %+v", res)
-	}
+	assertSingleAction(t, res, err, "codex", "installed", hooksPath)
 
 	doc, err := readJSONObject(hooksPath)
 	testutil.NoError(t, err, "readJSONObject")
@@ -65,8 +64,7 @@ func TestInstallUpdateAndUninstallPreserveExistingHooks(t *testing.T) {
 		t.Fatalf("unrelated top-level key was lost: %+v", doc)
 	}
 	hooks := doc["hooks"].(map[string]any)
-	ss := hooks["SessionStart"].([]any)
-	if len(ss) != 3 {
+	if ss := hooks["SessionStart"].([]any); len(ss) != 3 {
 		t.Fatalf("expected 3 SessionStart groups, got %d", len(ss))
 	}
 	if _, ok := hooks["Stop"]; !ok {
@@ -74,32 +72,25 @@ func TestInstallUpdateAndUninstallPreserveExistingHooks(t *testing.T) {
 	}
 
 	// 2. Re-installing with the same binary is a no-op ("unchanged").
-	res2, err := Install(opts, "codex")
-	if err != nil || len(res2) != 1 || res2[0].Action != "unchanged" {
-		t.Fatalf("expected unchanged on second install, got %+v (%v)", res2, err)
-	}
+	res, err = Install(opts, "codex")
+	assertSingleAction(t, res, err, "codex", "unchanged", hooksPath)
 
 	// 3. Updating to a new binary path replaces in place without duplicating.
 	opts.BinaryPath = bin2
-	res3, err := Install(opts, "codex")
-	if err != nil || len(res3) != 1 || res3[0].Action != "updated" {
-		t.Fatalf("expected updated when binary path changes, got %+v (%v)", res3, err)
-	}
+	res, err = Install(opts, "codex")
+	assertSingleAction(t, res, err, "codex", "updated", hooksPath)
 	raw, _ := os.ReadFile(hooksPath)
 	if !strings.Contains(string(raw), bin2) || strings.Contains(string(raw), bin1) {
 		t.Fatalf("expected binary path updated to %s, got:\n%s", bin2, string(raw))
 	}
 
 	// 4. Uninstall removes ONLY Swarx's entry and leaves existing hooks intact.
-	unres, err := Uninstall(opts, "codex")
-	if err != nil || len(unres) != 1 || unres[0].Action != "removed" {
-		t.Fatalf("expected removed on uninstall, got %+v (%v)", unres, err)
-	}
+	res, err = Uninstall(opts, "codex")
+	assertSingleAction(t, res, err, "codex", "removed", hooksPath)
 	docAfter, err := readJSONObject(hooksPath)
 	testutil.NoError(t, err, "readJSONObject after uninstall")
-	ssAfter := docAfter["hooks"].(map[string]any)["SessionStart"].([]any)
-	if len(ssAfter) != 2 {
-		t.Fatalf("expected 2 original SessionStart groups preserved after uninstall, got %d", len(ssAfter))
+	if ss := docAfter["hooks"].(map[string]any)["SessionStart"].([]any); len(ss) != 2 {
+		t.Fatalf("expected 2 original SessionStart groups preserved after uninstall, got %d", len(ss))
 	}
 	rawAfter, _ := os.ReadFile(hooksPath)
 	if strings.Contains(string(rawAfter), Marker) {
@@ -110,24 +101,18 @@ func TestInstallUpdateAndUninstallPreserveExistingHooks(t *testing.T) {
 	}
 
 	// 5. Second uninstall is idempotent ("not_installed").
-	unres2, err := Uninstall(opts, "codex")
-	if err != nil || len(unres2) != 1 || unres2[0].Action != "not_installed" {
-		t.Fatalf("expected not_installed on repeat uninstall, got %+v (%v)", unres2, err)
-	}
+	res, err = Uninstall(opts, "codex")
+	assertSingleAction(t, res, err, "codex", "not_installed", hooksPath)
 }
 
 func TestEnsureDetectedOnceOnlyTouchesInstalledAndExistingConfigDirs(t *testing.T) {
 	home := t.TempDir()
-	bin := filepath.Join(t.TempDir(), "swarx")
-	testutil.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\nexit 0\n"), 0o755))
-
-	// Only ~/.claude exists; ~/.codex does NOT exist even though codex is in PATH.
 	claudeDir := filepath.Join(home, ".claude")
 	testutil.NoError(t, os.MkdirAll(claudeDir, 0o755))
 	testutil.NoError(t, os.WriteFile(filepath.Join(claudeDir, "settings.json"), []byte(`{"theme":"dark"}`), 0o644))
 
 	opts := Options{
-		BinaryPath: bin,
+		BinaryPath: writeFakeBin(t, "swarx"),
 		HomeDir:    home,
 		Getenv:     func(string) string { return "" },
 		LookPath: func(name string) (string, error) {
@@ -139,15 +124,11 @@ func TestEnsureDetectedOnceOnlyTouchesInstalledAndExistingConfigDirs(t *testing.
 	}
 
 	res, err := EnsureDetectedOnce(opts)
-	testutil.NoError(t, err, "EnsureDetectedOnce")
-	if len(res) != 1 || res[0].Provider != "claude" || res[0].Action != "installed" {
-		t.Fatalf("expected only claude installed, got %+v", res)
-	}
+	assertSingleAction(t, res, err, "claude", "installed", "")
 	if _, err := os.Stat(filepath.Join(home, ".codex")); !os.IsNotExist(err) {
 		t.Fatalf("EnsureDetectedOnce must not create missing ~/.codex directory")
 	}
 
-	// Verify existing claude settings key ("theme") is preserved.
 	raw, err := os.ReadFile(filepath.Join(claudeDir, "settings.json"))
 	testutil.NoError(t, err, "ReadFile settings.json")
 	var doc map[string]any
@@ -155,23 +136,17 @@ func TestEnsureDetectedOnceOnlyTouchesInstalledAndExistingConfigDirs(t *testing.
 		t.Fatalf("expected claude settings.json theme preserved, got %s (%v)", string(raw), err)
 	}
 
-	// Status reports read-only accuracy.
 	statuses, err := Status(opts)
-	if err != nil || len(statuses) != 2 {
-		t.Fatalf("Status: %+v (%v)", statuses, err)
-	}
-	if statuses[0].Provider != "codex" || statuses[0].HookInstalled || statuses[0].ConfigDirExists {
-		t.Fatalf("unexpected codex status: %+v", statuses[0])
-	}
-	if statuses[1].Provider != "claude" || !statuses[1].HookInstalled || !statuses[1].ConfigDirExists {
-		t.Fatalf("unexpected claude status: %+v", statuses[1])
+	testutil.NoError(t, err, "Status")
+	if len(statuses) != 2 || statuses[0].Provider != "codex" || statuses[0].HookInstalled || statuses[0].ConfigDirExists ||
+		statuses[1].Provider != "claude" || !statuses[1].HookInstalled || !statuses[1].ConfigDirExists {
+		t.Fatalf("unexpected statuses: %+v", statuses)
 	}
 
 	// Missing or invalid provider fails explicitly (L1).
-	if _, err := Install(opts, ""); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
-		t.Fatalf("expected ErrInvalidArgument for empty provider, got %v", err)
-	}
-	if _, err := Install(opts, "unknown-cli"); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
-		t.Fatalf("expected ErrInvalidArgument for unknown provider, got %v", err)
+	for _, bad := range []string{"", "unknown-cli"} {
+		if _, err := Install(opts, bad); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
+			t.Fatalf("expected ErrInvalidArgument for provider %q, got %v", bad, err)
+		}
 	}
 }

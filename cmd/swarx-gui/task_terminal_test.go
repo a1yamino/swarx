@@ -276,57 +276,55 @@ func TestQuickLaunchEmptyGoalStartsCleanInteractiveCLI(t *testing.T) {
 func TestExtensibleLeadTerminalSupportsShellAndCustomCommands(t *testing.T) {
 	binDir := t.TempDir()
 	t.Setenv("PATH", binDir+":/bin:/usr/bin")
-	customBin := filepath.Join(binDir, "myagent")
-	testutil.NoError(t, os.WriteFile(customBin, []byte("#!/bin/sh\nexit 0\n"), 0755))
-	shellBin := filepath.Join(binDir, "myzsh")
-	testutil.NoError(t, os.WriteFile(shellBin, []byte("#!/bin/sh\nexit 0\n"), 0755))
+	mkBin := func(name string) string {
+		p := filepath.Join(binDir, name)
+		testutil.NoError(t, os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755))
+		return p
+	}
+	customBin, shellBin, claudeBin := mkBin("myagent"), mkBin("myzsh"), mkBin("claude")
 	t.Setenv("SHELL", shellBin)
 
 	wsDir := t.TempDir()
 	w := NewWorkbench(newDaemonClient("/tmp/unused.sock"), wsDir, "")
 
-	shellReq, err := w.leadTerminalRequest(protocol.TaskSnapshot{
-		Task:      protocol.Task{ID: "t_sh", LeadAgent: "shell"},
-		Workspace: protocol.Workspace{RootPath: wsDir},
-	}, startTerminal)
-	testutil.NoError(t, err, "shell leadTerminalRequest failed")
-	if shellReq.Command != shellBin || len(shellReq.Args) != 1 || shellReq.Args[0] != "-l" {
-		t.Fatalf("unexpected shell request: cmd=%q args=%q", shellReq.Command, shellReq.Args)
-	}
-
-	customCleanReq, err := w.leadTerminalRequest(protocol.TaskSnapshot{
-		Task:      protocol.Task{ID: "t_custom", LeadAgent: "myagent --model foo"},
-		Workspace: protocol.Workspace{RootPath: wsDir},
-	}, startTerminal)
-	testutil.NoError(t, err, "custom leadTerminalRequest failed")
-	if customCleanReq.Command != customBin || len(customCleanReq.Args) != 2 ||
-		customCleanReq.Args[0] != "--model" || customCleanReq.Args[1] != "foo" {
-		t.Fatalf("unexpected custom clean request: cmd=%q args=%q", customCleanReq.Command, customCleanReq.Args)
-	}
-
-	customGoalReq, err := w.leadTerminalRequest(protocol.TaskSnapshot{
-		Task:      protocol.Task{ID: "t_custom_goal", LeadAgent: "myagent --fast", Goal: "Inspect bug"},
-		Workspace: protocol.Workspace{RootPath: wsDir},
-	}, startLeadTerminal)
-	testutil.NoError(t, err, "custom with goal leadTerminalRequest failed")
-	if customGoalReq.Command != customBin || len(customGoalReq.Args) != 2 ||
-		customGoalReq.Args[0] != "--fast" || !strings.Contains(customGoalReq.Args[1], "swarx --json status --task t_custom_goal") ||
-		strings.HasPrefix(customGoalReq.Args[1], "/swarx ") || strings.HasPrefix(customGoalReq.Args[1], "$swarx ") {
-		t.Fatalf("unexpected custom goal request: cmd=%q args=%q", customGoalReq.Command, customGoalReq.Args)
-	}
-
-	claudeBin := filepath.Join(binDir, "claude")
-	testutil.NoError(t, os.WriteFile(claudeBin, []byte("#!/bin/sh\nexit 0\n"), 0o755))
-	claudeGoalReq, err := w.leadTerminalRequest(protocol.TaskSnapshot{
-		Task:      protocol.Task{ID: "t_claude_goal", LeadAgent: "claude --model sonnet", Goal: "Inspect bug"},
-		Workspace: protocol.Workspace{RootPath: wsDir},
-	}, startLeadTerminal)
-	testutil.NoError(t, err, "claude leadTerminalRequest failed")
-	if claudeGoalReq.Command != claudeBin || len(claudeGoalReq.Args) != 3 ||
-		claudeGoalReq.Args[0] != "--model" || claudeGoalReq.Args[1] != "sonnet" ||
-		!strings.HasPrefix(claudeGoalReq.Args[2], "/swarx ") ||
-		!strings.Contains(claudeGoalReq.Args[2], "swarx --json status --task t_claude_goal") {
-		t.Fatalf("unexpected claude goal request: cmd=%q args=%q", claudeGoalReq.Command, claudeGoalReq.Args)
+	for _, tc := range []struct {
+		id, agent, goal string
+		action          terminalAction
+		wantCmd         string
+		wantExactArgs   []string
+		wantPrefixArgs  []string
+		wantLastPrefix  string
+		forbidPrefixes  []string
+	}{
+		{id: "t_sh", agent: "shell", action: startTerminal, wantCmd: shellBin, wantExactArgs: []string{"-l"}},
+		{id: "t_custom", agent: "myagent --model foo", action: startTerminal, wantCmd: customBin, wantExactArgs: []string{"--model", "foo"}},
+		{id: "t_custom_goal", agent: "myagent --fast", goal: "Inspect bug", action: startLeadTerminal, wantCmd: customBin, wantPrefixArgs: []string{"--fast"}, forbidPrefixes: []string{"/swarx ", "$swarx "}},
+		{id: "t_claude_goal", agent: "claude --model sonnet", goal: "Inspect bug", action: startLeadTerminal, wantCmd: claudeBin, wantPrefixArgs: []string{"--model", "sonnet"}, wantLastPrefix: "/swarx "},
+	} {
+		req, err := w.leadTerminalRequest(protocol.TaskSnapshot{
+			Task: protocol.Task{ID: tc.id, LeadAgent: tc.agent, Goal: tc.goal}, Workspace: protocol.Workspace{RootPath: wsDir},
+		}, tc.action)
+		testutil.NoError(t, err, tc.id)
+		if req.Command != tc.wantCmd {
+			t.Fatalf("%s: cmd=%q, want %q", tc.id, req.Command, tc.wantCmd)
+		}
+		if tc.wantExactArgs != nil {
+			if !slices.Equal(req.Args, tc.wantExactArgs) {
+				t.Fatalf("%s: args=%q, want %q", tc.id, req.Args, tc.wantExactArgs)
+			}
+			continue
+		}
+		n := len(tc.wantPrefixArgs)
+		if len(req.Args) != n+1 || !slices.Equal(req.Args[:n], tc.wantPrefixArgs) ||
+			!strings.Contains(req.Args[n], "swarx --json status --task "+tc.id) ||
+			(tc.wantLastPrefix != "" && !strings.HasPrefix(req.Args[n], tc.wantLastPrefix)) {
+			t.Fatalf("%s: unexpected args=%q", tc.id, req.Args)
+		}
+		for _, fp := range tc.forbidPrefixes {
+			if strings.HasPrefix(req.Args[n], fp) {
+				t.Fatalf("%s: unexpected prefix %q in %q", tc.id, fp, req.Args[n])
+			}
+		}
 	}
 }
 

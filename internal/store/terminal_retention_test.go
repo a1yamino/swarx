@@ -1,7 +1,6 @@
 package store
 
 import (
-	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
@@ -23,25 +22,7 @@ func testTerminalRetentionMigration(t *testing.T, version int) {
 	t.Helper()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "legacy.db")
-	legacy, err := sql.Open("sqlite", path)
-	testutil.NoError(t, err)
-	t.Cleanup(func() { _ = legacy.Close() })
-	if _, err := legacy.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)`); err != nil {
-		t.Fatal(err)
-	}
-	const now = "2026-12-03T08:00:00Z"
-	for _, m := range migrations {
-		if m.version > version {
-			break
-		}
-		if _, err := legacy.ExecContext(ctx, m.sql); err != nil {
-			t.Fatalf("apply v%d schema: %v", m.version, err)
-		}
-		if _, err := legacy.ExecContext(ctx, `INSERT INTO schema_migrations VALUES (?, ?, ?)`, m.version, m.name, now); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := legacy.ExecContext(ctx, `
+	extra := `
 INSERT INTO workspaces(id, root_path, project_path, created_at) VALUES ('ws', '/repo', '/repo', '2026-12-03T08:00:00Z');
 INSERT INTO tasks(id, workspace_id, title, goal, lead_agent, lead_profile, lead_owner, created_at, updated_at)
 VALUES ('task', 'ws', 'Task', 'Goal', 'codex', '', 'pty:pty-old', '2026-12-03T08:00:00Z', '2026-12-03T08:00:00Z');
@@ -52,19 +33,15 @@ INSERT INTO agent_tabs(id, workspace_id, title, pty_session_id, external_session
 VALUES ('tab-old', 'ws', 'Tab', 'pty-old', 'native', 'task', 1, '2026-12-03T08:00:00Z', '2026-12-03T08:00:00Z'),
 	('tab-native', 'ws', 'Native history', 'pty-missing', 'history', NULL, 0, '2026-12-03T08:00:00Z', '2026-12-03T08:00:00Z'),
 	('tab-ended', 'ws', 'Ended', 'pty-ended', '', NULL, 0, '2026-12-03T08:00:00Z', '2026-12-03T08:00:00Z');
-`); err != nil {
-		t.Fatal(err)
-	}
+`
 	if version == 17 {
-		if _, err := legacy.ExecContext(ctx, `
+		extra += `
 UPDATE pty_sessions SET status = 'lost', last_local_cwd = '/repo/subdir' WHERE id = 'pty-old';
 UPDATE agent_tabs SET keep_after_loss = 0 WHERE id = 'tab-old';
 UPDATE agent_tabs SET keep_after_loss = 1 WHERE id = 'tab-ended';
-`); err != nil {
-			t.Fatal(err)
-		}
+`
 	}
-	testutil.NoError(t, legacy.Close())
+	seedDBAtVersion(t, path, version, extra)
 	store, err := Open(ctx, path)
 	testutil.NoError(t, err)
 	defer store.Close()

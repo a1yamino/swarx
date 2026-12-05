@@ -9,9 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"reflect"
-	"strconv"
 	"sync"
 	"time"
 
@@ -58,19 +56,14 @@ func (c *Client) AttachPTY(ctx context.Context, sessionID string, opts PTYAttach
 		mode = PTYAttachRaw
 	}
 
-	conn, err := c.dialPTY(ctx)
+	conn, err := withAutoStart(ctx, c, c.autoStart, func() (net.Conn, error) {
+		return c.dialContext(ctx, "unix", c.socketPath)
+	})
 	if err != nil {
 		return nil, err
 	}
 
-	q := url.Values{}
-	q.Set("mode", string(mode))
-	if opts.Cols > 0 {
-		q.Set("cols", strconv.Itoa(opts.Cols))
-	}
-	if opts.Rows > 0 {
-		q.Set("rows", strconv.Itoa(opts.Rows))
-	}
+	q := queryValues("mode", string(mode), "cols", posInt64(int64(opts.Cols)), "rows", posInt64(int64(opts.Rows)))
 
 	reqPath := ptyResource.path(sessionID, "attach")
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildURL(reqPath, q), nil)
@@ -113,23 +106,6 @@ func (c *Client) AttachPTY(ctx context.Context, sessionID string, opts PTYAttach
 		conn:      conn,
 		dec:       json.NewDecoder(br),
 	}, nil
-}
-
-func (c *Client) dialPTY(ctx context.Context) (net.Conn, error) {
-	conn, err := c.dialContext(ctx, "unix", c.socketPath)
-	if err == nil {
-		return conn, nil
-	}
-	if c.autoStart && isDaemonUnreachable(err) && ctx.Err() == nil {
-		if startErr := c.EnsureDaemon(ctx); startErr != nil {
-			return nil, startErr
-		}
-		conn, err = c.dialContext(ctx, "unix", c.socketPath)
-		if err == nil {
-			return conn, nil
-		}
-	}
-	return nil, classifyTransportError(ctx, err, c.socketPath)
 }
 
 // SessionID returns the attached PTY session identifier.
@@ -205,11 +181,6 @@ func (p *PTYConn) ResizePixels(cols, rows, cellW, cellH int) error {
 // Clear forwards a clear-screen request to the daemon-hosted PTY.
 func (p *PTYConn) Clear() error {
 	return p.SendFrame(protocol.PTYFrame{Type: protocol.PTYFrameClear})
-}
-
-// Ping sends a keepalive ping frame.
-func (p *PTYConn) Ping() error {
-	return p.SendFrame(protocol.PTYFrame{Type: protocol.PTYFramePing})
 }
 
 // Pong responds to a keepalive ping frame.

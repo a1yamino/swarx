@@ -464,6 +464,23 @@ func startTestDaemonServer(t *testing.T) *testDaemonServer {
 	return d
 }
 
+func (d *testDaemonServer) update(fn func(*testDaemonServer)) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	fn(d)
+}
+
+func (d *testDaemonServer) query(fn func(*testDaemonServer) bool) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return fn(d)
+}
+
+func (d *testDaemonServer) broadcastJSON(id string, evType protocol.StreamEventType, taskID string, payload any) {
+	raw, _ := json.Marshal(payload)
+	d.broadcastSSE(protocol.StreamEvent{ID: id, Type: evType, TaskID: taskID, Timestamp: time.Now().UTC(), Payload: raw})
+}
+
 func (d *testDaemonServer) broadcastSSE(ev protocol.StreamEvent) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -1353,122 +1370,101 @@ func TestDiffLineStatsAndAttentionEvaluation(t *testing.T) {
 	// 1. Unified patch parsing excludes --- / +++ / @@ headers.
 	diffs := []protocol.BranchDiff{
 		{
-			WorkerID:   "w1",
-			WorkerName: "fixer",
-			BranchName: "swarm/t1/fixer",
-			Patch: strings.Join([]string{
-				"diff --git a/exporter.go b/exporter.go",
-				"index 1111111..2222222 100644",
-				"--- a/exporter.go",
-				"+++ b/exporter.go",
-				"@@ -10,3 +10,5 @@ func Export() {",
-				" context line",
-				"-oldLine1()",
-				"+newLine1()",
-				"+newLine2()",
-				"+newLine3()",
-			}, "\n"),
+			WorkerID: "w1", WorkerName: "fixer", BranchName: "swarm/t1/fixer",
+			Patch: "diff --git a/exporter.go b/exporter.go\nindex 1111111..2222222 100644\n--- a/exporter.go\n+++ b/exporter.go\n@@ -10,3 +10,5 @@ func Export() {\n context line\n-oldLine1()\n+newLine1()\n+newLine2()\n+newLine3()",
 		},
-		{
-			WorkerID: "w2",
-			Stat:     " 2 files changed, 7 insertions(+), 2 deletions(-)",
-		},
+		{WorkerID: "w2", Stat: " 2 files changed, 7 insertions(+), 2 deletions(-)"},
 	}
-
-	total := ComputeDiffStats(diffs)
-	if total.Added != 10 || total.Deleted != 3 || total.Format() != "+10 / -3" {
+	if total := ComputeDiffStats(diffs); total.Added != 10 || total.Deleted != 3 || total.Format() != "+10 / -3" {
 		t.Fatalf("ComputeDiffStats = %+v (%q), want +10 / -3", total, total.Format())
 	}
-	w1Stats := WorkerDiffStats(protocol.Worker{ID: "w1", Name: "fixer"}, diffs)
-	if w1Stats.Added != 3 || w1Stats.Deleted != 1 {
+	if w1Stats := WorkerDiffStats(protocol.Worker{ID: "w1", Name: "fixer"}, diffs); w1Stats.Added != 3 || w1Stats.Deleted != 1 {
 		t.Fatalf("WorkerDiffStats(w1) = %+v, want +3/-1", w1Stats)
 	}
 
 	// 2. Attention evaluation across all 5 blocking states and clean/completed tasks.
 	baseTask := protocol.Task{ID: "t1", Title: "T1", Status: protocol.TaskActive, ReworkLimit: 3}
-
-	if got := EvaluateTaskAttention(baseTask, &protocol.TaskSnapshot{
-		Task:    baseTask,
-		Workers: []protocol.Worker{{ID: "w1", Name: "fixer", Status: protocol.WorkerRunning}},
-	}, protocol.InboxResponse{}, nil, false); got != nil {
-		t.Fatalf("expected nil attention for healthy running task, got %+v", got)
-	}
-
 	completed := baseTask
 	completed.Status = protocol.TaskCompleted
-	if got := EvaluateTaskAttention(completed, nil, protocol.InboxResponse{
-		WaitingMerge: []protocol.MergeConflictInfo{{BranchName: "b"}},
-	}, nil, true); got != nil {
-		t.Fatalf("expected nil attention for terminal completed task, got %+v", got)
-	}
-
-	// Permission blocking -> sideTabBoard.
-	permAttn := EvaluateTaskAttention(baseTask, &protocol.TaskSnapshot{
-		Task:    baseTask,
-		Workers: []protocol.Worker{{ID: "w1", Name: "fixer", Status: protocol.WorkerWaitingPermission}},
-		PendingPermissions: []protocol.PermissionRequest{{
-			ID: "p1", WorkerID: "w1", ToolName: "bash", CommandOrPath: "git push", Decision: protocol.DecisionPending, NonDelegable: true,
-		}},
-	}, protocol.InboxResponse{}, nil, false)
-	if permAttn == nil || permAttn.Kind != AttentionPermission || permAttn.TargetTab != sideTabBoard || permAttn.Severity != SeverityDanger {
-		t.Fatalf("unexpected permission attention: %+v", permAttn)
-	}
-
-	// Circuit breaker -> sideTabBoard; resolved by newer PostVerifyPass.
-	cbAttn := EvaluateTaskAttention(baseTask, &protocol.TaskSnapshot{
-		Task:    baseTask,
-		Workers: []protocol.Worker{{ID: "w1", Name: "fixer", Status: protocol.WorkerIdle, ReworkCount: 3}},
-	}, protocol.InboxResponse{}, nil, false)
-	if cbAttn == nil || cbAttn.Kind != AttentionCircuitBroken || cbAttn.TargetTab != sideTabBoard || cbAttn.Severity != SeverityDanger {
-		t.Fatalf("unexpected circuit-breaker attention: %+v", cbAttn)
-	}
-	if resolved := EvaluateTaskAttention(baseTask, &protocol.TaskSnapshot{
-		Task:    baseTask,
-		Workers: []protocol.Worker{{ID: "w1", Name: "fixer", Status: protocol.WorkerIdle, ReworkCount: 0}},
-	}, protocol.InboxResponse{}, []protocol.BoardPost{
-		{Seq: 1, Kind: protocol.PostEscalation, Body: "escalated"},
-		{Seq: 2, Kind: protocol.PostVerifyPass, Body: "passed after fix"},
-	}, true, 1); resolved != nil {
-		t.Fatalf("expected newer PostVerifyPass to supersede flagged escalation, got %+v", resolved)
-	}
-	if reEscalated := EvaluateTaskAttention(baseTask, &protocol.TaskSnapshot{
-		Task:    baseTask,
-		Workers: []protocol.Worker{{ID: "w1", Name: "fixer", Status: protocol.WorkerIdle, ReworkCount: 0}},
-	}, protocol.InboxResponse{}, []protocol.BoardPost{
-		{Seq: 1, Kind: protocol.PostEscalation, Body: "escalated"},
-		{Seq: 2, Kind: protocol.PostReply, Body: "lead replied"},
-	}, true, 5); reEscalated == nil || reEscalated.Kind != AttentionCircuitBroken {
-		t.Fatalf("expected newer SSE escalation seq=5 to override older resolved seq=2, got %+v", reEscalated)
-	}
-
-	// Quota exhausted -> sideTabBoard.
-	qAttn := EvaluateTaskAttention(baseTask, &protocol.TaskSnapshot{
-		Task:    baseTask,
-		Workers: []protocol.Worker{{ID: "w1", Name: "fixer", Status: protocol.WorkerQuotaExhausted}},
-	}, protocol.InboxResponse{}, nil, false)
-	if qAttn == nil || qAttn.Kind != AttentionQuota || qAttn.TargetTab != sideTabBoard {
-		t.Fatalf("unexpected quota attention: %+v", qAttn)
-	}
-
-	// Clarification -> sideTabBoard.
-	clAttn := EvaluateTaskAttention(baseTask, &protocol.TaskSnapshot{
-		Task:    baseTask,
-		Workers: []protocol.Worker{{ID: "w1", Name: "fixer", Status: protocol.WorkerWaitingClarification}},
-	}, protocol.InboxResponse{
-		UnreadPosts: []protocol.BoardPost{{ID: "c1", AuthorID: "fixer", Kind: protocol.PostClarification, Body: "保留小数?"}},
-	}, nil, false)
-	if clAttn == nil || clAttn.Kind != AttentionClarification || clAttn.TargetTab != sideTabBoard {
-		t.Fatalf("unexpected clarification attention: %+v", clAttn)
-	}
-
-	// Waiting merge -> sideTabBoard.
 	wmTask := baseTask
 	wmTask.Status = protocol.TaskWaitingMerge
-	mAttn := EvaluateTaskAttention(wmTask, &protocol.TaskSnapshot{Task: wmTask}, protocol.InboxResponse{
-		WaitingMerge: []protocol.MergeConflictInfo{{WorkerID: "w1", BranchName: "swarm/t1/fixer", Reason: "merge_conflict"}},
-	}, nil, false)
-	if mAttn == nil || mAttn.Kind != AttentionWaitingMerge || mAttn.TargetTab != sideTabBoard || mAttn.Severity != SeverityDanger {
-		t.Fatalf("unexpected merge attention: %+v", mAttn)
+
+	for _, tc := range []struct {
+		name     string
+		task     protocol.Task
+		snap     *protocol.TaskSnapshot
+		inbox    protocol.InboxResponse
+		board    []protocol.BoardPost
+		esc      bool
+		escSeq   int64
+		wantKind AttentionKind
+		wantSev  AttentionSeverity
+	}{
+		{
+			name: "healthy running", task: baseTask,
+			snap: &protocol.TaskSnapshot{Task: baseTask, Workers: []protocol.Worker{{ID: "w1", Name: "fixer", Status: protocol.WorkerRunning}}},
+		},
+		{
+			name: "completed terminal", task: completed, esc: true,
+			inbox: protocol.InboxResponse{WaitingMerge: []protocol.MergeConflictInfo{{BranchName: "b"}}},
+		},
+		{
+			name: "permission blocking", task: baseTask,
+			snap: &protocol.TaskSnapshot{
+				Task: baseTask, Workers: []protocol.Worker{{ID: "w1", Name: "fixer", Status: protocol.WorkerWaitingPermission}},
+				PendingPermissions: []protocol.PermissionRequest{{ID: "p1", WorkerID: "w1", ToolName: "bash", CommandOrPath: "git push", Decision: protocol.DecisionPending, NonDelegable: true}},
+			},
+			wantKind: AttentionPermission, wantSev: SeverityDanger,
+		},
+		{
+			name: "circuit breaker", task: baseTask,
+			snap:     &protocol.TaskSnapshot{Task: baseTask, Workers: []protocol.Worker{{ID: "w1", Name: "fixer", Status: protocol.WorkerIdle, ReworkCount: 3}}},
+			wantKind: AttentionCircuitBroken, wantSev: SeverityDanger,
+		},
+		{
+			name: "circuit breaker resolved by verify pass", task: baseTask, esc: true, escSeq: 1,
+			snap:  &protocol.TaskSnapshot{Task: baseTask, Workers: []protocol.Worker{{ID: "w1", Name: "fixer", Status: protocol.WorkerIdle}}},
+			board: []protocol.BoardPost{{Seq: 1, Kind: protocol.PostEscalation, Body: "escalated"}, {Seq: 2, Kind: protocol.PostVerifyPass, Body: "passed after fix"}},
+		},
+		{
+			name: "newer SSE escalation overrides resolved", task: baseTask, esc: true, escSeq: 5,
+			snap:     &protocol.TaskSnapshot{Task: baseTask, Workers: []protocol.Worker{{ID: "w1", Name: "fixer", Status: protocol.WorkerIdle}}},
+			board:    []protocol.BoardPost{{Seq: 1, Kind: protocol.PostEscalation, Body: "escalated"}, {Seq: 2, Kind: protocol.PostReply, Body: "lead replied"}},
+			wantKind: AttentionCircuitBroken, wantSev: SeverityDanger,
+		},
+		{
+			name: "quota exhausted", task: baseTask,
+			snap:     &protocol.TaskSnapshot{Task: baseTask, Workers: []protocol.Worker{{ID: "w1", Name: "fixer", Status: protocol.WorkerQuotaExhausted}}},
+			wantKind: AttentionQuota,
+		},
+		{
+			name: "clarification", task: baseTask,
+			snap:     &protocol.TaskSnapshot{Task: baseTask, Workers: []protocol.Worker{{ID: "w1", Name: "fixer", Status: protocol.WorkerWaitingClarification}}},
+			inbox:    protocol.InboxResponse{UnreadPosts: []protocol.BoardPost{{ID: "c1", AuthorID: "fixer", Kind: protocol.PostClarification, Body: "保留小数?"}}},
+			wantKind: AttentionClarification,
+		},
+		{
+			name: "waiting merge conflict", task: wmTask,
+			snap:     &protocol.TaskSnapshot{Task: wmTask},
+			inbox:    protocol.InboxResponse{WaitingMerge: []protocol.MergeConflictInfo{{WorkerID: "w1", BranchName: "swarm/t1/fixer", Reason: "merge_conflict"}}},
+			wantKind: AttentionWaitingMerge, wantSev: SeverityDanger,
+		},
+	} {
+		var got *AttentionItem
+		if tc.escSeq > 0 {
+			got = EvaluateTaskAttention(tc.task, tc.snap, tc.inbox, tc.board, tc.esc, tc.escSeq)
+		} else {
+			got = EvaluateTaskAttention(tc.task, tc.snap, tc.inbox, tc.board, tc.esc)
+		}
+		if tc.wantKind == "" {
+			if got != nil {
+				t.Fatalf("%s: expected nil attention, got %+v", tc.name, got)
+			}
+			continue
+		}
+		if got == nil || got.Kind != tc.wantKind || got.TargetTab != sideTabBoard || (tc.wantSev != "" && got.Severity != tc.wantSev) {
+			t.Fatalf("%s: unexpected attention: %+v", tc.name, got)
+		}
 	}
 }
 
@@ -1477,110 +1473,44 @@ func TestConversationRailBlockerNavigation(t *testing.T) {
 	now := time.Now().UTC()
 	wsDir := t.TempDir()
 
-	// Include a clean conversation and each blocking state, with worktree and
-	// diff metadata that used to clutter the conversation list.
-	tClean := protocol.Task{
-		ID: "task_clean", WorkspaceID: "ws_1", Title: "常规巡检任务", Goal: "运行基线检查",
-		LeadAgent: protocol.AgentAntigravity, LeadProfile: "self", LeadApprovalMode: protocol.ApprovalManual,
-		Status: protocol.TaskActive, ActiveWorktreeMode: protocol.WorktreeOff, ReworkLimit: 3, CreatedAt: now, UpdatedAt: now,
+	mkTask := func(id, title, goal string, status protocol.TaskStatus, wt protocol.WorktreeMode) protocol.Task {
+		return protocol.Task{
+			ID: id, WorkspaceID: "ws_1", Title: title, Goal: goal,
+			LeadAgent: protocol.AgentAntigravity, LeadProfile: "self", LeadApprovalMode: protocol.ApprovalManual,
+			Status: status, ActiveWorktreeMode: wt, ReworkLimit: 3, CreatedAt: now, UpdatedAt: now,
+		}
 	}
-	tPerm := protocol.Task{
-		ID: "task_perm", WorkspaceID: "ws_1", Title: "修复 CSV 导出", Goal: "修复空行与转义",
-		LeadAgent: protocol.AgentAntigravity, LeadProfile: "self", LeadApprovalMode: protocol.ApprovalManual,
-		Status: protocol.TaskWaitingConfirmation, ActiveWorktreeMode: protocol.WorktreeOn, ReworkLimit: 3, CreatedAt: now, UpdatedAt: now,
-	}
-	tQuota := protocol.Task{
-		ID: "task_quota", WorkspaceID: "ws_1", Title: "配额续跑任务", Goal: "验证配额切换",
-		LeadAgent: protocol.AgentAntigravity, LeadProfile: "self", LeadApprovalMode: protocol.ApprovalManual,
-		Status: protocol.TaskActive, ActiveWorktreeMode: protocol.WorktreeOff, ReworkLimit: 3, CreatedAt: now, UpdatedAt: now,
-	}
-	tCircuit := protocol.Task{
-		ID: "task_circuit", WorkspaceID: "ws_1", Title: "熔断升级任务", Goal: "验证 3 轮返工熔断",
-		LeadAgent: protocol.AgentAntigravity, LeadProfile: "self", LeadApprovalMode: protocol.ApprovalManual,
-		Status: protocol.TaskActive, ActiveWorktreeMode: protocol.WorktreeOn, ReworkLimit: 3, CreatedAt: now, UpdatedAt: now,
-	}
-	tClarify := protocol.Task{
-		ID: "task_clarify", WorkspaceID: "ws_1", Title: "澄清问题任务", Goal: "确认字段格式",
-		LeadAgent: protocol.AgentAntigravity, LeadProfile: "self", LeadApprovalMode: protocol.ApprovalManual,
-		Status: protocol.TaskActive, ActiveWorktreeMode: protocol.WorktreeOff, ReworkLimit: 3, CreatedAt: now, UpdatedAt: now,
-	}
-	tMerge := protocol.Task{
-		ID: "task_merge", WorkspaceID: "ws_1", Title: "待合入任务", Goal: "等待授权合入",
-		LeadAgent: protocol.AgentAntigravity, LeadProfile: "self", LeadApprovalMode: protocol.ApprovalManual,
-		Status: protocol.TaskWaitingMerge, ActiveWorktreeMode: protocol.WorktreeOn, ReworkLimit: 3, CreatedAt: now, UpdatedAt: now,
-	}
+	tClean := mkTask("task_clean", "常规巡检任务", "运行基线检查", protocol.TaskActive, protocol.WorktreeOff)
+	tPerm := mkTask("task_perm", "修复 CSV 导出", "修复空行与转义", protocol.TaskWaitingConfirmation, protocol.WorktreeOn)
+	tQuota := mkTask("task_quota", "配额续跑任务", "验证配额切换", protocol.TaskActive, protocol.WorktreeOff)
+	tCircuit := mkTask("task_circuit", "熔断升级任务", "验证 3 轮返工熔断", protocol.TaskActive, protocol.WorktreeOn)
+	tClarify := mkTask("task_clarify", "澄清问题任务", "确认字段格式", protocol.TaskActive, protocol.WorktreeOff)
+	tMerge := mkTask("task_merge", "待合入任务", "等待授权合入", protocol.TaskWaitingMerge, protocol.WorktreeOn)
+	ws := protocol.Workspace{ID: "ws_1", RootPath: wsDir}
 
-	daemon.mu.Lock()
-	daemon.tasks = []protocol.Task{tClean, tPerm, tQuota, tCircuit, tClarify, tMerge}
-	daemon.snapshots = map[string]protocol.TaskSnapshot{
-		"task_clean": {
-			Task: tClean, Workspace: protocol.Workspace{ID: "ws_1", RootPath: wsDir},
-			Workers: []protocol.Worker{{ID: "w_clean", TaskID: "task_clean", Name: "scout", Role: protocol.RoleGeneral, ProfileID: "self", Status: protocol.WorkerRunning}},
-		},
-		"task_perm": {
-			Task: tPerm, Workspace: protocol.Workspace{ID: "ws_1", RootPath: wsDir},
-			Workers: []protocol.Worker{{
-				ID: "w_perm", TaskID: "task_perm", Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self",
-				WorktreePath: "/tmp/wt-perm", BranchName: "swarm/perm/fixer", HeadSHA: "abc1234", Status: protocol.WorkerWaitingPermission,
-			}},
-			PendingPermissions: []protocol.PermissionRequest{{
-				ID: "perm_rail_1", TaskID: "task_perm", WorkerID: "w_perm", ToolName: "bash", CommandOrPath: "go test ./...", Decision: protocol.DecisionPending,
-			}},
-		},
-		"task_quota": {
-			Task: tQuota, Workspace: protocol.Workspace{ID: "ws_1", RootPath: wsDir},
-			Workers: []protocol.Worker{{
-				ID: "w_quota", TaskID: "task_quota", Name: "runner", Role: protocol.RoleFixer, ProfileID: "self",
-				Status: protocol.WorkerQuotaExhausted, LastError: "429 quota exceeded",
-			}},
-		},
-		"task_circuit": {
-			Task: tCircuit, Workspace: protocol.Workspace{ID: "ws_1", RootPath: wsDir},
-			Workers: []protocol.Worker{{
-				ID: "w_circuit", TaskID: "task_circuit", Name: "patcher", Role: protocol.RoleFixer, ProfileID: "self",
-				WorktreePath: "/tmp/wt-circuit", BranchName: "swarm/cb/patcher", Status: protocol.WorkerIdle, ReworkCount: 3,
-			}},
-		},
-		"task_clarify": {
-			Task: tClarify, Workspace: protocol.Workspace{ID: "ws_1", RootPath: wsDir},
-			Workers: []protocol.Worker{{
-				ID: "w_clarify", TaskID: "task_clarify", Name: "analyst", Role: protocol.RoleGeneral, ProfileID: "self",
-				Status: protocol.WorkerWaitingClarification,
-			}},
-		},
-		"task_merge": {
-			Task: tMerge, Workspace: protocol.Workspace{ID: "ws_1", RootPath: wsDir},
-			Workers: []protocol.Worker{{
-				ID: "w_merge", TaskID: "task_merge", Name: "merger", Role: protocol.RoleFixer, ProfileID: "self",
-				WorktreePath: "/tmp/wt-merge", BranchName: "swarm/m/merger", HeadSHA: "def5678", Status: protocol.WorkerIdle,
-			}},
-		},
-	}
-	daemon.diffs = map[string][]protocol.BranchDiff{
-		"task_perm": {{
-			WorkerID: "w_perm", WorkerName: "fixer", BranchName: "swarm/perm/fixer",
-			Patch: "--- a/a.go\n+++ b/a.go\n@@ -1,2 +1,4 @@\n-old\n+new1\n+new2\n+new3\n",
-		}},
-		"task_circuit": {{
-			WorkerID: "w_circuit", WorkerName: "patcher", BranchName: "swarm/cb/patcher",
-			Patch: "--- a/b.go\n+++ b/b.go\n@@ -1,2 +1,3 @@\n-x\n+y\n+z\n",
-		}},
-	}
-	daemon.inboxes = map[string]protocol.InboxResponse{
-		"task_clarify": {
-			TaskID: "task_clarify", MemberID: protocol.MemberLead,
-			UnreadPosts: []protocol.BoardPost{{
-				ID: "cl_post_1", TaskID: "task_clarify", Seq: 1, AuthorID: "analyst", Kind: protocol.PostClarification, Body: "日期字段是否使用 RFC3339？",
-			}},
-		},
-		"task_merge": {
-			TaskID: "task_merge", MemberID: protocol.MemberLead,
-			WaitingMerge: []protocol.MergeConflictInfo{{
-				WorkerID: "w_merge", WorkerName: "merger", BranchName: "swarm/m/merger", HeadSHA: "def5678", Reason: "unauthorized", Message: "等待授权合入",
-			}},
-		},
-	}
-	daemon.mu.Unlock()
+	daemon.update(func(d *testDaemonServer) {
+		d.tasks = []protocol.Task{tClean, tPerm, tQuota, tCircuit, tClarify, tMerge}
+		d.snapshots = map[string]protocol.TaskSnapshot{
+			"task_clean": {Task: tClean, Workspace: ws, Workers: []protocol.Worker{{ID: "w_clean", TaskID: "task_clean", Name: "scout", Role: protocol.RoleGeneral, ProfileID: "self", Status: protocol.WorkerRunning}}},
+			"task_perm": {
+				Task: tPerm, Workspace: ws,
+				Workers:            []protocol.Worker{{ID: "w_perm", TaskID: "task_perm", Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", WorktreePath: "/tmp/wt-perm", BranchName: "swarm/perm/fixer", HeadSHA: "abc1234", Status: protocol.WorkerWaitingPermission}},
+				PendingPermissions: []protocol.PermissionRequest{{ID: "perm_rail_1", TaskID: "task_perm", WorkerID: "w_perm", ToolName: "bash", CommandOrPath: "go test ./...", Decision: protocol.DecisionPending}},
+			},
+			"task_quota":   {Task: tQuota, Workspace: ws, Workers: []protocol.Worker{{ID: "w_quota", TaskID: "task_quota", Name: "runner", Role: protocol.RoleFixer, ProfileID: "self", Status: protocol.WorkerQuotaExhausted, LastError: "429 quota exceeded"}}},
+			"task_circuit": {Task: tCircuit, Workspace: ws, Workers: []protocol.Worker{{ID: "w_circuit", TaskID: "task_circuit", Name: "patcher", Role: protocol.RoleFixer, ProfileID: "self", WorktreePath: "/tmp/wt-circuit", BranchName: "swarm/cb/patcher", Status: protocol.WorkerIdle, ReworkCount: 3}}},
+			"task_clarify": {Task: tClarify, Workspace: ws, Workers: []protocol.Worker{{ID: "w_clarify", TaskID: "task_clarify", Name: "analyst", Role: protocol.RoleGeneral, ProfileID: "self", Status: protocol.WorkerWaitingClarification}}},
+			"task_merge":   {Task: tMerge, Workspace: ws, Workers: []protocol.Worker{{ID: "w_merge", TaskID: "task_merge", Name: "merger", Role: protocol.RoleFixer, ProfileID: "self", WorktreePath: "/tmp/wt-merge", BranchName: "swarm/m/merger", HeadSHA: "def5678", Status: protocol.WorkerIdle}}},
+		}
+		d.diffs = map[string][]protocol.BranchDiff{
+			"task_perm":    {{WorkerID: "w_perm", WorkerName: "fixer", BranchName: "swarm/perm/fixer", Patch: "--- a/a.go\n+++ b/a.go\n@@ -1,2 +1,4 @@\n-old\n+new1\n+new2\n+new3\n"}},
+			"task_circuit": {{WorkerID: "w_circuit", WorkerName: "patcher", BranchName: "swarm/cb/patcher", Patch: "--- a/b.go\n+++ b/b.go\n@@ -1,2 +1,3 @@\n-x\n+y\n+z\n"}},
+		}
+		d.inboxes = map[string]protocol.InboxResponse{
+			"task_clarify": {TaskID: "task_clarify", MemberID: protocol.MemberLead, UnreadPosts: []protocol.BoardPost{{ID: "cl_post_1", TaskID: "task_clarify", Seq: 1, AuthorID: "analyst", Kind: protocol.PostClarification, Body: "日期字段是否使用 RFC3339？"}}},
+			"task_merge":   {TaskID: "task_merge", MemberID: protocol.MemberLead, WaitingMerge: []protocol.MergeConflictInfo{{WorkerID: "w_merge", WorkerName: "merger", BranchName: "swarm/m/merger", HeadSHA: "def5678", Reason: "unauthorized", Message: "等待授权合入"}}},
+		}
+	})
 
 	wb := newTestWorkbench(t, newTestDaemonClient(t, daemon.sockPath), wsDir, "/bin/sh")
 
@@ -1639,30 +1569,26 @@ func TestConversationRailBlockerNavigation(t *testing.T) {
 		return wb.focusedWorkerID == "w_perm" && tt.HasText("运行 CSV 回归测试")
 	})
 
-	// Quota blockers open their switch-profile intervention in Board.
-	clickUI(t, tt, "跳转处理 task_quota")
-	waitUI(t, tt, "quota jump opened the profile intervention in Board", func() bool {
-		_, canSwitch := tt.Access("干预换预设 runner")
-		return wb.uiTaskID == "task_quota" && wb.sideTab == sideTabBoard && canSwitch
-	})
-
-	// Circuit breaker shows the rework count in Board.
-	clickUI(t, tt, "跳转处理 task_circuit")
-	waitUI(t, tt, "circuit breaker jump opened the rework intervention in Board", func() bool {
-		return wb.uiTaskID == "task_circuit" && wb.sideTab == sideTabBoard && tt.HasText("返工 3/3")
-	})
-
-	// Waiting merge opens the corresponding branch controls in Board.
-	clickUI(t, tt, "跳转处理 task_merge")
-	waitUI(t, tt, "merge jump opened the branch authorization in Board", func() bool {
-		return wb.uiTaskID == "task_merge" && wb.sideTab == sideTabBoard && tt.HasText("仅本次合入 swarm/m/merger")
-	})
-
-	// The clarification jump opens the pending question on Board.
-	clickUI(t, tt, "跳转处理 task_clarify")
-	waitUI(t, tt, "blocker jump opened task_clarify clarification in Board", func() bool {
-		return wb.uiTaskID == "task_clarify" && wb.sideTab == sideTabBoard && tt.HasText("日期字段是否使用 RFC3339？")
-	})
+	for _, tc := range []struct {
+		taskID, desc, checkText, checkAccess string
+	}{
+		{"task_quota", "quota jump opened profile intervention", "", "干预换预设 runner"},
+		{"task_circuit", "circuit breaker jump opened rework intervention", "返工 3/3", ""},
+		{"task_merge", "merge jump opened branch authorization", "仅本次合入 swarm/m/merger", ""},
+		{"task_clarify", "clarification jump opened pending question", "日期字段是否使用 RFC3339？", ""},
+	} {
+		clickUI(t, tt, "跳转处理 "+tc.taskID)
+		waitUI(t, tt, tc.desc, func() bool {
+			if wb.uiTaskID != tc.taskID || wb.sideTab != sideTabBoard {
+				return false
+			}
+			if tc.checkAccess != "" {
+				_, ok := tt.Access(tc.checkAccess)
+				return ok
+			}
+			return tt.HasText(tc.checkText)
+		})
+	}
 
 	cancel()
 	stopEvents()

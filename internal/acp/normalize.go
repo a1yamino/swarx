@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"cmp"
 	"encoding/json"
 	"net/url"
 	"slices"
@@ -9,6 +10,24 @@ import (
 	sdk "github.com/coder/acp-go-sdk"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+)
+
+var (
+	cwdKeys         = []string{"cwd", "Cwd", "workdir", "working_directory", "workingDirectory"}
+	defaultCmdKeys  = []string{"command", "CommandLine", "command_line", "commandLine", "cmd"}
+	adapterCmdKeys  = map[string][]string{
+		"antigravity": {"CommandLine", "command_line", "commandLine", "command", "cmd"},
+		"agy":         {"CommandLine", "command_line", "commandLine", "command", "cmd"},
+		"codex":       {"command", "cmd", "CommandLine", "command_line", "commandLine"},
+		"codex-acp":   {"command", "cmd", "CommandLine", "command_line", "commandLine"},
+	}
+	singlePathKeys = []string{
+		"path", "Path", "file_path", "filePath", "FilePath",
+		"target_file", "targetFile", "TargetFile", "target_path", "targetPath", "TargetPath",
+		"absolute_path", "absolutePath", "AbsolutePath", "source_path", "dest_path",
+		"directory", "DirectoryPath", "SearchPath",
+	}
+	multiPathKeys = []string{"paths", "files", "file_paths", "TargetFiles"}
 )
 
 // NormalizeToolCallUpdate extracts trusted, structured tool call parameters
@@ -24,15 +43,11 @@ func NormalizeToolCallUpdate(adapterName string, tc sdk.ToolCallUpdate) Normaliz
 	raw, _ := tc.RawInput.Value()
 	locations, _ := tc.Locations.Value()
 	return normalizeToolCallFields(adapterName, string(tc.ToolCallId), name, string(kind), title,
-		append(json.RawMessage(nil), raw...), locations)
+		slices.Clone(raw), locations)
 }
 
 func normalizeToolCallFields(
-	adapterName string,
-	toolCallID string,
-	name string,
-	kind string,
-	title string,
+	adapterName, toolCallID, name, kind, title string,
 	rawInput json.RawMessage,
 	locations []sdk.ToolCallLocation,
 ) NormalizedToolCall {
@@ -44,95 +59,70 @@ func normalizeToolCallFields(
 		RawParams:  rawInput,
 	}
 
-	var paths []string
 	addPath := func(p string) {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			return
-		}
-		if !slices.Contains(paths, p) {
-			paths = append(paths, p)
+		if p = strings.TrimSpace(p); p != "" && !slices.Contains(out.Paths, p) {
+			out.Paths = append(out.Paths, p)
 		}
 	}
-
 	for _, loc := range locations {
 		addPath(loc.Path)
 	}
-
 	if len(rawInput) > 0 {
 		var m map[string]any
-		if err := json.Unmarshal(rawInput, &m); err == nil && len(m) > 0 {
+		if json.Unmarshal(rawInput, &m) == nil && len(m) > 0 {
 			extractCommandAndCwd(strings.ToLower(strings.TrimSpace(adapterName)), m, &out)
 			extractPaths(m, addPath)
 		}
 	}
 
-	out.Paths = paths
-
 	if out.ToolName == "" {
 		switch {
 		case out.Command != "":
-			if out.ToolKind != "" {
-				out.ToolName = out.ToolKind
-			} else {
-				out.ToolName = "shell"
-			}
+			out.ToolName = cmp.Or(out.ToolKind, "shell")
 		case out.Title != "" && !strings.ContainsAny(out.Title, "\r\n") && len(out.Title) <= 80:
 			out.ToolName = out.Title
-		case out.ToolKind != "":
-			out.ToolName = out.ToolKind
 		default:
-			out.ToolName = out.Title
+			out.ToolName = cmp.Or(out.ToolKind, out.Title)
 		}
 	}
 
 	// Spike 0.1: agy prefixes injected MCP tools as `mcp_<server>_<tool>`.
-	if srv := extractMCPServerPrefix(out.ToolName); srv != "" {
-		out.MCPServer = srv
-	}
-
-	switch {
-	case out.Command != "":
-		out.CommandOrPath = out.Command
-	case len(out.Paths) > 0:
-		out.CommandOrPath = out.Paths[0]
-	case out.Cwd != "":
-		out.CommandOrPath = out.Cwd
-	default:
-		out.CommandOrPath = out.ToolName
-	}
-
+	out.MCPServer = extractMCPServerPrefix(out.ToolName)
+	out.CommandOrPath = resolveCommandOrPath(&out, true)
 	return out
+}
+
+func resolveCommandOrPath(out *NormalizedToolCall, includeCwd bool) string {
+	var firstPath, cwd string
+	if len(out.Paths) > 0 {
+		firstPath = out.Paths[0]
+	}
+	if includeCwd {
+		cwd = out.Cwd
+	}
+	return cmp.Or(out.Command, firstPath, cwd, out.ToolName)
 }
 
 func extractCommandAndCwd(adapter string, m map[string]any, out *NormalizedToolCall) {
 	// CWD keys across agy (`Cwd`), codex-acp (`cwd`), and generic drivers.
-	for _, key := range []string{"cwd", "Cwd", "workdir", "working_directory", "workingDirectory"} {
+	for _, key := range cwdKeys {
 		if s, ok := asNonEmptyString(m[key]); ok {
 			out.Cwd = s
 			break
 		}
 	}
 
-	// Choose key priority by adapter while still handling cross-driver payloads.
-	var cmdKeys []string
-	switch adapter {
-	case "antigravity", "agy":
-		cmdKeys = []string{"CommandLine", "command_line", "commandLine", "command", "cmd"}
-	case "codex", "codex-acp":
-		cmdKeys = []string{"command", "cmd", "CommandLine", "command_line", "commandLine"}
-	default:
-		cmdKeys = []string{"command", "CommandLine", "command_line", "commandLine", "cmd"}
+	cmdKeys := adapterCmdKeys[adapter]
+	if cmdKeys == nil {
+		cmdKeys = defaultCmdKeys
 	}
-
 	for _, key := range cmdKeys {
-		raw, exists := m[key]
-		if !exists || raw == nil {
+		raw := m[key]
+		if raw == nil {
 			continue
 		}
 		if s, ok := asNonEmptyString(raw); ok {
 			out.Command = s
-			// Check optional sibling `args` array if present.
 			if args := stringItems(m["args"]); len(args) > 0 {
 				out.CommandArgs = append([]string{s}, args...)
 				out.Command = formatCommandArgs(out.CommandArgs)
@@ -153,22 +143,12 @@ func extractCommandAndCwd(adapter string, m map[string]any, out *NormalizedToolC
 }
 
 func extractPaths(m map[string]any, addPath func(string)) {
-	singleKeys := []string{
-		"path", "Path",
-		"file_path", "filePath", "FilePath",
-		"target_file", "targetFile", "TargetFile",
-		"target_path", "targetPath", "TargetPath",
-		"absolute_path", "absolutePath", "AbsolutePath",
-		"source_path", "dest_path",
-		"directory", "DirectoryPath", "SearchPath",
-	}
-	for _, k := range singleKeys {
+	for _, k := range singlePathKeys {
 		if s, ok := asNonEmptyString(m[k]); ok {
 			addPath(s)
 		}
 	}
-	multiKeys := []string{"paths", "files", "file_paths", "TargetFiles"}
-	for _, k := range multiKeys {
+	for _, k := range multiPathKeys {
 		for _, s := range stringItems(m[k]) {
 			addPath(s)
 		}
@@ -200,40 +180,29 @@ func normalizePiPath(raw string) (string, bool) {
 	if raw == "" {
 		return "", true
 	}
-	var b strings.Builder
-	b.Grow(len(raw))
-	for _, r := range raw {
+	s := strings.Map(func(r rune) rune {
 		switch r {
 		case '\u00A0', '\u2000', '\u2001', '\u2002', '\u2003',
 			'\u2004', '\u2005', '\u2006', '\u2007', '\u2008', '\u2009',
 			'\u200A', '\u202F', '\u205F', '\u3000':
-			b.WriteByte(' ')
+			return ' '
 		default:
-			b.WriteRune(r)
+			return r
 		}
-	}
-	s := b.String()
+	}, raw)
 	s = strings.TrimPrefix(s, "@")
-	if strings.HasPrefix(s, "file://") {
-		rawAfterScheme := strings.TrimPrefix(s, "file://")
-		if slashIdx := strings.IndexByte(rawAfterScheme, '/'); slashIdx >= 0 {
-			rawPath := rawAfterScheme[slashIdx:]
+	if after, isFile := strings.CutPrefix(s, "file://"); isFile {
+		if slashIdx := strings.IndexByte(after, '/'); slashIdx >= 0 {
+			rawPath := after[slashIdx:]
 			if q := strings.IndexAny(rawPath, "?#"); q >= 0 {
 				rawPath = rawPath[:q]
 			}
-			lowerRaw := strings.ToLower(rawPath)
-			if strings.Contains(lowerRaw, "%2f") {
+			if strings.Contains(strings.ToLower(rawPath), "%2f") {
 				return "", false
 			}
 		}
 		u, err := url.Parse(s)
-		if err != nil || u.Scheme != "file" {
-			return "", false
-		}
-		if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
-			return "", false
-		}
-		if u.Path == "" {
+		if err != nil || u.Scheme != "file" || u.Path == "" || (u.Host != "" && !strings.EqualFold(u.Host, "localhost")) {
 			return "", false
 		}
 		// url.Parse already percent-decodes u.Path exactly once (matching fileURLToPath).
@@ -251,46 +220,38 @@ func NormalizePiToolCall(toolCallID, toolName string, input map[string]any, cwd 
 }
 
 func normalizePiToolCallStrict(toolCallID, toolName string, input map[string]any, cwd string) (NormalizedToolCall, bool) {
-	normCwd, cwdOK := normalizePiPath(cwd)
+	normCwd, valid := normalizePiPath(cwd)
 	out := NormalizedToolCall{
 		ToolCallID: strings.TrimSpace(toolCallID),
 		ToolName:   strings.TrimSpace(toolName),
 		Cwd:        normCwd,
 	}
-	valid := cwdOK
 	if len(input) > 0 {
 		if raw, err := json.Marshal(input); err == nil {
 			out.RawParams = raw
 		}
 	}
 
-	lower := strings.ToLower(out.ToolName)
-	seenPaths := make(map[string]bool)
 	addPath := func(p string) {
 		np, ok := normalizePiPath(p)
 		if !ok {
 			valid = false
 			return
 		}
-		if np == "" || seenPaths[np] {
-			return
+		if np != "" && !slices.Contains(out.Paths, np) {
+			out.Paths = append(out.Paths, np)
 		}
-		seenPaths[np] = true
-		out.Paths = append(out.Paths, np)
 	}
 
 	if server := extractMCPServerPrefix(out.ToolName); server != "" {
 		out.MCPServer = server
 		out.ToolKind = "mcp"
 	} else {
-		switch lower {
+		switch lower := strings.ToLower(out.ToolName); lower {
 		case "bash", "powershell":
 			out.ToolKind = "execute"
 			extractCommandAndCwd(protocol.AgentPi, input, &out)
-		case "read":
-			out.ToolKind = "read"
-			extractPaths(input, addPath)
-		case "edit", "write":
+		case "read", "edit", "write":
 			out.ToolKind = lower
 			extractPaths(input, addPath)
 		case "grep", "find", "ls":
@@ -301,29 +262,18 @@ func normalizePiToolCallStrict(toolCallID, toolName string, input map[string]any
 			}
 		case "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource":
 			out.ToolKind = "mcp"
-			if srv, ok := asNonEmptyString(input["server"]); ok {
-				out.MCPServer = srv
-			} else {
-				out.MCPServer = "__mcp_resource__"
-			}
+			srv, _ := asNonEmptyString(input["server"])
+			out.MCPServer = cmp.Or(srv, "__mcp_resource__")
 		case "codemode":
 			out.ToolKind = "execute"
-			if code, ok := asNonEmptyString(input["code"]); ok {
-				out.Command = code
-			}
+			out.Command, _ = asNonEmptyString(input["code"])
 		default:
 			extractCommandAndCwd(protocol.AgentPi, input, &out)
 			extractPaths(input, addPath)
 		}
 	}
 
-	if out.Command != "" {
-		out.CommandOrPath = out.Command
-	} else if len(out.Paths) > 0 {
-		out.CommandOrPath = out.Paths[0]
-	} else {
-		out.CommandOrPath = out.ToolName
-	}
+	out.CommandOrPath = resolveCommandOrPath(&out, false)
 	return out, valid
 }
 
@@ -343,22 +293,22 @@ func stringItems(v any) []string {
 	case []string:
 		return slices.Clone(items)
 	case []any:
-		var stringsOnly []string
+		var out []string
 		for _, item := range items {
 			if value, ok := item.(string); ok {
-				stringsOnly = append(stringsOnly, value)
+				out = append(out, value)
 			}
 		}
-		return stringsOnly
+		return out
 	default:
 		return nil
 	}
 }
 
 func formatCommandArgs(argv []string) string {
-	parts := make([]string, 0, len(argv))
-	for _, arg := range argv {
-		parts = append(parts, shellQuoteArg(arg))
+	parts := make([]string, len(argv))
+	for i, arg := range argv {
+		parts[i] = shellQuoteArg(arg)
 	}
 	return strings.Join(parts, " ")
 }
@@ -366,34 +316,20 @@ func formatCommandArgs(argv []string) string {
 // shellQuoteArg renders a single argv element using POSIX-safe single-quoting
 // whenever it is empty or contains whitespace or any shell metacharacter.
 // Inside single quotes, every character (including `\`, `"`, `$`, “ ` “, `;`)
-// is literal; embedded single quotes are represented as `'\”`.
+// is literal; embedded single quotes are represented as `'\''`.
 func shellQuoteArg(arg string) string {
 	if arg == "" {
 		return "''"
 	}
-	if !needsShellQuote(arg) {
+	if strings.IndexFunc(arg, func(r rune) bool { return !isSafeShellWordRune(r) }) < 0 {
 		return arg
 	}
 	return "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
-}
-
-func needsShellQuote(s string) bool {
-	for _, r := range s {
-		if !isSafeShellWordRune(r) {
-			return true
-		}
-	}
-	return false
 }
 
 func isSafeShellWordRune(r rune) bool {
 	if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
 		return true
 	}
-	switch r {
-	case '_', '-', '.', '/', ':', '@', '+', '=', ',', '%':
-		return true
-	default:
-		return false
-	}
+	return strings.ContainsRune("_-./:@+=,%", r)
 }

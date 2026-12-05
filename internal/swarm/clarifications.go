@@ -46,15 +46,17 @@ func pendingClarifications(posts []protocol.BoardPost) map[int64]protocol.BoardP
 			if post.AuthorID != protocol.MemberLead && post.AuthorID != protocol.MemberUser {
 				continue
 			}
-			workerID, _ := post.Metadata["target_worker_id"].(string)
-			workerName, _ := post.Metadata["target_worker_name"].(string)
-			if referenced, ok := post.Metadata["reply_to_seq"]; ok {
-				seq, _ := referenced.(float64) // Board metadata is decoded from JSON.
-				if int64(seq) <= 0 || seq != float64(int64(seq)) {
+			workerID := post.MetaString("target_worker_id")
+			workerName := post.MetaString("target_worker_name")
+			if raw, ok := post.Metadata["reply_to_seq"]; ok {
+				seq := post.MetaInt64("reply_to_seq")
+				if f, ok := raw.(float64); ok && f != float64(seq) {
 					continue
 				}
-				if question, ok := pending[int64(seq)]; ok && clarificationMatchesWorker(question, workerID, workerName) {
-					delete(pending, question.Seq)
+				if seq > 0 {
+					if question, ok := pending[seq]; ok && clarificationMatchesWorker(question, workerID, workerName) {
+						delete(pending, question.Seq)
+					}
 				}
 				continue
 			}
@@ -75,7 +77,7 @@ func latestClarificationForWorker(pending map[int64]protocol.BoardPost, workerID
 }
 
 func clarificationMatchesWorker(post protocol.BoardPost, workerID, workerName string) bool {
-	if questionWorkerID, _ := post.Metadata["worker_id"].(string); questionWorkerID != "" && workerID != "" && questionWorkerID != workerID {
+	if questionWorkerID := post.MetaString("worker_id"); questionWorkerID != "" && workerID != "" && questionWorkerID != workerID {
 		return false
 	}
 	return (workerID != "" && post.AuthorID == workerID) || (workerName != "" && post.AuthorID == workerName)

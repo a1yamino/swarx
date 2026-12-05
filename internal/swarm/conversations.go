@@ -15,9 +15,7 @@ func (c *Coordinator) SetTaskArchived(ctx context.Context, taskID string, archiv
 		}
 		return err
 	}
-	if task, err := c.store.GetTask(ctx, taskID); err == nil {
-		c.events.PublishStream(protocol.StreamTaskUpdated, taskID, task)
-	}
+	_, _ = c.publishTaskUpdated(ctx, taskID)
 	c.events.PublishStream(protocol.StreamTaskListUpdated, "", nil)
 	return nil
 }
@@ -89,15 +87,17 @@ func (c *Coordinator) deleteConversations(terminalBusy func(string) bool, delete
 }
 
 func (c *Coordinator) checkConversationDeletion(task store.TaskDeletionState) error {
+	conflict := func(format string, args ...any) error {
+		return protocol.Errorf(protocol.ErrConflict, "对话「%s」"+format, append([]any{task.Title}, args...)...)
+	}
 	if c.conversationWork[task.ID] > 0 {
-		return protocol.Errorf(protocol.ErrConflict, "对话「%s」仍在启动、停止成员或处理协作操作，请等待操作完成后重试", task.Title)
+		return conflict("仍在启动、停止成员或处理协作操作，请等待操作完成后重试")
 	}
 	if task.PendingPermission || task.Status == protocol.TaskWaitingConfirmation {
-		return protocol.Errorf(protocol.ErrConflict, "对话「%s」有待确认事项，请处理后再删除，或取消该协作任务", task.Title)
+		return conflict("有待确认事项，请处理后再删除，或取消该协作任务")
 	}
-	runner := c.conversationRunnerName(task.Workers)
-	if runner != "" {
-		return protocol.Errorf(protocol.ErrConflict, "对话「%s」的成员 @%s 会话仍在运行，请先停止该成员", task.Title, runner)
+	if runner := c.conversationRunnerName(task.Workers); runner != "" {
+		return conflict("的成员 @%s 会话仍在运行，请先停止该成员", runner)
 	}
 	if task.Status.Closed() {
 		// History from a completed, failed, or cancelled task is no longer pending work.
@@ -105,26 +105,26 @@ func (c *Coordinator) checkConversationDeletion(task store.TaskDeletionState) er
 	}
 	for _, worker := range task.Workers {
 		if worker.Status.Active() {
-			return protocol.Errorf(protocol.ErrConflict, "对话「%s」的成员 @%s 仍在运行，请先停止该成员", task.Title, worker.Name)
+			return conflict("的成员 @%s 仍在运行，请先停止该成员", worker.Name)
 		}
 		if worker.Status.Blocked() {
-			return protocol.Errorf(protocol.ErrConflict, "对话「%s」的成员 @%s 正在等待，请处理待办事项或取消该协作任务", task.Title, worker.Name)
+			return conflict("的成员 @%s 正在等待，请处理待办事项或取消该协作任务", worker.Name)
 		}
 	}
 	if task.WaitingMerge || task.Status == protocol.TaskWaitingMerge {
-		return protocol.Errorf(protocol.ErrConflict, "对话「%s」有待处理的合入，请处理后再删除，或取消该协作任务", task.Title)
+		return conflict("有待处理的合入，请处理后再删除，或取消该协作任务")
 	}
 	if len(pendingClarifications(task.Posts)) != 0 {
-		return protocol.Errorf(protocol.ErrConflict, "对话「%s」有待回复的澄清，请回复后再删除，或取消该协作任务", task.Title)
+		return conflict("有待回复的澄清，请回复后再删除，或取消该协作任务")
 	}
 	integration := latestIntegrationReview(task.Posts)
 	for _, sub := range findReviewSubmits(task.Posts, task.Workers, true) {
 		if !integration.resolves(sub) {
-			return protocol.Errorf(protocol.ErrConflict, "对话「%s」仍有待处理的验证提交 #%d，请处理后再删除，或取消该协作任务", task.Title, sub.Post.Seq)
+			return conflict("仍有待处理的验证提交 #%d，请处理后再删除，或取消该协作任务", sub.Post.Seq)
 		}
 	}
 	if integration.Verdict.Kind == protocol.PostVerifyFail {
-		return protocol.Errorf(protocol.ErrConflict, "对话「%s」的集成验证仍需处理，请处理后再删除，或取消该协作任务", task.Title)
+		return conflict("的集成验证仍需处理，请处理后再删除，或取消该协作任务")
 	}
 	return nil
 }

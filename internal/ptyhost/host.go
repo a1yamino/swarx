@@ -9,12 +9,14 @@
 package ptyhost
 
 import (
+	"cmp"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -91,24 +93,23 @@ type ThemePayload struct {
 	Palette    [16]ColorRGB `json:"palette"`
 }
 
+func colorRGBFrom(c ui.Color) ColorRGB { return ColorRGB{R: c.R, G: c.G, B: c.B, A: c.A} }
+func (c ColorRGB) toUIColor() ui.Color { return ui.Color{R: c.R, G: c.G, B: c.B, A: c.A} }
+
 // ThemePayloadFrom converts a *terminal.Theme to a wire-safe ThemePayload.
 func ThemePayloadFrom(th *terminal.Theme) *ThemePayload {
 	if th == nil {
 		return nil
 	}
 	p := &ThemePayload{
-		Foreground: ColorRGB{R: th.Foreground.R, G: th.Foreground.G, B: th.Foreground.B, A: th.Foreground.A},
-		Background: ColorRGB{R: th.Background.R, G: th.Background.G, B: th.Background.B, A: th.Background.A},
-		Cursor:     ColorRGB{R: th.Cursor.R, G: th.Cursor.G, B: th.Cursor.B, A: th.Cursor.A},
+		Foreground: colorRGBFrom(th.Foreground),
+		Background: colorRGBFrom(th.Background),
+		Cursor:     colorRGBFrom(th.Cursor),
 	}
 	for i, c := range th.Palette {
-		p.Palette[i] = ColorRGB{R: c.R, G: c.G, B: c.B, A: c.A}
+		p.Palette[i] = colorRGBFrom(c)
 	}
 	return p
-}
-
-func (c ColorRGB) toUIColor() ui.Color {
-	return ui.Color{R: c.R, G: c.G, B: c.B, A: c.A}
 }
 
 // ToTerminalTheme converts a ThemePayload back into a *terminal.Theme.
@@ -133,31 +134,16 @@ type ManagerOption func(*Manager)
 // WithSessionCallback installs a hook invoked whenever a session starts,
 // resizes, or exits (used by swarxd to persist state and broadcast SSE).
 func WithSessionCallback(fn func(protocol.PTYSession)) ManagerOption {
-	return func(m *Manager) {
-		m.onSession = fn
-	}
+	return func(m *Manager) { m.onSession = fn }
 }
 
 // WithActivityCallback installs a hook invoked whenever a PTY session's
 // activity state or foreground provider changes.
 func WithActivityCallback(fn func(protocol.PTYActivity)) ManagerOption {
-	return func(m *Manager) {
-		m.onActivity = fn
-	}
+	return func(m *Manager) { m.onActivity = fn }
 }
 
-// WithSilenceDuration overrides the inactivity window before a hookless PTY
-// falls back from working to idle (defaults to 3s).
-func WithSilenceDuration(d time.Duration) ManagerOption {
-	return func(m *Manager) {
-		if d > 0 {
-			m.silenceDuration = d
-		}
-	}
-}
-
-// Manager owns the lifecycle of all foreground PTY sessions hosted by
-// swarxd.
+// Manager owns the lifecycle of all foreground PTY sessions hosted by swarxd.
 type Manager struct {
 	mu              sync.RWMutex
 	sessions        map[string]*Session
@@ -165,6 +151,7 @@ type Manager struct {
 	onActivity      func(protocol.PTYActivity)
 	silenceDuration time.Duration
 	agyDataDir      string
+	mux             *http.ServeMux
 }
 
 // NewManager creates an empty PTY session manager.
@@ -181,6 +168,7 @@ func NewManager(opts ...ManagerOption) *Manager {
 			opt(m)
 		}
 	}
+	m.mux = m.buildMux()
 	return m
 }
 
@@ -189,18 +177,10 @@ func (m *Manager) Start(opts StartOptions) (*Session, error) {
 	if opts.ID == "" {
 		opts.ID = NewSessionID()
 	}
-	if opts.Cols <= 0 {
-		opts.Cols = defaultCols
-	}
-	if opts.Rows <= 0 {
-		opts.Rows = defaultRows
-	}
-	if opts.CellW <= 0 {
-		opts.CellW = defaultCellW
-	}
-	if opts.CellH <= 0 {
-		opts.CellH = defaultCellH
-	}
+	opts.Cols = cmp.Or(max(opts.Cols, 0), defaultCols)
+	opts.Rows = cmp.Or(max(opts.Rows, 0), defaultRows)
+	opts.CellW = cmp.Or(max(opts.CellW, 0), defaultCellW)
+	opts.CellH = cmp.Or(max(opts.CellH, 0), defaultCellH)
 
 	argv := opts.Argv
 	executable, cmdDisplay := opts.Command, strings.Join(argv, " ")
@@ -211,9 +191,7 @@ func (m *Manager) Start(opts StartOptions) (*Session, error) {
 	if len(argv) == 0 || argv[0] == "" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "empty PTY command")
 	}
-	if executable == "" {
-		executable = argv[0]
-	}
+	executable = cmp.Or(executable, argv[0])
 
 	cwd := opts.Cwd
 	if cwd == "" {
@@ -237,10 +215,8 @@ func (m *Manager) Start(opts StartOptions) (*Session, error) {
 	cmd.Env = buildPTYEnv(ptyEnv)
 
 	ws := &pty.Winsize{
-		Cols: uint16(opts.Cols),
-		Rows: uint16(opts.Rows),
-		X:    uint16(opts.Cols * opts.CellW),
-		Y:    uint16(opts.Rows * opts.CellH),
+		Cols: uint16(opts.Cols), Rows: uint16(opts.Rows),
+		X: uint16(opts.Cols * opts.CellW), Y: uint16(opts.Rows * opts.CellH),
 	}
 	recovery, err := m.prepareAGYResume(argv, cwd, opts.Env)
 	if err != nil {
@@ -251,13 +227,7 @@ func (m *Manager) Start(opts StartOptions) (*Session, error) {
 		return nil, protocol.WrapError(protocol.ErrInternal, "start PTY process failed", err)
 	}
 
-	silenceDur := opts.SilenceTimeout
-	if silenceDur <= 0 {
-		silenceDur = m.silenceDuration
-	}
-	if silenceDur <= 0 {
-		silenceDur = defaultActivitySilence
-	}
+	silenceDur := cmp.Or(max(opts.SilenceTimeout, 0), max(m.silenceDuration, 0), defaultActivitySilence)
 	now := time.Now().UTC()
 
 	s := &Session{
@@ -293,10 +263,11 @@ func (m *Manager) Start(opts StartOptions) (*Session, error) {
 	}
 
 	if recovery != nil {
-		s.recovery = &protocol.PTYRecovery{State: "unconfirmed"}
+		state := "unconfirmed"
 		if recovery.observation != nil {
-			s.recovery.State = "checking"
+			state = "checking"
 		}
+		s.recovery = &protocol.PTYRecovery{State: state}
 	}
 
 	if !opts.DisableMirror {
@@ -304,8 +275,8 @@ func (m *Manager) Start(opts StartOptions) (*Session, error) {
 			_ = ptmx.Close()
 			if cmd.Process != nil {
 				_ = cmd.Process.Kill()
+				_, _ = cmd.Process.Wait()
 			}
-			_, _ = cmd.Process.Wait()
 			return nil, protocol.WrapError(protocol.ErrInternal, "init headless Ghostty terminal failed", err)
 		}
 	}
@@ -362,11 +333,8 @@ func (m *Manager) List() []protocol.PTYSession {
 		out = append(out, s.Metadata())
 	}
 	slices.SortFunc(out, func(a, b protocol.PTYSession) int {
-		if a.CreatedAt.Before(b.CreatedAt) {
-			return -1
-		}
-		if a.CreatedAt.After(b.CreatedAt) {
-			return 1
+		if c := a.CreatedAt.Compare(b.CreatedAt); c != 0 {
+			return c
 		}
 		return strings.Compare(a.ID, b.ID)
 	})
@@ -420,10 +388,10 @@ func (m *Manager) CloseSession(id string) error {
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
 	sessions := make([]*Session, 0, len(m.sessions))
-	for id, s := range m.sessions {
+	for _, s := range m.sessions {
 		sessions = append(sessions, s)
-		delete(m.sessions, id)
 	}
+	clear(m.sessions)
 	m.mu.Unlock()
 
 	var wg sync.WaitGroup
@@ -463,30 +431,19 @@ type ptyReplyConn struct {
 }
 
 func newPTYReplyConn(write func([]byte) (int, error)) *ptyReplyConn {
-	return &ptyReplyConn{
-		write: write,
-		done:  make(chan struct{}),
-	}
+	return &ptyReplyConn{write: write, done: make(chan struct{})}
 }
 
-func (c *ptyReplyConn) Read(_ []byte) (int, error) {
-	<-c.done
-	return 0, io.EOF
-}
-
+func (c *ptyReplyConn) Read(_ []byte) (int, error) { <-c.done; return 0, io.EOF }
 func (c *ptyReplyConn) Write(p []byte) (int, error) {
 	select {
 	case <-c.done:
 		return 0, io.ErrClosedPipe
 	default:
+		return c.write(p)
 	}
-	return c.write(p)
 }
-
-func (c *ptyReplyConn) Close() error {
-	c.once.Do(func() { close(c.done) })
-	return nil
-}
+func (c *ptyReplyConn) Close() error { c.once.Do(func() { close(c.done) }); return nil }
 
 // Session represents a single persistent foreground PTY process and its
 // headless Ghostty VT state.
@@ -578,6 +535,40 @@ func (s *Session) SetTaskID(taskID string) {
 	s.mu.Unlock()
 }
 
+func (s *Session) frame(typ protocol.PTYFrameType) protocol.PTYFrame {
+	return protocol.PTYFrame{Type: typ, SessionID: s.id, Timestamp: time.Now().UTC()}
+}
+
+func (s *Session) stopSilenceTimerLocked() {
+	if s.silenceTimer != nil {
+		s.silenceTimer.Stop()
+		s.silenceTimer = nil
+	}
+	s.activityGen++
+}
+
+func (s *Session) emitActivity(changed bool, cb func(protocol.PTYActivity), act protocol.PTYActivity) {
+	if changed && cb != nil {
+		cb(act)
+	}
+}
+
+func (s *Session) snapshotClientsLocked(mode AttachMode) []*Client {
+	targets := make([]*Client, 0, len(s.clients))
+	for _, c := range s.clients {
+		if mode == "" || c.mode == mode {
+			targets = append(targets, c)
+		}
+	}
+	return targets
+}
+
+func (s *Session) snapshotClients(mode AttachMode) []*Client {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.snapshotClientsLocked(mode)
+}
+
 func (s *Session) activitySnapshotLocked() protocol.PTYActivity {
 	act := protocol.PTYActivity{
 		SessionID:          s.id,
@@ -602,9 +593,7 @@ func (s *Session) Metadata() protocol.PTYSession {
 	s.vtMu.Unlock()
 
 	s.mu.Lock()
-	status := s.status
-	taskID := s.taskID
-	lastLocalCwd := s.lastLocalCwd
+	status, taskID, lastLocalCwd := s.status, s.taskID, s.lastLocalCwd
 	var recovery *protocol.PTYRecovery
 	if s.recovery != nil {
 		snapshot := *s.recovery
@@ -648,10 +637,7 @@ func (s *Session) ReportHookActivity(state protocol.AgentTabStatus, source strin
 		s.mu.Unlock()
 		return act
 	}
-	changed := false
-	if s.shellSession {
-		changed = s.refreshForegroundLocked()
-	}
+	changed := s.shellSession && s.refreshForegroundLocked()
 	provider, _, _ := strings.Cut(source, ":")
 	provider = strings.ToLower(provider)
 	switch {
@@ -661,23 +647,16 @@ func (s *Session) ReportHookActivity(state protocol.AgentTabStatus, source strin
 		provider = ""
 	}
 	if !s.shellSession || provider == "" || s.foregroundProvider == provider {
-		if s.silenceTimer != nil {
-			s.silenceTimer.Stop()
-			s.silenceTimer = nil
-		}
-		s.activityGen++
+		s.stopSilenceTimerLocked()
 		changed = changed || !s.hookDriven || s.activityState != state || s.activitySource != source
 		s.hookDriven = true
 		s.activityState = state
 		s.activitySource = source
 		s.activityAt = time.Now().UTC()
 	}
-	act := s.activitySnapshotLocked()
-	cb := s.onActivity
+	act, cb := s.activitySnapshotLocked(), s.onActivity
 	s.mu.Unlock()
-	if changed && cb != nil {
-		cb(act)
-	}
+	s.emitActivity(changed, cb, act)
 	return act
 }
 
@@ -687,28 +666,17 @@ func (s *Session) noteOutputActivity() {
 		s.mu.Unlock()
 		return
 	}
-	s.activityGen++
+	s.stopSilenceTimerLocked()
 	gen := s.activityGen
 	changed := s.activityState != protocol.AgentTabWorking
 	s.activityState = protocol.AgentTabWorking
 	s.activitySource = "pty_output"
 	s.activityAt = time.Now().UTC()
-	if s.silenceTimer != nil {
-		s.silenceTimer.Stop()
-	}
-	dur := s.silenceDuration
-	if dur <= 0 {
-		dur = defaultActivitySilence
-	}
-	s.silenceTimer = time.AfterFunc(dur, func() {
-		s.handleSilenceTimeout(gen)
-	})
-	act := s.activitySnapshotLocked()
-	cb := s.onActivity
+	dur := cmp.Or(max(s.silenceDuration, 0), defaultActivitySilence)
+	s.silenceTimer = time.AfterFunc(dur, func() { s.handleSilenceTimeout(gen) })
+	act, cb := s.activitySnapshotLocked(), s.onActivity
 	s.mu.Unlock()
-	if changed && cb != nil {
-		cb(act)
-	}
+	s.emitActivity(changed, cb, act)
 }
 
 func (s *Session) handleSilenceTimeout(gen uint64) {
@@ -717,17 +685,12 @@ func (s *Session) handleSilenceTimeout(gen uint64) {
 		s.mu.Unlock()
 		return
 	}
-	changed := false
-	if s.shellSession {
-		changed = s.refreshForegroundLocked()
-	}
+	changed := s.shellSession && s.refreshForegroundLocked()
 	hasOtherForegroundJob := s.shellSession &&
 		s.foregroundGroup > 0 && s.foregroundGroup != s.cmd.Process.Pid &&
 		!isForegroundAgent(s.foregroundProvider)
 	if hasOtherForegroundJob {
-		s.silenceTimer = time.AfterFunc(s.silenceDuration, func() {
-			s.handleSilenceTimeout(gen)
-		})
+		s.silenceTimer = time.AfterFunc(s.silenceDuration, func() { s.handleSilenceTimeout(gen) })
 	} else {
 		s.silenceTimer = nil
 		changed = changed || s.activityState != protocol.AgentTabIdle
@@ -735,12 +698,9 @@ func (s *Session) handleSilenceTimeout(gen uint64) {
 		s.activitySource = "pty_silence"
 		s.activityAt = time.Now().UTC()
 	}
-	act := s.activitySnapshotLocked()
-	cb := s.onActivity
+	act, cb := s.activitySnapshotLocked(), s.onActivity
 	s.mu.Unlock()
-	if changed && cb != nil {
-		cb(act)
-	}
+	s.emitActivity(changed, cb, act)
 }
 
 // IsAlive reports whether the underlying PTY child process is still running.
@@ -768,17 +728,6 @@ func (s *Session) Size() (cols, rows int) {
 	return s.cols, s.rows
 }
 
-// Text returns the current text of the headless server terminal (useful for
-// diagnostics and tests).
-func (s *Session) Text() string {
-	s.vtMu.Lock()
-	defer s.vtMu.Unlock()
-	if s.srvTerm == nil {
-		return string(s.ring.Bytes())
-	}
-	return s.srvTerm.Text()
-}
-
 // WriteInput sends raw user input bytes to the PTY child process.
 func (s *Session) WriteInput(p []byte) (int, error) {
 	if len(p) == 0 {
@@ -796,11 +745,6 @@ func (s *Session) WriteInput(p []byte) (int, error) {
 	return s.ptmx.Write(p)
 }
 
-// Resize resizes the PTY and headless terminal keeping existing cell pixel metrics.
-func (s *Session) Resize(cols, rows int) error {
-	return s.ResizePixels(cols, rows, 0, 0)
-}
-
 // ResizePixels applies a cell and pixel resize atomically to both the kernel PTY
 // and the server-side headless terminal, then signals all attached clients so
 // Mirror clients emit an in-band PTYFrameResize strictly before frames of the
@@ -809,7 +753,6 @@ func (s *Session) ResizePixels(cols, rows, cellW, cellH int) error {
 	if cols <= 0 || rows <= 0 {
 		return protocol.NewError(protocol.ErrInvalidArgument, "PTY cols and rows must be positive")
 	}
-
 	s.mu.Lock()
 	if s.closed || s.exited {
 		s.mu.Unlock()
@@ -818,46 +761,26 @@ func (s *Session) ResizePixels(cols, rows, cellW, cellH int) error {
 	s.mu.Unlock()
 
 	s.vtMu.Lock()
-	if cellW <= 0 {
-		cellW = s.cellW
-	}
-	if cellH <= 0 {
-		cellH = s.cellH
-	}
+	cellW, cellH = cmp.Or(max(cellW, 0), s.cellW), cmp.Or(max(cellH, 0), s.cellH)
 	if cols == s.cols && rows == s.rows && cellW == s.cellW && cellH == s.cellH {
 		s.vtMu.Unlock()
 		return nil
 	}
-
-	ws := &pty.Winsize{
-		Cols: uint16(cols),
-		Rows: uint16(rows),
-		X:    uint16(cols * cellW),
-		Y:    uint16(rows * cellH),
-	}
+	ws := &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows), X: uint16(cols * cellW), Y: uint16(rows * cellH)}
 	if err := pty.Setsize(s.ptmx, ws); err != nil {
 		s.vtMu.Unlock()
 		return protocol.WrapError(protocol.ErrInternal, "resize PTY failed", err)
 	}
-	s.cols = cols
-	s.rows = rows
-	s.cellW = cellW
-	s.cellH = cellH
+	s.cols, s.rows, s.cellW, s.cellH = cols, rows, cellW, cellH
 	if s.srvTerm != nil {
 		s.srvTerm.ResizePixels(cols, rows, cellW, cellH)
 	}
 	s.vtMu.Unlock()
 
 	s.notifyMirrorClients()
-	s.broadcastRawFrame(protocol.PTYFrame{
-		Type:      protocol.PTYFrameResize,
-		SessionID: s.id,
-		Cols:      cols,
-		Rows:      rows,
-		CellW:     cellW,
-		CellH:     cellH,
-		Timestamp: time.Now().UTC(),
-	})
+	f := s.frame(protocol.PTYFrameResize)
+	f.Cols, f.Rows, f.CellW, f.CellH = cols, rows, cellW, cellH
+	s.broadcastRawFrame(f)
 	if s.onChange != nil {
 		s.onChange(s.Metadata())
 	}
@@ -868,10 +791,7 @@ func (s *Session) ResizePixels(cols, rows, cellW, cellH int) error {
 // cursor (when not on the alternate screen) and notifies mirror clients.
 func (s *Session) ClearScreen() bool {
 	s.vtMu.Lock()
-	cleared := false
-	if s.srvTerm != nil {
-		cleared = s.srvTerm.ClearScreen()
-	}
+	cleared := s.srvTerm != nil && s.srvTerm.ClearScreen()
 	s.vtMu.Unlock()
 	if cleared {
 		s.ring.Reset()
@@ -893,13 +813,6 @@ func (s *Session) UseTheme(theme *terminal.Theme) {
 	s.vtMu.Unlock()
 }
 
-// FeedVT injects VT bytes directly for deterministic terminal tests.
-func (s *Session) FeedVT(p []byte) {
-	if len(p) > 0 {
-		s.feedOutput(slices.Clone(p), false)
-	}
-}
-
 // feedOutput owns p until the raw clients finish reading their queued frames.
 func (s *Session) feedOutput(p []byte, trackActivity bool) {
 	s.ring.Write(p)
@@ -913,12 +826,9 @@ func (s *Session) feedOutput(p []byte, trackActivity bool) {
 	if trackActivity {
 		s.noteOutputActivity()
 	}
-	s.broadcastRawFrame(protocol.PTYFrame{
-		Type:      protocol.PTYFrameOutput,
-		SessionID: s.id,
-		Data:      p,
-		Timestamp: time.Now().UTC(),
-	})
+	f := s.frame(protocol.PTYFrameOutput)
+	f.Data = p
+	s.broadcastRawFrame(f)
 }
 
 func (s *Session) readLoop() {
@@ -940,10 +850,7 @@ func (s *Session) readLoop() {
 	s.mu.Lock()
 	code := s.exitCode
 	s.status = protocol.PTYExited
-	clients := make([]*Client, 0, len(s.clients))
-	for _, c := range s.clients {
-		clients = append(clients, c)
-	}
+	clients := s.snapshotClientsLocked("")
 	s.mu.Unlock()
 
 	for _, c := range clients {
@@ -967,11 +874,7 @@ func (s *Session) waitLoop() {
 		}
 	}
 	s.mu.Lock()
-	if s.silenceTimer != nil {
-		s.silenceTimer.Stop()
-		s.silenceTimer = nil
-	}
-	s.activityGen++
+	s.stopSilenceTimerLocked()
 	s.exited = true
 	s.exitCode = code
 	s.status = protocol.PTYExited
@@ -985,12 +888,9 @@ func (s *Session) waitLoop() {
 	if s.recovery != nil && s.recovery.State == "checking" {
 		s.recovery = &protocol.PTYRecovery{State: "unconfirmed"}
 	}
-	act := s.activitySnapshotLocked()
-	cb := s.onActivity
+	act, cb := s.activitySnapshotLocked(), s.onActivity
 	s.mu.Unlock()
-	if cb != nil {
-		cb(act)
-	}
+	s.emitActivity(true, cb, act)
 }
 
 // Close terminates the underlying PTY process, detaches all clients, and frees
@@ -1002,15 +902,8 @@ func (s *Session) Close() error {
 		return nil
 	}
 	s.closed = true
-	if s.silenceTimer != nil {
-		s.silenceTimer.Stop()
-		s.silenceTimer = nil
-	}
-	s.activityGen++
-	clients := make([]*Client, 0, len(s.clients))
-	for _, c := range s.clients {
-		clients = append(clients, c)
-	}
+	s.stopSilenceTimerLocked()
+	clients := s.snapshotClientsLocked("")
 	s.mu.Unlock()
 
 	for _, c := range clients {
@@ -1048,9 +941,7 @@ func (s *Session) Close() error {
 // Attach attaches a new independent client to this session. Closing the returned
 // Client detaches only that client and never terminates the underlying PTY.
 func (s *Session) Attach(mode AttachMode) (*Client, error) {
-	if mode == "" {
-		mode = AttachModeMirror
-	}
+	mode = cmp.Or(mode, AttachModeMirror)
 	if mode != AttachModeMirror && mode != AttachModeRaw {
 		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "unsupported attach mode %q", mode)
 	}
@@ -1084,8 +975,7 @@ func (s *Session) Attach(mode AttachMode) (*Client, error) {
 	}
 	s.nextClient++
 	id := s.nextClient
-	alreadyExited := s.exited
-	exitCode := s.exitCode
+	alreadyExited, exitCode := s.exited, s.exitCode
 
 	c := &Client{
 		id:      id,
@@ -1101,24 +991,13 @@ func (s *Session) Attach(mode AttachMode) (*Client, error) {
 	if mode == AttachModeRaw {
 		// Seed raw client with initial size and chronological ring buffer snapshot
 		// before subscribing to live output frames.
-		c.enqueue(protocol.PTYFrame{
-			Type:      protocol.PTYFrameResize,
-			SessionID: s.id,
-			Seq:       c.nextSeq(),
-			Cols:      cols,
-			Rows:      rows,
-			CellW:     cellW,
-			CellH:     cellH,
-			Timestamp: time.Now().UTC(),
-		})
+		rf := c.frame(protocol.PTYFrameResize)
+		rf.Cols, rf.Rows, rf.CellW, rf.CellH = cols, rows, cellW, cellH
+		c.enqueue(rf)
 		if snap := s.ring.Bytes(); len(snap) > 0 {
-			c.enqueue(protocol.PTYFrame{
-				Type:      protocol.PTYFrameSnapshot,
-				SessionID: s.id,
-				Seq:       c.nextSeq(),
-				Data:      snap,
-				Timestamp: time.Now().UTC(),
-			})
+			sf := c.frame(protocol.PTYFrameSnapshot)
+			sf.Data = snap
+			c.enqueue(sf)
 		}
 	}
 
@@ -1129,7 +1008,6 @@ func (s *Session) Attach(mode AttachMode) (*Client, error) {
 		go c.mirrorLoop()
 		c.markDirty()
 	}
-
 	if alreadyExited {
 		c.signalExit(exitCode)
 	}
@@ -1152,29 +1030,13 @@ func (s *Session) detachClient(c *Client) {
 }
 
 func (s *Session) notifyMirrorClients() {
-	s.mu.Lock()
-	var targets []*Client
-	for _, c := range s.clients {
-		if c.mode == AttachModeMirror {
-			targets = append(targets, c)
-		}
-	}
-	s.mu.Unlock()
-	for _, c := range targets {
+	for _, c := range s.snapshotClients(AttachModeMirror) {
 		c.markDirty()
 	}
 }
 
 func (s *Session) broadcastRawFrame(f protocol.PTYFrame) {
-	s.mu.Lock()
-	var targets []*Client
-	for _, c := range s.clients {
-		if c.mode == AttachModeRaw {
-			targets = append(targets, c)
-		}
-	}
-	s.mu.Unlock()
-	for _, c := range targets {
+	for _, c := range s.snapshotClients(AttachModeRaw) {
 		fCopy := f
 		fCopy.Seq = c.nextSeq()
 		c.enqueue(fCopy)
@@ -1240,6 +1102,12 @@ func (c *Client) Close() error {
 
 func (c *Client) nextSeq() uint64 { return c.seq.Add(1) }
 
+func (c *Client) frame(typ protocol.PTYFrameType) protocol.PTYFrame {
+	f := c.session.frame(typ)
+	f.Seq = c.nextSeq()
+	return f
+}
+
 func (c *Client) markDirty() {
 	select {
 	case c.dirty <- struct{}{}:
@@ -1257,13 +1125,9 @@ func (c *Client) signalExit(code int) {
 			return
 		}
 		exitCode := code
-		c.enqueue(protocol.PTYFrame{
-			Type:      protocol.PTYFrameExited,
-			SessionID: c.session.id,
-			Seq:       c.nextSeq(),
-			ExitCode:  &exitCode,
-			Timestamp: time.Now().UTC(),
-		})
+		f := c.frame(protocol.PTYFrameExited)
+		f.ExitCode = &exitCode
+		c.enqueue(f)
 		c.closeFrames()
 	})
 }
@@ -1322,14 +1186,8 @@ func (c *Client) mirrorLoop() {
 	var dueCh <-chan time.Time
 	stopDue := func() {
 		if dueTimer != nil {
-			if !dueTimer.Stop() {
-				select {
-				case <-dueTimer.C:
-				default:
-				}
-			}
-			dueTimer = nil
-			dueCh = nil
+			dueTimer.Stop()
+			dueTimer, dueCh = nil, nil
 		}
 	}
 	defer stopDue()
@@ -1337,17 +1195,10 @@ func (c *Client) mirrorLoop() {
 	armDue := func() {
 		if dueTimer == nil {
 			dueTimer = time.NewTimer(mirrorDueRetryDelay)
-			dueCh = dueTimer.C
 		} else {
-			if !dueTimer.Stop() {
-				select {
-				case <-dueTimer.C:
-				default:
-				}
-			}
 			dueTimer.Reset(mirrorDueRetryDelay)
-			dueCh = dueTimer.C
 		}
+		dueCh = dueTimer.C
 	}
 
 	flush := func() bool {
@@ -1367,35 +1218,18 @@ func (c *Client) mirrorLoop() {
 		}
 		stopDue()
 
-		now := time.Now().UTC()
 		if !c.initialized || cols != c.sentCols || rows != c.sentRows || cellW != c.sentCellW || cellH != c.sentCellH {
-			if !c.enqueue(protocol.PTYFrame{
-				Type:      protocol.PTYFrameResize,
-				SessionID: s.id,
-				Seq:       c.nextSeq(),
-				Cols:      cols,
-				Rows:      rows,
-				CellW:     cellW,
-				CellH:     cellH,
-				Timestamp: now,
-			}) {
+			rf := c.frame(protocol.PTYFrameResize)
+			rf.Cols, rf.Rows, rf.CellW, rf.CellH = cols, rows, cellW, cellH
+			if !c.enqueue(rf) {
 				return false
 			}
-			c.initialized = true
-			c.sentCols = cols
-			c.sentRows = rows
-			c.sentCellW = cellW
-			c.sentCellH = cellH
+			c.initialized, c.sentCols, c.sentRows, c.sentCellW, c.sentCellH = true, cols, rows, cellW, cellH
 		}
-
 		if len(frame) > 0 {
-			if !c.enqueue(protocol.PTYFrame{
-				Type:      protocol.PTYFrameMirrorFrame,
-				SessionID: s.id,
-				Seq:       c.nextSeq(),
-				Data:      frame,
-				Timestamp: now,
-			}) {
+			mf := c.frame(protocol.PTYFrameMirrorFrame)
+			mf.Data = frame
+			if !c.enqueue(mf) {
 				return false
 			}
 		}
@@ -1411,8 +1245,7 @@ func (c *Client) mirrorLoop() {
 				return
 			}
 		case <-dueCh:
-			dueTimer = nil
-			dueCh = nil
+			dueTimer, dueCh = nil, nil
 			if !flush() {
 				return
 			}
@@ -1420,13 +1253,9 @@ func (c *Client) mirrorLoop() {
 			// Flush any final screen updates before announcing process exit.
 			_ = flush()
 			exitCode := code
-			c.enqueue(protocol.PTYFrame{
-				Type:      protocol.PTYFrameExited,
-				SessionID: c.session.id,
-				Seq:       c.nextSeq(),
-				ExitCode:  &exitCode,
-				Timestamp: time.Now().UTC(),
-			})
+			ef := c.frame(protocol.PTYFrameExited)
+			ef.ExitCode = &exitCode
+			c.enqueue(ef)
 			return
 		}
 	}
@@ -1441,10 +1270,7 @@ func NewSessionID() string {
 func resolveCommand(command string, args []string) ([]string, string) {
 	command = strings.TrimSpace(command)
 	if command == "" {
-		shell := os.Getenv("SHELL")
-		if shell == "" {
-			shell = "/bin/sh"
-		}
+		shell := cmp.Or(os.Getenv("SHELL"), "/bin/sh")
 		return []string{shell, "-l"}, filepath.Base(shell) + " -l"
 	}
 	if len(args) > 0 {
@@ -1479,11 +1305,9 @@ func buildPTYEnv(extra map[string]string) []string {
 	rawEnv := os.Environ()
 	env := make([]string, 0, len(rawEnv)+4)
 	for _, entry := range rawEnv {
-		k, _, ok := strings.Cut(entry, "=")
-		if !ok || strippedPTYEnvKeys[k] {
-			continue
+		if k, _, ok := strings.Cut(entry, "="); ok && !strippedPTYEnvKeys[k] {
+			env = append(env, entry)
 		}
-		env = append(env, entry)
 	}
 	set := func(k, v string) {
 		prefix := k + "="

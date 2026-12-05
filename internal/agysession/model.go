@@ -23,20 +23,30 @@ type toolSource struct {
 	} `json:"toolCall"`
 }
 
+func parseToolSource(raw string) (toolSource, error) {
+	var source struct {
+		Tool toolSource `json:"tool"`
+	}
+	err := json.Unmarshal([]byte(raw), &source)
+	return source.Tool, err
+}
+
+func validConversationID(id string) bool {
+	return id != "" && id != "." && id != ".." && !strings.ContainsAny(id, "/\\\r\n")
+}
+
 // CurrentConversationID identifies the foreground AGY conversation from the tool
 // invocation. If the host provides both identifiers they must agree.
 func CurrentConversationID() string {
 	id := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID"))
 	if raw := os.Getenv("ANTIGRAVITY_SOURCE_METADATA"); raw != "" {
-		var source struct {
-			Tool toolSource `json:"tool"`
-		}
-		if json.Unmarshal([]byte(raw), &source) != nil || source.Tool.ConversationID == "" || (id != "" && source.Tool.ConversationID != id) {
+		tool, err := parseToolSource(raw)
+		if err != nil || tool.ConversationID == "" || (id != "" && tool.ConversationID != id) {
 			return ""
 		}
-		id = source.Tool.ConversationID
+		id = tool.ConversationID
 	}
-	if id == "." || id == ".." || strings.ContainsAny(id, "/\\\r\n") {
+	if !validConversationID(id) {
 		return ""
 	}
 	return id
@@ -67,14 +77,11 @@ func readCurrentModel(dataDir, conversationID, sourceMetadata string) (string, e
 	if dataDir == "" || conversationID == "" || sourceMetadata == "" {
 		return "", errors.New("the calling process is missing Antigravity tool metadata")
 	}
-	if conversationID == "." || conversationID == ".." || strings.ContainsAny(conversationID, "/\\") {
+	if !validConversationID(conversationID) {
 		return "", errors.New("invalid Antigravity conversation ID")
 	}
-	var source struct {
-		Tool toolSource `json:"tool"`
-	}
-	if err := json.Unmarshal([]byte(sourceMetadata), &source); err != nil ||
-		source.Tool.ConversationID != conversationID || source.Tool.StepIndex <= 0 || source.Tool.ToolCall.Name == "" {
+	tool, err := parseToolSource(sourceMetadata)
+	if err != nil || tool.ConversationID != conversationID || tool.StepIndex <= 0 || tool.ToolCall.Name == "" {
 		return "", errors.New("Antigravity metadata does not identify a tool step in the current conversation")
 	}
 
@@ -90,7 +97,7 @@ func readCurrentModel(dataDir, conversationID, sourceMetadata string) (string, e
 		return "", fmt.Errorf("stat current Antigravity transcript: %w", err)
 	}
 	reader := reverseTranscript{file: transcript, offset: info.Size()}
-	return modelForTool(&reader, source.Tool)
+	return modelForTool(&reader, tool)
 }
 
 // reverseTranscript reads from a snapshot of the end, keeping only the

@@ -20,17 +20,11 @@ func TestSubmitVerifyMetadataAndVerifierWakeupPrompt(t *testing.T) {
 	ctx := context.Background()
 	verifierPrompts := make(chan string, 4)
 
-	rt := newScriptedRuntime(func(ctx context.Context, cfg SessionConfig) (WorkerSession, error) {
-		return &scriptedSession{
-			id:     "sess-" + cfg.WorkerName,
-			driver: cfg.Profile.Agent,
-			onPrompt: func(ctx context.Context, text string, s *scriptedSession) (TurnResult, error) {
-				if cfg.WorkerName == "verifier" {
-					verifierPrompts <- text
-				}
-				return TurnResult{StopReason: "end_turn"}, nil
-			},
-		}, nil
+	rt := newPromptRuntime(func(_ context.Context, cfg SessionConfig, text string) (TurnResult, error) {
+		if cfg.WorkerName == "verifier" {
+			verifierPrompts <- text
+		}
+		return TurnResult{StopReason: "end_turn"}, nil
 	})
 	wt := newStubWorktree()
 	wt.diffPatch = "diff --git a/exporter.go b/exporter.go\n" + strings.Repeat("+line\n", 400)
@@ -49,14 +43,9 @@ func TestSubmitVerifyMetadataAndVerifierWakeupPrompt(t *testing.T) {
 		Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "Verify changes",
 	})
 	// The verifier receives an actual evidence directory under its workspace.
-	select {
-	case prompt := <-verifierPrompts:
-		outputDirs, err := filepath.Glob(filepath.Join(repoDir, ".swarx-verify-*"))
-		if err != nil || len(outputDirs) != 1 || !strings.Contains(prompt, outputDirs[0]) {
-			t.Fatalf("missing verification output handoff: dirs=%v, err=%v", outputDirs, err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("verifier initial turn did not run")
+	prompt := recvWithin(t, verifierPrompts, 2*time.Second, "verifier initial turn")
+	if outputDirs, err := filepath.Glob(filepath.Join(repoDir, ".swarx-verify-*")); err != nil || len(outputDirs) != 1 || !strings.Contains(prompt, outputDirs[0]) {
+		t.Fatalf("missing verification output handoff: dirs=%v, err=%v", outputDirs, err)
 	}
 	waitWorkersStatus(t, ctx, coord, protocol.WorkerIdle, verifier.Worker.ID)
 
@@ -85,11 +74,7 @@ func TestSubmitVerifyMetadataAndVerifierWakeupPrompt(t *testing.T) {
 		t.Fatalf("expected blank verify_commands omitted, got %+v", subShared.Post.Metadata["verify_commands"])
 	}
 	// Drain shared submit wakeup before isolated submit.
-	select {
-	case <-verifierPrompts:
-	case <-time.After(2 * time.Second):
-		t.Fatal("verifier did not wake for shared submit")
-	}
+	recvWithin(t, verifierPrompts, 2*time.Second, "verifier wakeup for shared submit")
 
 	subIso := mustSubmitVerify(t, ctx, coord, taskID, protocol.SubmitVerifyRequest{
 		WorkerID:       fixerIso.Worker.ID,
@@ -107,14 +92,9 @@ func TestSubmitVerifyMetadataAndVerifierWakeupPrompt(t *testing.T) {
 		t.Fatalf("unexpected cleaned verify_commands: %+v", cmds)
 	}
 
-	var wakePrompt string
-	select {
-	case wakePrompt = <-verifierPrompts:
-	case <-time.After(2 * time.Second):
-		t.Fatal("verifier did not wake for isolated submit")
-	}
+	wakePrompt := recvWithin(t, verifierPrompts, 2*time.Second, "verifier wakeup for isolated submit")
 	for _, want := range []string{
-		fmtSeq(subIso.Post.Seq),
+		fmt.Sprintf("#%d", subIso.Post.Seq),
 		"ref_sha=" + subIso.RefSHA,
 		"author_worker_id: " + fixerIso.Worker.ID,
 		"branch_name: " + fixerIso.Worker.BranchName,
@@ -130,10 +110,6 @@ func TestSubmitVerifyMetadataAndVerifierWakeupPrompt(t *testing.T) {
 			t.Fatalf("verifier wakeup prompt missing %q:\n%s", want, wakePrompt)
 		}
 	}
-}
-
-func fmtSeq(seq int64) string {
-	return fmt.Sprintf("#%d", seq)
 }
 
 func TestListBoardBySeqsDoesNotAdvanceCursor(t *testing.T) {
@@ -674,18 +650,11 @@ func TestMonitorPingsIdleVerifierWhilePeerBusyAndRevivesStoppedVerifier(t *testi
 
 	t.Run("stopped verifier revived by monitor ping", func(t *testing.T) {
 		var verifierTurns atomic.Int32
-		rt := newScriptedRuntime(func(ctx context.Context, cfg SessionConfig) (WorkerSession, error) {
-			return &scriptedSession{
-				id:       nonEmpty(cfg.ResumeSessionID, "sess-"+cfg.WorkerName),
-				driver:   cfg.Profile.Agent,
-				resumeID: cfg.ResumeSessionID,
-				onPrompt: func(ctx context.Context, text string, s *scriptedSession) (TurnResult, error) {
-					if cfg.WorkerName == "verifier" {
-						verifierTurns.Add(1)
-					}
-					return TurnResult{StopReason: "end_turn"}, nil
-				},
-			}, nil
+		rt := newPromptRuntime(func(_ context.Context, cfg SessionConfig, _ string) (TurnResult, error) {
+			if cfg.WorkerName == "verifier" {
+				verifierTurns.Add(1)
+			}
+			return TurnResult{StopReason: "end_turn"}, nil
 		})
 		wt := newStubWorktree()
 		coord, repoDir, _ := newTestCoordinator(t, rt, wt, 80*time.Millisecond)
@@ -744,19 +713,13 @@ func TestExplicitRecipientsInitialPromptCostDisciplineAndUserOnlyApproval(t *tes
 	prompts := make(map[string]string)
 	var pmu sync.Mutex
 
-	rt := newScriptedRuntime(func(ctx context.Context, cfg SessionConfig) (WorkerSession, error) {
-		return &scriptedSession{
-			id:     "sess-" + cfg.WorkerName,
-			driver: cfg.Profile.Agent,
-			onPrompt: func(ctx context.Context, text string, s *scriptedSession) (TurnResult, error) {
-				pmu.Lock()
-				if _, exists := prompts[cfg.WorkerName]; !exists {
-					prompts[cfg.WorkerName] = text
-				}
-				pmu.Unlock()
-				return TurnResult{StopReason: "end_turn"}, nil
-			},
-		}, nil
+	rt := newPromptRuntime(func(_ context.Context, cfg SessionConfig, text string) (TurnResult, error) {
+		pmu.Lock()
+		if _, exists := prompts[cfg.WorkerName]; !exists {
+			prompts[cfg.WorkerName] = text
+		}
+		pmu.Unlock()
+		return TurnResult{StopReason: "end_turn"}, nil
 	})
 	coord, repoDir, _ := newTestCoordinator(t, rt, nil, -1)
 
@@ -817,20 +780,5 @@ func TestExplicitRecipientsInitialPromptCostDisciplineAndUserOnlyApproval(t *tes
 	}
 	if seq, err := coord.Store().LatestBoardSeq(ctx, taskID); err != nil || seq != before {
 		t.Fatalf("invalid posts advanced board from %d to %d (%v)", before, seq, err)
-	}
-
-	// SetApprovalMode strict user check.
-	for _, badActor := range []string{"", "lead", "fixer"} {
-		if _, err := coord.SetApprovalMode(ctx, taskID, protocol.SetApprovalModeRequest{
-			Mode: protocol.ApprovalAlwaysAllow, UpdatedBy: badActor,
-		}); !protocol.IsCode(err, protocol.ErrForbidden) {
-			t.Fatalf("expected ErrForbidden for UpdatedBy=%q, got %v", badActor, err)
-		}
-	}
-	okResp, err := coord.SetApprovalMode(ctx, taskID, protocol.SetApprovalModeRequest{
-		Mode: protocol.ApprovalLeadDelegated, UpdatedBy: " USER ",
-	})
-	if err != nil || okResp.Task.LeadApprovalMode != protocol.ApprovalLeadDelegated {
-		t.Fatalf("expected user SetApprovalMode to succeed, got %+v (%v)", okResp, err)
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -32,23 +31,11 @@ func TestProjectDiffWithoutCollaboration(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	testutil.NoError(t, err)
 	linked := filepath.Join(t.TempDir(), "linked-checkout")
-	git := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = root
-		if result, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, result)
-		}
-	}
 	writeFile := func(dir, content string) {
 		t.Helper()
 		testutil.NoError(t, os.WriteFile(filepath.Join(dir, "project.txt"), []byte(content+"\n"), 0o644))
 	}
-	git("init", "--quiet")
-	writeFile(root, "original")
-	git("add", "project.txt")
-	git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "initial")
-	git("worktree", "add", "--quiet", "--detach", linked)
+	initTestGitWorktrees(t, root, map[string]string{"project.txt": "original\n"}, linked)
 
 	wb.addProject(root)
 	waitUI(t, tt, "clean registered project without terminals", func() bool {

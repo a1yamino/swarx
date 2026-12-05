@@ -27,21 +27,12 @@ func NewVerificationOutput(workspace string) (string, error) {
 func CleanupVerificationOutput(workspace, dir string) error {
 	cleanDir := filepath.Clean(strings.TrimSpace(dir))
 	cleanWS := filepath.Clean(strings.TrimSpace(workspace))
-	if cleanDir == "" || cleanDir == "." || cleanWS == "" || cleanWS == "." {
+	if cleanDir == "" || cleanDir == "." || cleanWS == "" || cleanWS == "." || !strings.HasPrefix(filepath.Base(cleanDir), ".swarx-verify-") {
 		return nil
 	}
-	base := filepath.Base(cleanDir)
-	if !strings.HasPrefix(base, ".swarx-verify-") {
-		return nil
-	}
-	parent := filepath.Dir(cleanDir)
-	if evalParent, err := filepath.EvalSymlinks(parent); err == nil {
-		parent = filepath.Clean(evalParent)
-	}
-	if evalWS, err := filepath.EvalSymlinks(cleanWS); err == nil {
-		cleanWS = filepath.Clean(evalWS)
-	}
-	if parent != cleanWS {
+	parent, err1 := canonicalPath(filepath.Dir(cleanDir))
+	ws, err2 := canonicalPath(cleanWS)
+	if err1 != nil || err2 != nil || parent != ws {
 		return nil
 	}
 	return os.RemoveAll(cleanDir)

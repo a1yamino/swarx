@@ -5,10 +5,7 @@
 // SQLite. Call Valid() on incoming values at API and config boundaries.
 package protocol
 
-import (
-	"slices"
-	"strings"
-)
+import "strings"
 
 // TaskStatus represents the lifecycle state of a swarm task.
 type TaskStatus string
@@ -22,17 +19,13 @@ const (
 	TaskCancelled           TaskStatus = "cancelled"
 )
 
-// TaskStatuses lists all valid TaskStatus values.
-var TaskStatuses = []TaskStatus{
-	TaskActive,
-	TaskWaitingConfirmation,
-	TaskWaitingMerge,
-	TaskCompleted,
-	TaskFailed,
-	TaskCancelled,
+func (s TaskStatus) Valid() bool {
+	switch s {
+	case TaskActive, TaskWaitingConfirmation, TaskWaitingMerge, TaskCompleted, TaskFailed, TaskCancelled:
+		return true
+	}
+	return false
 }
-
-func (s TaskStatus) Valid() bool { return slices.Contains(TaskStatuses, s) }
 
 // Terminal reports whether a task has reached an irreversible terminal state
 // (`failed` or `cancelled`). Completed tasks enter a standby state that may be
@@ -61,19 +54,14 @@ const (
 	WorkerStopped              WorkerStatus = "stopped"
 )
 
-// WorkerStatuses lists all valid WorkerStatus values.
-var WorkerStatuses = []WorkerStatus{
-	WorkerStarting,
-	WorkerRunning,
-	WorkerIdle,
-	WorkerWaitingPermission,
-	WorkerWaitingClarification,
-	WorkerFailed,
-	WorkerQuotaExhausted,
-	WorkerStopped,
+func (s WorkerStatus) Valid() bool {
+	switch s {
+	case WorkerStarting, WorkerRunning, WorkerIdle, WorkerWaitingPermission,
+		WorkerWaitingClarification, WorkerFailed, WorkerQuotaExhausted, WorkerStopped:
+		return true
+	}
+	return false
 }
-
-func (s WorkerStatus) Valid() bool { return slices.Contains(WorkerStatuses, s) }
 
 // Active reports whether the worker is actively executing or starting a turn.
 func (s WorkerStatus) Active() bool { return s == WorkerStarting || s == WorkerRunning }
@@ -81,12 +69,6 @@ func (s WorkerStatus) Active() bool { return s == WorkerStarting || s == WorkerR
 // Blocked reports whether the worker is paused waiting for external input.
 func (s WorkerStatus) Blocked() bool {
 	return s == WorkerWaitingPermission || s == WorkerWaitingClarification
-}
-
-// Resumable reports whether the worker can be retried or switched to another
-// profile while retaining task context.
-func (s WorkerStatus) Resumable() bool {
-	return s == WorkerIdle || s == WorkerFailed || s == WorkerQuotaExhausted || s == WorkerStopped
 }
 
 // WorkerRole represents the responsibility assigned to a background worker.
@@ -98,10 +80,9 @@ const (
 	RoleGeneral  WorkerRole = "general"
 )
 
-// WorkerRoles lists all valid WorkerRole values.
-var WorkerRoles = []WorkerRole{RoleFixer, RoleVerifier, RoleGeneral}
-
-func (r WorkerRole) Valid() bool { return slices.Contains(WorkerRoles, r) }
+func (r WorkerRole) Valid() bool {
+	return r == RoleFixer || r == RoleVerifier || r == RoleGeneral
+}
 
 // PostKind classifies an append-only board post.
 type PostKind string
@@ -124,26 +105,15 @@ const (
 	PostMonitorPing         PostKind = "monitor_ping"
 )
 
-// PostKinds lists all valid PostKind values.
-var PostKinds = []PostKind{
-	PostBrief,
-	PostAssignment,
-	PostProgress,
-	PostSubmitVerify,
-	PostIntegrationSnapshot,
-	PostVerifyPass,
-	PostVerifyFail,
-	PostReviewPass,
-	PostReviewFail,
-	PostTaskCompleted,
-	PostTaskReopened,
-	PostClarification,
-	PostReply,
-	PostEscalation,
-	PostMonitorPing,
+func (k PostKind) Valid() bool {
+	switch k {
+	case PostBrief, PostAssignment, PostProgress, PostSubmitVerify, PostIntegrationSnapshot,
+		PostVerifyPass, PostVerifyFail, PostReviewPass, PostReviewFail, PostTaskCompleted,
+		PostTaskReopened, PostClarification, PostReply, PostEscalation, PostMonitorPing:
+		return true
+	}
+	return false
 }
-
-func (k PostKind) Valid() bool { return slices.Contains(PostKinds, k) }
 
 // AssignmentType distinguishes implementation and independent review work.
 type AssignmentType string
@@ -175,7 +145,9 @@ const (
 // ApprovalModes lists all valid ApprovalMode values.
 var ApprovalModes = []ApprovalMode{ApprovalManual, ApprovalLeadDelegated, ApprovalAlwaysAllow}
 
-func (m ApprovalMode) Valid() bool { return slices.Contains(ApprovalModes, m) }
+func (m ApprovalMode) Valid() bool {
+	return m == ApprovalManual || m == ApprovalLeadDelegated || m == ApprovalAlwaysAllow
+}
 
 // LeadMayApprove reports whether the lead LLM is allowed to resolve delegable
 // permission requests under this mode.
@@ -192,10 +164,7 @@ const (
 	VerdictAsk   Verdict = "ask"
 )
 
-// Verdicts lists all valid Verdict values.
-var Verdicts = []Verdict{VerdictAllow, VerdictDeny, VerdictAsk}
-
-func (v Verdict) Valid() bool { return slices.Contains(Verdicts, v) }
+func (v Verdict) Valid() bool { return v == VerdictAllow || v == VerdictDeny || v == VerdictAsk }
 
 // Decision is the persisted resolution state of a permission request.
 type Decision string
@@ -206,10 +175,9 @@ const (
 	DecisionDeny    Decision = "deny"
 )
 
-// Decisions lists all valid Decision values.
-var Decisions = []Decision{DecisionPending, DecisionAllow, DecisionDeny}
-
-func (d Decision) Valid() bool { return slices.Contains(Decisions, d) }
+func (d Decision) Valid() bool {
+	return d == DecisionPending || d == DecisionAllow || d == DecisionDeny
+}
 
 // Resolved reports whether the permission request has reached a final decision.
 func (d Decision) Resolved() bool { return d == DecisionAllow || d == DecisionDeny }
@@ -224,15 +192,13 @@ const (
 	DecidedByAlwaysAllow   DecidedBy = "always_allow"
 )
 
-// DecidedBys lists all valid DecidedBy values.
-var DecidedBys = []DecidedBy{
-	DecidedByPolicyAuto,
-	DecidedByUser,
-	DecidedByLeadDelegated,
-	DecidedByAlwaysAllow,
+func (d DecidedBy) Valid() bool {
+	switch d {
+	case DecidedByPolicyAuto, DecidedByUser, DecidedByLeadDelegated, DecidedByAlwaysAllow:
+		return true
+	}
+	return false
 }
-
-func (d DecidedBy) Valid() bool { return slices.Contains(DecidedBys, d) }
 
 // WorktreeMode selects whether workers share the workspace or get isolated git
 // worktrees.
@@ -244,10 +210,9 @@ const (
 	WorktreeOff  WorktreeMode = "off"
 )
 
-// WorktreeModes lists all valid WorktreeMode values.
-var WorktreeModes = []WorktreeMode{WorktreeAuto, WorktreeOn, WorktreeOff}
-
-func (m WorktreeMode) Valid() bool { return slices.Contains(WorktreeModes, m) }
+func (m WorktreeMode) Valid() bool {
+	return m == WorktreeAuto || m == WorktreeOn || m == WorktreeOff
+}
 
 // WorktreeScope describes the working directory prepared for a member.
 type WorktreeScope string
@@ -292,19 +257,14 @@ const (
 	EventHeartbeat              WaitEventType = "heartbeat"
 )
 
-// WaitEventTypes lists all valid WaitEventType values.
-var WaitEventTypes = []WaitEventType{
-	EventPermissionRequested,
-	EventClarificationRequested,
-	EventReworkEscalated,
-	EventMergeConflict,
-	EventReadyForLead,
-	EventMonitorPing,
-	EventBoardMessage,
-	EventHeartbeat,
+func (t WaitEventType) Valid() bool {
+	switch t {
+	case EventPermissionRequested, EventClarificationRequested, EventReworkEscalated,
+		EventMergeConflict, EventReadyForLead, EventMonitorPing, EventBoardMessage, EventHeartbeat:
+		return true
+	}
+	return false
 }
-
-func (t WaitEventType) Valid() bool { return slices.Contains(WaitEventTypes, t) }
 
 // NeedsLead reports whether this wait event requires attention from the lead or
 // user, rather than being a periodic timeout heartbeat.
@@ -328,24 +288,6 @@ const (
 	StreamKeepalive         StreamEventType = "keepalive"
 )
 
-// StreamEventTypes lists all valid StreamEventType values.
-var StreamEventTypes = []StreamEventType{
-	StreamTaskUpdated,
-	StreamTaskListUpdated,
-	StreamWorkerUpdated,
-	StreamWorkerActivity,
-	StreamBoardPosted,
-	StreamPermissionUpdated,
-	StreamWaitEvent,
-	StreamPTYUpdated,
-	StreamPTYActivity,
-	StreamTabUpdated,
-	StreamTabDeleted,
-	StreamKeepalive,
-}
-
-func (t StreamEventType) Valid() bool { return slices.Contains(StreamEventTypes, t) }
-
 // AgentTabStatus represents the 4-state indicator light model for an Agent tab.
 type AgentTabStatus string
 
@@ -356,15 +298,13 @@ const (
 	AgentTabError   AgentTabStatus = "error"
 )
 
-// AgentTabStatuses lists all valid AgentTabStatus values.
-var AgentTabStatuses = []AgentTabStatus{
-	AgentTabIdle,
-	AgentTabWorking,
-	AgentTabWaiting,
-	AgentTabError,
+func (s AgentTabStatus) Valid() bool {
+	switch s {
+	case AgentTabIdle, AgentTabWorking, AgentTabWaiting, AgentTabError:
+		return true
+	}
+	return false
 }
-
-func (s AgentTabStatus) Valid() bool { return slices.Contains(AgentTabStatuses, s) }
 
 // PTYStatus represents the lifecycle state of a daemon-hosted foreground PTY.
 type PTYStatus string
@@ -375,10 +315,7 @@ const (
 	PTYLost    PTYStatus = "lost"
 )
 
-// PTYStatuses lists all valid PTYStatus values.
-var PTYStatuses = []PTYStatus{PTYRunning, PTYExited, PTYLost}
-
-func (s PTYStatus) Valid() bool { return slices.Contains(PTYStatuses, s) }
+func (s PTYStatus) Valid() bool { return s == PTYRunning || s == PTYExited || s == PTYLost }
 
 // PTYFrameType identifies a frame exchanged over a PTY attach/mirror stream.
 type PTYFrameType string
@@ -395,22 +332,6 @@ const (
 	PTYFramePing        PTYFrameType = "ping"
 	PTYFramePong        PTYFrameType = "pong"
 )
-
-// PTYFrameTypes lists all valid PTYFrameType values.
-var PTYFrameTypes = []PTYFrameType{
-	PTYFrameInput,
-	PTYFrameOutput,
-	PTYFrameResize,
-	PTYFrameClear,
-	PTYFrameSnapshot,
-	PTYFrameMirrorFrame,
-	PTYFrameExited,
-	PTYFrameError,
-	PTYFramePing,
-	PTYFramePong,
-}
-
-func (t PTYFrameType) Valid() bool { return slices.Contains(PTYFrameTypes, t) }
 
 // VerifyResult is the outcome of a verification or review.
 type VerifyResult string

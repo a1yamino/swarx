@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -81,31 +80,10 @@ func TestWorkspaceProjectPathMigrationSurvivesWorktreeRemoval(t *testing.T) {
 	runWorkspaceProjectGit(t, main, "worktree", "add", "--detach", linked)
 
 	dbPath := filepath.Join(base, "state.db")
-	raw, err := sql.Open("sqlite", dbPath)
-	testutil.NoError(t, err)
-	defer raw.Close()
 	created := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	if _, err := raw.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)`); err != nil {
-		t.Fatal(err)
-	}
-	for _, m := range migrations {
-		if m.version >= 14 {
-			break
-		}
-		if _, err := raw.ExecContext(ctx, m.sql); err != nil {
-			t.Fatalf("apply previous migration %d: %v", m.version, err)
-		}
-		if _, err := raw.ExecContext(ctx, `INSERT INTO schema_migrations VALUES (?, ?, ?)`, m.version, m.name, formatTime(created)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := raw.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations VALUES (13, 'worker_worktree_selection', ?)`, formatTime(created)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := raw.ExecContext(ctx, `INSERT INTO workspaces(id, root_path, created_at) VALUES ('legacy-linked', ?, ?), ('legacy-missing', ?, ?)`, linked, formatTime(created), missing, formatTime(created)); err != nil {
-		t.Fatal(err)
-	}
-	testutil.NoError(t, raw.Close())
+	seedDBAtVersion(t, dbPath, 13,
+		`INSERT INTO workspaces(id, root_path, created_at) VALUES ('legacy-linked', ?, ?), ('legacy-missing', ?, ?)`,
+		linked, formatTime(created), missing, formatTime(created))
 
 	open := func() *Store {
 		t.Helper()

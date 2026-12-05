@@ -27,19 +27,6 @@ func (s *Server) lockLead(id string) func() {
 	return mu.Unlock
 }
 
-func guardsLeadAction(r *http.Request, action string) bool {
-	switch action {
-	case "workers", "complete", "reopen", "cancel", "reply", "merge", "wait", "permissions", "submit-verify", "report-verify", "ask-lead":
-		return r.Method == http.MethodPost
-	case "board":
-		q := r.URL.Query()
-		return r.Method == http.MethodPost || (r.Method == http.MethodGet && !q.Has("seqs") && q.Get("member_id") != "")
-	case "session-binding":
-		return r.Method == http.MethodPut || r.Method == http.MethodDelete
-	}
-	return false
-}
-
 // checkLead runs while the request holds the task handoff lock. The desktop's
 // direct user controls are independent of the autonomous foreground role.
 func (s *Server) checkLead(r *http.Request, taskID string, claim bool) error {
@@ -65,42 +52,34 @@ func (s *Server) checkLead(r *http.Request, taskID string, claim bool) error {
 	return nil
 }
 
-func (s *Server) handleTakeover(w http.ResponseWriter, r *http.Request, id string) {
-	if r.Method != http.MethodPost {
-		writeMethodNotAllowed(w, http.MethodPost)
-		return
-	}
-	if err := s.rejectIfWorkerRequest(r); err != nil {
-		writeError(w, err)
-		return
-	}
+func (s *Server) handleTakeover(w http.ResponseWriter, r *http.Request) error {
+	id := r.PathValue("taskID")
 	var req protocol.TakeoverRequest
 	if err := decodeJSONBody(r, &req, false); err != nil {
-		writeError(w, err)
-		return
+		return err
 	}
 	source := leadSource(r)
 	if source == "" || req.ExpectedOwner == nil {
-		writeError(w, protocol.NewError(protocol.ErrInvalidArgument, "expected_owner and a new lead source are required"))
-		return
+		return protocol.NewError(protocol.ErrInvalidArgument, "expected_owner and a new lead source are required")
 	}
 	unlock := s.lockLead(id)
 	defer unlock()
 	if err := s.store.ChangeLeadOwner(r.Context(), id, *req.ExpectedOwner, source); err != nil {
-		writeError(w, err)
-		return
+		return err
 	}
 	task, err := s.store.GetTask(r.Context(), id)
 	if err != nil {
-		writeError(w, err)
-		return
+		return err
 	}
 	s.coord.Events().PublishStream(protocol.StreamTaskUpdated, id, task)
 	writeJSON(w, http.StatusOK, task)
+	return nil
 }
 
 func (s *Server) createHostedPTY(w http.ResponseWriter, r *http.Request) {
-	serveJSON(w, r, http.StatusCreated, false, s.startHostedPTY)
+	if err := serveJSON(w, r, http.StatusCreated, false, s.startHostedPTY); err != nil {
+		writeError(w, err)
+	}
 }
 
 // The route holds the terminal lifecycle lock before this may acquire the lead lock.

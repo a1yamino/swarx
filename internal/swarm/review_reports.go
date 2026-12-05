@@ -41,11 +41,28 @@ func (c *Coordinator) postReviewReport(ctx context.Context, taskID string, req p
 		kind = protocol.PostReviewFail
 	}
 	workerID := strings.TrimSpace(req.AuthorID)
-	workspace, err := c.reviewReportWorkspace(ctx, taskID, workerID, req.AssignmentSeq)
+	task, ws, err := c.loadTaskWorkspace(ctx, taskID)
 	if err != nil {
 		return protocol.PostMessageResponse{}, err
 	}
-	root, ref, err := reviewWorkspaceAnchor(ctx, workspace)
+	if task.Status.Closed() {
+		return protocol.PostMessageResponse{}, protocol.Errorf(protocol.ErrConflict, "task %q is already %s", taskID, task.Status)
+	}
+	worker, err := c.store.GetWorker(ctx, workerID)
+	if err != nil && !protocol.IsCode(err, protocol.ErrNotFound) {
+		return protocol.PostMessageResponse{}, err
+	}
+	if worker.TaskID != taskID || (worker.Round > 0 && worker.Round != task.Round) {
+		return protocol.PostMessageResponse{}, protocol.NewError(protocol.ErrForbidden, "only a member of the current task round may report a review verdict")
+	}
+	prior, err := c.store.GetBoardPost(ctx, taskID, req.AssignmentSeq)
+	if err != nil && !protocol.IsCode(err, protocol.ErrNotFound) {
+		return protocol.PostMessageResponse{}, err
+	}
+	if err := checkReviewAssignment(prior, workerID, req.AssignmentSeq); err != nil {
+		return protocol.PostMessageResponse{}, err
+	}
+	root, ref, err := reviewWorkspaceAnchor(ctx, ws.RootPath)
 	if err != nil {
 		return protocol.PostMessageResponse{}, err
 	}
@@ -59,23 +76,14 @@ func (c *Coordinator) postReviewReport(ctx context.Context, taskID string, req p
 		TaskID: taskID, AuthorID: workerID, Kind: kind, Recipients: []string{protocol.MemberLead},
 		Body: body, Metadata: metadata,
 	}, func(post *protocol.BoardPost, round int, workers []protocol.Worker, posts []protocol.BoardPost) error {
-		var reviewer protocol.Worker
-		for _, worker := range currentRoundWorkers(round, workers) {
-			if worker.ID == workerID {
-				reviewer = worker
-				break
-			}
-		}
-		if reviewer.ID == "" {
+		reviewer := indexWorkers(currentRoundWorkers(round, workers)).byID[workerID]
+		if reviewer == nil {
 			return protocol.NewError(protocol.ErrForbidden, "only a member of the current task round may report a review verdict")
 		}
 		posts = currentRoundPosts(posts)
 		var assignment protocol.BoardPost
-		for _, p := range posts {
-			if p.Seq == req.AssignmentSeq {
-				assignment = p
-				break
-			}
+		if i := slices.IndexFunc(posts, func(p protocol.BoardPost) bool { return p.Seq == req.AssignmentSeq }); i >= 0 {
+			assignment = posts[i]
 		}
 		if err := checkReviewAssignment(assignment, workerID, req.AssignmentSeq); err != nil {
 			return err
@@ -111,7 +119,7 @@ func (c *Coordinator) postReviewReport(ctx context.Context, taskID string, req p
 		return nil
 	})
 	if errors.Is(err, needsRecheck) {
-		notice, err := c.requestReviewRecheck(ctx, taskID, req.AssignmentSeq, observedSeq, root, ref)
+		notice, err := c.enqueueReviewRecheck(ctx, taskID, req.AssignmentSeq, observedSeq, root, ref, nil)
 		if err != nil {
 			return protocol.PostMessageResponse{}, err
 		}
@@ -125,32 +133,6 @@ func (c *Coordinator) postReviewReport(ctx context.Context, taskID string, req p
 	c.events.PublishStream(protocol.StreamBoardPosted, taskID, post)
 	c.publishWaitEvent(ctx, reviewReportEvent(post))
 	return protocol.PostMessageResponse{Post: post}, nil
-}
-
-func (c *Coordinator) reviewReportWorkspace(ctx context.Context, taskID, workerID string, seq int64) (string, error) {
-	task, err := c.store.GetTask(ctx, taskID)
-	if err != nil {
-		return "", err
-	}
-	if task.Status.Closed() {
-		return "", protocol.Errorf(protocol.ErrConflict, "task %q is already %s", taskID, task.Status)
-	}
-	worker, err := c.store.GetWorker(ctx, workerID)
-	if err != nil && !protocol.IsCode(err, protocol.ErrNotFound) {
-		return "", err
-	}
-	if worker.TaskID != taskID || (worker.Round > 0 && worker.Round != task.Round) {
-		return "", protocol.NewError(protocol.ErrForbidden, "only a member of the current task round may report a review verdict")
-	}
-	assignment, err := c.store.GetBoardPost(ctx, taskID, seq)
-	if err != nil && !protocol.IsCode(err, protocol.ErrNotFound) {
-		return "", err
-	}
-	if err := checkReviewAssignment(assignment, workerID, seq); err != nil {
-		return "", err
-	}
-	ws, err := c.store.GetWorkspace(ctx, task.WorkspaceID)
-	return ws.RootPath, err
 }
 
 func checkReviewAssignment(assignment protocol.BoardPost, workerID string, seq int64) error {
@@ -231,9 +213,6 @@ func reviewWorkspaceAnchor(ctx context.Context, workspacePath string) (root, ref
 }
 
 func reviewReportEvent(post protocol.BoardPost) protocol.WaitEvent {
-	return protocol.WaitEvent{
-		Type: protocol.EventBoardMessage, TaskID: post.TaskID, Seq: post.Seq, Timestamp: post.CreatedAt,
-		Summary:  fmt.Sprintf("@%s reported %s for review assignment #%d: %s", post.AuthorID, post.Kind, post.MetaInt64("assignment_seq"), truncateOneLine(post.Body, 120)),
-		WorkerID: post.MetaString("author_worker_id"), WorkerName: post.AuthorID, Post: &post,
-	}
+	return postWaitEvent(post, protocol.EventBoardMessage, post.MetaString("author_worker_id"), post.AuthorID,
+		fmt.Sprintf("@%s reported %s for review assignment #%d: %s", post.AuthorID, post.Kind, post.MetaInt64("assignment_seq"), truncateOneLine(post.Body, 120)))
 }

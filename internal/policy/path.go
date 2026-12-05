@@ -27,87 +27,66 @@ func ResolvePath(target, baseDir, homeDir string) (string, error) {
 	if !filepath.IsAbs(expanded) {
 		if strings.TrimSpace(baseDir) == "" {
 			var err error
-			baseDir, err = os.Getwd()
-			if err != nil {
+			if baseDir, err = os.Getwd(); err != nil {
 				return "", err
 			}
 		}
 		expanded = filepath.Join(expandHome(baseDir, homeDir), expanded)
 	}
-	cleaned := filepath.Clean(expanded)
-	return resolveWithMissingLeaf(cleaned, 0)
+	return resolveWithMissingLeaf(filepath.Clean(expanded), 0)
 }
 
 func resolveWithMissingLeaf(p string, hops int) (string, error) {
 	if hops > maxSymlinkHops {
 		return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, p)
 	}
-	// Fast path: entire path exists and resolves directly.
 	if resolved, err := filepath.EvalSymlinks(p); err == nil {
 		return filepath.Clean(resolved), nil
 	} else if isSymlinkLoopErr(err) {
 		return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, p)
 	}
 
-	// Walk upward collecting non-existent trailing path segments until we hit an
+	// Walk upward collecting non-existent trailing segments until we hit an
 	// existing file, directory, or symlink (including a dangling symlink).
 	cur := filepath.Clean(p)
 	var missing []string
 	for {
 		info, err := os.Lstat(cur)
-		if err == nil {
-			// Found deepest existing path component.
-			if info.Mode()&os.ModeSymlink != 0 {
-				// First try EvalSymlinks; if the target exists it handles chains.
-				if resolved, evalErr := filepath.EvalSymlinks(cur); evalErr == nil {
-					return joinMissing(resolved, missing), nil
-				} else if isSymlinkLoopErr(evalErr) {
-					return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, cur)
-				}
-				// Dangling symlink: read link target and continue resolving so
-				// symlinks to non-existent files outside workspace (e.g.
-				// ~/.ssh/new_key) are still accurately caught!
-				linkTarget, rerr := os.Readlink(cur)
-				if rerr != nil {
-					return "", rerr
-				}
-				if !filepath.IsAbs(linkTarget) {
-					parentDir := filepath.Dir(cur)
-					resolvedParent, perr := filepath.EvalSymlinks(parentDir)
-					if perr != nil {
-						if isSymlinkLoopErr(perr) {
-							return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, parentDir)
-						}
-						resolvedParent, perr = resolveWithMissingLeaf(parentDir, hops+1)
-						if perr != nil {
-							return "", perr
-						}
-					}
-					linkTarget = filepath.Join(resolvedParent, linkTarget)
-				}
-				next := joinMissing(linkTarget, missing)
-				return resolveWithMissingLeaf(next, hops+1)
+		if err != nil {
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				return joinMissing(cur, missing), nil
 			}
-
-			resolvedAnc, evalErr := filepath.EvalSymlinks(cur)
-			if evalErr != nil {
-				// Ancestor directory itself might contain a dangling symlink;
-				// fall back to cur if it's already root.
-				if cur == filepath.Dir(cur) {
-					return joinMissing(cur, missing), nil
-				}
-				return "", evalErr
-			}
-			return joinMissing(resolvedAnc, missing), nil
+			missing = append(missing, filepath.Base(cur))
+			cur = parent
+			continue
 		}
 
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			// Reached filesystem root without finding an existing component.
-			return joinMissing(cur, missing), nil
+		if resolved, evalErr := filepath.EvalSymlinks(cur); evalErr == nil {
+			return joinMissing(resolved, missing), nil
+		} else if isSymlinkLoopErr(evalErr) {
+			return "", fmt.Errorf("%w: %s", ErrSymlinkLoop, cur)
+		} else if info.Mode()&os.ModeSymlink == 0 {
+			if cur == filepath.Dir(cur) {
+				return joinMissing(cur, missing), nil
+			}
+			return "", evalErr
 		}
-		missing = append(missing, filepath.Base(cur))
-		cur = parent
+
+		// Dangling symlink: resolve its target so links to non-existent files
+		// outside workspace (e.g. ~/.ssh/new_key) are still caught.
+		linkTarget, rerr := os.Readlink(cur)
+		if rerr != nil {
+			return "", rerr
+		}
+		if !filepath.IsAbs(linkTarget) {
+			resolvedParent, perr := resolveWithMissingLeaf(filepath.Dir(cur), hops+1)
+			if perr != nil {
+				return "", perr
+			}
+			linkTarget = filepath.Join(resolvedParent, linkTarget)
+		}
+		return resolveWithMissingLeaf(joinMissing(linkTarget, missing), hops+1)
 	}
 }
 
@@ -120,35 +99,25 @@ func joinMissing(base string, reversedMissing []string) string {
 }
 
 func isSymlinkLoopErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	return errors.Is(err, syscall.ELOOP) || strings.Contains(strings.ToLower(err.Error()), "too many links")
+	return err != nil && (errors.Is(err, syscall.ELOOP) || strings.Contains(strings.ToLower(err.Error()), "too many links"))
 }
 
 func expandHome(p, homeDir string) string {
 	if homeDir == "" {
-		if h, err := os.UserHomeDir(); err == nil {
-			homeDir = h
-		}
+		homeDir, _ = os.UserHomeDir()
 	}
 	if homeDir == "" {
 		return p
 	}
-	switch {
-	case p == "~":
-		return homeDir
-	case strings.HasPrefix(p, "~/"):
-		return filepath.Join(homeDir, p[2:])
-	case p == "$HOME" || p == "${HOME}":
-		return homeDir
-	case strings.HasPrefix(p, "$HOME/"):
-		return filepath.Join(homeDir, p[len("$HOME/"):])
-	case strings.HasPrefix(p, "${HOME}/"):
-		return filepath.Join(homeDir, p[len("${HOME}/"):])
-	default:
-		return p
+	for _, prefix := range []string{"~", "$HOME", "${HOME}"} {
+		if p == prefix {
+			return homeDir
+		}
+		if rest, ok := strings.CutPrefix(p, prefix+"/"); ok {
+			return filepath.Join(homeDir, rest)
+		}
 	}
+	return p
 }
 
 // isWithinPath reports whether target is equal to or inside root (both already
@@ -158,26 +127,12 @@ func isWithinPath(target, root string) bool {
 		return false
 	}
 	rel, err := filepath.Rel(root, target)
-	if err != nil {
-		return false
-	}
-	if rel == "." {
-		return true
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return false
-	}
-	return true
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
-// isStrictlyInside reports whether target is strictly below root (not equal to
-// root itself and not outside root).
+// isStrictlyInside reports whether target is strictly below root.
 func isStrictlyInside(target, root string) bool {
-	if !isWithinPath(target, root) {
-		return false
-	}
-	rel, err := filepath.Rel(root, target)
-	return err == nil && rel != "."
+	return isWithinPath(target, root) && filepath.Clean(target) != filepath.Clean(root)
 }
 
 var homeCredentialSubpaths = []string{
@@ -212,19 +167,14 @@ func isCredentialPath(resolvedTarget, homeDir string) (bool, string) {
 	if resolvedTarget == "" {
 		return false, ""
 	}
-	resolvedHome := ""
 	if homeDir == "" {
 		homeDir, _ = os.UserHomeDir()
 	}
 	if homeDir != "" {
+		resolvedHome := filepath.Clean(homeDir)
 		if rh, err := ResolvePath(homeDir, "/", homeDir); err == nil {
 			resolvedHome = rh
-		} else {
-			resolvedHome = filepath.Clean(homeDir)
 		}
-	}
-
-	if resolvedHome != "" {
 		for _, sub := range homeCredentialSubpaths {
 			credRoot := filepath.Join(resolvedHome, sub)
 			if r, err := ResolvePath(credRoot, resolvedHome, resolvedHome); err == nil {
@@ -235,7 +185,6 @@ func isCredentialPath(resolvedTarget, homeDir string) (bool, string) {
 			}
 		}
 	}
-
 	for _, sysPath := range systemCredentialPaths {
 		if isWithinPath(resolvedTarget, sysPath) {
 			return true, sysPath

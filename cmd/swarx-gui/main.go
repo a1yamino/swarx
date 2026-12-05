@@ -442,6 +442,14 @@ func (s *guiShell) installTray(ctx context.Context) {
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) { tray.Destroy() })
 }
 
+func (s *guiShell) refreshAllAsync(ctx context.Context) {
+	go func() {
+		rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
+		defer rcancel()
+		_ = s.wb.RefreshAll(rctx)
+	}()
+}
+
 func (s *guiShell) buildTrayMenu(ctx context.Context, attnCount int, topItems []AttentionItem) *mygo.Menu {
 	items := make([]*mygo.MenuItem, 0, len(topItems)+6)
 	if len(topItems) > 0 {
@@ -478,13 +486,7 @@ func (s *guiShell) buildTrayMenu(ctx context.Context, attnCount int, topItems []
 		},
 		&mygo.MenuItem{
 			Label: "刷新状态",
-			Click: func(*mygo.MenuItem, *mygo.Window) {
-				go func() {
-					rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
-					defer rcancel()
-					_ = s.wb.RefreshAll(rctx)
-				}()
-			},
+			Click: func(*mygo.MenuItem, *mygo.Window) { s.refreshAllAsync(ctx) },
 		},
 		mygo.Separator(),
 		&mygo.MenuItem{
@@ -553,11 +555,7 @@ func (s *guiShell) ensureWindow(ctx context.Context) {
 	s.wb.beginUpdateCheck(startupUpdateCheck)
 
 	// Reattach to hosted PTY and refresh task state whenever window opens.
-	go func() {
-		rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
-		defer rcancel()
-		_ = s.wb.RefreshAll(rctx)
-	}()
+	s.refreshAllAsync(ctx)
 }
 
 func (s *guiShell) closeTrayFlyout() {
@@ -590,21 +588,13 @@ func (s *guiShell) ensureTrayFlyout(ctx context.Context) {
 		existing.Show()
 		existing.Focus()
 		existing.Invalidate()
-		go func() {
-			rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
-			defer rcancel()
-			_ = s.wb.RefreshAll(rctx)
-		}()
+		s.refreshAllAsync(ctx)
 		return
 	}
 	if tray == nil {
 		return
 	}
-	go func() {
-		rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
-		defer rcancel()
-		_ = s.wb.RefreshAll(rctx)
-	}()
+	s.refreshAllAsync(ctx)
 	panel := mygo.NewFlyout(mygo.FlyoutOptions{
 		Tray:       tray,
 		Placement:  mygo.PlacementBottom,

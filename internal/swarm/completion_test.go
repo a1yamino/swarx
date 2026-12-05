@@ -315,9 +315,9 @@ func TestNewAssignmentCannotSupersedeAnotherAssignmentsSubmission(t *testing.T) 
 	}
 	history = append(history, submit(4, 3), submit(5, 3))
 	req := protocol.CompleteTaskRequest{AcceptSubmits: []int64{5}, Reason: "Reviewed latest output"}
-	if err := reviewTaskCompletion(req, &protocol.BoardPost{}, []protocol.Worker{worker}, history, integrationReview{}, nil); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), "#2 @sol") {
+	if err := evaluateTaskCompletion(req, &protocol.BoardPost{}, []protocol.Worker{worker}, history, integrationReview{}, pendingAssignments(history), nil); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), "#2 @sol") {
 		t.Fatalf("the first assignment should still need acceptance: %v", err)
 	}
 	req.AcceptSubmits = []int64{2, 5}
-	testutil.NoError(t, reviewTaskCompletion(req, &protocol.BoardPost{}, []protocol.Worker{worker}, history, integrationReview{}, nil))
+	testutil.NoError(t, evaluateTaskCompletion(req, &protocol.BoardPost{}, []protocol.Worker{worker}, history, integrationReview{}, pendingAssignments(history), nil))
 }

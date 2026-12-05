@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -114,31 +115,27 @@ func (s *Store) DB() *sql.DB { return s.db }
 // Path returns the configured database path.
 func (s *Store) Path() string { return s.path }
 
-// JournalMode returns SQLite's active journal_mode PRAGMA value.
-func (s *Store) JournalMode(ctx context.Context) (string, error) {
-	var mode string
-	if err := s.db.QueryRowContext(ctx, "PRAGMA journal_mode;").Scan(&mode); err != nil {
-		return "", err
+func (s *Store) ModelCatalog(ctx context.Context, cwd, agent string) (protocol.ModelCatalog, bool, error) {
+	var entry protocol.ModelCatalog
+	var data []byte
+	err := s.db.QueryRowContext(ctx, "SELECT catalog_json FROM model_catalogs WHERE cwd = ? AND agent = ?", cwd, agent).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return entry, false, nil
 	}
-	return mode, nil
+	if err != nil {
+		return entry, false, err
+	}
+	err = json.Unmarshal(data, &entry)
+	return entry, err == nil, err
 }
 
-// ForeignKeysEnabled reports whether PRAGMA foreign_keys is active.
-func (s *Store) ForeignKeysEnabled(ctx context.Context) (bool, error) {
-	var enabled int
-	if err := s.db.QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&enabled); err != nil {
-		return false, err
+func (s *Store) SaveModelCatalog(ctx context.Context, cwd string, entry protocol.ModelCatalog) error {
+	data, err := json.Marshal(entry)
+	if err != nil {
+		return err
 	}
-	return enabled == 1, nil
-}
-
-// SchemaVersion returns the highest applied migration version.
-func (s *Store) SchemaVersion(ctx context.Context) (int, error) {
-	var v int
-	if err := s.db.QueryRowContext(ctx, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations").Scan(&v); err != nil {
-		return 0, err
-	}
-	return v, nil
+	_, err = s.db.ExecContext(ctx, "INSERT INTO model_catalogs(cwd, agent, catalog_json) VALUES (?, ?, ?) ON CONFLICT(cwd, agent) DO UPDATE SET catalog_json = excluded.catalog_json", cwd, entry.Agent, string(data))
+	return err
 }
 
 type scanner interface {
@@ -299,6 +296,37 @@ func parseTime(raw string) (time.Time, error) {
 	return t, nil
 }
 
+func parseOptionalTime(raw string) (*time.Time, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	t, err := parseTime(raw)
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+func defaultEnum[T interface {
+	~string
+	Valid() bool
+}](field *T, def T, name string) error {
+	if *field == "" {
+		*field = def
+	}
+	if !(*field).Valid() {
+		return protocol.Errorf(protocol.ErrInvalidArgument, "invalid %s %q", name, *field)
+	}
+	return nil
+}
+
+func requireNonEmpty(val, msg string) error {
+	if strings.TrimSpace(val) == "" {
+		return protocol.NewError(protocol.ErrInvalidArgument, msg)
+	}
+	return nil
+}
+
 func mapNotFound(err error, entity, id string) error {
 	if errors.Is(err, sql.ErrNoRows) {
 		return protocol.Errorf(protocol.ErrNotFound, "%s %q not found", entity, id)
@@ -308,11 +336,4 @@ func mapNotFound(err error, entity, id string) error {
 
 func nullIfEmpty(value string) sql.NullString {
 	return sql.NullString{String: value, Valid: value != ""}
-}
-
-func boolToInt(b bool) int {
-	if b {
-		return 1
-	}
-	return 0
 }

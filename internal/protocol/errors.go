@@ -18,14 +18,12 @@ const (
 	ErrForbidden              ErrorCode = "forbidden"
 	ErrProfileNotFound        ErrorCode = "profile_not_found"
 	ErrProfileNotAllowed      ErrorCode = "profile_not_allowed"
-	ErrPermissionDenied       ErrorCode = "permission_denied"
 	ErrApprovalNotDelegated   ErrorCode = "approval_not_delegated"
 	ErrNonDelegablePermission ErrorCode = "non_delegable_permission"
 	ErrMergeNotAuthorized     ErrorCode = "merge_not_authorized"
 	ErrMergeConflict          ErrorCode = "merge_conflict"
 	ErrDirtyWorktree          ErrorCode = "dirty_worktree"
 	ErrSHADrift               ErrorCode = "sha_drift"
-	ErrReworkLimitReached     ErrorCode = "rework_limit_reached"
 	ErrQuotaExhausted         ErrorCode = "quota_exhausted"
 	ErrDriverUnavailable      ErrorCode = "driver_unavailable"
 	ErrDaemonUnavailable      ErrorCode = "daemon_unavailable"
@@ -116,7 +114,6 @@ func HTTPStatusForCode(code ErrorCode) int {
 		return http.StatusUnauthorized
 	case ErrForbidden,
 		ErrProfileNotAllowed,
-		ErrPermissionDenied,
 		ErrApprovalNotDelegated,
 		ErrNonDelegablePermission,
 		ErrMergeNotAuthorized:
@@ -124,8 +121,7 @@ func HTTPStatusForCode(code ErrorCode) int {
 	case ErrConflict,
 		ErrMergeConflict,
 		ErrDirtyWorktree,
-		ErrSHADrift,
-		ErrReworkLimitReached:
+		ErrSHADrift:
 		return http.StatusConflict
 	case ErrQuotaExhausted:
 		return http.StatusTooManyRequests

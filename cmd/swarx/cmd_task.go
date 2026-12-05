@@ -17,10 +17,7 @@ import (
 )
 
 func resolveTaskIDFlag(taskID string) string {
-	if trimmed := strings.TrimSpace(taskID); trimmed != "" {
-		return trimmed
-	}
-	return strings.TrimSpace(os.Getenv("SWARX_TASK_ID"))
+	return firstNonEmpty(taskID, os.Getenv("SWARX_TASK_ID"))
 }
 
 func explicitFlags(fs *flag.FlagSet) map[string]bool {
@@ -43,10 +40,7 @@ func (a *invocation) parseTaskFlags(fs *flag.FlagSet, args []string, taskID *str
 		*taskID = fs.Arg(0)
 	}
 	*taskID = resolveTaskIDFlag(*taskID)
-	if *taskID == "" {
-		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--task is required")), false
-	}
-	return 0, true
+	return a.requireNonEmpty("task", *taskID)
 }
 
 func (a *invocation) cmdCreate(ctx context.Context, args []string) int {
@@ -71,24 +65,21 @@ func (a *invocation) cmdCreate(ctx context.Context, args []string) int {
 	}
 	explicit := explicitFlags(fs)
 
-	if strings.TrimSpace(req.Title) == "" {
-		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--title is required"))
-	}
-	if strings.TrimSpace(req.Goal) == "" {
-		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--goal is required"))
+	if code, ok := a.requireNonEmpty("title", req.Title, "goal", req.Goal); !ok {
+		return code
 	}
 	if strings.TrimSpace(req.ReuseTaskID) == "" && strings.TrimSpace(req.LeadAgent) == "" {
-		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--lead-agent is required for a new task; pass the foreground client identifier (e.g. codex or agy)"))
+		return a.failArg("--lead-agent is required for a new task; pass the foreground client identifier (e.g. codex or agy)")
 	}
 	if explicit["approval-mode"] {
 		req.LeadApprovalMode = protocol.ApprovalMode(approvalModeStr)
 		if !req.LeadApprovalMode.Valid() {
-			return a.fail(protocol.Errorf(protocol.ErrInvalidArgument, "invalid --approval-mode %q", approvalModeStr))
+			return a.failArg("invalid --approval-mode %q", approvalModeStr)
 		}
 	}
 	req.WorktreeMode = protocol.WorktreeMode(worktreeStr)
 	if !req.WorktreeMode.Valid() {
-		return a.fail(protocol.Errorf(protocol.ErrInvalidArgument, "invalid --worktree %q", worktreeStr))
+		return a.failArg("invalid --worktree %q", worktreeStr)
 	}
 
 	req.WorkspacePath = a.defaultWorkspace(req.WorkspacePath)
@@ -182,23 +173,23 @@ func (a *invocation) cmdSpawn(ctx context.Context, args []string) int {
 	if code, ok := a.parseTaskFlags(fs, args, &taskID, false); !ok {
 		return code
 	}
-	if strings.TrimSpace(req.Name) == "" {
-		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--name is required"))
+	if code, ok := a.requireNonEmpty("name", req.Name); !ok {
+		return code
 	}
 	req.Role = protocol.WorkerRole(roleStr)
 	if !req.Role.Valid() {
-		return a.fail(protocol.Errorf(protocol.ErrInvalidArgument, "invalid --role %q", roleStr))
+		return a.failArg("invalid --role %q", roleStr)
 	}
 	if strings.TrimSpace(req.ProfileID) == "" && (req.Agent == "" || req.Model == "") {
-		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--profile or both --agent and --model are required"))
+		return a.failArg("--profile or both --agent and --model are required")
 	}
-	if strings.TrimSpace(req.Brief) == "" {
-		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--brief is required"))
+	if code, ok := a.requireNonEmpty("brief", req.Brief); !ok {
+		return code
 	}
 	if worktreeStr != "" {
 		req.Worktree = protocol.WorktreeMode(worktreeStr)
 		if !req.Worktree.Valid() {
-			return a.fail(protocol.Errorf(protocol.ErrInvalidArgument, "invalid --worktree %q", worktreeStr))
+			return a.failArg("invalid --worktree %q", worktreeStr)
 		}
 	}
 
@@ -222,34 +213,33 @@ func (a *invocation) cmdSpawn(ctx context.Context, args []string) int {
 	})
 }
 
+var (
+	worktreeScopeLabels = map[protocol.WorktreeScope]string{
+		protocol.WorktreeShared:   "shared task directory",
+		protocol.WorktreeIsolated: "isolated member worktree",
+	}
+	worktreeReasonLabels = map[protocol.WorktreeReason]string{
+		protocol.WorktreeReasonModeOn:          "mode on enables isolation",
+		protocol.WorktreeReasonModeOff:         "mode off uses the shared directory",
+		protocol.WorktreeReasonAutoVerifier:    "verifier shares the task directory in inherited auto mode",
+		protocol.WorktreeReasonAutoNoWriters:   "auto mode found no other active writer",
+		protocol.WorktreeReasonAutoOtherWriter: "auto mode found another active writer",
+		protocol.WorktreeReasonGitUnavailable:  "Git worktree unavailable",
+		protocol.WorktreeReasonSharedOnly:      "only a shared directory is supported",
+	}
+	taskRootGitKindLabels = map[protocol.TaskRootGitKind]string{
+		protocol.TaskRootGitCheckout:       "Git checkout",
+		protocol.TaskRootGitLinkedWorktree: "linked Git worktree",
+	}
+)
+
 func printWorkerWorkspace(w io.Writer, indent string, worker protocol.Worker) {
-	var scope, reason string
-	switch worker.WorkspaceScope() {
-	case protocol.WorktreeShared:
-		scope = "shared task directory"
-	case protocol.WorktreeIsolated:
-		scope = "isolated member worktree"
-	case "":
+	scope := worktreeScopeLabels[worker.WorkspaceScope()]
+	if scope == "" {
 		if worker.WorktreeMode == "" {
 			return
 		}
 		scope = "directory not prepared"
-	}
-	switch worker.WorktreeReason {
-	case protocol.WorktreeReasonModeOn:
-		reason = "mode on enables isolation"
-	case protocol.WorktreeReasonModeOff:
-		reason = "mode off uses the shared directory"
-	case protocol.WorktreeReasonAutoVerifier:
-		reason = "verifier shares the task directory in inherited auto mode"
-	case protocol.WorktreeReasonAutoNoWriters:
-		reason = "auto mode found no other active writer"
-	case protocol.WorktreeReasonAutoOtherWriter:
-		reason = "auto mode found another active writer"
-	case protocol.WorktreeReasonGitUnavailable:
-		reason = "Git worktree unavailable"
-	case protocol.WorktreeReasonSharedOnly:
-		reason = "only a shared directory is supported"
 	}
 	fmt.Fprintf(w, "%sWorkspace: %s", indent, scope)
 	if worker.WorktreePath != "" {
@@ -260,18 +250,13 @@ func printWorkerWorkspace(w io.Writer, indent string, worker protocol.Worker) {
 	} else if worker.WorktreeMode != "" {
 		fmt.Fprintf(w, " · inherited %s", worker.WorktreeMode)
 	}
-	if reason != "" {
+	if reason := worktreeReasonLabels[worker.WorktreeReason]; reason != "" {
 		fmt.Fprintf(w, " · %s", reason)
 	}
 	fmt.Fprintln(w)
 
-	var rootKind string
-	switch worker.TaskRootGitKind {
-	case protocol.TaskRootGitCheckout:
-		rootKind = "Git checkout"
-	case protocol.TaskRootGitLinkedWorktree:
-		rootKind = "linked Git worktree"
-	default:
+	rootKind, ok := taskRootGitKindLabels[worker.TaskRootGitKind]
+	if !ok {
 		return
 	}
 	fmt.Fprintf(w, "%sTask root at spawn: %s", indent, rootKind)
@@ -342,18 +327,16 @@ func (a *invocation) cmdAssign(ctx context.Context, args []string) int {
 	if code, ok := a.parseTaskFlags(fs, args, &taskID, false); !ok {
 		return code
 	}
-	if body == "" && fs.NArg() > 0 {
-		body = strings.Join(fs.Args(), " ")
-	}
-	if strings.TrimSpace(member) == "" {
-		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--member is required"))
+	body = resolveBodyArg(fs, body)
+	if code, ok := a.requireNonEmpty("member", member); !ok {
+		return code
 	}
 	kind := protocol.AssignmentType(assignmentType)
 	if !kind.Valid() {
-		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--assignment-type must be implementation or review"))
+		return a.failArg("--assignment-type must be implementation or review")
 	}
-	if strings.TrimSpace(body) == "" {
-		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--body is required"))
+	if code, ok := a.requireNonEmpty("body", body); !ok {
+		return code
 	}
 	cli := a.client()
 	return a.postBoardMessage(ctx, cli, taskID, protocol.PostMessageRequest{
@@ -383,17 +366,15 @@ func (a *invocation) cmdPost(ctx context.Context, args []string) int {
 	if code, ok := a.parseTaskFlags(fs, args, &taskID, false); !ok {
 		return code
 	}
-	if req.Body == "" && fs.NArg() > 0 {
-		req.Body = strings.Join(fs.Args(), " ")
-	}
-	if strings.TrimSpace(req.Body) == "" {
-		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--body is required"))
+	req.Body = resolveBodyArg(fs, req.Body)
+	if code, ok := a.requireNonEmpty("body", req.Body); !ok {
+		return code
 	}
 	req.Kind = protocol.PostKind(kindStr)
 	req.AssignmentType = protocol.AssignmentType(assignmentType)
 	req.Result = protocol.VerifyResult(result)
 	if !req.Kind.Valid() {
-		return a.fail(protocol.Errorf(protocol.ErrInvalidArgument, "invalid --kind %q", kindStr))
+		return a.failArg("invalid --kind %q", kindStr)
 	}
 
 	cli := a.openClient(a.globalOpts, func(opts *client.Options) {
@@ -426,11 +407,9 @@ func (a *invocation) cmdReply(ctx context.Context, args []string) int {
 	if code, ok := a.parseTaskFlags(fs, args, &taskID, false); !ok {
 		return code
 	}
-	if req.Body == "" && fs.NArg() > 0 {
-		req.Body = strings.Join(fs.Args(), " ")
-	}
-	if strings.TrimSpace(req.Body) == "" {
-		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--body is required"))
+	req.Body = resolveBodyArg(fs, req.Body)
+	if code, ok := a.requireNonEmpty("body", req.Body); !ok {
+		return code
 	}
 
 	resp, err := a.client().Reply(ctx, taskID, req)
@@ -516,7 +495,7 @@ func (a *invocation) cmdStatus(ctx context.Context, args []string) int {
 	if statusStr != "" {
 		status = protocol.TaskStatus(statusStr)
 		if !status.Valid() {
-			return a.fail(protocol.Errorf(protocol.ErrInvalidArgument, "invalid --status %q", statusStr))
+			return a.failArg("invalid --status %q", statusStr)
 		}
 	}
 	list, err := cli.ListTasks(ctx, client.ListTasksFilter{
@@ -550,22 +529,22 @@ func (a *invocation) cmdBoard(ctx context.Context, args []string) int {
 
 	if explicit["seqs"] {
 		if explicit["since-seq"] || explicit["limit"] {
-			return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--seqs cannot be combined with --since-seq or --limit"))
+			return a.failArg("--seqs cannot be combined with --since-seq or --limit")
 		}
 		rawSeqs := strings.TrimSpace(seqsStr)
 		if rawSeqs == "" {
-			return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--seqs must not be empty"))
+			return a.failArg("--seqs must not be empty")
 		}
 		parts := strings.Split(rawSeqs, ",")
 		req.Seqs = make([]int64, 0, len(parts))
 		for _, part := range parts {
 			p := strings.TrimSpace(part)
 			if p == "" {
-				return a.fail(protocol.Errorf(protocol.ErrInvalidArgument, "invalid --seqs %q", seqsStr))
+				return a.failArg("invalid --seqs %q", seqsStr)
 			}
 			v, err := strconv.ParseInt(p, 10, 64)
 			if err != nil || v <= 0 {
-				return a.fail(protocol.Errorf(protocol.ErrInvalidArgument, "invalid seq %q in --seqs", p))
+				return a.failArg("invalid seq %q in --seqs", p)
 			}
 			req.Seqs = append(req.Seqs, v)
 		}
@@ -642,11 +621,11 @@ func (a *invocation) cmdApprove(ctx context.Context, args []string) int {
 	if code, ok := a.parseTaskFlags(fs, args, &taskID, false); !ok {
 		return code
 	}
-	if strings.TrimSpace(permID) == "" {
-		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--id is required"))
+	if code, ok := a.requireNonEmpty("id", permID); !ok {
+		return code
 	}
 	if allowFlag && denyFlag {
-		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "cannot specify both --allow and --deny"))
+		return a.failArg("cannot specify both --allow and --deny")
 	}
 	if decisionStr == "" {
 		switch {
@@ -658,14 +637,14 @@ func (a *invocation) cmdApprove(ctx context.Context, args []string) int {
 	}
 	decision := protocol.Decision(decisionStr)
 	if !decision.Resolved() {
-		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "specify --allow, --deny, or --decision=allow|deny"))
+		return a.failArg("specify --allow, --deny, or --decision=allow|deny")
 	}
 	if asLead {
 		decidedByStr = string(protocol.DecidedByLeadDelegated)
 	}
 	decidedBy := protocol.DecidedBy(decidedByStr)
 	if !decidedBy.Valid() {
-		return a.fail(protocol.Errorf(protocol.ErrInvalidArgument, "invalid --decided-by %q", decidedByStr))
+		return a.failArg("invalid --decided-by %q", decidedByStr)
 	}
 
 	resp, err := a.client().ApprovePermission(ctx, taskID, permID, protocol.ApprovePermissionRequest{
@@ -697,7 +676,7 @@ func (a *invocation) cmdApproveMode(ctx context.Context, args []string) int {
 	}
 	mode := protocol.ApprovalMode(modeStr)
 	if !mode.Valid() {
-		return a.fail(protocol.Errorf(protocol.ErrInvalidArgument, "invalid --mode %q (want manual, lead_delegated, or always_allow)", modeStr))
+		return a.failArg("invalid --mode %q (want manual, lead_delegated, or always_allow)", modeStr)
 	}
 
 	resp, err := a.client().SetApprovalMode(ctx, taskID, protocol.SetApprovalModeRequest{
@@ -762,8 +741,8 @@ func (a *invocation) cmdWorker(ctx context.Context, args []string) int {
 	if code, ok := a.parseTaskFlags(fs, args, &taskID, false); !ok {
 		return code
 	}
-	if strings.TrimSpace(workerID) == "" {
-		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--worker is required"))
+	if code, ok := a.requireNonEmpty("worker", workerID); !ok {
+		return code
 	}
 	switch a.name {
 	case "stop":
@@ -777,8 +756,8 @@ func (a *invocation) cmdWorker(ctx context.Context, args []string) int {
 			fmt.Fprintf(w, "Retried worker %s (resumed=%v, status=%s)\n", resp.Worker.ID, resp.Resumed, resp.Worker.Status)
 		})
 	default: // switch
-		if strings.TrimSpace(profileID) == "" {
-			return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--profile is required"))
+		if code, ok := a.requireNonEmpty("profile", profileID); !ok {
+			return code
 		}
 		resp, err := a.client().SwitchProfile(ctx, taskID, workerID, protocol.SwitchProfileRequest{ProfileID: profileID, Reason: reason})
 		return a.result(resp, err, func(w io.Writer) {
@@ -832,6 +811,42 @@ func (a *invocation) cmdReopen(ctx context.Context, args []string) int {
 	return a.result(snap, err, func(w io.Writer) {
 		fmt.Fprintf(w, "Reopened task %s (status=%s, round=%d)\n", snap.Task.ID, snap.Task.Status, snap.Task.Round)
 	})
+}
+
+func foregroundSessionSource() string {
+	for _, pair := range [][2]string{
+		{"pty:", os.Getenv("SWARX_PTY_SESSION_ID")},
+		{"external:", os.Getenv("SWARX_LEAD_SOURCE")},
+		{"agy:", agysession.CurrentConversationID()},
+		{"codex:", os.Getenv("CODEX_THREAD_ID")},
+	} {
+		if id := strings.TrimSpace(pair[1]); id != "" {
+			return pair[0] + id
+		}
+	}
+	return ""
+}
+
+func currentLeadSource() string {
+	if source := foregroundSessionSource(); source != "" {
+		return source
+	}
+	// A plain CLI invocation inherits its shell's session across commands.
+	return terminalLeadSource()
+}
+
+func (a *invocation) cmdTakeover(ctx context.Context, args []string) int {
+	fs := a.newFlagSet("takeover")
+	task := fs.String("task", "", "Task ID (default $SWARX_TASK_ID)")
+	from := fs.String("from", "", "Current lead_owner shown by status (required)")
+	if code, ok := a.parseFlags(fs, args); !ok {
+		return code
+	}
+	if strings.TrimSpace(*from) == "" {
+		return a.failArg("--from requires the current lead_owner shown by status")
+	}
+	result, err := a.client().Takeover(ctx, resolveTaskIDFlag(*task), *from)
+	return a.result(result, err, func(w io.Writer) { fmt.Fprintf(w, "Task %s lead owner: %s\n", result.ID, result.LeadOwner) })
 }
 
 func shortSHA(sha string) string {

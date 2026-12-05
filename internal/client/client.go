@@ -201,11 +201,7 @@ func (c *Client) EnsureWorkspace(ctx context.Context, path string) (*protocol.Wo
 
 // WorkspaceDiff fetches the working-tree diff for a registered workspace.
 func (c *Client) WorkspaceDiff(ctx context.Context, workspaceID string) (*protocol.WorkspaceDiffResponse, error) {
-	if err := requireID("workspace_id", workspaceID); err != nil {
-		return nil, err
-	}
-	path := protocol.PathWorkspaces + "/" + url.PathEscape(workspaceID) + "/diff"
-	return requestJSON[protocol.WorkspaceDiffResponse](ctx, c, http.MethodGet, path, nil, nil)
+	return requestResource[protocol.WorkspaceDiffResponse](ctx, c, workspaceResource, http.MethodGet, workspaceID, nil, "diff")
 }
 
 // --- Profiles ---
@@ -244,19 +240,12 @@ type ListTasksFilter struct {
 
 // ListTasks returns tasks matching the optional filter.
 func (c *Client) ListTasks(ctx context.Context, filter ListTasksFilter) (*protocol.ListTasksResponse, error) {
-	q := url.Values{}
-	if filter.WorkspaceID != "" {
-		q.Set("workspace_id", filter.WorkspaceID)
-	}
-	if filter.WorkspacePath != "" {
-		q.Set("workspace_path", filter.WorkspacePath)
-	}
-	if filter.Status != "" {
-		q.Set("status", string(filter.Status))
-	}
-	if filter.IncludeWorkspaces {
-		q.Set("include_workspaces", "true")
-	}
+	q := queryValues(
+		"workspace_id", filter.WorkspaceID,
+		"workspace_path", filter.WorkspacePath,
+		"status", string(filter.Status),
+		"include_workspaces", boolFlag(filter.IncludeWorkspaces),
+	)
 	return requestJSON[protocol.ListTasksResponse](ctx, c, http.MethodGet, protocol.PathTasks, q, nil)
 }
 
@@ -273,11 +262,7 @@ func (c *Client) CreateTask(ctx context.Context, req protocol.CreateTaskRequest)
 // GetPolicyDefaults returns the effective default approval and merge settings
 // for workspacePath resolved from repo -> global -> baseline.
 func (c *Client) GetPolicyDefaults(ctx context.Context, workspacePath string) (*protocol.PolicyDefaultsResponse, error) {
-	var q url.Values
-	if ws := strings.TrimSpace(workspacePath); ws != "" {
-		q = url.Values{"workspace_path": []string{ws}}
-	}
-	return requestJSON[protocol.PolicyDefaultsResponse](ctx, c, http.MethodGet, protocol.PathPolicyDefaults, q, nil)
+	return requestJSON[protocol.PolicyDefaultsResponse](ctx, c, http.MethodGet, protocol.PathPolicyDefaults, queryValues("workspace_path", strings.TrimSpace(workspacePath)), nil)
 }
 
 // GetTask fetches the aggregated TaskSnapshot for a task.
@@ -314,20 +299,12 @@ func (c *Client) DeleteTask(ctx context.Context, taskID string) error {
 
 // DeleteWorkspace deletes one workspace and its conversations from Swarx.
 func (c *Client) DeleteWorkspace(ctx context.Context, workspaceID string) error {
-	if err := requireID("workspace_id", workspaceID); err != nil {
-		return err
-	}
-	path := protocol.PathWorkspaces + "/" + url.PathEscape(workspaceID)
-	return c.doJSON(ctx, http.MethodDelete, path, nil, nil, nil)
+	return c.sendResource(ctx, workspaceResource, http.MethodDelete, workspaceID, nil)
 }
 
 // DeleteProject deletes the Swarx project containing the given workspace.
 func (c *Client) DeleteProject(ctx context.Context, workspaceID string) error {
-	if err := requireID("workspace_id", workspaceID); err != nil {
-		return err
-	}
-	path := protocol.PathProjects + "/" + url.PathEscape(workspaceID)
-	return c.doJSON(ctx, http.MethodDelete, path, nil, nil, nil)
+	return c.sendResource(ctx, projectResource, http.MethodDelete, workspaceID, nil)
 }
 
 // BindTaskSession records or replaces an external CLI session binding for a task.
@@ -359,22 +336,23 @@ func (c *Client) SpawnWorker(ctx context.Context, taskID string, req protocol.Sp
 	}
 	// Older daemons ignore unrecognized JSON fields and would start the default model.
 	if req.ForegroundModel != "" {
-		var health protocol.HealthResponse
-		if err := c.doJSON(ctx, http.MethodGet, protocol.PathHealth, nil, nil, &health); err != nil {
-			return nil, err
-		}
-		supported := health.ForegroundModelForAllDrivers
-		if !supported && health.ForegroundModelSupported {
-			// Daemons predating multi-driver inheritance accept the field but
-			// only apply it to synthesized Codex workers.
-			snapshot, err := c.GetTask(ctx, taskID)
-			if err != nil {
-				return nil, err
+		if err := c.requireHealth(ctx, func(health protocol.HealthResponse) error {
+			supported := health.ForegroundModelForAllDrivers
+			if !supported && health.ForegroundModelSupported {
+				// Daemons predating multi-driver inheritance accept the field but
+				// only apply it to synthesized Codex workers.
+				snapshot, err := c.GetTask(ctx, taskID)
+				if err != nil {
+					return err
+				}
+				supported = snapshot.Task.LeadAgent == protocol.AgentCodex || snapshot.Task.LeadAgent == "codex-acp"
 			}
-			supported = snapshot.Task.LeadAgent == protocol.AgentCodex || snapshot.Task.LeadAgent == "codex-acp"
-		}
-		if !supported {
-			return nil, protocol.NewError(protocol.ErrConflict, "the running swarxd cannot inherit the foreground model; restart it with the updated swarx after its active sessions finish")
+			if !supported {
+				return protocol.NewError(protocol.ErrConflict, "the running swarxd cannot inherit the foreground model; restart it with the updated swarx after its active sessions finish")
+			}
+			return nil
+		}); err != nil {
+			return nil, err
 		}
 	}
 	return requestJSON[protocol.SpawnWorkerResponse](ctx, c, http.MethodPost, taskResource.path(taskID, "workers"), nil, req)
@@ -420,23 +398,20 @@ func (c *Client) ListBoard(ctx context.Context, taskID string, opts ListBoardOpt
 	if err := requireID("task_id", taskID); err != nil {
 		return nil, err
 	}
-	q := url.Values{}
-	if opts.SinceSeq > 0 {
-		q.Set("since_seq", strconv.FormatInt(opts.SinceSeq, 10))
-	}
-	if opts.Limit > 0 {
-		q.Set("limit", strconv.Itoa(opts.Limit))
-	}
-	if opts.MemberID != "" {
-		q.Set("member_id", opts.MemberID)
-	}
+	var seqs string
 	if len(opts.Seqs) > 0 {
 		parts := make([]string, len(opts.Seqs))
 		for i, seq := range opts.Seqs {
 			parts[i] = strconv.FormatInt(seq, 10)
 		}
-		q.Set("seqs", strings.Join(parts, ","))
+		seqs = strings.Join(parts, ",")
 	}
+	q := queryValues(
+		"since_seq", posInt64(opts.SinceSeq),
+		"limit", posInt64(int64(opts.Limit)),
+		"member_id", opts.MemberID,
+		"seqs", seqs,
+	)
 	return requestJSON[protocol.ListBoardResponse](ctx, c, http.MethodGet, taskResource.path(taskID, "board"), q, nil)
 }
 
@@ -461,11 +436,7 @@ func (c *Client) Inbox(ctx context.Context, taskID, memberID string) (*protocol.
 	if err := requireID("task_id", taskID); err != nil {
 		return nil, err
 	}
-	q := url.Values{}
-	if memberID != "" {
-		q.Set("member_id", memberID)
-	}
-	return requestJSON[protocol.InboxResponse](ctx, c, http.MethodGet, taskResource.path(taskID, "inbox"), q, nil)
+	return requestJSON[protocol.InboxResponse](ctx, c, http.MethodGet, taskResource.path(taskID, "inbox"), queryValues("member_id", memberID), nil)
 }
 
 // Reply answers a worker's clarification question and resumes the worker.
@@ -532,11 +503,7 @@ func (c *Client) ListPermissions(ctx context.Context, taskID string, pendingOnly
 	if err := requireID("task_id", taskID); err != nil {
 		return nil, err
 	}
-	q := url.Values{}
-	if pendingOnly {
-		q.Set("pending_only", "true")
-	}
-	return requestJSON[protocol.ListPermissionsResponse](ctx, c, http.MethodGet, taskResource.path(taskID, "permissions"), q, nil)
+	return requestJSON[protocol.ListPermissionsResponse](ctx, c, http.MethodGet, taskResource.path(taskID, "permissions"), queryValues("pending_only", boolFlag(pendingOnly)), nil)
 }
 
 // ApprovePermission resolves a pending permission request.
@@ -586,13 +553,7 @@ func (c *Client) Diff(ctx context.Context, taskID string, opts DiffOptions) (*pr
 	if err := requireID("task_id", taskID); err != nil {
 		return nil, err
 	}
-	q := url.Values{}
-	if opts.WorkerID != "" {
-		q.Set("worker_id", opts.WorkerID)
-	}
-	if opts.WorkerName != "" {
-		q.Set("worker_name", opts.WorkerName)
-	}
+	q := queryValues("worker_id", opts.WorkerID, "worker_name", opts.WorkerName)
 	return requestJSON[protocol.DiffResponse](ctx, c, http.MethodGet, taskResource.path(taskID, "diff"), q, nil)
 }
 
@@ -606,13 +567,7 @@ type ListPTYFilter struct {
 
 // ListPTYSessions lists daemon-hosted foreground PTY sessions.
 func (c *Client) ListPTYSessions(ctx context.Context, filter ListPTYFilter) (*protocol.ListPTYResponse, error) {
-	q := url.Values{}
-	if filter.WorkspaceID != "" {
-		q.Set("workspace_id", filter.WorkspaceID)
-	}
-	if filter.TaskID != "" {
-		q.Set("task_id", filter.TaskID)
-	}
+	q := queryValues("workspace_id", filter.WorkspaceID, "task_id", filter.TaskID)
 	return requestJSON[protocol.ListPTYResponse](ctx, c, http.MethodGet, protocol.PathPTYSessions, q, nil)
 }
 
@@ -631,16 +586,6 @@ func (c *Client) GetPTYSession(ctx context.Context, sessionID string) (*protocol
 	return requestResource[protocol.PTYSession](ctx, c, ptyResource, http.MethodGet, sessionID, nil)
 }
 
-// ResizePTYSession resizes a daemon-hosted PTY session via REST.
-func (c *Client) ResizePTYSession(ctx context.Context, sessionID string, req protocol.ResizePTYRequest) error {
-	return c.sendResource(ctx, ptyResource, http.MethodPost, sessionID, req, "resize")
-}
-
-// ClearPTYSession sends a server-side clear screen request for a PTY session.
-func (c *Client) ClearPTYSession(ctx context.Context, sessionID string) error {
-	return c.sendResource(ctx, ptyResource, http.MethodPost, sessionID, nil, "clear")
-}
-
 // ReportPTYActivity posts a CLI lifecycle hook activity transition for a PTY session.
 func (c *Client) ReportPTYActivity(ctx context.Context, sessionID string, req protocol.ReportPTYActivityRequest) (*protocol.PTYActivity, error) {
 	return requestResource[protocol.PTYActivity](ctx, c, ptyResource, http.MethodPost, sessionID, req, "activity")
@@ -649,13 +594,7 @@ func (c *Client) ReportPTYActivity(ctx context.Context, sessionID string, req pr
 // --- Agent Tabs ---
 
 func (c *Client) ListAgentTabs(ctx context.Context, workspaceID string, includeArchived bool) (*protocol.ListAgentTabsResponse, error) {
-	q := url.Values{}
-	if strings.TrimSpace(workspaceID) != "" {
-		q.Set("workspace_id", strings.TrimSpace(workspaceID))
-	}
-	if includeArchived {
-		q.Set("include_archived", "true")
-	}
+	q := queryValues("workspace_id", strings.TrimSpace(workspaceID), "include_archived", boolFlag(includeArchived))
 	return requestJSON[protocol.ListAgentTabsResponse](ctx, c, http.MethodGet, protocol.PathAgentTabs, q, nil)
 }
 
@@ -774,13 +713,12 @@ func (c *Client) doJSONWithContext(ctx context.Context, method, path string, que
 }
 
 func (c *Client) sendRequest(ctx context.Context, method, path string, query url.Values, payload []byte, allowAutoStart bool) (*http.Response, error) {
-	buildReq := func() (*http.Request, error) {
-		u := buildURL(path, query)
+	return withAutoStart(ctx, c, allowAutoStart, func() (*http.Response, error) {
 		var bodyReader io.Reader
 		if payload != nil {
 			bodyReader = bytes.NewReader(payload)
 		}
-		req, err := http.NewRequestWithContext(ctx, method, u, bodyReader)
+		req, err := http.NewRequestWithContext(ctx, method, buildURL(path, query), bodyReader)
 		if err != nil {
 			return nil, protocol.WrapError(protocol.ErrInvalidArgument, "build daemon request", err)
 		}
@@ -789,33 +727,36 @@ func (c *Client) sendRequest(ctx context.Context, method, path string, query url
 		}
 		req.Header.Set("Accept", "application/json")
 		c.applyAuthHeaders(req.Header)
-		return req, nil
-	}
+		return c.httpClient.Do(req)
+	})
+}
 
-	req, err := buildReq()
-	if err != nil {
-		return nil, err
-	}
-	resp, err := c.httpClient.Do(req)
-	if err == nil {
-		return resp, nil
-	}
-
-	if allowAutoStart && isDaemonUnreachable(err) && ctx.Err() == nil {
+func withAutoStart[T any](ctx context.Context, c *Client, allowAutoStart bool, attempt func() (T, error)) (T, error) {
+	res, err := attempt()
+	if err != nil && allowAutoStart && isDaemonUnreachable(err) && ctx.Err() == nil {
 		if startErr := c.EnsureDaemon(ctx); startErr != nil {
-			return nil, startErr
+			var zero T
+			return zero, startErr
 		}
-		retryReq, reqErr := buildReq()
-		if reqErr != nil {
-			return nil, reqErr
-		}
-		resp, err = c.httpClient.Do(retryReq)
-		if err == nil {
-			return resp, nil
-		}
+		res, err = attempt()
 	}
+	if err != nil {
+		var zero T
+		var pe *protocol.Error
+		if errors.As(err, &pe) {
+			return zero, err
+		}
+		return zero, classifyTransportError(ctx, err, c.socketPath)
+	}
+	return res, nil
+}
 
-	return nil, classifyTransportError(ctx, err, c.socketPath)
+func encodeManagedSession(opts Options) string {
+	if opts.ManagedSession == nil || opts.WorkerToken != "" || opts.WorkerID != "" {
+		return ""
+	}
+	raw, _ := json.Marshal(opts.ManagedSession)
+	return string(raw)
 }
 
 func (c *Client) applyAuthHeaders(h http.Header) {
@@ -824,7 +765,9 @@ func (c *Client) applyAuthHeaders(h http.Header) {
 			h.Set(protocol.HeaderInteractiveUser, "1")
 		} else {
 			h.Set(protocol.HeaderLeadSource, c.leadSource)
-			c.applyManagedSessionHeader(h)
+			if c.managedSession != "" {
+				h.Set(protocol.HeaderManagedSession, c.managedSession)
+			}
 		}
 		if tabID := strings.TrimSpace(os.Getenv("SWARX_TAB_ID")); tabID != "" {
 			h.Set(protocol.HeaderTabID, tabID)
@@ -837,6 +780,34 @@ func (c *Client) applyAuthHeaders(h http.Header) {
 	if c.workerID != "" {
 		h.Set(HeaderWorkerID, c.workerID)
 	}
+}
+
+func queryValues(kv ...string) url.Values {
+	var q url.Values
+	for i := 0; i+1 < len(kv); i += 2 {
+		if kv[i+1] == "" {
+			continue
+		}
+		if q == nil {
+			q = url.Values{}
+		}
+		q.Set(kv[i], kv[i+1])
+	}
+	return q
+}
+
+func boolFlag(b bool) string {
+	if b {
+		return "true"
+	}
+	return ""
+}
+
+func posInt64(v int64) string {
+	if v > 0 {
+		return strconv.FormatInt(v, 10)
+	}
+	return ""
 }
 
 func buildURL(path string, query url.Values) string {
@@ -853,9 +824,11 @@ type resource struct {
 }
 
 var (
-	taskResource = resource{protocol.PathTasks, "task_id"}
-	ptyResource  = resource{protocol.PathPTYSessions, "session_id"}
-	tabResource  = resource{protocol.PathAgentTabs, "tab_id"}
+	taskResource      = resource{protocol.PathTasks, "task_id"}
+	workspaceResource = resource{protocol.PathWorkspaces, "workspace_id"}
+	projectResource   = resource{protocol.PathProjects, "workspace_id"}
+	ptyResource       = resource{protocol.PathPTYSessions, "session_id"}
+	tabResource       = resource{protocol.PathAgentTabs, "tab_id"}
 )
 
 func requestResource[T any](ctx context.Context, c *Client, res resource, method, id string, body any, parts ...string) (*T, error) {
@@ -943,33 +916,37 @@ func classifyTransportError(ctx context.Context, err error, socketPath string) e
 	return protocol.WrapError(protocol.ErrDaemonUnavailable, "daemon transport error", err).WithRetryable(true)
 }
 
-// Older daemons ignore new fields. Check before asking them to reuse a task
-// or launch a process whose safe start depends on comparing lead owners.
-func (c *Client) requireLeadOwnership(ctx context.Context) error {
+func (c *Client) requireHealth(ctx context.Context, check func(protocol.HealthResponse) error) error {
 	var health protocol.HealthResponse
 	if err := c.doJSON(ctx, http.MethodGet, protocol.PathHealth, nil, nil, &health); err != nil {
 		return err
 	}
-	if !health.LeadOwnershipSupported {
-		return protocol.NewError(protocol.ErrConflict, "running swarxd does not support strict task reuse or lead handoff; restart the updated daemon after active sessions finish")
-	}
-	return nil
+	return check(health)
+}
+
+// Older daemons ignore new fields. Check before asking them to reuse a task
+// or launch a process whose safe start depends on comparing lead owners.
+func (c *Client) requireLeadOwnership(ctx context.Context) error {
+	return c.requireHealth(ctx, func(health protocol.HealthResponse) error {
+		if !health.LeadOwnershipSupported {
+			return protocol.NewError(protocol.ErrConflict, "running swarxd does not support strict task reuse or lead handoff; restart the updated daemon after active sessions finish")
+		}
+		return nil
+	})
 }
 
 // Older daemons can silently treat a review verdict as a chat message or
 // submit changes without linking the assignment. Check before writing.
 func (c *Client) requireAssignmentWorkflow(ctx context.Context, review bool) error {
-	var health protocol.HealthResponse
-	if err := c.doJSON(ctx, http.MethodGet, protocol.PathHealth, nil, nil, &health); err != nil {
-		return err
-	}
-	if !health.AssignmentWorkflowSupported {
-		return protocol.NewError(protocol.ErrConflict, "running swarxd does not support structured assignments; restart the updated daemon after active sessions finish and retry")
-	}
-	if review && !health.ReviewCheckpointSupported {
-		return protocol.NewError(protocol.ErrConflict, "running swarxd cannot bind reviews to a version before work starts; restart the updated daemon after active sessions finish and retry")
-	}
-	return nil
+	return c.requireHealth(ctx, func(health protocol.HealthResponse) error {
+		if !health.AssignmentWorkflowSupported {
+			return protocol.NewError(protocol.ErrConflict, "running swarxd does not support structured assignments; restart the updated daemon after active sessions finish and retry")
+		}
+		if review && !health.ReviewCheckpointSupported {
+			return protocol.NewError(protocol.ErrConflict, "running swarxd cannot bind reviews to a version before work starts; restart the updated daemon after active sessions finish and retry")
+		}
+		return nil
+	})
 }
 
 // Takeover transfers the named task from the observed owner to this foreground caller.

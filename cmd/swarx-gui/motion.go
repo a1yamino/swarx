@@ -7,36 +7,14 @@ import (
 )
 
 // Swarx motion system: tuned physics springs and paint-only GPU transforms.
-// All spatial motion respects ui.Preferences.ReduceMotion automatically via
-// MyGo's AnimatePose / ElementTransition / ContentTransition engines, while
-// color fades remain NonMotion so state feedback stays legible everywhere.
 var (
-	// swarxSpringPress gives buttons and interactive controls crisp tactile press/release.
-	swarxSpringPress = ui.Animation{
-		Spring: ui.SpringOptions{Duration: 190 * time.Millisecond, Bounce: 0.12},
-	}
-	// swarxSpringSnap drives sliding selection pills, tabs, chevrons, and zoom.
-	swarxSpringSnap = ui.Animation{
-		Spring: ui.SpringOptions{Duration: 260 * time.Millisecond, Bounce: 0.10},
-	}
-	// swarxSpringSmooth is critically damped for panels, cards, lists, and banners.
-	swarxSpringSmooth = ui.Animation{
-		Spring: ui.SpringOptions{Duration: 290 * time.Millisecond, Bounce: 0},
-	}
-	// swarxSpringModal lifts glass modals, command palette, and popovers into view.
-	swarxSpringModal = ui.Animation{
-		Spring: ui.SpringOptions{Duration: 270 * time.Millisecond, Bounce: 0.08},
-	}
-	// swarxColorAnim smoothly interpolates surface, border, and foreground colors in Oklab.
-	swarxColorAnim = ui.Animation{
-		Duration:  150 * time.Millisecond,
-		Ease:      ui.EaseOut,
-		Oklab:     true,
-		NonMotion: true,
-	}
+	swarxSpringPress  = ui.Animation{Spring: ui.SpringOptions{Duration: 190 * time.Millisecond, Bounce: 0.12}}
+	swarxSpringSnap   = ui.Animation{Spring: ui.SpringOptions{Duration: 260 * time.Millisecond, Bounce: 0.10}}
+	swarxSpringSmooth = ui.Animation{Spring: ui.SpringOptions{Duration: 290 * time.Millisecond, Bounce: 0}}
+	swarxSpringModal  = ui.Animation{Spring: ui.SpringOptions{Duration: 270 * time.Millisecond, Bounce: 0.08}}
+	swarxColorAnim    = ui.Animation{Duration: 150 * time.Millisecond, Ease: ui.EaseOut, Oklab: true, NonMotion: true}
 )
 
-// Shared-element match tokens for gliding active indicators across siblings.
 type (
 	railSelectionMatch       struct{}
 	sideTabIndicatorMatch    struct{}
@@ -46,35 +24,20 @@ type (
 	profileScopeMatch        struct{}
 )
 
-// swarxApplyPressScale applies a paint-only spring press scale to buttons and
-// interactive pills. Because AnimatePose runs in paint-only frames, press
-// feedback stays at display refresh rate without triggering view rebuilds.
-func swarxApplyPressScale(c *ui.Context, e ui.Element) {
+func swarxApplyPressScaleValue(c *ui.Context, e ui.Element, pressedScale float32) {
 	if c == nil || c.Preferences().ReduceMotion {
 		return
 	}
 	pose := ui.Pose{Scale: 1}
 	if e.Pressed() {
-		pose.Scale = 0.965
+		pose.Scale = pressedScale
 	}
 	e.AnimatePose(pose, swarxSpringPress)
 }
 
-// swarxApplyRowPress applies a subtle tactile press compression tailored for
-// wide list rows (sidebar conversations, command palette items, member rows).
-func swarxApplyRowPress(c *ui.Context, e ui.Element) {
-	if c == nil || c.Preferences().ReduceMotion {
-		return
-	}
-	pose := ui.Pose{Scale: 1}
-	if e.Pressed() {
-		pose.Scale = 0.988
-	}
-	e.AnimatePose(pose, swarxSpringPress)
-}
+func swarxApplyPressScale(c *ui.Context, e ui.Element) { swarxApplyPressScaleValue(c, e, 0.965) }
+func swarxApplyRowPress(c *ui.Context, e ui.Element)   { swarxApplyPressScaleValue(c, e, 0.988) }
 
-// swarxApplyTilePose gives selectable cards, quick-launch tiles, and graph
-// nodes a subtle hover lift and tactile press depression.
 func swarxApplyTilePose(c *ui.Context, e ui.Element, interactive bool) {
 	if c == nil || c.Preferences().ReduceMotion {
 		return
@@ -91,7 +54,6 @@ func swarxApplyTilePose(c *ui.Context, e ui.Element, interactive bool) {
 	e.AnimatePose(pose, swarxSpringPress)
 }
 
-// swarxAnimateColor smoothly interpolates an element color in Oklab space.
 func swarxAnimateColor(c *ui.Context, e ui.Element, key any, target ui.Color) ui.Color {
 	if c == nil {
 		return target
@@ -99,8 +61,6 @@ func swarxAnimateColor(c *ui.Context, e ui.Element, key any, target ui.Color) ui
 	return e.AnimateColor(key, target, swarxColorAnim)
 }
 
-// swarxRotateChevron rotates a right-pointing chevron icon smoothly between
-// collapsed (0 deg) and expanded (90 deg).
 func swarxRotateChevron(c *ui.Context, icon ui.Element, expanded bool) {
 	deg := float32(0)
 	if expanded {
@@ -115,141 +75,76 @@ func swarxRotateChevron(c *ui.Context, icon ui.Element, expanded bool) {
 	icon.AnimatePose(ui.Pose{Rotate: deg}, swarxSpringSnap)
 }
 
-func swarxCardTransition() ui.ElementTransition {
+func swarxElemTransition(anim *ui.Animation, exitMs time.Duration, enter, exit *ui.Motion) ui.ElementTransition {
 	return ui.ElementTransition{
 		Colors:       true,
-		Animation:    &swarxSpringSmooth,
-		ExitDuration: 150 * time.Millisecond,
+		Animation:    anim,
+		ExitDuration: exitMs * time.Millisecond,
 		ExitEase:     ui.EaseOut,
-		Enter:        &ui.Motion{Opacity: 0, Y: -6, Scale: 0.98},
-		Exit:         &ui.Motion{Opacity: 0, Y: -4, Scale: 0.96},
+		Enter:        enter,
+		Exit:         exit,
 	}
+}
+
+func swarxCardTransition() ui.ElementTransition {
+	return swarxElemTransition(&swarxSpringSmooth, 150, &ui.Motion{Opacity: 0, Y: -6, Scale: 0.98}, &ui.Motion{Opacity: 0, Y: -4, Scale: 0.96})
 }
 
 func swarxToastTransition() ui.ElementTransition {
 	return ui.ElementTransition{
-		Position:     true,
-		Animation:    &swarxSpringSnap,
-		ExitDuration: 150 * time.Millisecond,
-		ExitEase:     ui.EaseOut,
-		Enter:        &ui.Motion{Opacity: 0, X: 24, Scale: 0.96},
-		Exit:         &ui.Motion{Opacity: 0, X: 28, Scale: 0.96},
+		Position: true, Animation: &swarxSpringSnap, ExitDuration: 150 * time.Millisecond, ExitEase: ui.EaseOut,
+		Enter: &ui.Motion{Opacity: 0, X: 24, Scale: 0.96}, Exit: &ui.Motion{Opacity: 0, X: 28, Scale: 0.96},
 	}
 }
 
 func swarxBannerTransition() ui.ElementTransition {
-	return ui.ElementTransition{
-		Colors:       true,
-		Animation:    &swarxSpringSmooth,
-		ExitDuration: 140 * time.Millisecond,
-		ExitEase:     ui.EaseOut,
-		Enter:        &ui.Motion{Opacity: 0, Y: -5, Scale: 0.98},
-		Exit:         &ui.Motion{Opacity: 0, Y: -5, Scale: 0.98},
-	}
+	m := &ui.Motion{Opacity: 0, Y: -5, Scale: 0.98}
+	return swarxElemTransition(&swarxSpringSmooth, 140, m, m)
 }
 
 func swarxTabPaneTransition(dir float32) ui.ElementTransition {
-	return ui.ElementTransition{
-		Colors:       true,
-		Animation:    &swarxSpringSmooth,
-		ExitDuration: 120 * time.Millisecond,
-		ExitEase:     ui.EaseOut,
-		Enter:        &ui.Motion{Opacity: 0, X: dir * 12},
-		Exit:         &ui.Motion{Opacity: 0, X: -dir * 10},
-	}
+	return swarxElemTransition(&swarxSpringSmooth, 120, &ui.Motion{Opacity: 0, X: dir * 12}, &ui.Motion{Opacity: 0, X: -dir * 10})
 }
 
 func swarxPanelSlideInTransition(offsetX float32) ui.ElementTransition {
-	return ui.ElementTransition{
-		Colors:    true,
-		Animation: &swarxSpringSmooth,
-		Enter:     &ui.Motion{Opacity: 0, X: offsetX},
-	}
+	return ui.ElementTransition{Colors: true, Animation: &swarxSpringSmooth, Enter: &ui.Motion{Opacity: 0, X: offsetX}}
 }
 
 func swarxInspectorSlideTransition() ui.ElementTransition {
-	return ui.ElementTransition{
-		Colors:       true,
-		Animation:    &swarxSpringSmooth,
-		ExitDuration: 170 * time.Millisecond,
-		ExitEase:     ui.EaseOut,
-		Enter:        &ui.Motion{Opacity: 0, X: 20},
-		Exit:         &ui.Motion{Opacity: 0, X: 20},
-	}
+	m := &ui.Motion{Opacity: 0, X: 20}
+	return swarxElemTransition(&swarxSpringSmooth, 170, m, m)
 }
 
 func swarxWorkerConsoleTransition() ui.ElementTransition {
-	return ui.ElementTransition{
-		Colors:       true,
-		Animation:    &swarxSpringSmooth,
-		ExitDuration: 150 * time.Millisecond,
-		ExitEase:     ui.EaseOut,
-		Enter:        &ui.Motion{Opacity: 0, X: 14},
-		Exit:         &ui.Motion{Opacity: 0, X: 14},
-	}
+	m := &ui.Motion{Opacity: 0, X: 14}
+	return swarxElemTransition(&swarxSpringSmooth, 150, m, m)
 }
 
 func swarxDockSlideUpTransition() ui.ElementTransition {
-	return ui.ElementTransition{
-		Colors:       true,
-		Animation:    &swarxSpringSmooth,
-		ExitDuration: 130 * time.Millisecond,
-		ExitEase:     ui.EaseOut,
-		Enter:        &ui.Motion{Opacity: 0, Y: 8},
-		Exit:         &ui.Motion{Opacity: 0, Y: 8},
-	}
+	m := &ui.Motion{Opacity: 0, Y: 8}
+	return swarxElemTransition(&swarxSpringSmooth, 130, m, m)
 }
 
 func swarxAccordionTransition() ui.ElementTransition {
-	return ui.ElementTransition{
-		Colors:       true,
-		Animation:    &swarxSpringSmooth,
-		ExitDuration: 140 * time.Millisecond,
-		ExitEase:     ui.EaseOut,
-		Enter:        &ui.Motion{Opacity: 0, Y: -5},
-		Exit:         &ui.Motion{Opacity: 0, Collapse: true},
-	}
+	return swarxElemTransition(&swarxSpringSmooth, 140, &ui.Motion{Opacity: 0, Y: -5}, &ui.Motion{Opacity: 0, Collapse: true})
 }
 
 func swarxNumericTransition() ui.ContentTransition {
-	return ui.ContentTransition{
-		Numeric:   true,
-		Animation: &swarxSpringSnap,
-	}
+	return ui.ContentTransition{Numeric: true, Animation: &swarxSpringSnap}
 }
 
 func swarxModalBackdropTransition() ui.ElementTransition {
-	return ui.ElementTransition{
-		Colors:       true,
-		Duration:     150 * time.Millisecond,
-		ExitDuration: 130 * time.Millisecond,
-		Ease:         ui.EaseOut,
-		Enter:        &ui.Motion{Opacity: 0},
-		Exit:         &ui.Motion{Opacity: 0},
-	}
+	fade := &ui.Motion{Opacity: 0}
+	return ui.ElementTransition{Colors: true, Duration: 150 * time.Millisecond, ExitDuration: 130 * time.Millisecond, Ease: ui.EaseOut, Enter: fade, Exit: fade}
 }
 
 func swarxModalPanelTransition(c *ui.Context) ui.ElementTransition {
 	if c != nil && c.Preferences().ReduceMotion {
 		return swarxModalBackdropTransition()
 	}
-	return ui.ElementTransition{
-		Colors:       true,
-		Animation:    &swarxSpringModal,
-		ExitDuration: 130 * time.Millisecond,
-		ExitEase:     ui.EaseOut,
-		Enter:        &ui.Motion{Opacity: 0, Y: 10, Scale: 0.96},
-		Exit:         &ui.Motion{Opacity: 0, Y: 6, Scale: 0.97},
-	}
+	return swarxElemTransition(&swarxSpringModal, 130, &ui.Motion{Opacity: 0, Y: 10, Scale: 0.96}, &ui.Motion{Opacity: 0, Y: 6, Scale: 0.97})
 }
 
 func swarxPopoverTransition() ui.ElementTransition {
-	return ui.ElementTransition{
-		Colors:       true,
-		Animation:    &swarxSpringModal,
-		ExitDuration: 120 * time.Millisecond,
-		ExitEase:     ui.EaseOut,
-		Enter:        &ui.Motion{Opacity: 0, Scale: 0.95, Y: -6, Flip: true},
-		Exit:         &ui.Motion{Opacity: 0, Scale: 0.97, Y: -4, Flip: true},
-	}
+	return swarxElemTransition(&swarxSpringModal, 120, &ui.Motion{Opacity: 0, Scale: 0.95, Y: -6, Flip: true}, &ui.Motion{Opacity: 0, Scale: 0.97, Y: -4, Flip: true})
 }

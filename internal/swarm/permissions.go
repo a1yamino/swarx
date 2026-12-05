@@ -1,9 +1,9 @@
 package swarm
 
 import (
+	"cmp"
 	"context"
 	"crypto/subtle"
-	"encoding/json"
 	"strings"
 	"time"
 
@@ -23,11 +23,7 @@ func (c *Coordinator) EvaluateWorkerPermission(
 	workerID string,
 	prompt PermissionPrompt,
 ) (protocol.PermissionRequest, error) {
-	task, err := c.store.GetTask(ctx, taskID)
-	if err != nil {
-		return protocol.PermissionRequest{}, err
-	}
-	ws, err := c.store.GetWorkspace(ctx, task.WorkspaceID)
+	task, ws, err := c.loadTaskWorkspace(ctx, taskID)
 	if err != nil {
 		return protocol.PermissionRequest{}, err
 	}
@@ -44,40 +40,9 @@ func (c *Coordinator) EvaluateWorkerPermission(
 		return protocol.PermissionRequest{}, err
 	}
 
-	cwd := prompt.Cwd
-	if cwd == "" {
-		if worker.WorktreePath != "" {
-			cwd = worker.WorktreePath
-		} else {
-			cwd = ws.RootPath
-		}
-	}
-
-	cmdOrPath := strings.TrimSpace(prompt.CommandOrPath)
-	if cmdOrPath == "" {
-		if strings.TrimSpace(prompt.Command) != "" {
-			cmdOrPath = prompt.Command
-		} else if strings.TrimSpace(prompt.Path) != "" {
-			cmdOrPath = prompt.Path
-		} else if len(prompt.Paths) > 0 {
-			cmdOrPath = strings.Join(prompt.Paths, ", ")
-		} else {
-			cmdOrPath = prompt.ToolName
-		}
-	}
-
-	toolName := strings.TrimSpace(prompt.ToolName)
-	if toolName == "" {
-		toolName = string(prompt.Action)
-		if toolName == "" {
-			toolName = "unknown"
-		}
-	}
-
-	var rawMap map[string]any
-	if len(prompt.RawParams) > 0 {
-		_ = json.Unmarshal(prompt.RawParams, &rawMap)
-	}
+	cwd := cmp.Or(prompt.Cwd, worker.WorktreePath, ws.RootPath)
+	cmdOrPath := cmp.Or(strings.TrimSpace(prompt.CommandOrPath), strings.TrimSpace(prompt.Command), strings.TrimSpace(prompt.Path), strings.Join(prompt.Paths, ", "), prompt.ToolName)
+	toolName := cmp.Or(strings.TrimSpace(prompt.ToolName), string(prompt.Action), "unknown")
 
 	policyReq := policy.Request{
 		ToolName:                  toolName,
@@ -88,7 +53,6 @@ func (c *Coordinator) EvaluateWorkerPermission(
 		Cwd:                       cwd,
 		WorkspaceRoot:             ws.RootPath,
 		WorktreePath:              worker.WorktreePath,
-		RawParams:                 rawMap,
 		DefaultUserApprovalReason: prompt.DefaultUserApprovalReason,
 	}
 
@@ -251,14 +215,8 @@ func (c *Coordinator) ApprovePermission(
 	}
 
 	c.touchTaskActivity(taskID)
-	delivered := c.deliverPermissionResolution(resolved)
-	c.events.PublishStream(protocol.StreamPermissionUpdated, taskID, resolved)
+	c.resolveAndPublishPermission(ctx, taskID, resolved)
 	c.maybeRestoreTaskActive(ctx, taskID)
-	if !delivered && resolved.Decision == protocol.DecisionAllow {
-		if w, werr := c.store.GetWorker(ctx, resolved.WorkerID); werr == nil && w.Status == protocol.WorkerStopped {
-			c.reviveWorkerAsync(taskID, w.ID, "permission_approved")
-		}
-	}
 
 	return protocol.ApprovePermissionResponse{Permission: resolved}, nil
 }
@@ -311,28 +269,31 @@ func (c *Coordinator) SetApprovalMode(
 				return protocol.SetApprovalModeResponse{}, rerr
 			}
 			autoResolved = append(autoResolved, resolved)
-			delivered := c.deliverPermissionResolution(resolved)
-			c.events.PublishStream(protocol.StreamPermissionUpdated, taskID, resolved)
-			if !delivered && resolved.Decision == protocol.DecisionAllow {
-				if w, werr := c.store.GetWorker(ctx, resolved.WorkerID); werr == nil && w.Status == protocol.WorkerStopped {
-					c.reviveWorkerAsync(taskID, w.ID, "permission_approved")
-				}
-			}
+			c.resolveAndPublishPermission(ctx, taskID, resolved)
 		}
 		c.maybeRestoreTaskActive(ctx, taskID)
 	}
 
-	updatedTask, err := c.store.GetTask(ctx, taskID)
+	c.touchTaskActivity(taskID)
+	updatedTask, err := c.publishTaskUpdated(ctx, taskID)
 	if err != nil {
 		return protocol.SetApprovalModeResponse{}, err
 	}
-	c.touchTaskActivity(taskID)
-	c.events.PublishStream(protocol.StreamTaskUpdated, taskID, updatedTask)
 
 	return protocol.SetApprovalModeResponse{
 		Task:         updatedTask,
 		AutoResolved: autoResolved,
 	}, nil
+}
+
+func (c *Coordinator) resolveAndPublishPermission(ctx context.Context, taskID string, resolved protocol.PermissionRequest) {
+	delivered := c.deliverPermissionResolution(resolved)
+	c.events.PublishStream(protocol.StreamPermissionUpdated, taskID, resolved)
+	if !delivered && resolved.Decision == protocol.DecisionAllow {
+		if w, err := c.store.GetWorker(ctx, resolved.WorkerID); err == nil && w.Status == protocol.WorkerStopped {
+			c.reviveWorkerAsync(taskID, w.ID, "permission_approved")
+		}
+	}
 }
 
 func (c *Coordinator) deliverPermissionResolution(resolved protocol.PermissionRequest) bool {

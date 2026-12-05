@@ -12,48 +12,36 @@ import (
 )
 
 func TestLeadHandoffFencesDispatchAndSurvivesRestart(t *testing.T) {
-	ctx := context.Background()
-	srv, user, repo := startTestDaemon(t, nil)
-	connect := func(source string) *client.Client {
-		c := client.New(client.Options{SocketPath: srv.SocketPath(), DisableAutoStart: true, LeadSource: source})
-		t.Cleanup(func() { _ = c.Close() })
-		return c
-	}
-	a, b := connect("external:first"), connect("pty:second")
-	task, err := a.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: repo, Title: "Handoff", Goal: "Deliver once", LeadAgent: "agy"})
+	ctx := t.Context()
+	h := newHarness(t, nil)
+	a, b := h.leadClient("external:first"), h.leadClient("pty:second")
+	task, err := a.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: h.repo, Title: "Handoff", Goal: "Deliver once", LeadAgent: "agy"})
 	if err != nil || task.Task.LeadOwner != "external:first" {
 		t.Fatalf("create: %+v %v", task, err)
 	}
 	id := task.Task.ID
 	post := protocol.PostMessageRequest{Body: "lead message"}
-	if _, err := a.PostMessage(ctx, id, post); err != nil {
-		t.Fatal(err)
-	}
-	_, err = b.SpawnWorker(ctx, id, protocol.SpawnWorkerRequest{Name: "duplicate", Role: protocol.RoleGeneral, ProfileID: "self", Brief: "Duplicate", Worktree: protocol.WorktreeOff})
-	if !protocol.IsCode(err, protocol.ErrConflict) {
+	_, err = a.PostMessage(ctx, id, post)
+	testutil.NoError(t, err)
+	if _, err := b.SpawnWorker(ctx, id, protocol.SpawnWorkerRequest{Name: "duplicate", Role: protocol.RoleGeneral, ProfileID: "self", Brief: "Duplicate", Worktree: protocol.WorktreeOff}); !protocol.IsCode(err, protocol.ErrConflict) {
 		t.Fatalf("second spawn: %v", err)
 	}
 	if _, err := b.CompleteTask(ctx, id, protocol.CompleteTaskRequest{}); !protocol.IsCode(err, protocol.ErrConflict) {
 		t.Fatalf("second complete: %v", err)
 	}
-	snap, err := b.GetTask(ctx, id)
-	if err != nil || len(snap.Workers) != 0 || snap.LatestBoardSeq != 1 || snap.Task.Status.Terminal() {
+	if snap, err := b.GetTask(ctx, id); err != nil || len(snap.Workers) != 0 || snap.LatestBoardSeq != 1 || snap.Task.Status.Terminal() {
 		t.Fatalf("conflicting calls changed state: %+v %v", snap, err)
 	}
 
-	// A failed launch leaves the same lead in control.
 	expected := task.Task.LeadOwner
-	_, err = user.CreatePTYSession(ctx, protocol.CreatePTYRequest{TaskID: id, WorkspacePath: repo, Command: filepath.Join(repo, "missing-command"), ExpectedLeadOwner: &expected})
-	if err == nil {
+	if _, err := h.lead.CreatePTYSession(ctx, protocol.CreatePTYRequest{TaskID: id, WorkspacePath: h.repo, Command: filepath.Join(h.repo, "missing-command"), ExpectedLeadOwner: &expected}); err == nil {
 		t.Fatal("missing executable launched")
 	}
-	if _, err := a.PostMessage(ctx, id, post); err != nil {
-		t.Fatalf("old lead lost after failed launch: %v", err)
-	}
+	_, err = a.PostMessage(ctx, id, post)
+	testutil.NoError(t, err, "old lead lost after failed launch")
 
-	if _, err := b.Takeover(ctx, id, expected); err != nil {
-		t.Fatal(err)
-	}
+	_, err = b.Takeover(ctx, id, expected)
+	testutil.NoError(t, err)
 	if _, err := a.Takeover(ctx, id, expected); !protocol.IsCode(err, protocol.ErrConflict) {
 		t.Fatalf("stale confirmation: %v", err)
 	}
@@ -61,20 +49,13 @@ func TestLeadHandoffFencesDispatchAndSurvivesRestart(t *testing.T) {
 		t.Fatalf("revoked lead posted: %v", err)
 	}
 
-	cfg := srv.cfg
-	testutil.NoError(t, srv.Shutdown(ctx))
-	reopened, err := NewServer(cfg)
-	testutil.NoError(t, err)
-	defer reopened.Shutdown(ctx)
-	testutil.NoError(t, reopened.Start(ctx))
+	h.restart(nil)
 	if _, err := a.CompleteTask(ctx, id, protocol.CompleteTaskRequest{}); !protocol.IsCode(err, protocol.ErrConflict) {
 		t.Fatalf("restart lost lease: %v", err)
 	}
-	if _, err := b.PostMessage(ctx, id, post); err != nil {
-		t.Fatal(err)
-	}
-	done, err := b.CompleteTask(ctx, id, protocol.CompleteTaskRequest{})
-	if err != nil || done.Status != protocol.TaskCompleted {
+	_, err = b.PostMessage(ctx, id, post)
+	testutil.NoError(t, err)
+	if done, err := b.CompleteTask(ctx, id, protocol.CompleteTaskRequest{}); err != nil || done.Status != protocol.TaskCompleted {
 		t.Fatalf("owner completion: %+v %v", done, err)
 	}
 }

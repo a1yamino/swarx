@@ -27,9 +27,7 @@ const (
 )
 
 // Valid reports whether m is a recognized MCP server mode.
-func (m Mode) Valid() bool {
-	return m == ModeLead || m == ModeWorker
-}
+func (m Mode) Valid() bool { return m == ModeLead || m == ModeWorker }
 
 // Backend defines the swarxd operations required by the MCP server.
 // *client.Client directly implements Backend.
@@ -133,13 +131,7 @@ func NewServer(backend Backend, cfg Config) (*Server, error) {
 	case ModeWorker:
 		s.registerWorkerTools()
 	}
-
 	return s, nil
-}
-
-// Mode returns the server's active isolation mode.
-func (s *Server) Mode() Mode {
-	return s.cfg.Mode
 }
 
 // Tools returns a copy of the tools exposed in the server's active mode.
@@ -149,6 +141,18 @@ func (s *Server) Tools() []Tool {
 		out[i] = tool.Tool
 	}
 	return out
+}
+
+func parseMessage(raw []byte) (req Request, parseErr *Response, hasMsg bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return Request{}, nil, false
+	}
+	if err := json.Unmarshal(trimmed, &req); err != nil {
+		resp := errorResponse(json.RawMessage("null"), CodeParseError, "parse error: "+err.Error(), nil)
+		return Request{}, &resp, true
+	}
+	return req, nil, true
 }
 
 // Serve runs the newline-delimited JSON-RPC 2.0 loop over in/out until EOF or
@@ -215,40 +219,39 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 				return res.err
 			}
 
-			trimmed := bytes.TrimSpace(res.line)
-			if len(trimmed) == 0 {
+			req, parseErr, hasMsg := parseMessage(res.line)
+			if !hasMsg {
 				continue
 			}
-
-			var req Request
-			if err := json.Unmarshal(trimmed, &req); err != nil {
-				writeResponse(errorResponse(json.RawMessage("null"), CodeParseError, "parse error: "+err.Error(), nil))
+			if parseErr != nil {
+				writeResponse(*parseErr)
 				continue
 			}
-
 			if req.Method == "notifications/cancelled" {
 				s.handleCancelled(req.Params)
 				continue
 			}
-
 			if req.IsNotification() {
-				// Notifications never produce JSON-RPC responses.
-				_, _ = s.dispatch(serveCtx, req)
 				continue
 			}
 
-			reqIDKey := canonicalID(req.ID)
+			reqIDKey := string(bytes.TrimSpace(req.ID))
 			reqCtx, reqCancel := context.WithCancel(serveCtx)
-			s.trackInflight(reqIDKey, reqCancel)
+			s.inflightMu.Lock()
+			s.inflight[reqIDKey] = reqCancel
+			s.inflightMu.Unlock()
 
 			wg.Add(1)
 			go func(r Request, idKey string, rCtx context.Context, rCancel context.CancelFunc) {
 				defer wg.Done()
 				defer rCancel()
-				defer s.untrackInflight(idKey)
+				defer func() {
+					s.inflightMu.Lock()
+					delete(s.inflight, idKey)
+					s.inflightMu.Unlock()
+				}()
 
-				resp, hasResp := s.dispatch(rCtx, r)
-				if hasResp {
+				if resp, hasResp := s.dispatch(rCtx, r); hasResp {
 					writeResponse(resp)
 				}
 			}(req, reqIDKey, reqCtx, reqCancel)
@@ -259,13 +262,12 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 // HandleMessage processes a single raw JSON-RPC message and returns the encoded
 // response bytes and whether a response should be emitted (false for notifications).
 func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, bool) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
+	req, parseErr, hasMsg := parseMessage(raw)
+	if !hasMsg {
 		return nil, false
 	}
-	var req Request
-	if err := json.Unmarshal(trimmed, &req); err != nil {
-		b, _ := json.Marshal(errorResponse(json.RawMessage("null"), CodeParseError, "parse error: "+err.Error(), nil))
+	if parseErr != nil {
+		b, _ := json.Marshal(parseErr)
 		return b, true
 	}
 	resp, ok := s.dispatch(ctx, req)
@@ -277,16 +279,17 @@ func (s *Server) HandleMessage(ctx context.Context, raw []byte) ([]byte, bool) {
 }
 
 func (s *Server) dispatch(ctx context.Context, req Request) (Response, bool) {
+	if req.Method == "notifications/cancelled" {
+		s.handleCancelled(req.Params)
+		return Response{}, false
+	}
+	if req.IsNotification() {
+		return Response{}, false
+	}
 	if req.JSONRPC != "" && req.JSONRPC != JSONRPCVersion {
-		if req.IsNotification() {
-			return Response{}, false
-		}
 		return errorResponse(req.ID, CodeInvalidRequest, fmt.Sprintf("unsupported jsonrpc version %q", req.JSONRPC), nil), true
 	}
 	if req.Method == "" {
-		if req.IsNotification() {
-			return Response{}, false
-		}
 		return errorResponse(req.ID, CodeInvalidRequest, "missing method", nil), true
 	}
 
@@ -298,48 +301,28 @@ func (s *Server) dispatch(ctx context.Context, req Request) (Response, bool) {
 				return errorResponse(req.ID, CodeInvalidParams, "invalid initialize params: "+err.Error(), nil), true
 			}
 		}
-		res := InitializeResult{
-			ProtocolVersion: supportedProtocolVersion(params.ProtocolVersion),
-			Capabilities: ServerCapabilities{
-				Tools: &ToolsCapability{ListChanged: false},
-			},
-			ServerInfo: Implementation{
-				Name:    s.cfg.ServerName,
-				Version: s.cfg.ServerVersion,
-			},
+		version := DefaultProtocolVersion
+		switch params.ProtocolVersion {
+		case "2024-11-05", "2025-03-26", "2025-06-18":
+			version = params.ProtocolVersion
 		}
-		return okResponse(req.ID, res), true
+		return okResponse(req.ID, InitializeResult{
+			ProtocolVersion: version,
+			Capabilities:    ServerCapabilities{Tools: &ToolsCapability{ListChanged: false}},
+			ServerInfo:      Implementation{Name: s.cfg.ServerName, Version: s.cfg.ServerVersion},
+		}), true
 
-	case "notifications/initialized", "initialized":
-		if req.IsNotification() {
-			return Response{}, false
-		}
-		return okResponse(req.ID, map[string]any{}), true
-
-	case "notifications/cancelled":
-		s.handleCancelled(req.Params)
-		return Response{}, false
-
-	case "ping":
-		if req.IsNotification() {
-			return Response{}, false
-		}
+	case "notifications/initialized", "initialized", "ping":
 		return okResponse(req.ID, map[string]any{}), true
 
 	case "tools/list":
-		if req.IsNotification() {
-			return Response{}, false
-		}
 		return okResponse(req.ID, ToolsListResult{Tools: s.Tools()}), true
 
 	case "tools/call":
-		if req.IsNotification() {
-			return Response{}, false
-		}
 		return s.handleToolCall(ctx, req.ID, req.Params), true
 
 	default:
-		if req.IsNotification() || strings.HasPrefix(req.Method, "notifications/") {
+		if strings.HasPrefix(req.Method, "notifications/") {
 			return Response{}, false
 		}
 		return errorResponse(req.ID, CodeMethodNotFound, fmt.Sprintf("method not found: %s", req.Method), nil), true
@@ -393,7 +376,6 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, rawPara
 		}
 		return okResponse(id, toolErrorResult(err))
 	}
-
 	return okResponse(id, toolJSONResult(result))
 }
 
@@ -403,9 +385,7 @@ func (s *Server) forbiddenTool(id json.RawMessage, name, message string) Respons
 	})
 }
 
-type forbiddenError struct {
-	msg string
-}
+type forbiddenError struct{ msg string }
 
 func (e *forbiddenError) Error() string { return e.msg }
 
@@ -439,7 +419,7 @@ func (s *Server) handleCancelled(raw json.RawMessage) {
 	if err := json.Unmarshal(raw, &p); err != nil || len(bytes.TrimSpace(p.RequestID)) == 0 {
 		return
 	}
-	key := canonicalID(p.RequestID)
+	key := string(bytes.TrimSpace(p.RequestID))
 	s.inflightMu.Lock()
 	cancel := s.inflight[key]
 	s.inflightMu.Unlock()
@@ -448,34 +428,14 @@ func (s *Server) handleCancelled(raw json.RawMessage) {
 	}
 }
 
-func (s *Server) trackInflight(idKey string, cancel context.CancelFunc) {
-	s.inflightMu.Lock()
-	defer s.inflightMu.Unlock()
-	s.inflight[idKey] = cancel
-}
-
-func (s *Server) untrackInflight(idKey string) {
-	s.inflightMu.Lock()
-	defer s.inflightMu.Unlock()
-	delete(s.inflight, idKey)
-}
-
 func (s *Server) logf(format string, args ...any) {
 	if s.cfg.Stderr != nil {
 		_, _ = fmt.Fprintf(s.cfg.Stderr, "[swarx-mcp] "+format+"\n", args...)
 	}
 }
 
-func canonicalID(id json.RawMessage) string {
-	return string(bytes.TrimSpace(id))
-}
-
 func okResponse(id json.RawMessage, result any) Response {
-	return Response{
-		JSONRPC: JSONRPCVersion,
-		ID:      id,
-		Result:  result,
-	}
+	return Response{JSONRPC: JSONRPCVersion, ID: id, Result: result}
 }
 
 func errorResponse(id json.RawMessage, code int, msg string, data any) Response {
@@ -485,11 +445,7 @@ func errorResponse(id json.RawMessage, code int, msg string, data any) Response 
 	return Response{
 		JSONRPC: JSONRPCVersion,
 		ID:      id,
-		Error: &RPCError{
-			Code:    code,
-			Message: msg,
-			Data:    data,
-		},
+		Error:   &RPCError{Code: code, Message: msg, Data: data},
 	}
 }
 
@@ -498,9 +454,7 @@ func toolJSONResult(v any) CallToolResult {
 	if err != nil {
 		return toolErrorResult(protocol.WrapError(protocol.ErrInternal, "encode tool result", err))
 	}
-	return CallToolResult{
-		Content: []TextContent{{Type: "text", Text: string(b)}},
-	}
+	return CallToolResult{Content: []TextContent{{Type: "text", Text: string(b)}}}
 }
 
 func toolErrorResult(err error) CallToolResult {
@@ -508,20 +462,6 @@ func toolErrorResult(err error) CallToolResult {
 	if !errors.As(err, &pe) {
 		pe = protocol.NewError(protocol.CodeOf(err), err.Error())
 	}
-	payload := protocol.ErrorEnvelope{Error: pe}
-	b, _ := json.Marshal(payload)
-	return CallToolResult{
-		Content: []TextContent{{Type: "text", Text: string(b)}},
-		IsError: true,
-	}
-}
-
-func decodeArgs(raw json.RawMessage, dst any) error {
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return nil
-	}
-	if err := json.Unmarshal(raw, dst); err != nil {
-		return protocol.WrapError(protocol.ErrInvalidArgument, "invalid tool arguments", err)
-	}
-	return nil
+	b, _ := json.Marshal(protocol.ErrorEnvelope{Error: pe})
+	return CallToolResult{Content: []TextContent{{Type: "text", Text: string(b)}}, IsError: true}
 }

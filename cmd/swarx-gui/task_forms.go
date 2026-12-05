@@ -112,26 +112,8 @@ func (w *Workbench) renderConversationComposer(c *ui.Context) {
 			ui.Row(c.Key("quick-launch-tiles")).Gap(6).FillWidth().Children(func() {
 				for _, tile := range tiles {
 					qt := tile
-					btn := ui.ButtonBase(c.Key("ql-"+qt.key)).
-						Label("启动 " + qt.label).
-						Grow(1).Padding(8, 8).Radius(9).
-						Disabled(draft.busy)
-					bg := p.SurfaceSubtle
-					border := p.Hairline
-					if qt.isCur {
-						bg = p.SelectionBg
-						border = t.Accent
-					} else if btn.Pressed() && !draft.busy {
-						bg = t.SurfacePressed
-						border = p.BorderStrong
-					} else if btn.Hovered() && !draft.busy {
-						bg = t.SurfaceHover
-						border = p.BorderStrong
-					}
-					bg = swarxAnimateColor(c, btn, "ql-bg", bg)
-					border = swarxAnimateColor(c, btn, "ql-bd", border)
-					btn.Background(bg).Border(1, border)
-					swarxApplyTilePose(c, btn, !draft.busy)
+					btn := swarxSelectableTile(c.Key("ql-"+qt.key), p, qt.isCur, draft.busy).
+						Label("启动 " + qt.label).Grow(1).Padding(8, 8).Radius(9)
 					btn.Children(func() {
 						ui.Column(c).Gap(3).FillWidth().AlignItems(ui.Center).Children(func() {
 							ui.Icon(c, qt.icon).FontSize(14).TextColor(t.Text)
@@ -253,14 +235,7 @@ func (w *Workbench) submitConversationComposer() {
 }
 
 func projectDirectory(input string) (string, error) {
-	path := strings.TrimSpace(input)
-	if rest, ok := strings.CutPrefix(path, "~/"); ok {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", fmt.Errorf("无法展开用户目录：%w", err)
-		}
-		path = filepath.Join(home, rest)
-	}
+	path := expandHomePath(input, "")
 	if !filepath.IsAbs(path) {
 		return "", errors.New("请选择项目目录或输入绝对路径")
 	}
@@ -402,11 +377,8 @@ func renderMemberProfile(c *ui.Context, draft *taskComposer, profiles []protocol
 
 func memberProfileLabel(profile protocol.ProfileView) string {
 	agent := profile.Agent
-	switch agent {
-	case protocol.AgentAntigravity:
-		agent = "Antigravity"
-	case protocol.AgentCodex:
-		agent = "Codex"
+	if agent == protocol.AgentAntigravity || agent == protocol.AgentCodex {
+		agent = formatAgentName(agent)
 	}
 	return fmt.Sprintf("%s · %s", profile.ID, agent)
 }

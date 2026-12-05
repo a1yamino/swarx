@@ -1,17 +1,18 @@
 package swarm
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/a1yamino/swarx/internal/profile"
 	"github.com/a1yamino/swarx/internal/protocol"
@@ -198,10 +199,9 @@ func (c *Coordinator) rehydrate(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		workersByID := make(map[string]protocol.Worker, len(workers))
-		workersByName := make(map[string]protocol.Worker, len(workers))
 		hasVerifier := false
-		for _, w := range workers {
+		for i := range workers {
+			w := &workers[i]
 			if w.VerifiedSHA != "" {
 				last, err := c.store.LatestVerificationKind(ctx, task.ID, w.ID, w.VerifiedSHA)
 				if err != nil {
@@ -214,8 +214,6 @@ func (c *Coordinator) rehydrate(ctx context.Context) error {
 					w.VerifiedSHA = ""
 				}
 			}
-			workersByID[w.ID] = w
-			workersByName[w.Name] = w
 			if w.LastActivityAt != nil && !w.LastActivityAt.IsZero() {
 				c.mu.Lock()
 				c.workerActivityAt[w.ID] = *w.LastActivityAt
@@ -231,17 +229,24 @@ func (c *Coordinator) rehydrate(ctx context.Context) error {
 				_ = c.store.UpdateWorkerStatus(ctx, w.ID, protocol.WorkerStopped, "")
 			case protocol.WorkerStarting, protocol.WorkerRunning, protocol.WorkerWaitingPermission:
 				_ = c.store.UpdateWorkerStatus(ctx, w.ID, protocol.WorkerStopped, "daemon restarted")
-			case protocol.WorkerWaitingClarification:
-				// Preserve waiting_clarification; ReplyClarification will revive on demand.
 			}
+		}
+		wIdx := indexWorkers(workers)
+		workerIDFor := func(id, name string) string {
+			if id == "" {
+				if w := wIdx.byName[name]; w != nil {
+					return w.ID
+				}
+			}
+			return id
 		}
 
 		// Restore merge pauses after reconciling old verification records.
 		merges, err := c.store.ListWaitingMerges(ctx, task.ID)
-		waitingMergeWorkers := make(map[string]bool)
 		if err != nil {
 			return err
 		}
+		waitingMergeWorkers := make(map[string]bool, len(merges))
 		if len(merges) > 0 {
 			m := make(map[string]protocol.MergeConflictInfo, len(merges))
 			for _, info := range merges {
@@ -251,9 +256,7 @@ func (c *Coordinator) rehydrate(ctx context.Context) error {
 			c.mu.Lock()
 			c.waitingMerges[task.ID] = m
 			c.mu.Unlock()
-		}
-
-		if task.Status == protocol.TaskWaitingMerge && len(merges) == 0 {
+		} else if task.Status == protocol.TaskWaitingMerge {
 			c.maybeRestoreTaskActive(ctx, task.ID)
 		}
 
@@ -278,40 +281,27 @@ func (c *Coordinator) rehydrate(ctx context.Context) error {
 				if !pendingClarSeqs[p.Seq] {
 					continue
 				}
-				workerID := p.MetaString("worker_id")
 				workerName := nonEmpty(p.MetaString("worker_name"), p.AuthorID)
-				if workerID == "" {
-					workerID = workersByName[workerName].ID
-				}
-				ev = clarificationWaitEvent(p, workerID, workerName, p.Body)
+				ev = clarificationWaitEvent(p, workerIDFor(p.MetaString("worker_id"), workerName), workerName, p.Body)
 
 			case protocol.PostEscalation:
-				targetID := p.MetaString("target_worker_id")
 				targetName := p.MetaString("target_worker_name")
-				if targetID == "" && targetName != "" {
-					targetID = workersByName[targetName].ID
-				}
-				reworkCount := metaInt(p.Metadata, "rework_count")
-				reworkLimit := metaInt(p.Metadata, "rework_limit")
+				targetID := workerIDFor(p.MetaString("target_worker_id"), targetName)
+				reworkLimit := int(p.MetaInt64("rework_limit"))
 				if reworkLimit <= 0 {
 					reworkLimit = task.ReworkLimit
 				}
-				ev = reworkWaitEvent(p, targetID, targetName, p.Body, reworkCount, reworkLimit)
+				ev = reworkWaitEvent(p, targetID, targetName, p.Body, int(p.MetaInt64("rework_count")), reworkLimit)
 
 			case protocol.PostMonitorPing:
-				if !hasDirectRecipient(p.Recipients, protocol.MemberLead) {
-					continue
+				if hasDirectRecipient(p.Recipients, protocol.MemberLead) {
+					ev = postWaitEvent(p, protocol.EventMonitorPing, "", "", p.Body)
 				}
-				ev = postWaitEvent(p, protocol.EventMonitorPing, "", "", p.Body)
 
 			case protocol.PostProgress, protocol.PostReply, protocol.PostBrief:
-				if p.AuthorID == protocol.MemberLead || p.AuthorID == protocol.MemberUser {
-					continue
+				if p.AuthorID != protocol.MemberLead && p.AuthorID != protocol.MemberUser && hasDirectRecipient(p.Recipients, protocol.MemberLead) {
+					ev = boardMessageWaitEvent(p, workerIDFor("", p.AuthorID))
 				}
-				if !hasDirectRecipient(p.Recipients, protocol.MemberLead) {
-					continue
-				}
-				ev = boardMessageWaitEvent(p, workersByName[p.AuthorID].ID)
 
 			case protocol.PostReviewPass, protocol.PostReviewFail:
 				if hasDirectRecipient(p.Recipients, protocol.MemberLead) {
@@ -323,16 +313,11 @@ func (c *Coordinator) rehydrate(ctx context.Context) error {
 					ev = integrationVerdictEvent(p)
 					break
 				}
-				targetID := p.MetaString("target_worker_id")
 				targetName := p.MetaString("target_worker_name")
+				targetID := workerIDFor(p.MetaString("target_worker_id"), targetName)
 				branchName := p.MetaString("branch_name")
-				if targetID == "" && targetName != "" {
-					targetID = workersByName[targetName].ID
-				}
-				if p.RefSHA != "" && workersByID[targetID].VerifiedSHA != p.RefSHA {
-					continue
-				}
-				if branchName != "" && waitingMergeWorkers[targetID] {
+				w := wIdx.byID[targetID]
+				if (p.RefSHA != "" && (w == nil || w.VerifiedSHA != p.RefSHA)) || (branchName != "" && waitingMergeWorkers[targetID]) {
 					continue
 				}
 				ev = verifiedWaitEvent(p, targetID, targetName, branchName, p.Body)
@@ -346,13 +331,8 @@ func (c *Coordinator) rehydrate(ctx context.Context) error {
 				if hasVerifier || !hasDirectRecipient(p.Recipients, protocol.MemberLead) {
 					continue
 				}
-				authorID := p.MetaString("author_worker_id")
 				authorName := nonEmpty(p.MetaString("author_worker_name"), p.AuthorID)
-				branchName := p.MetaString("branch_name")
-				if authorID == "" {
-					authorID = workersByName[authorName].ID
-				}
-				ev = submissionWaitEvent(p, authorID, authorName, branchName, p.Body, p.MetaStrings("changed_files"))
+				ev = submissionWaitEvent(p, workerIDFor(p.MetaString("author_worker_id"), authorName), authorName, p.MetaString("branch_name"), p.Body, p.MetaStrings("changed_files"))
 			}
 
 			if ev.Type != "" {
@@ -363,26 +343,22 @@ func (c *Coordinator) rehydrate(ctx context.Context) error {
 		// 4) Re-surface durable unresolved blockers (pending permissions and waiting merges)
 		// even if the lead saw them before restart, using a seq strictly greater than
 		// max(latestBoardSeq, lead_wait_seq, leadCursor.LastProcessedSeq, maxReplayedSeq).
-		seqFloor := max(latestBoardSeq, max(task.LeadWaitSeq, max(leadCursor.LastProcessedSeq, maxReplayedSeq)))
-		nextSeq := seqFloor + 1
+		nextSeq := max(latestBoardSeq, task.LeadWaitSeq, leadCursor.LastProcessedSeq, maxReplayedSeq) + 1
+		publishSeq := func(ev protocol.WaitEvent) {
+			ev.Seq = nextSeq
+			nextSeq = c.events.PublishWaitEvent(ev).Seq + 1
+		}
 
 		pendingPerms, _ := c.store.ListPermissionRequests(ctx, task.ID, protocol.DecisionPending)
 		for _, perm := range pendingPerms {
 			workerName := perm.WorkerID
-			if w, ok := workersByID[perm.WorkerID]; ok {
+			if w := wIdx.byID[perm.WorkerID]; w != nil {
 				workerName = w.Name
 			}
-			ev := permissionWaitEvent(perm, workerName)
-			ev.Seq = nextSeq
-			published := c.events.PublishWaitEvent(ev)
-			nextSeq = published.Seq + 1
+			publishSeq(permissionWaitEvent(perm, workerName))
 		}
-
 		for _, wm := range merges {
-			ev := mergePauseWaitEvent(task.ID, wm.WorkerID, wm.WorkerName, wm.BranchName, &wm)
-			ev.Seq = nextSeq
-			published := c.events.PublishWaitEvent(ev)
-			nextSeq = published.Seq + 1
+			publishSeq(mergePauseWaitEvent(task.ID, wm.WorkerID, wm.WorkerName, wm.BranchName, &wm))
 		}
 
 		// Ensure newly published events after restart strictly exceed persisted cursors.
@@ -620,6 +596,17 @@ func (c *Coordinator) CreateTask(ctx context.Context, req protocol.CreateTaskReq
 		}
 	}
 
+	applyAllowLeadMerge := func(cur bool) bool {
+		if req.AllowLeadMerge {
+			return true
+		}
+		if req.AllowLeadMergeOverride != nil {
+			return *req.AllowLeadMergeOverride
+		}
+		return cur
+	}
+
+	var task protocol.Task
 	if reusing {
 		existing.WorkspaceID = ws.ID
 		existing.Title = strings.TrimSpace(req.Title)
@@ -629,96 +616,49 @@ func (c *Coordinator) CreateTask(ctx context.Context, req protocol.CreateTaskReq
 		if strings.TrimSpace(req.LeadAgent) != "" {
 			existing.LeadAgent = leadAgent
 		}
-		if lp := strings.TrimSpace(req.LeadProfile); lp != "" {
-			existing.LeadProfile = lp
-		}
-		if req.LeadApprovalMode != "" {
-			existing.LeadApprovalMode = req.LeadApprovalMode
-		}
-		if req.AllowLeadMerge {
-			existing.AllowLeadMerge = true
-		} else if req.AllowLeadMergeOverride != nil {
-			existing.AllowLeadMerge = *req.AllowLeadMergeOverride
-		}
-		if req.WorktreeMode != "" {
-			existing.ActiveWorktreeMode = req.WorktreeMode
-		}
+		existing.LeadProfile = cmp.Or(strings.TrimSpace(req.LeadProfile), existing.LeadProfile)
+		existing.LeadApprovalMode = cmp.Or(req.LeadApprovalMode, existing.LeadApprovalMode)
+		existing.AllowLeadMerge = applyAllowLeadMerge(existing.AllowLeadMerge)
+		existing.ActiveWorktreeMode = cmp.Or(req.WorktreeMode, existing.ActiveWorktreeMode)
 		if req.ReworkLimit > 0 {
 			existing.ReworkLimit = req.ReworkLimit
 		}
 		existing.Status = protocol.TaskActive
 		existing.UpdatedAt = time.Now().UTC()
-
-		updatedExisting, err := c.store.UpdateTaskOnReuse(ctx, existing)
+		if task, err = c.store.UpdateTaskOnReuse(ctx, existing); err != nil {
+			return protocol.CreateTaskResponse{}, err
+		}
+	} else {
+		eng, err := c.policyForRepo(ws.RootPath)
 		if err != nil {
 			return protocol.CreateTaskResponse{}, err
 		}
-		existing = updatedExisting
-		_, _ = c.store.MarkRead(ctx, existing.ID, protocol.MemberLead, 0)
-		c.touchTaskActivity(existing.ID)
-		c.events.PublishStream(protocol.StreamTaskUpdated, existing.ID, existing)
-		if wasCompletedReuse {
-			reopenBody := fmt.Sprintf("开始第 %d 轮协作", existing.Round)
-			if existing.Goal != "" {
-				reopenBody += "\n新目标: " + existing.Goal
-			}
-			if post, perr := c.store.AppendBoardPost(ctx, protocol.BoardPost{
-				TaskID:   existing.ID,
-				AuthorID: protocol.MemberLead,
-				Kind:     protocol.PostTaskReopened,
-				Body:     reopenBody,
-				Metadata: map[string]any{
-					"round":  existing.Round,
-					"reason": "reuse_completed_task",
-					"goal":   existing.Goal,
-				},
-			}); perr == nil {
-				c.events.PublishStream(protocol.StreamBoardPosted, existing.ID, post)
-			}
+		defaults := eng.EffectiveDefaults()
+		if task, err = c.store.CreateTask(ctx, protocol.Task{
+			WorkspaceID:        ws.ID,
+			LeadOwner:          req.LeadSource,
+			Title:              strings.TrimSpace(req.Title),
+			Goal:               strings.TrimSpace(req.Goal),
+			Conventions:        conventions,
+			AllowedProfiles:    allowedProfiles,
+			LeadAgent:          leadAgent,
+			LeadProfile:        strings.TrimSpace(req.LeadProfile),
+			LeadApprovalMode:   cmp.Or(req.LeadApprovalMode, defaults.ApprovalMode),
+			AllowLeadMerge:     applyAllowLeadMerge(defaults.AllowLeadMerge),
+			Status:             protocol.TaskActive,
+			ActiveWorktreeMode: req.WorktreeMode,
+			ReworkLimit:        req.ReworkLimit,
+		}); err != nil {
+			return protocol.CreateTaskResponse{}, err
 		}
-		c.warmCatalogs(existing.ID)
-		return protocol.CreateTaskResponse{Task: existing}, nil
-	}
-
-	eng, err := c.policyForRepo(ws.RootPath)
-	if err != nil {
-		return protocol.CreateTaskResponse{}, err
-	}
-	defaults := eng.EffectiveDefaults()
-	approvalMode := req.LeadApprovalMode
-	if approvalMode == "" {
-		approvalMode = defaults.ApprovalMode
-	}
-	allowLeadMerge := defaults.AllowLeadMerge
-	if req.AllowLeadMerge {
-		allowLeadMerge = true
-	} else if req.AllowLeadMergeOverride != nil {
-		allowLeadMerge = *req.AllowLeadMergeOverride
-	}
-
-	task, err := c.store.CreateTask(ctx, protocol.Task{
-		WorkspaceID:        ws.ID,
-		LeadOwner:          req.LeadSource,
-		Title:              strings.TrimSpace(req.Title),
-		Goal:               strings.TrimSpace(req.Goal),
-		Conventions:        conventions,
-		AllowedProfiles:    allowedProfiles,
-		LeadAgent:          leadAgent,
-		LeadProfile:        strings.TrimSpace(req.LeadProfile),
-		LeadApprovalMode:   approvalMode,
-		AllowLeadMerge:     allowLeadMerge,
-		Status:             protocol.TaskActive,
-		ActiveWorktreeMode: req.WorktreeMode,
-		ReworkLimit:        req.ReworkLimit,
-	})
-	if err != nil {
-		return protocol.CreateTaskResponse{}, err
 	}
 
 	_, _ = c.store.MarkRead(ctx, task.ID, protocol.MemberLead, 0)
 	c.touchTaskActivity(task.ID)
 	c.events.PublishStream(protocol.StreamTaskUpdated, task.ID, task)
-
+	if wasCompletedReuse {
+		c.appendReopenPost(ctx, task.ID, task.Round, "reuse_completed_task", task.Goal, false)
+	}
 	c.warmCatalogs(task.ID)
 	return protocol.CreateTaskResponse{Task: task}, nil
 }
@@ -740,11 +680,7 @@ func cleanStringList(items []string) []string {
 }
 
 func (c *Coordinator) GetTaskSnapshot(ctx context.Context, taskID string) (protocol.TaskSnapshot, error) {
-	task, err := c.store.GetTask(ctx, taskID)
-	if err != nil {
-		return protocol.TaskSnapshot{}, err
-	}
-	ws, err := c.store.GetWorkspace(ctx, task.WorkspaceID)
+	task, ws, err := c.loadTaskWorkspace(ctx, taskID)
 	if err != nil {
 		return protocol.TaskSnapshot{}, err
 	}
@@ -790,28 +726,21 @@ func (c *Coordinator) GetTaskSnapshot(ctx context.Context, taskID string) (proto
 			memActivity[w.ID] = ts
 		}
 	}
-	waitingMergeByWorker := make(map[string]protocol.MergeConflictInfo, len(c.waitingMerges[taskID]))
-	for wid, info := range c.waitingMerges[taskID] {
-		waitingMergeByWorker[wid] = info
-	}
+	waitingMergeByWorker := maps.Clone(c.waitingMerges[taskID])
 	c.mu.Unlock()
 
-	workersByID := make(map[string]protocol.Worker, len(workers))
 	for i := range workers {
-		if ts, ok := memActivity[workers[i].ID]; ok {
-			if workers[i].LastActivityAt == nil || ts.After(*workers[i].LastActivityAt) {
-				tsCopy := ts
-				workers[i].LastActivityAt = &tsCopy
-			}
+		if ts, ok := memActivity[workers[i].ID]; ok && (workers[i].LastActivityAt == nil || ts.After(*workers[i].LastActivityAt)) {
+			tsCopy := ts
+			workers[i].LastActivityAt = &tsCopy
 		}
-		workersByID[workers[i].ID] = workers[i]
 	}
+	workersByID := indexWorkers(workers).byID
 
 	cursorByMember := make(map[string]protocol.MemberCursor, len(cursors))
 	for _, cur := range cursors {
 		cursorByMember[cur.MemberID] = cur
 	}
-
 	pendingPermByWorker := make(map[string]protocol.PermissionRequest, len(pendingPerms))
 	for _, perm := range pendingPerms {
 		if _, exists := pendingPermByWorker[perm.WorkerID]; !exists {
@@ -820,9 +749,8 @@ func (c *Coordinator) GetTaskSnapshot(ctx context.Context, taskID string) (proto
 	}
 
 	pendingClars := pendingClarifications(posts)
-	unverifiedList := findUnverifiedSubmits(posts, workers)
-	unverifiedByAuthor := make(map[string]unverifiedSubmit, len(unverifiedList))
-	for _, sub := range unverifiedList {
+	unverifiedByAuthor := make(map[string]unverifiedSubmit)
+	for _, sub := range findUnverifiedSubmits(posts, workers) {
 		if sub.AuthorID != "" {
 			unverifiedByAuthor[sub.AuthorID] = sub
 		}
@@ -832,21 +760,16 @@ func (c *Coordinator) GetTaskSnapshot(ctx context.Context, taskID string) (proto
 	for _, w := range workers {
 		cur, ok := cursorByMember[w.Name]
 		if !ok {
-			cur = protocol.MemberCursor{
-				TaskID:   taskID,
-				MemberID: w.Name,
-			}
+			cur = protocol.MemberCursor{TaskID: taskID, MemberID: w.Name}
 		}
 
 		assignedVerifier := strings.TrimPrefix(strings.TrimSpace(w.AssignedVerifier), "@")
-		if assignedVerifier != "" {
-			if vw, ok := workersByID[assignedVerifier]; ok {
-				assignedVerifier = vw.Name
-			}
+		if vw := workersByID[assignedVerifier]; vw != nil {
+			assignedVerifier = vw.Name
 		}
 
 		sub, hasUnverified := unverifiedByAuthor[w.ID]
-		if assignedVerifier == "" && hasUnverified && sub.verifierName() != "" {
+		if assignedVerifier == "" && hasUnverified {
 			assignedVerifier = sub.verifierName()
 		}
 
@@ -861,16 +784,14 @@ func (c *Coordinator) GetTaskSnapshot(ctx context.Context, taskID string) (proto
 		waitingOn := ""
 		switch {
 		case w.Status == protocol.WorkerWaitingPermission:
-			if perm, exists := pendingPermByWorker[w.ID]; exists && (perm.NonDelegable || task.LeadApprovalMode == protocol.ApprovalManual) {
-				waitingOn = protocol.MemberUser
-			} else if task.LeadApprovalMode == protocol.ApprovalManual {
+			if task.LeadApprovalMode == protocol.ApprovalManual || pendingPermByWorker[w.ID].NonDelegable {
 				waitingOn = protocol.MemberUser
 			} else {
 				waitingOn = protocol.MemberLead
 			}
 		case w.Status == protocol.WorkerWaitingClarification || hasPendingClar:
 			waitingOn = protocol.MemberLead
-		case hasWaitingMergeForWorker(waitingMergeByWorker, w.ID):
+		case waitingMergeByWorker[w.ID].WorkerID != "":
 			if waitingMergeByWorker[w.ID].Reason == "unauthorized" {
 				waitingOn = protocol.MemberUser
 			} else {
@@ -911,9 +832,13 @@ func (c *Coordinator) GetTaskSnapshot(ctx context.Context, taskID string) (proto
 	}, nil
 }
 
-func hasWaitingMergeForWorker(m map[string]protocol.MergeConflictInfo, workerID string) bool {
-	_, ok := m[workerID]
-	return ok
+func (c *Coordinator) RecordManagedBinding(ctx context.Context, binding protocol.SessionBinding) (bool, error) {
+	stored, err := c.store.RecordManagedBinding(ctx, binding)
+	if err != nil || !stored {
+		return stored, err
+	}
+	_, err = c.publishTaskUpdated(ctx, binding.TaskID)
+	return true, err
 }
 
 // BindTaskSession records or replaces the latest external interactive CLI
@@ -965,12 +890,33 @@ func (c *Coordinator) RenameTask(ctx context.Context, taskID, title string) (pro
 	if err := c.store.UpdateTaskTitle(ctx, taskID, trimmed); err != nil {
 		return protocol.Task{}, err
 	}
-	updated, err := c.store.GetTask(ctx, taskID)
-	if err != nil {
-		return protocol.Task{}, err
+	return c.publishTaskUpdated(ctx, taskID)
+}
+
+func (c *Coordinator) appendReopenPost(ctx context.Context, taskID string, round int, reason, goal string, includeReasonInBody bool) {
+	body := fmt.Sprintf("开始第 %d 轮协作", round)
+	if includeReasonInBody && reason != "" {
+		body += fmt.Sprintf("（%s）", reason)
 	}
-	c.events.PublishStream(protocol.StreamTaskUpdated, taskID, updated)
-	return updated, nil
+	if goal != "" {
+		body += "\n新目标: " + goal
+	}
+	meta := map[string]any{"round": round}
+	if reason != "" {
+		meta["reason"] = reason
+	}
+	if goal != "" {
+		meta["goal"] = goal
+	}
+	if post, err := c.store.AppendBoardPost(ctx, protocol.BoardPost{
+		TaskID:   taskID,
+		AuthorID: protocol.MemberLead,
+		Kind:     protocol.PostTaskReopened,
+		Body:     body,
+		Metadata: meta,
+	}); err == nil {
+		c.events.PublishStream(protocol.StreamBoardPosted, taskID, post)
+	}
 }
 
 // ReopenTask transitions a completed task back to active, increments its
@@ -991,32 +937,7 @@ func (c *Coordinator) ReopenTask(ctx context.Context, taskID string, req protoco
 		return protocol.TaskSnapshot{}, err
 	}
 	if wasCompleted {
-		reason := strings.TrimSpace(req.Reason)
-		goal := strings.TrimSpace(req.Goal)
-		body := fmt.Sprintf("开始第 %d 轮协作", updated.Round)
-		if reason != "" {
-			body += fmt.Sprintf("（%s）", reason)
-		}
-		if goal != "" {
-			body += "\n新目标: " + goal
-		}
-		meta := map[string]any{"round": updated.Round}
-		if reason != "" {
-			meta["reason"] = reason
-		}
-		if goal != "" {
-			meta["goal"] = goal
-		}
-		post, perr := c.store.AppendBoardPost(ctx, protocol.BoardPost{
-			TaskID:   taskID,
-			AuthorID: protocol.MemberLead,
-			Kind:     protocol.PostTaskReopened,
-			Body:     body,
-			Metadata: meta,
-		})
-		if perr == nil {
-			c.events.PublishStream(protocol.StreamBoardPosted, taskID, post)
-		}
+		c.appendReopenPost(ctx, taskID, updated.Round, strings.TrimSpace(req.Reason), strings.TrimSpace(req.Goal), true)
 		c.touchTaskActivity(taskID)
 		c.events.PublishStream(protocol.StreamTaskUpdated, taskID, updated)
 	}
@@ -1025,20 +946,6 @@ func (c *Coordinator) ReopenTask(ctx context.Context, taskID string, req protoco
 
 func isStreamingChunkActivity(kind string) bool {
 	return kind == "message_chunk" || kind == "thought_chunk"
-}
-
-func truncateActivityChunkText(s string, maxBytes int) string {
-	if maxBytes <= 0 || len(s) <= maxBytes {
-		return s
-	}
-	if maxBytes <= 3 {
-		return s[len(s)-maxBytes:]
-	}
-	start := len(s) - (maxBytes - 3)
-	for start < len(s) && !utf8.RuneStart(s[start]) {
-		start++
-	}
-	return "..." + s[start:]
 }
 
 func (c *Coordinator) recordWorkerActivity(taskID string, ev protocol.WorkerActivityEvent) {
@@ -1449,19 +1356,12 @@ func (c *Coordinator) SetLeadMergeAuthorization(ctx context.Context, taskID stri
 
 func (c *Coordinator) MergeWorker(ctx context.Context, taskID string, req protocol.MergeRequest) (protocol.MergeResponse, error) {
 	defer c.trackConversationWork(taskID)()
-	task, err := c.store.GetTask(ctx, taskID)
-	if err != nil {
-		return protocol.MergeResponse{}, err
-	}
-	ws, err := c.store.GetWorkspace(ctx, task.WorkspaceID)
+	task, ws, err := c.loadTaskWorkspace(ctx, taskID)
 	if err != nil {
 		return protocol.MergeResponse{}, err
 	}
 
-	actor := strings.ToLower(strings.TrimSpace(req.Actor))
-	if actor == "" {
-		actor = protocol.MemberLead
-	}
+	actor := cmp.Or(strings.ToLower(strings.TrimSpace(req.Actor)), protocol.MemberLead)
 	// Only an explicit user action may toggle task.AllowLeadMerge.
 	if req.AllowLeadFlag != nil {
 		if actor != protocol.MemberUser {
@@ -1481,15 +1381,8 @@ func (c *Coordinator) MergeWorker(ctx context.Context, taskID string, req protoc
 	handle := worktreeHandleFromWorker(worker, ws.RootPath)
 	verifiedSHA := strings.TrimSpace(worker.VerifiedSHA)
 
-	hasVerifier := false
-	if workers, lerr := c.store.ListWorkers(ctx, taskID); lerr == nil {
-		for _, w := range workers {
-			if w.Role == protocol.RoleVerifier {
-				hasVerifier = true
-				break
-			}
-		}
-	}
+	workers, _ := c.store.ListWorkers(ctx, taskID)
+	hasVerifier := slices.ContainsFunc(workers, func(w protocol.Worker) bool { return w.Role == protocol.RoleVerifier })
 
 	expectedSHA := strings.TrimSpace(req.ExpectedSHA)
 	if !handle.Shared && hasVerifier && actor != protocol.MemberUser {
@@ -1501,34 +1394,33 @@ func (c *Coordinator) MergeWorker(ctx context.Context, taskID string, req protoc
 		}
 		expectedSHA = verifiedSHA
 	} else {
-		if expectedSHA == "" {
-			expectedSHA = verifiedSHA
-		}
-		if expectedSHA == "" {
-			expectedSHA = worker.HeadSHA
+		expectedSHA = cmp.Or(expectedSHA, verifiedSHA, worker.HeadSHA)
+	}
+
+	pauseMerge := func(conflict *protocol.MergeConflictInfo) protocol.MergeResponse {
+		conflict.WorkerID = cmp.Or(conflict.WorkerID, worker.ID)
+		conflict.WorkerName = cmp.Or(conflict.WorkerName, worker.Name)
+		c.recordMergePause(ctx, taskID, worker, conflict)
+		return protocol.MergeResponse{
+			Merged:          false,
+			TaskStatus:      protocol.TaskWaitingMerge,
+			BranchName:      worker.BranchName,
+			WaitingReason:   conflict.Reason,
+			ConflictedFiles: conflict.ConflictedFiles,
+			Message:         conflict.Message,
 		}
 	}
 
 	// Verify SHA anchor before attempting merge.
 	if expectedSHA != "" && !handle.Shared {
 		if verr := c.worktree.VerifyAnchor(ctx, ws.RootPath, handle, expectedSHA); verr != nil {
-			conflict := &protocol.MergeConflictInfo{
-				WorkerID:   worker.ID,
-				WorkerName: worker.Name,
+			return pauseMerge(&protocol.MergeConflictInfo{
 				BranchName: worker.BranchName,
 				BaseSHA:    worker.BaseSHA,
 				HeadSHA:    worker.HeadSHA,
 				Reason:     "sha_drift",
 				Message:    verr.Error(),
-			}
-			c.recordMergePause(ctx, taskID, worker, conflict)
-			return protocol.MergeResponse{
-				Merged:        false,
-				TaskStatus:    protocol.TaskWaitingMerge,
-				BranchName:    worker.BranchName,
-				WaitingReason: conflict.Reason,
-				Message:       conflict.Message,
-			}, nil
+			}), nil
 		}
 	}
 
@@ -1550,8 +1442,6 @@ func (c *Coordinator) MergeWorker(ctx context.Context, taskID string, req protoc
 		conflict := res.Conflict
 		if conflict == nil {
 			conflict = &protocol.MergeConflictInfo{
-				WorkerID:        worker.ID,
-				WorkerName:      worker.Name,
 				BranchName:      worker.BranchName,
 				BaseSHA:         worker.BaseSHA,
 				HeadSHA:         worker.HeadSHA,
@@ -1560,21 +1450,7 @@ func (c *Coordinator) MergeWorker(ctx context.Context, taskID string, req protoc
 				Message:         res.Message,
 			}
 		}
-		if conflict.WorkerID == "" {
-			conflict.WorkerID = worker.ID
-		}
-		if conflict.WorkerName == "" {
-			conflict.WorkerName = worker.Name
-		}
-		c.recordMergePause(ctx, taskID, worker, conflict)
-		return protocol.MergeResponse{
-			Merged:          false,
-			TaskStatus:      protocol.TaskWaitingMerge,
-			BranchName:      worker.BranchName,
-			WaitingReason:   conflict.Reason,
-			ConflictedFiles: conflict.ConflictedFiles,
-			Message:         conflict.Message,
-		}, nil
+		return pauseMerge(conflict), nil
 	}
 
 	// Merge succeeded: clear any waiting_merge entry and notify lead ready.
@@ -1624,11 +1500,7 @@ func (c *Coordinator) MergeWorker(ctx context.Context, taskID string, req protoc
 }
 
 func (c *Coordinator) GetDiff(ctx context.Context, taskID, workerID, workerName string) (protocol.DiffResponse, error) {
-	task, err := c.store.GetTask(ctx, taskID)
-	if err != nil {
-		return protocol.DiffResponse{}, err
-	}
-	ws, err := c.store.GetWorkspace(ctx, task.WorkspaceID)
+	_, ws, err := c.loadTaskWorkspace(ctx, taskID)
 	if err != nil {
 		return protocol.DiffResponse{}, err
 	}
@@ -1882,12 +1754,8 @@ func (c *Coordinator) workerEffectiveLastActivity(w protocol.Worker) time.Time {
 	return latest
 }
 
-func submitPingKey(submitSeq int64, verifierName string) string {
-	return fmt.Sprintf("%d:%s", submitSeq, verifierName)
-}
-
 func (c *Coordinator) markSubmitMonitorPinged(taskID string, submitSeq int64, verifierName string) bool {
-	key := submitPingKey(submitSeq, verifierName)
+	key := fmt.Sprintf("%d:%s", submitSeq, verifierName)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	m := c.monitorSubmitPinged[taskID]
@@ -1900,6 +1768,26 @@ func (c *Coordinator) markSubmitMonitorPinged(taskID string, submitSeq int64, ve
 	}
 	m[key] = true
 	return true
+}
+
+func (c *Coordinator) loadTaskWorkspace(ctx context.Context, taskID string) (protocol.Task, protocol.Workspace, error) {
+	task, err := c.store.GetTask(ctx, taskID)
+	if err != nil {
+		return protocol.Task{}, protocol.Workspace{}, err
+	}
+	ws, err := c.store.GetWorkspace(ctx, task.WorkspaceID)
+	if err != nil {
+		return protocol.Task{}, protocol.Workspace{}, err
+	}
+	return task, ws, nil
+}
+
+func (c *Coordinator) publishTaskUpdated(ctx context.Context, taskID string) (protocol.Task, error) {
+	updated, err := c.store.GetTask(ctx, taskID)
+	if err == nil {
+		c.events.PublishStream(protocol.StreamTaskUpdated, taskID, updated)
+	}
+	return updated, err
 }
 
 func (c *Coordinator) clearTaskTracking(taskID string) {
@@ -1931,9 +1819,7 @@ func (c *Coordinator) setTaskStatus(ctx context.Context, taskID string, status p
 	if err := c.store.UpdateTaskStatus(ctx, taskID, status); err != nil {
 		return err
 	}
-	if updated, err := c.store.GetTask(ctx, taskID); err == nil {
-		c.events.PublishStream(protocol.StreamTaskUpdated, taskID, updated)
-	}
+	_, _ = c.publishTaskUpdated(ctx, taskID)
 	return nil
 }
 
@@ -2009,6 +1895,10 @@ func indexWorkers(workers []protocol.Worker) workerIndex {
 		idx.byID[w.ID], idx.byName[w.Name] = w, w
 	}
 	return idx
+}
+
+func (idx workerIndex) lookup(ref string) *protocol.Worker {
+	return cmp.Or(idx.byID[ref], idx.byName[ref])
 }
 
 func canonicalizeRecipients(workers []protocol.Worker, author string, recipients []string) ([]string, error) {
@@ -2273,22 +2163,6 @@ func findUnverifiedSubmitTargets(posts []protocol.BoardPost, workers []protocol.
 		}
 	}
 	return targets
-}
-
-func metaInt(meta map[string]any, key string) int {
-	if len(meta) == 0 {
-		return 0
-	}
-	switch v := meta[key].(type) {
-	case int:
-		return v
-	case int64:
-		return int(v)
-	case float64:
-		return int(v)
-	default:
-		return 0
-	}
 }
 
 func (c *Coordinator) canonicalMemberID(ctx context.Context, taskID, memberID string) string {

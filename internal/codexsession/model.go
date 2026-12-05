@@ -4,6 +4,7 @@ package codexsession
 
 import (
 	"bufio"
+	"cmp"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -25,10 +26,7 @@ func CurrentModel() (string, error) {
 		return "", errors.New("CODEX_THREAD_ID is missing; run from the active Codex turn or supply its exact model ID via --foreground-model")
 	}
 
-	sqliteHome := os.Getenv("CODEX_SQLITE_HOME")
-	if sqliteHome == "" {
-		sqliteHome = os.Getenv("CODEX_HOME")
-	}
+	sqliteHome := cmp.Or(os.Getenv("CODEX_SQLITE_HOME"), os.Getenv("CODEX_HOME"))
 	if sqliteHome == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -97,10 +95,9 @@ func currentModel(sqliteHome, threadID string) (string, error) {
 // An uninitialized home has no indexed threads.
 func HasThread(sqliteHome, threadID string) (bool, error) {
 	const indexName = "state_5.sqlite"
-	if _, err := os.Stat(filepath.Join(sqliteHome, indexName)); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
+	if _, err := os.Stat(filepath.Join(sqliteHome, indexName)); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
 		return false, err
 	}
 	var id string

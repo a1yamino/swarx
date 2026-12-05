@@ -23,56 +23,54 @@ import (
 // --- Controllable Test Runtime & Worktree Stubs ---
 
 type scriptedSession struct {
-	id         string
-	driver     string
-	resumeID   string
-	onPrompt   func(ctx context.Context, text string, s *scriptedSession) (TurnResult, error)
-	onPerm     PermissionHandler
-	onActivity ActivityHandler
-
-	mu      sync.Mutex
-	prompts []string
-	closed  bool
+	id       string
+	driver   string
+	onPrompt func(ctx context.Context, text string, s *scriptedSession) (TurnResult, error)
 }
 
 func (s *scriptedSession) NativeSessionID() string { return s.id }
 func (s *scriptedSession) DriverName() string      { return s.driver }
 func (s *scriptedSession) Prompt(ctx context.Context, text string) (TurnResult, error) {
-	s.mu.Lock()
-	s.prompts = append(s.prompts, text)
-	s.mu.Unlock()
 	if s.onPrompt != nil {
 		return s.onPrompt(ctx, text, s)
 	}
 	return TurnResult{StopReason: "end_turn", Text: "ok"}, nil
 }
 func (s *scriptedSession) Cancel(context.Context) error { return nil }
-func (s *scriptedSession) Close() error {
-	s.mu.Lock()
-	s.closed = true
-	s.mu.Unlock()
-	return nil
-}
-func (s *scriptedSession) Prompts() []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]string, len(s.prompts))
-	copy(out, s.prompts)
-	return out
-}
+func (s *scriptedSession) Close() error                 { return nil }
 
 type scriptedRuntime struct {
-	mu          sync.Mutex
-	openCount   int
-	openHook    func(ctx context.Context, cfg SessionConfig) (WorkerSession, error)
-	sessions    map[string][]*scriptedSession // workerName -> sessions opened
-	openedSpecs []SessionConfig
+	mu        sync.Mutex
+	openCount int
+	openHook  func(ctx context.Context, cfg SessionConfig) (WorkerSession, error)
+	sessions  map[string][]*scriptedSession
 }
 
 func newScriptedRuntime(hook func(ctx context.Context, cfg SessionConfig) (WorkerSession, error)) *scriptedRuntime {
-	return &scriptedRuntime{
-		openHook: hook,
-		sessions: make(map[string][]*scriptedSession),
+	return &scriptedRuntime{openHook: hook, sessions: make(map[string][]*scriptedSession)}
+}
+
+func newPromptRuntime(fn func(ctx context.Context, cfg SessionConfig, text string) (TurnResult, error)) *scriptedRuntime {
+	return newScriptedRuntime(func(_ context.Context, cfg SessionConfig) (WorkerSession, error) {
+		return &scriptedSession{
+			id:     nonEmpty(cfg.ResumeSessionID, "sess-"+cfg.WorkerName+"-"+cfg.Profile.ID),
+			driver: cfg.Profile.Agent,
+			onPrompt: func(ctx context.Context, text string, _ *scriptedSession) (TurnResult, error) {
+				return fn(ctx, cfg, text)
+			},
+		}, nil
+	})
+}
+
+func recvWithin[T any](t *testing.T, ch <-chan T, d time.Duration, desc string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(d):
+		t.Fatalf("timed out waiting for: %s", desc)
+		var zero T
+		return zero
 	}
 }
 
@@ -80,7 +78,6 @@ func (r *scriptedRuntime) OpenSession(ctx context.Context, cfg SessionConfig) (W
 	r.mu.Lock()
 	r.openCount++
 	seq := r.openCount
-	r.openedSpecs = append(r.openedSpecs, cfg)
 	r.mu.Unlock()
 
 	if r.openHook != nil {
@@ -95,16 +92,9 @@ func (r *scriptedRuntime) OpenSession(ctx context.Context, cfg SessionConfig) (W
 		}
 		return sess, nil
 	}
-	id := cfg.ResumeSessionID
-	if id == "" {
-		id = fmt.Sprintf("sess-%s-%d", cfg.WorkerName, seq)
-	}
 	ss := &scriptedSession{
-		id:         id,
-		driver:     cfg.Profile.Agent,
-		resumeID:   cfg.ResumeSessionID,
-		onPerm:     cfg.OnPermission,
-		onActivity: cfg.OnActivity,
+		id:     nonEmpty(cfg.ResumeSessionID, fmt.Sprintf("sess-%s-%d", cfg.WorkerName, seq)),
+		driver: cfg.Profile.Agent,
 	}
 	r.mu.Lock()
 	r.sessions[cfg.WorkerName] = append(r.sessions[cfg.WorkerName], ss)
@@ -388,6 +378,14 @@ func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() boo
 }
 
 // --- Behavioral Tests ---
+
+func TestSummaryHonorsUTF8ByteBudget(t *testing.T) {
+	for size, want := range map[int]string{0: "", 2: "", 3: "中", 6: "中...", 7: "中...", 9: "中文..."} {
+		if got := truncateOneLine("中文通知", size); got != want {
+			t.Errorf("budget %d: got %q, want %q", size, got, want)
+		}
+	}
+}
 
 func TestWorkspaceTaskAndAllowlistedProfiles(t *testing.T) {
 	ctx := context.Background()
@@ -830,23 +828,12 @@ func TestQuotaExhaustedSwitchProfileSameDriverAndCrossDriver(t *testing.T) {
 	failFirst.Store(true)
 	handoffPrompts := make(chan string, 4)
 
-	rt := newScriptedRuntime(func(ctx context.Context, cfg SessionConfig) (WorkerSession, error) {
-		nativeID := cfg.ResumeSessionID
-		if nativeID == "" {
-			nativeID = "native-" + cfg.Profile.Agent + "-" + cfg.Profile.ID
+	rt := newPromptRuntime(func(_ context.Context, _ SessionConfig, text string) (TurnResult, error) {
+		if failFirst.CompareAndSwap(true, false) {
+			return TurnResult{}, protocol.NewError(protocol.ErrQuotaExhausted, "quota depleted")
 		}
-		return &scriptedSession{
-			id:       nativeID,
-			driver:   cfg.Profile.Agent,
-			resumeID: cfg.ResumeSessionID,
-			onPrompt: func(ctx context.Context, text string, s *scriptedSession) (TurnResult, error) {
-				if failFirst.CompareAndSwap(true, false) {
-					return TurnResult{}, protocol.NewError(protocol.ErrQuotaExhausted, "quota depleted")
-				}
-				handoffPrompts <- text
-				return TurnResult{StopReason: "end_turn"}, nil
-			},
-		}, nil
+		handoffPrompts <- text
+		return TurnResult{StopReason: "end_turn"}, nil
 	})
 	wt := newStubWorktree()
 	coord, repoDir, _ := newTestCoordinator(t, rt, wt, -1)
@@ -1132,23 +1119,12 @@ func TestFirstTurnStartsAtBoardHeadAndResumeDeliversUnprocessedVerifyFail(t *tes
 	var quotaOnce atomic.Bool
 	promptsCh := make(chan string, 8)
 
-	rt := newScriptedRuntime(func(ctx context.Context, cfg SessionConfig) (WorkerSession, error) {
-		nativeID := cfg.ResumeSessionID
-		if nativeID == "" {
-			nativeID = "sess-" + cfg.WorkerName + "-" + cfg.Profile.ID
+	rt := newPromptRuntime(func(_ context.Context, _ SessionConfig, text string) (TurnResult, error) {
+		promptsCh <- text
+		if quotaOnce.CompareAndSwap(true, false) {
+			return TurnResult{}, protocol.NewError(protocol.ErrQuotaExhausted, "quota hit during rework")
 		}
-		return &scriptedSession{
-			id:       nativeID,
-			driver:   cfg.Profile.Agent,
-			resumeID: cfg.ResumeSessionID,
-			onPrompt: func(ctx context.Context, text string, s *scriptedSession) (TurnResult, error) {
-				promptsCh <- text
-				if quotaOnce.CompareAndSwap(true, false) {
-					return TurnResult{}, protocol.NewError(protocol.ErrQuotaExhausted, "quota hit during rework")
-				}
-				return TurnResult{StopReason: "end_turn"}, nil
-			},
-		}, nil
+		return TurnResult{StopReason: "end_turn"}, nil
 	})
 	wt := newStubWorktree()
 	coord, repoDir, _ := newTestCoordinator(t, rt, wt, -1)
@@ -1579,20 +1555,9 @@ func TestRestartRehydrationRecoveryAndRevival(t *testing.T) {
 
 	// --- Second daemon lifetime (rehydrated from same SQLite DB) ---
 	revivedCh := make(chan string, 8)
-	rt2 := newScriptedRuntime(func(ctx context.Context, cfg SessionConfig) (WorkerSession, error) {
-		id := cfg.ResumeSessionID
-		if id == "" {
-			id = "fresh-" + cfg.WorkerName
-		}
-		return &scriptedSession{
-			id:       id,
-			driver:   cfg.Profile.Agent,
-			resumeID: cfg.ResumeSessionID,
-			onPrompt: func(ctx context.Context, text string, s *scriptedSession) (TurnResult, error) {
-				revivedCh <- cfg.WorkerName + "|" + cfg.ResumeSessionID + "|" + text
-				return TurnResult{StopReason: "end_turn"}, nil
-			},
-		}, nil
+	rt2 := newPromptRuntime(func(_ context.Context, cfg SessionConfig, text string) (TurnResult, error) {
+		revivedCh <- cfg.WorkerName + "|" + cfg.ResumeSessionID + "|" + text
+		return TurnResult{StopReason: "end_turn"}, nil
 	})
 	coord2 := openCoord(rt2)
 	st2 := coord2.Store()
@@ -1872,23 +1837,16 @@ func TestStoppedAndQuotaExhaustedReviveOnDirectMentionOnly(t *testing.T) {
 	var stoppedTurns atomic.Int32
 	var quotaTurns atomic.Int32
 
-	rt := newScriptedRuntime(func(ctx context.Context, cfg SessionConfig) (WorkerSession, error) {
-		return &scriptedSession{
-			id:       nonEmpty(cfg.ResumeSessionID, "sess-"+cfg.WorkerName),
-			driver:   cfg.Profile.Agent,
-			resumeID: cfg.ResumeSessionID,
-			onPrompt: func(ctx context.Context, text string, s *scriptedSession) (TurnResult, error) {
-				if cfg.WorkerName == "w-quota" {
-					quotaTurns.Add(1)
-					if failQuota.CompareAndSwap(true, false) {
-						return TurnResult{}, protocol.NewError(protocol.ErrQuotaExhausted, "quota depleted")
-					}
-					return TurnResult{StopReason: "end_turn"}, nil
-				}
-				stoppedTurns.Add(1)
-				return TurnResult{StopReason: "end_turn"}, nil
-			},
-		}, nil
+	rt := newPromptRuntime(func(_ context.Context, cfg SessionConfig, _ string) (TurnResult, error) {
+		if cfg.WorkerName == "w-quota" {
+			quotaTurns.Add(1)
+			if failQuota.CompareAndSwap(true, false) {
+				return TurnResult{}, protocol.NewError(protocol.ErrQuotaExhausted, "quota depleted")
+			}
+			return TurnResult{StopReason: "end_turn"}, nil
+		}
+		stoppedTurns.Add(1)
+		return TurnResult{StopReason: "end_turn"}, nil
 	})
 	coord, repoDir, _ := newTestCoordinator(t, rt, nil, -1)
 

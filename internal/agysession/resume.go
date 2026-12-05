@@ -222,11 +222,7 @@ func transcriptShowsUserHistory(ctx context.Context, file io.Reader) (bool, Resu
 		}
 		// Decode only the event envelope. Fields containing conversation
 		// text and tool data are skipped, even in very long records.
-		var event struct {
-			StepIndex *int   `json:"step_index"`
-			Type      string `json:"type"`
-			Source    string `json:"source"`
-		}
+		var event transcriptRecord
 		if json.Unmarshal(line, &event) == nil && event.StepIndex != nil && *event.StepIndex >= 0 &&
 			event.Type == "USER_INPUT" && event.Source == "USER_EXPLICIT" {
 			return true, ""

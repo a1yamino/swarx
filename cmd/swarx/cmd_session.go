@@ -40,7 +40,7 @@ func (a *invocation) cmdSession(ctx context.Context, args []string) int {
 	case "hook-status":
 		return a.cmdSessionHookStatus(rest)
 	default:
-		return a.fail(protocol.Errorf(protocol.ErrInvalidArgument, "unknown session subcommand %q (expected bind, clear, hook, hook-install, hook-uninstall, or hook-status)", sub))
+		return a.failArg("unknown session subcommand %q (expected bind, clear, hook, hook-install, hook-uninstall, or hook-status)", sub)
 	}
 }
 
@@ -87,21 +87,19 @@ func (a *invocation) cmdSessionBind(ctx context.Context, args []string) int {
 	}
 
 	taskID = resolveTaskIDFlag(taskID)
-	if ptyID == "" {
-		ptyID = strings.TrimSpace(os.Getenv("SWARX_PTY_SESSION_ID"))
-	}
+	ptyID = firstNonEmpty(ptyID, os.Getenv("SWARX_PTY_SESSION_ID"))
 	provider = strings.TrimSpace(provider)
 	externalID = strings.TrimSpace(externalID)
 	cwd = strings.TrimSpace(cwd)
 
-	if ifManaged && (taskID == "" || strings.TrimSpace(firstNonEmpty(a.socketPath, os.Getenv(client.EnvSocketPath))) == "") {
+	if ifManaged && (taskID == "" || firstNonEmpty(a.socketPath, os.Getenv(client.EnvSocketPath)) == "") {
 		return a.succeed(map[string]any{"skipped": true, "reason": "not_managed"}, func(io.Writer) {})
 	}
 	if taskID == "" {
-		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--task is required (or set SWARX_TASK_ID)"))
+		return a.failArg("--task is required (or set SWARX_TASK_ID)")
 	}
-	if provider == "" {
-		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--provider is required"))
+	if code, ok := a.requireNonEmpty("provider", provider); !ok {
+		return code
 	}
 
 	resumeArgv := cleanArgv(fs.Args())
@@ -130,7 +128,7 @@ func (a *invocation) cmdSessionClear(ctx context.Context, args []string) int {
 	}
 	taskID = resolveTaskIDFlag(taskID)
 	if taskID == "" {
-		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--task is required (or set SWARX_TASK_ID)"))
+		return a.failArg("--task is required (or set SWARX_TASK_ID)")
 	}
 
 	if err := a.client().ClearTaskSessionBinding(ctx, taskID); err != nil {
@@ -172,19 +170,13 @@ func (a *invocation) cmdSessionHook(ctx context.Context, args []string) int {
 	}
 	provider = strings.TrimSpace(provider)
 	if provider == "" {
-		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "provider is required (usage: swarx session hook <provider> [-- <resume template...>])"))
+		return a.failArg("provider is required (usage: swarx session hook <provider> [-- <resume template...>])")
 	}
 
 	taskID = resolveTaskIDFlag(taskID)
-	if strings.TrimSpace(tabID) == "" {
-		tabID = strings.TrimSpace(os.Getenv("SWARX_TAB_ID"))
-	} else {
-		tabID = strings.TrimSpace(tabID)
-	}
-	socketPath := strings.TrimSpace(firstNonEmpty(a.socketPath, os.Getenv(client.EnvSocketPath)))
-	if ptyID == "" {
-		ptyID = strings.TrimSpace(os.Getenv("SWARX_PTY_SESSION_ID"))
-	}
+	tabID = firstNonEmpty(tabID, os.Getenv("SWARX_TAB_ID"))
+	socketPath := firstNonEmpty(a.socketPath, os.Getenv(client.EnvSocketPath))
+	ptyID = firstNonEmpty(ptyID, os.Getenv("SWARX_PTY_SESSION_ID"))
 	if (taskID == "" && tabID == "" && ptyID == "") || socketPath == "" {
 		// Outside a Swarx-managed terminal: no-op immediately without blocking stdin or network.
 		return 0
@@ -201,7 +193,6 @@ func (a *invocation) cmdSessionHook(ctx context.Context, args []string) int {
 	hookGlobals.socketPath = socketPath
 	hookGlobals.noAutoStart = true
 	cli := a.openClient(hookGlobals, func(opts *client.Options) {
-		opts.DisableAutoStart = true
 		opts.RequestTimeout = hookReportTimeout
 	})
 
@@ -268,20 +259,13 @@ type genericHookPayload struct {
 
 func parseGenericHookPayload(raw []byte) (genericHookPayload, bool) {
 	var fields map[string]any
-	if len(strings.TrimSpace(string(raw))) == 0 {
-		return genericHookPayload{}, false
-	}
 	if err := json.Unmarshal(raw, &fields); err != nil || len(fields) == 0 {
 		return genericHookPayload{}, false
 	}
 	strField := func(keys ...string) string {
 		for _, k := range keys {
-			if v, ok := fields[k]; ok {
-				if s, ok := v.(string); ok {
-					if trimmed := strings.TrimSpace(s); trimmed != "" {
-						return trimmed
-					}
-				}
+			if s, _ := fields[k].(string); strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
 			}
 		}
 		return ""
@@ -326,17 +310,11 @@ func buildHookResumeArgv(provider, sessionID, cwd string, templateArgv []string)
 }
 
 func cleanArgv(args []string) []string {
-	if len(args) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(args))
+	var out []string
 	for _, arg := range args {
 		if arg != "" {
 			out = append(out, arg)
 		}
-	}
-	if len(out) == 0 {
-		return nil
 	}
 	return out
 }
@@ -395,12 +373,8 @@ func (a *invocation) cmdSessionHookStatus(args []string) int {
 	}
 	return a.succeed(map[string]any{"providers": statuses}, func(w io.Writer) {
 		for _, st := range statuses {
-			state := "not_installed"
-			if st.HookInstalled {
-				state = "installed"
-			}
 			fmt.Fprintf(w, "%s: hook=%s binary=%v config_dir=%v (%s)\n",
-				st.Provider, state, st.BinaryInstalled, st.ConfigDirExists, st.ConfigPath)
+				st.Provider, labelIf(st.HookInstalled, "installed", "not_installed"), st.BinaryInstalled, st.ConfigDirExists, st.ConfigPath)
 		}
 	})
 }

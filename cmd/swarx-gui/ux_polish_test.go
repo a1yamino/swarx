@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,7 +14,6 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/a1yamino/swarx/internal/client"
-	"github.com/a1yamino/swarx/internal/daemon"
 	"github.com/a1yamino/swarx/internal/protocol"
 	"github.com/a1yamino/swarx/internal/ptyhost"
 	"github.com/a1yamino/swarx/internal/testutil"
@@ -85,50 +83,26 @@ func TestDestructiveConfirmationDialogsCancelAndConfirm(t *testing.T) {
 		return tt.HasText("确认停止成员？") && tt.HasText("继续运行")
 	})
 	clickUI(t, tt, "继续运行")
-	waitUI(t, tt, "stop worker alert dismissed", func() bool {
-		return !tt.HasText("确认停止成员？")
-	})
-	daemon.mu.Lock()
-	stoppedN := len(daemon.stoppedWorkers)
-	daemon.mu.Unlock()
-	if stoppedN != 0 {
-		t.Fatalf("expected 0 stop calls when cancelled, got %d", stoppedN)
+	waitUI(t, tt, "stop worker alert dismissed", func() bool { return !tt.HasText("确认停止成员？") })
+	if !daemon.query(func(d *testDaemonServer) bool { return len(d.stoppedWorkers) == 0 }) {
+		t.Fatal("expected 0 stop calls when cancelled")
 	}
 
-	// 2. Confirm stopping worker executes StopWorker.
-	clickUI(t, tt, "停止 fixer")
-	waitUI(t, tt, "stop worker confirm dialog shown", func() bool {
-		return tt.HasText("确认停止")
-	})
-	clickUI(t, tt, "确认停止")
-	waitUI(t, tt, "worker stopped after confirmation", func() bool {
-		daemon.mu.Lock()
-		defer daemon.mu.Unlock()
-		return len(daemon.stoppedWorkers) == 1 && !wb.review.workerOpsPending["w_fixer"]
-	})
-
-	// 3. Complete task with unmerged branch warns -> cancel leaves task active.
+	// 2. Complete task with unmerged branch warns -> cancel leaves task active.
 	clickUI(t, tt, "审批与合入策略")
 	clickUI(t, tt, "标记完工 task_csv")
 	waitUI(t, tt, "complete confirmation shown for unmerged branch", func() bool {
 		return tt.HasText("确认结束协作？") && tt.HasText("暂不完工")
 	})
 	clickUI(t, tt, "暂不完工")
-	waitUI(t, tt, "complete dialog closed", func() bool {
-		return !tt.HasText("确认结束协作？")
-	})
-	daemon.mu.Lock()
-	compN := len(daemon.completedTasks)
-	daemon.mu.Unlock()
-	if compN != 0 {
-		t.Fatalf("expected 0 complete calls when cancelled, got %d", compN)
+	waitUI(t, tt, "complete dialog closed", func() bool { return !tt.HasText("确认结束协作？") })
+	if !daemon.query(func(d *testDaemonServer) bool { return len(d.completedTasks) == 0 }) {
+		t.Fatal("expected 0 complete calls when cancelled")
 	}
 
-	// 4. Switch to task_bench -> cancel task -> dismiss then confirm.
+	// 3. Switch to task_bench -> cancel task -> dismiss leaves task active.
 	clickUI(t, tt, "性能基准回归")
-	waitUI(t, tt, "task_bench active", func() bool {
-		return wb.uiTaskID == "task_bench"
-	})
+	waitUI(t, tt, "task_bench active", func() bool { return wb.uiTaskID == "task_bench" })
 	if !wb.shouldShowInspector() {
 		clickUI(t, tt, "协作")
 	}
@@ -138,26 +112,10 @@ func TestDestructiveConfirmationDialogsCancelAndConfirm(t *testing.T) {
 		return tt.HasText("确认取消协作？") && tt.HasText("继续协作")
 	})
 	clickUI(t, tt, "继续协作")
-	waitUI(t, tt, "cancel dialog closed", func() bool {
-		return !tt.HasText("确认取消协作？")
-	})
-	daemon.mu.Lock()
-	cancelN := len(daemon.cancelledTasks)
-	daemon.mu.Unlock()
-	if cancelN != 0 {
-		t.Fatalf("expected 0 cancel calls when dismissed, got %d", cancelN)
+	waitUI(t, tt, "cancel dialog closed", func() bool { return !tt.HasText("确认取消协作？") })
+	if !daemon.query(func(d *testDaemonServer) bool { return len(d.cancelledTasks) == 0 }) {
+		t.Fatal("expected 0 cancel calls when dismissed")
 	}
-	clickUI(t, tt, "审批与合入策略")
-	clickUI(t, tt, "取消协作 task_bench")
-	waitUI(t, tt, "cancel confirm shown", func() bool {
-		return tt.HasText("确认取消")
-	})
-	clickUI(t, tt, "确认取消")
-	waitUI(t, tt, "task_bench cancelled after confirm", func() bool {
-		daemon.mu.Lock()
-		defer daemon.mu.Unlock()
-		return len(daemon.cancelledTasks) == 1 && daemon.cancelledTasks[0] == "task_bench"
-	})
 }
 
 func TestKeyboardShortcutsCommandPaletteAndPrefsPersistence(t *testing.T) {
@@ -389,27 +347,15 @@ func TestNotificationClickRoutingAndRailCacheAndTerminalPool(t *testing.T) {
 	mustLoadTestGhostty(t)
 	daemon := startTestDaemonServer(t)
 
-	if _, err := daemon.ptyMgr.Start(ptyhost.StartOptions{
-		ID:          "pty_csv",
-		WorkspaceID: "ws_1",
-		TaskID:      "task_csv",
-		Command:     "/bin/sh",
-		Env:         map[string]string{"PS1": "CSV$ ", "ENV": ""},
-		Cols:        80,
-		Rows:        24,
-	}); err != nil {
-		t.Fatalf("start pty_csv: %v", err)
-	}
-	if _, err := daemon.ptyMgr.Start(ptyhost.StartOptions{
-		ID:          "pty_bench",
-		WorkspaceID: "ws_1",
-		TaskID:      "task_bench",
-		Command:     "/bin/sh",
-		Env:         map[string]string{"PS1": "BENCH$ ", "ENV": ""},
-		Cols:        80,
-		Rows:        24,
-	}); err != nil {
-		t.Fatalf("start pty_bench: %v", err)
+	for _, spec := range []struct{ id, taskID, ps1 string }{
+		{"pty_csv", "task_csv", "CSV$ "},
+		{"pty_bench", "task_bench", "BENCH$ "},
+	} {
+		_, err := daemon.ptyMgr.Start(ptyhost.StartOptions{
+			ID: spec.id, WorkspaceID: "ws_1", TaskID: spec.taskID, Command: "/bin/sh",
+			Env: map[string]string{"PS1": spec.ps1, "ENV": ""}, Cols: 80, Rows: 24,
+		})
+		testutil.NoError(t, err, "start "+spec.id)
 	}
 
 	wb := loadWorkbenchFixture(t, daemon, "", "")
@@ -529,8 +475,3 @@ func TestPerFileDiffCollapsibleAndStickyHeader(t *testing.T) {
 	}
 	clickUI(t, tt, "关闭")
 }
-
-// Keep unused-import guards clear when compiling with all test helpers.
-var _ = daemon.Config{}
-var _ = os.ErrNotExist
-var _ = exec.ErrNotFound

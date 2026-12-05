@@ -16,22 +16,22 @@ type projectDiffState struct {
 	err       error
 }
 
+func (w *Workbench) workspaceByID(id string) (protocol.Workspace, bool) {
+	if i := slices.IndexFunc(w.uiWorkspaces, func(ws protocol.Workspace) bool { return ws.ID == id }); i >= 0 {
+		return w.uiWorkspaces[i], true
+	}
+	return protocol.Workspace{}, false
+}
+
 func (w *Workbench) inspectorWorkspace() protocol.Workspace {
 	if tab := w.activeAgentTab(); tab != nil {
-		if i := slices.IndexFunc(w.uiWorkspaces, func(ws protocol.Workspace) bool { return ws.ID == tab.WorkspaceID }); i >= 0 {
-			return w.uiWorkspaces[i]
-		}
-		return protocol.Workspace{}
+		ws, _ := w.workspaceByID(tab.WorkspaceID)
+		return ws
 	}
 	if w.uiTaskID != "" {
-		for _, task := range w.uiTasks {
-			if task.ID == w.uiTaskID {
-				for _, ws := range w.uiWorkspaces {
-					if ws.ID == task.WorkspaceID {
-						return ws
-					}
-				}
-				break
+		if i := slices.IndexFunc(w.uiTasks, func(task protocol.Task) bool { return task.ID == w.uiTaskID }); i >= 0 {
+			if ws, ok := w.workspaceByID(w.uiTasks[i].WorkspaceID); ok {
+				return ws
 			}
 		}
 		if w.uiSnap != nil && w.uiSnap.Task.ID == w.uiTaskID {
@@ -40,11 +40,10 @@ func (w *Workbench) inspectorWorkspace() protocol.Workspace {
 		return protocol.Workspace{}
 	}
 	for _, dir := range []string{w.selectedWorkspace, w.workspaceDir} {
-		if dir == "" {
-			continue
-		}
-		if i := slices.IndexFunc(w.uiWorkspaces, func(ws protocol.Workspace) bool { return ws.RootPath == dir }); i >= 0 {
-			return w.uiWorkspaces[i]
+		if dir != "" {
+			if i := slices.IndexFunc(w.uiWorkspaces, func(ws protocol.Workspace) bool { return ws.RootPath == dir }); i >= 0 {
+				return w.uiWorkspaces[i]
+			}
 		}
 	}
 	if len(w.uiWorkspaces) == 1 {
@@ -117,10 +116,7 @@ func (w *Workbench) renderProjectPanel(c *ui.Context, p swarxPalette) {
 		case state.err != nil:
 			swarxEmptyState(c, p, iconTabDiff, "读取项目 Diff 失败", state.err.Error(), nil)
 		case state.response == nil:
-			ui.Row(c).Padding(10, 12).Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Spinner(c)
-				ui.Text(c, "正在读取项目 Diff…").FontSize(11.5).TextColor(t.TextMuted)
-			})
+			swarxLoadingRow(c, "正在读取项目 Diff…")
 		case !state.response.IsGit:
 			swarxEmptyState(c, p, iconGitBranch, "当前项目不是 Git 工作树", state.workspace.RootPath, nil)
 		default:

@@ -153,11 +153,11 @@ func loadTaskBoard(ctx context.Context, db rowQuerier, taskID string) ([]protoco
 }
 
 func (s *Store) appendBoardPost(ctx context.Context, post protocol.BoardPost, beforeInsert func(*sql.Conn, *protocol.BoardPost) error) (protocol.BoardPost, error) {
-	if strings.TrimSpace(post.TaskID) == "" {
-		return protocol.BoardPost{}, protocol.NewError(protocol.ErrInvalidArgument, "board post task_id is required")
+	if err := requireNonEmpty(post.TaskID, "board post task_id is required"); err != nil {
+		return protocol.BoardPost{}, err
 	}
-	if strings.TrimSpace(post.AuthorID) == "" {
-		return protocol.BoardPost{}, protocol.NewError(protocol.ErrInvalidArgument, "board post author_id is required")
+	if err := requireNonEmpty(post.AuthorID, "board post author_id is required"); err != nil {
+		return protocol.BoardPost{}, err
 	}
 	if !post.Kind.Valid() {
 		return protocol.BoardPost{}, protocol.Errorf(protocol.ErrInvalidArgument, "invalid board post kind %q", post.Kind)
@@ -232,13 +232,26 @@ func (s *Store) RevokeWorkerVerification(ctx context.Context, taskID, workerID s
 const boardPostColumns = "id, task_id, seq, author_id, kind, recipients_json, ref_sha, body, metadata_json, created_at"
 const boardPostSelect = "SELECT " + boardPostColumns + " FROM board_posts"
 
+// WorkerAssignmentID identifies the immutable spawn brief. General board posts
+// receive independently generated IDs, even if they have the same author and recipients.
+func WorkerAssignmentID(workerID string) string { return "post_assignment_" + workerID }
+
+func (s *Store) WorkerVerifyPaths(ctx context.Context, taskID, workerID string) ([]string, error) {
+	var raw sql.NullString
+	err := s.db.QueryRowContext(ctx, `SELECT json_extract(metadata_json,'$.verify_paths') FROM board_posts
+WHERE id=? AND task_id=? AND author_id=? AND kind=?`, WorkerAssignmentID(workerID), taskID, protocol.MemberLead, protocol.PostBrief).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && !raw.Valid) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return unmarshalStringSlice(raw.String)
+}
+
 func (s *Store) GetBoardPost(ctx context.Context, taskID string, seq int64) (protocol.BoardPost, error) {
 	row := s.db.QueryRowContext(ctx, boardPostSelect+" WHERE task_id = ? AND seq = ?", taskID, seq)
-	post, err := scanBoardPost(row)
-	if err != nil {
-		return protocol.BoardPost{}, mapNotFound(err, "board_post", fmt.Sprintf("%s#%d", taskID, seq))
-	}
-	return post, nil
+	return scanExisting(row, scanBoardPost, "board_post", fmt.Sprintf("%s#%d", taskID, seq))
 }
 
 // ListBoardPosts returns board posts for taskID with seq > sinceSeq in
@@ -299,14 +312,13 @@ func (s *Store) LatestBoardSeq(ctx context.Context, taskID string) (int64, error
 
 func scanBoardPost(sc scanner) (protocol.BoardPost, error) {
 	var p protocol.BoardPost
-	var kindRaw, recipRaw, metaRaw, createdRaw string
+	var recipRaw, metaRaw, createdRaw string
 	if err := sc.Scan(
-		&p.ID, &p.TaskID, &p.Seq, &p.AuthorID, &kindRaw,
+		&p.ID, &p.TaskID, &p.Seq, &p.AuthorID, &p.Kind,
 		&recipRaw, &p.RefSHA, &p.Body, &metaRaw, &createdRaw,
 	); err != nil {
 		return protocol.BoardPost{}, err
 	}
-	p.Kind = protocol.PostKind(kindRaw)
 	var err error
 	if p.Recipients, err = unmarshalStringSlice(recipRaw); err != nil {
 		return protocol.BoardPost{}, err
@@ -399,30 +411,21 @@ func (s *Store) ListUnreadPosts(ctx context.Context, taskID, memberID string) ([
 	return s.ListBoardPosts(ctx, taskID, cur.LastReadSeq, 0)
 }
 
-// ListUnprocessedPosts returns all posts in taskID with
-// seq > member's last_processed_seq.
-func (s *Store) ListUnprocessedPosts(ctx context.Context, taskID, memberID string) ([]protocol.BoardPost, error) {
-	cur, err := s.GetMemberCursor(ctx, taskID, memberID)
-	if err != nil {
-		return nil, err
-	}
-	return s.ListBoardPosts(ctx, taskID, cur.LastProcessedSeq, 0)
-}
-
 // ListUnprocessedAddressedPosts returns posts with seq > last_processed_seq
 // authored by someone else and explicitly addressed to memberID or "all".
 // This is the exact wakeup query that prevents duplicate member wakeups.
 func (s *Store) ListUnprocessedAddressedPosts(ctx context.Context, taskID, memberID string) ([]protocol.BoardPost, error) {
-	posts, err := s.ListUnprocessedPosts(ctx, taskID, memberID)
+	cur, err := s.GetMemberCursor(ctx, taskID, memberID)
+	if err != nil {
+		return nil, err
+	}
+	posts, err := s.ListBoardPosts(ctx, taskID, cur.LastProcessedSeq, 0)
 	if err != nil {
 		return nil, err
 	}
 	var matched []protocol.BoardPost
 	for _, p := range posts {
-		if p.AuthorID == memberID {
-			continue
-		}
-		if isAddressedTo(p.Recipients, memberID) {
+		if p.AuthorID != memberID && isAddressedTo(p.Recipients, memberID) {
 			matched = append(matched, p)
 		}
 	}
@@ -453,11 +456,8 @@ func (s *Store) CreatePermissionRequest(ctx context.Context, req protocol.Permis
 	if req.ID == "" {
 		req.ID = generateID("perm")
 	}
-	if req.Decision == "" {
-		req.Decision = protocol.DecisionPending
-	}
-	if !req.Decision.Valid() {
-		return protocol.PermissionRequest{}, protocol.Errorf(protocol.ErrInvalidArgument, "invalid decision %q", req.Decision)
+	if err := defaultEnum(&req.Decision, protocol.DecisionPending, "decision"); err != nil {
+		return protocol.PermissionRequest{}, err
 	}
 	if req.Decision.Resolved() {
 		if !req.DecidedBy.Valid() {
@@ -490,7 +490,7 @@ func (s *Store) CreatePermissionRequest(ctx context.Context, req protocol.Permis
 	err := s.execWrite(ctx, "INSERT INTO permission_requests("+permissionRequestColumns+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 		req.ID, req.TaskID, req.WorkerID, req.ToolName, req.CommandOrPath, rawParams,
 		req.MatchedRule, string(req.Decision), string(req.DecidedBy),
-		boolToInt(req.NonDelegable), req.Reason, formatTime(req.CreatedAt), resolvedRaw)
+		req.NonDelegable, req.Reason, formatTime(req.CreatedAt), resolvedRaw)
 	if err != nil {
 		return protocol.PermissionRequest{}, err
 	}
@@ -579,31 +579,23 @@ WHERE id = ? AND decision = ?`,
 
 func scanPermissionRequest(sc scanner) (protocol.PermissionRequest, error) {
 	var r protocol.PermissionRequest
-	var rawParams, decisionRaw, decidedByRaw, createdRaw string
-	var nonDelegable int
+	var rawParams, createdRaw string
 	var resolvedRaw sql.NullString
 	if err := sc.Scan(
 		&r.ID, &r.TaskID, &r.WorkerID, &r.ToolName, &r.CommandOrPath, &rawParams,
-		&r.MatchedRule, &decisionRaw, &decidedByRaw, &nonDelegable, &r.Reason, &createdRaw, &resolvedRaw,
+		&r.MatchedRule, &r.Decision, &r.DecidedBy, &r.NonDelegable, &r.Reason, &createdRaw, &resolvedRaw,
 	); err != nil {
 		return protocol.PermissionRequest{}, err
 	}
 	if rawParams != "" {
 		r.RawParams = json.RawMessage(rawParams)
 	}
-	r.Decision = protocol.Decision(decisionRaw)
-	r.DecidedBy = protocol.DecidedBy(decidedByRaw)
-	r.NonDelegable = nonDelegable != 0
 	var err error
 	if r.CreatedAt, err = parseTime(createdRaw); err != nil {
 		return protocol.PermissionRequest{}, err
 	}
-	if resolvedRaw.Valid && resolvedRaw.String != "" {
-		ts, err := parseTime(resolvedRaw.String)
-		if err != nil {
-			return protocol.PermissionRequest{}, err
-		}
-		r.ResolvedAt = &ts
+	if r.ResolvedAt, err = parseOptionalTime(resolvedRaw.String); err != nil {
+		return protocol.PermissionRequest{}, err
 	}
 	return r, nil
 }
@@ -615,9 +607,7 @@ func (s *Store) UpsertWaitingMerge(ctx context.Context, taskID string, info prot
 	if strings.TrimSpace(taskID) == "" || strings.TrimSpace(info.WorkerID) == "" {
 		return protocol.NewError(protocol.ErrInvalidArgument, "waiting_merge requires task_id and worker_id")
 	}
-	conflictedJSON := encodeStringSlice(info.ConflictedFiles)
-	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		_, err := conn.ExecContext(ctx, `
+	return s.execWrite(ctx, `
 INSERT INTO waiting_merges(
 	task_id, worker_id, worker_name, branch_name, base_sha, head_sha,
 	reason, conflicted_json, message, updated_at
@@ -631,18 +621,14 @@ ON CONFLICT(task_id, worker_id) DO UPDATE SET
 	conflicted_json = excluded.conflicted_json,
 	message = excluded.message,
 	updated_at = excluded.updated_at`,
-			taskID, info.WorkerID, info.WorkerName, info.BranchName, info.BaseSHA, info.HeadSHA,
-			info.Reason, conflictedJSON, info.Message, formatTime(time.Now().UTC()),
-		)
-		return err
-	})
+		taskID, info.WorkerID, info.WorkerName, info.BranchName, info.BaseSHA, info.HeadSHA,
+		info.Reason, encodeStringSlice(info.ConflictedFiles), info.Message, formatTime(time.Now().UTC()),
+	)
 }
 
 // DeleteWaitingMerge removes the merge pause record for a single worker in a task.
 func (s *Store) DeleteWaitingMerge(ctx context.Context, taskID, workerID string) error {
-	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		return deleteWaitingMerge(ctx, conn, taskID, workerID)
-	})
+	return s.execWrite(ctx, "DELETE FROM waiting_merges WHERE task_id = ? AND worker_id = ?", taskID, workerID)
 }
 
 func deleteWaitingMerge(ctx context.Context, conn *sql.Conn, taskID, workerID string) error {

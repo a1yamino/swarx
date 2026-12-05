@@ -19,7 +19,6 @@ const (
 	CodeInvalidRequest = -32600
 	CodeMethodNotFound = -32601
 	CodeInvalidParams  = -32602
-	CodeInternalError  = -32603
 	// CodeForbidden indicates a hard-rejected privilege boundary violation
 	// (such as invoking a swarm_* tool or spoofing identity in worker mode).
 	CodeForbidden = -32003
@@ -118,13 +117,4 @@ type TextContent struct {
 type CancelledParams struct {
 	RequestID json.RawMessage `json:"requestId"`
 	Reason    string          `json:"reason,omitempty"`
-}
-
-func supportedProtocolVersion(requested string) string {
-	switch requested {
-	case "2024-11-05", "2025-03-26", "2025-06-18":
-		return requested
-	default:
-		return DefaultProtocolVersion
-	}
 }

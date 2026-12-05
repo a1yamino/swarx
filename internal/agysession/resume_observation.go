@@ -34,6 +34,8 @@ const nativeLogReadLimit = 1 << 20
 const nativeLogHeader = `^I[0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]+ +[0-9]+ [^\] ]+\.go:[0-9]+\] `
 
 var (
+	bootMarker   = []byte("Starting language server process with pid ")
+	redrawMarker = []byte("Full redraw completed (RerenderAll)")
 	nativeBoot   = regexp.MustCompile(nativeLogHeader + `Starting language server process with pid ([0-9]+)\s*$`)
 	nativeRedraw = regexp.MustCompile(nativeLogHeader + `Full redraw completed \(RerenderAll\) for conversation ([^\s]*) \(epoch [0-9]+, items ([0-9]+)\) in [^\s]+\s*$`)
 )
@@ -42,7 +44,7 @@ var (
 // An empty dataDir uses AGY's normal CLI data directory. A caller-specified logFile
 // must be resolved against the launch cwd first. No log is created or redirected.
 func BeginResumeObservation(dataDir, conversationID, logFile string) (*ResumeObservation, error) {
-	if conversationID == "" || strings.ContainsAny(conversationID, " \t\r\n/\\") {
+	if !validConversationID(conversationID) || strings.ContainsAny(conversationID, " \t") {
 		return nil, errors.New("invalid AGY conversation ID for resume observation")
 	}
 	o := &ResumeObservation{conversationID: conversationID, logFile: logFile, cursors: make(map[string]*nativeLogCursor)}
@@ -51,21 +53,19 @@ func BeginResumeObservation(dataDir, conversationID, logFile string) (*ResumeObs
 			return nil, errors.New("AGY resume log path must be absolute")
 		}
 	} else {
-		if dataDir != "" && !filepath.IsAbs(dataDir) {
-			return nil, errors.New("AGY data directory must be absolute")
-		}
 		if dataDir == "" {
 			home, err := os.UserHomeDir()
 			if err != nil {
 				return nil, err
 			}
 			dataDir = filepath.Join(home, ".gemini", "antigravity-cli")
+		} else if !filepath.IsAbs(dataDir) {
+			return nil, errors.New("AGY data directory must be absolute")
 		}
 		o.dir = filepath.Join(dataDir, "log")
 	}
 	var err error
-	o.prior, err = o.logFiles()
-	if err != nil {
+	if o.prior, err = o.logFiles(); err != nil {
 		return nil, err
 	}
 	return o, nil
@@ -75,10 +75,10 @@ func (o *ResumeObservation) logFiles() (map[string]os.FileInfo, error) {
 	files := make(map[string]os.FileInfo)
 	if o.logFile != "" {
 		fi, err := os.Lstat(o.logFile)
-		if errors.Is(err, os.ErrNotExist) {
-			return files, nil
-		}
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return files, nil
+			}
 			return nil, err
 		}
 		if fi.Mode().IsRegular() {
@@ -87,10 +87,10 @@ func (o *ResumeObservation) logFiles() (map[string]os.FileInfo, error) {
 		return files, nil
 	}
 	entries, err := os.ReadDir(o.dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return files, nil
-	}
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return files, nil
+		}
 		return nil, err
 	}
 	for _, entry := range entries {
@@ -108,14 +108,11 @@ func (o *ResumeObservation) logFiles() (map[string]os.FileInfo, error) {
 			files[path] = nil
 			continue
 		}
-		fi, err := entry.Info()
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
+		if fi, err := entry.Info(); err == nil {
+			files[path] = fi
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
-		files[path] = fi
 	}
 	return files, nil
 }
@@ -244,32 +241,25 @@ func (c *nativeLogCursor) read(name string, size int64, pid int, id string) {
 			c.skipLine = false
 			continue
 		}
-		if bytes.Contains(line, []byte("Starting language server process with pid ")) {
+		if bytes.Contains(line, bootMarker) {
 			if m := nativeBoot.FindSubmatch(line); m != nil {
-				owner, err := strconv.Atoi(string(m[1]))
-				if err != nil || owner != pid {
+				if owner, err := strconv.Atoi(string(m[1])); err != nil || owner != pid {
 					c.ambiguous = true
 					return
 				}
 				c.matchingPID = true
 			}
 		}
-		if !c.matchingPID || !bytes.Contains(line, []byte("Full redraw completed (RerenderAll)")) {
+		if !c.matchingPID || !bytes.Contains(line, redrawMarker) {
 			continue
 		}
-		m := nativeRedraw.FindSubmatch(line)
-		if m == nil {
-			continue
-		}
-		if string(m[1]) != id {
-			// An anonymous frame or a different live conversation does not confirm the target.
-			c.items, c.observed = 0, false
-			continue
-		}
-		n, err := strconv.Atoi(string(m[2]))
-		if err == nil {
-			c.items = n
-			c.observed = true
+		if m := nativeRedraw.FindSubmatch(line); m != nil {
+			if string(m[1]) != id {
+				// An anonymous frame or a different live conversation does not confirm the target.
+				c.items, c.observed = 0, false
+			} else if n, err := strconv.Atoi(string(m[2])); err == nil {
+				c.items, c.observed = n, true
+			}
 		}
 	}
 }

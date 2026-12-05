@@ -175,17 +175,8 @@ func (w *Workbench) TrayView(c *ui.Context) {
 				})
 			}
 			ui.Spacer(c)
-			escBtn := ui.ButtonBase(c.Key("tray-esc")).Label("关闭菜单栏浮层").
-				Padding(2, 6).Radius(5).Border(1, p.Hairline)
-			escBg := p.SurfaceSubtle
-			if escBtn.Pressed() {
-				escBg = t.SurfacePressed
-			} else if escBtn.Hovered() {
-				escBg = t.SurfaceHover
-			}
-			escBtn.Background(swarxAnimateColor(c, escBtn, "esc-bg", escBg))
-			swarxApplyPressScale(c, escBtn)
-			escBtn.Children(func() {
+			escBtn, _ := swarxInteractiveChip(c.Key("tray-esc"), p, "关闭菜单栏浮层", false)
+			escBtn.Padding(2, 6).Radius(5).Children(func() {
 				ui.Text(c, "Esc").Font("monospace").FontSize(10.5).TextColor(t.TextMuted).SingleLine()
 			})
 			if escBtn.Clicked() {
@@ -235,21 +226,7 @@ func (w *Workbench) TrayView(c *ui.Context) {
 			}
 			swarxLED(c, p, connLED)
 			ui.Text(c, connText).FontSize(10.5).TextColor(t.TextMuted).SingleLine().Grow(1)
-			openBtn := ui.ButtonBase(c.Key("tray-open-workbench")).Label("打开工作台").
-				Padding(2, 7).Gap(4).Radius(5)
-			openBg := ui.Transparent
-			if openBtn.Pressed() {
-				openBg = t.SurfacePressed
-			} else if openBtn.Hovered() {
-				openBg = t.SurfaceHover
-			}
-			openBtn.Background(swarxAnimateColor(c, openBtn, "open-wb-bg", openBg))
-			swarxApplyPressScale(c, openBtn)
-			openBtn.Children(func() {
-				ui.Icon(c, iconExternal).FontSize(11).TextColor(t.TextMuted)
-				ui.Text(c, "打开工作台").FontSize(11).FontWeight(500).TextColor(t.Text).SingleLine()
-			})
-			if openBtn.Clicked() {
+			if swarxIconLabel(c, swarxGhostButton(c.Key("tray-open-workbench"), p, "", false).Padding(2, 7).Radius(5), iconExternal, 11, "打开工作台", t.Text, 500).Clicked() {
 				w.openWorkbenchFromTray(trayWorkbenchTarget{})
 			}
 		})
@@ -362,14 +339,8 @@ func (w *Workbench) renderTrayClarifyCard(c *ui.Context, p swarxPalette, item tr
 
 func (w *Workbench) renderTrayMergeCard(c *ui.Context, p swarxPalette, item trayItem[protocol.MergeConflictInfo]) {
 	t := c.Theme()
-	hasConflict := len(item.value.ConflictedFiles) > 0 ||
-		item.value.Reason == "merge_conflict" ||
-		item.value.Reason == "dirty_worktree" ||
-		item.value.Reason == "sha_drift"
-	stripe := p.LEDAttention
-	if hasConflict {
-		stripe = p.LEDRedline
-	}
+	hasConflict := mergeHasConflict(item.value)
+	stripe := pickColor(hasConflict, p.LEDRedline, p.LEDAttention)
 	branchText := item.value.BranchName
 	if branchText == "" {
 		branchText = item.value.WorkerName

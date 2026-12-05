@@ -53,17 +53,15 @@ func (w *Workbench) requestDeleteAgentTab(tab protocol.AgentTab) {
 				w.setNotice(fmt.Sprintf("移除标签失败：%v", err))
 				return
 			}
-			w.mu.Lock()
-			w.store.removeAgentTab(tab.ID)
-			if w.store.activeTabID == tab.ID {
-				w.store.activeTabID = ""
-				if len(w.store.agentTabs) > 0 {
-					w.store.activeTabID = w.store.agentTabs[0].ID
-					w.store.activeTaskID = w.store.agentTabs[0].ActiveTaskID
+			w.mutateStore(func() {
+				w.store.removeAgentTab(tab.ID)
+				if w.store.activeTabID == tab.ID {
+					w.store.activeTabID = ""
+					if len(w.store.agentTabs) > 0 {
+						w.store.activeTabID, w.store.activeTaskID = w.store.agentTabs[0].ID, w.store.agentTabs[0].ActiveTaskID
+					}
 				}
-			}
-			w.store.bump()
-			w.mu.Unlock()
+			})
 			_ = w.RefreshAll(ctx)
 			w.setNotice("已移除标签 " + tab.Title)
 		})
@@ -87,10 +85,7 @@ func (w *Workbench) requestEndTerminal(tab protocol.AgentTab) {
 				w.setNotice(fmt.Sprintf("结束终端失败：%v", err))
 				return
 			}
-			w.mu.Lock()
-			w.store.upsertAgentTab(*updated)
-			w.store.bump()
-			w.mu.Unlock()
+			w.mutateStore(func() { w.store.upsertAgentTab(*updated) })
 			w.requestRedraw()
 		})
 	})
@@ -123,11 +118,8 @@ func (w *Workbench) plainTerminalDirectory(projectPath string) (string, error) {
 	var candidates []string
 	if tab := w.activeAgentTab(); tab != nil {
 		candidates = append(candidates, tab.Cwd)
-		for _, workspace := range w.uiWorkspaces {
-			if workspace.ID == tab.WorkspaceID {
-				candidates = append(candidates, workspace.RootPath)
-				break
-			}
+		if ws, ok := w.workspaceByID(tab.WorkspaceID); ok {
+			candidates = append(candidates, ws.RootPath)
 		}
 	}
 	if w.uiSnap != nil {
@@ -220,10 +212,7 @@ func (w *Workbench) createAndOpenAgentTab(ctx context.Context, req protocol.Crea
 		if cleanupErr := w.client.DeleteAgentTab(context.WithoutCancel(ctx), tab.ID); cleanupErr != nil {
 			return tab, fmt.Errorf("终端启动失败（%w），清理空标签失败：%v", err, cleanupErr)
 		}
-		w.mu.Lock()
-		w.store.removeAgentTab(tab.ID)
-		w.store.bump()
-		w.mu.Unlock()
+		w.mutateStore(func() { w.store.removeAgentTab(tab.ID) })
 		w.requestRedraw()
 		return nil, fmt.Errorf("终端启动失败：%w", err)
 	}

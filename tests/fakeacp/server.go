@@ -1,13 +1,9 @@
 // Package fakeacp provides a programmable, deterministic Fake ACP Server
 // built on github.com/coder/acp-go-sdk@v0.20.0.
-//
-// It supports both zero-overhead in-process pipe connections (via
-// NewPipeTransport) and real stdio-spawnable OS subprocess execution (via
-// ServeStdio and ./cmd/fakeacp) with persistent session state for true
-// cross-process `session/load` testing.
 package fakeacp
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,74 +25,37 @@ import (
 type Dialect string
 
 const (
-	// DialectAntigravity mimics `agy acp --stdio` (thought_level + CommandLine rawInput).
 	DialectAntigravity Dialect = "antigravity"
-	// DialectCodex mimics `codex-acp` (reasoning_effort + command/cwd rawInput).
-	DialectCodex Dialect = "codex"
-	// DialectNoThinking advertises only model config and omits thought_level.
-	DialectNoThinking Dialect = "no_thinking"
+	DialectCodex       Dialect = "codex"
+	DialectNoThinking  Dialect = "no_thinking"
 )
 
 // Scenario selects a built-in deterministic behavior for Prompt turns.
 type Scenario string
 
 const (
-	ScenarioNormalFix          Scenario = "normal_fix"
-	ScenarioVerifyFailThenPass Scenario = "verify_fail_then_pass"
-	ScenarioReworkEscalation   Scenario = "rework_escalation"
-	ScenarioPermissionBlock    Scenario = "permission_block"
-	ScenarioClarification      Scenario = "clarification"
-	ScenarioQuotaExhausted     Scenario = "quota_exhausted"
-	ScenarioSilentStall        Scenario = "silent_stall"
-	ScenarioScript             Scenario = "script"
+	ScenarioNormalFix       Scenario = "normal_fix"
+	ScenarioPermissionBlock Scenario = "permission_block"
+	ScenarioQuotaExhausted  Scenario = "quota_exhausted"
 )
 
-// TurnScript defines a JSON-serializable scripted turn for ScenarioScript.
-type TurnScript struct {
-	ThoughtChunks     []string          `json:"thought_chunks,omitempty"`
-	MessageChunks     []string          `json:"message_chunks,omitempty"`
-	FileEdits         map[string]string `json:"file_edits,omitempty"`
-	RequestPermission bool              `json:"request_permission,omitempty"`
-	PermissionTool    string            `json:"permission_tool,omitempty"`
-	PermissionCommand string            `json:"permission_command,omitempty"`
-	PermissionPath    string            `json:"permission_path,omitempty"`
-	DelayMS           int               `json:"delay_ms,omitempty"`
-	ErrorCode         int               `json:"error_code,omitempty"`
-	ErrorMessage      string            `json:"error_message,omitempty"`
-	StopReason        string            `json:"stop_reason,omitempty"`
-	EchoHistory       bool              `json:"echo_history,omitempty"`
-}
-
 // Config controls a Fake ACP Server's dialect, scenario, and failure injection.
-// All exported fields except OnTurn are JSON-serializable so the exact same
-// Config can drive both in-process and stdio-spawned tests.
 type Config struct {
-	Dialect               Dialect           `json:"dialect,omitempty"`
-	Scenario              Scenario          `json:"scenario,omitempty"`
-	AgentName             string            `json:"agent_name,omitempty"`
-	AgentVersion          string            `json:"agent_version,omitempty"`
-	DisableLoadSession    bool              `json:"disable_load_session,omitempty"`
-	InitialMode           string            `json:"initial_mode,omitempty"`
-	IgnoreModelChanges    bool              `json:"ignore_model_changes,omitempty"`
-	StateFile             string            `json:"state_file,omitempty"`
-	FailRounds            int               `json:"fail_rounds,omitempty"`
-	QuotaTurn             int               `json:"quota_turn,omitempty"`
-	QuotaMessage          string            `json:"quota_message,omitempty"`
-	StallTimeoutMS        int               `json:"stall_timeout_ms,omitempty"`
-	PermissionToolName    string            `json:"permission_tool_name,omitempty"`
-	PermissionCommand     string            `json:"permission_command,omitempty"`
-	PermissionCommandArgs []string          `json:"permission_command_args,omitempty"`
-	PermissionPath        string            `json:"permission_path,omitempty"`
-	ClarificationQuestion string            `json:"clarification_question,omitempty"`
-	ClarificationOptions  []string          `json:"clarification_options,omitempty"`
-	FileEdits             map[string]string `json:"file_edits,omitempty"`
-	Script                []TurnScript      `json:"script,omitempty"`
+	Dialect               Dialect  `json:"dialect,omitempty"`
+	Scenario              Scenario `json:"scenario,omitempty"`
+	DisableLoadSession    bool     `json:"disable_load_session,omitempty"`
+	InitialMode           string   `json:"initial_mode,omitempty"`
+	IgnoreModelChanges    bool     `json:"ignore_model_changes,omitempty"`
+	StateFile             string   `json:"state_file,omitempty"`
+	QuotaTurn             int      `json:"quota_turn,omitempty"`
+	PermissionToolName    string   `json:"permission_tool_name,omitempty"`
+	PermissionCommand     string   `json:"permission_command,omitempty"`
+	PermissionCommandArgs []string `json:"permission_command_args,omitempty"`
 
-	// OnTurn overrides built-in scenario handling in in-process tests.
 	OnTurn func(ctx context.Context, tc *TurnContext) (sdk.PromptResponse, error) `json:"-"`
 }
 
-// TurnContext gives custom OnTurn handlers access to the active session state
+// TurnContext gives custom OnTurn handlers access to active session state
 // and outbound ACP notifications / RequestPermission calls.
 type TurnContext struct {
 	SessionID  sdk.SessionId
@@ -109,8 +68,35 @@ type TurnContext struct {
 	Server     *Server
 }
 
-// SessionRecord captures durable session state for cross-process session/load
-// and test inspection.
+func (tc *TurnContext) SendMessage(ctx context.Context, text string) {
+	tc.Server.sendUpdate(ctx, tc.SessionID, sdk.UpdateAgentMessageText(text))
+}
+
+func (tc *TurnContext) SendThought(ctx context.Context, text string) {
+	tc.Server.sendUpdate(ctx, tc.SessionID, sdk.UpdateAgentThoughtText(text))
+}
+
+func (tc *TurnContext) SendToolCall(ctx context.Context, id, name string, kind sdk.ToolKind, title string, rawInput any) {
+	raw, _ := json.Marshal(rawInput)
+	tc.Server.sendToolStart(ctx, tc.SessionID, sdk.ToolCallId(id), name, kind, title, raw)
+}
+
+func (tc *TurnContext) RequestPermission(ctx context.Context, id, name string, kind sdk.ToolKind, title string, rawInput any) (sdk.RequestPermissionResponse, error) {
+	raw, _ := json.Marshal(rawInput)
+	return tc.Conn.RequestPermission(ctx, sdk.RequestPermissionRequest{
+		SessionId: tc.SessionID,
+		ToolCall: sdk.ToolCallUpdate{
+			ToolCallId: sdk.ToolCallId(id),
+			Name:       sdk.PatchSet(name),
+			Kind:       sdk.PatchSet(kind),
+			Title:      sdk.PatchSet(title),
+			RawInput:   sdk.PatchSet(json.RawMessage(raw)),
+		},
+		Options: defaultPermissionOptions(),
+	})
+}
+
+// SessionRecord captures durable session state for cross-process session/load.
 type SessionRecord struct {
 	ID                 string            `json:"id"`
 	Cwd                string            `json:"cwd"`
@@ -122,8 +108,7 @@ type SessionRecord struct {
 	PermissionOutcomes []string          `json:"permission_outcomes,omitempty"`
 }
 
-// SessionStore persists fake ACP sessions in memory and optionally to a JSON
-// StateFile so separate OS processes can share session history for session/load.
+// SessionStore persists fake ACP sessions in memory and optionally to a JSON StateFile.
 type SessionStore struct {
 	mu        sync.Mutex
 	stateFile string
@@ -131,7 +116,6 @@ type SessionStore struct {
 	nextSeq   uint64
 }
 
-// NewSessionStore creates a SessionStore optionally backed by stateFile.
 func NewSessionStore(stateFile string) *SessionStore {
 	st := &SessionStore{
 		stateFile: strings.TrimSpace(stateFile),
@@ -147,14 +131,12 @@ func (st *SessionStore) create(cwd string, defaults map[string]string, mcpNames 
 	st.loadFromDiskLocked()
 	st.nextSeq++
 	id := fmt.Sprintf("fake-sess-%d-%d", time.Now().UnixNano(), st.nextSeq)
-	cfgCopy := make(map[string]string, len(defaults))
-	maps.Copy(cfgCopy, defaults)
 	rec := &SessionRecord{
 		ID:             id,
 		Cwd:            cwd,
-		Config:         cfgCopy,
+		Config:         maps.Clone(defaults),
 		Mode:           "default",
-		MCPServerNames: append([]string(nil), mcpNames...),
+		MCPServerNames: slices.Clone(mcpNames),
 	}
 	st.sessions[id] = rec
 	st.saveToDiskLocked()
@@ -205,7 +187,7 @@ func (st *SessionStore) loadFromDiskLocked() {
 		return
 	}
 	var loaded map[string]*SessionRecord
-	if err := json.Unmarshal(data, &loaded); err == nil && loaded != nil {
+	if json.Unmarshal(data, &loaded) == nil && loaded != nil {
 		st.sessions = loaded
 	}
 }
@@ -215,13 +197,11 @@ func (st *SessionStore) saveToDiskLocked() {
 		return
 	}
 	_ = os.MkdirAll(filepath.Dir(st.stateFile), 0o755)
-	data, err := json.MarshalIndent(st.sessions, "", "  ")
-	if err != nil {
-		return
-	}
-	tmp := st.stateFile + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err == nil {
-		_ = os.Rename(tmp, st.stateFile)
+	if data, err := json.MarshalIndent(st.sessions, "", "  "); err == nil {
+		tmp := st.stateFile + ".tmp"
+		if os.WriteFile(tmp, data, 0o644) == nil {
+			_ = os.Rename(tmp, st.stateFile)
+		}
 	}
 }
 
@@ -230,11 +210,10 @@ func cloneRecord(r *SessionRecord) *SessionRecord {
 		return nil
 	}
 	cp := *r
-	cp.History = append([]string(nil), r.History...)
-	cp.MCPServerNames = append([]string(nil), r.MCPServerNames...)
-	cp.PermissionOutcomes = append([]string(nil), r.PermissionOutcomes...)
-	cp.Config = make(map[string]string, len(r.Config))
-	maps.Copy(cp.Config, r.Config)
+	cp.History = slices.Clone(r.History)
+	cp.MCPServerNames = slices.Clone(r.MCPServerNames)
+	cp.PermissionOutcomes = slices.Clone(r.PermissionOutcomes)
+	cp.Config = maps.Clone(r.Config)
 	return &cp
 }
 
@@ -252,21 +231,13 @@ type Server struct {
 	toolSeq atomic.Uint64
 }
 
-// NewServer constructs a Fake ACP Server with its own SessionStore (or backed
-// by cfg.StateFile if provided).
 func NewServer(cfg Config) *Server {
 	return NewServerWithStore(cfg, NewSessionStore(cfg.StateFile))
 }
 
-// NewServerWithStore constructs a Fake ACP Server sharing an explicit
-// SessionStore (useful for in-process cross-connection session/load tests).
 func NewServerWithStore(cfg Config, store *SessionStore) *Server {
-	if cfg.Dialect == "" {
-		cfg.Dialect = DialectAntigravity
-	}
-	if cfg.Scenario == "" {
-		cfg.Scenario = ScenarioNormalFix
-	}
+	cfg.Dialect = cmp.Or(cfg.Dialect, DialectAntigravity)
+	cfg.Scenario = cmp.Or(cfg.Scenario, ScenarioNormalFix)
 	if store == nil {
 		store = NewSessionStore(cfg.StateFile)
 	}
@@ -277,7 +248,6 @@ func NewServerWithStore(cfg Config, store *SessionStore) *Server {
 	}
 }
 
-// SetConnection binds the outbound AgentSideConnection.
 func (s *Server) SetConnection(conn *sdk.AgentSideConnection) {
 	s.connMu.Lock()
 	s.conn = conn
@@ -290,14 +260,9 @@ func (s *Server) connection() *sdk.AgentSideConnection {
 	return s.conn
 }
 
-// Store returns the underlying SessionStore for test assertions.
-func (s *Server) Store() *SessionStore { return s.store }
-
-// Snapshot returns a copy of all known session records.
 func (s *Server) Snapshot() map[string]SessionRecord { return s.store.snapshot() }
 
-// PipeTransport implements the Transport interface shape (`Stdin`, `Stdout`,
-// `Stderr`, `Close`) backed by in-process io.Pipes connected to a fakeacp.Server.
+// PipeTransport implements internal/acp.Transport backed by in-process io.Pipes.
 type PipeTransport struct {
 	stdin     io.WriteCloser
 	stdout    io.ReadCloser
@@ -307,21 +272,14 @@ type PipeTransport struct {
 	closeOnce sync.Once
 }
 
-// NewPipeTransport connects a fakeacp.Server to an in-process io.Pipe pair
-// whose methods satisfy internal/acp.Transport directly.
 func NewPipeTransport(srv *Server) *PipeTransport {
 	agentIn, clientToAgent := io.Pipe()
 	clientFromAgent, agentOut := io.Pipe()
-
 	conn := sdk.NewAgentSideConnection(srv, agentOut, agentIn)
 	srv.SetConnection(conn)
-
 	return &PipeTransport{
-		stdin:    clientToAgent,
-		stdout:   clientFromAgent,
-		agentIn:  agentIn,
-		agentOut: agentOut,
-		conn:     conn,
+		stdin: clientToAgent, stdout: clientFromAgent,
+		agentIn: agentIn, agentOut: agentOut, conn: conn,
 	}
 }
 
@@ -339,13 +297,10 @@ func (p *PipeTransport) Close() error {
 	return nil
 }
 
-// ServeStdio runs a fakeacp.Server over arbitrary stdio streams until ctx is
-// cancelled or the peer disconnects.
 func ServeStdio(ctx context.Context, r io.Reader, w io.Writer, cfg Config) error {
 	srv := NewServer(cfg)
 	conn := sdk.NewAgentSideConnection(srv, w, r)
 	srv.SetConnection(conn)
-
 	select {
 	case <-conn.Done():
 		return nil
@@ -357,30 +312,15 @@ func ServeStdio(ctx context.Context, r io.Reader, w io.Writer, cfg Config) error
 // --- sdk.Agent & sdk.AgentLoader implementation ---
 
 func (s *Server) Initialize(_ context.Context, _ sdk.InitializeRequest) (sdk.InitializeResponse, error) {
-	name := s.cfg.AgentName
-	if name == "" {
-		name = "fakeacp-" + string(s.cfg.Dialect)
-	}
-	ver := s.cfg.AgentVersion
-	if ver == "" {
-		ver = "1.0.0"
-	}
-
-	caps := sdk.AgentCapabilities{
-		LoadSession: !s.cfg.DisableLoadSession,
-	}
+	caps := sdk.AgentCapabilities{LoadSession: !s.cfg.DisableLoadSession}
 	if !s.cfg.DisableLoadSession {
 		caps.SessionCapabilities.Resume = &sdk.SessionResumeCapabilities{}
 	}
-
 	return sdk.InitializeResponse{
 		ProtocolVersion:   sdk.ProtocolVersionNumber,
 		AgentCapabilities: caps,
-		AgentInfo: &sdk.Implementation{
-			Name:    name,
-			Version: ver,
-		},
-		AuthMethods: []sdk.AuthMethod{},
+		AgentInfo:         &sdk.Implementation{Name: "fakeacp-" + string(s.cfg.Dialect), Version: "1.0.0"},
+		AuthMethods:       []sdk.AuthMethod{},
 	}, nil
 }
 
@@ -393,8 +333,7 @@ func (s *Server) Logout(_ context.Context, _ sdk.LogoutRequest) (sdk.LogoutRespo
 }
 
 func (s *Server) NewSession(_ context.Context, params sdk.NewSessionRequest) (sdk.NewSessionResponse, error) {
-	mcpNames := extractMCPNames(params.McpServers)
-	rec := s.store.create(params.Cwd, s.defaultConfigValues(), mcpNames)
+	rec := s.store.create(params.Cwd, s.defaultConfigValues(), extractMCPNames(params.McpServers))
 	return sdk.NewSessionResponse{
 		SessionId:     sdk.SessionId(rec.ID),
 		ConfigOptions: s.buildConfigOptions(rec.Config),
@@ -417,20 +356,10 @@ func (s *Server) LoadSession(ctx context.Context, params sdk.LoadSessionRequest)
 	if !ok {
 		return sdk.LoadSessionResponse{}, sdk.NewInvalidParams(map[string]any{"sessionId": string(params.SessionId), "error": "session not found"})
 	}
-
-	// Replay prior prompts as user_message_chunk notifications per ACP session/load spec.
-	if conn := s.connection(); conn != nil {
-		for _, h := range rec.History {
-			_ = conn.SessionUpdate(ctx, sdk.SessionNotification{
-				SessionId: params.SessionId,
-				Update:    sdk.UpdateUserMessageText(h),
-			})
-		}
+	for _, h := range rec.History {
+		s.sendUpdate(ctx, params.SessionId, sdk.UpdateUserMessageText(h))
 	}
-
-	return sdk.LoadSessionResponse{
-		ConfigOptions: s.buildConfigOptions(rec.Config),
-	}, nil
+	return sdk.LoadSessionResponse{ConfigOptions: s.buildConfigOptions(rec.Config)}, nil
 }
 
 func (s *Server) ResumeSession(_ context.Context, params sdk.ResumeSessionRequest) (sdk.ResumeSessionResponse, error) {
@@ -441,9 +370,7 @@ func (s *Server) ResumeSession(_ context.Context, params sdk.ResumeSessionReques
 	if !ok {
 		return sdk.ResumeSessionResponse{}, sdk.NewInvalidParams(map[string]any{"sessionId": string(params.SessionId), "error": "session not found"})
 	}
-	return sdk.ResumeSessionResponse{
-		ConfigOptions: s.buildConfigOptions(rec.Config),
-	}, nil
+	return sdk.ResumeSessionResponse{ConfigOptions: s.buildConfigOptions(rec.Config)}, nil
 }
 
 func (s *Server) CloseSession(_ context.Context, params sdk.CloseSessionRequest) (sdk.CloseSessionResponse, error) {
@@ -465,10 +392,7 @@ func (s *Server) Cancel(_ context.Context, params sdk.CancelNotification) error 
 }
 
 func (s *Server) SetSessionMode(_ context.Context, params sdk.SetSessionModeRequest) (sdk.SetSessionModeResponse, error) {
-	_, ok := s.store.update(string(params.SessionId), func(r *SessionRecord) {
-		r.Mode = string(params.ModeId)
-	})
-	if !ok {
+	if _, ok := s.store.update(string(params.SessionId), func(r *SessionRecord) { r.Mode = string(params.ModeId) }); !ok {
 		return sdk.SetSessionModeResponse{}, sdk.NewInvalidParams("session not found")
 	}
 	return sdk.SetSessionModeResponse{}, nil
@@ -478,10 +402,7 @@ func (s *Server) SetSessionConfigOption(_ context.Context, params sdk.SetSession
 	if params.ValueId == nil {
 		return sdk.SetSessionConfigOptionResponse{}, sdk.NewInvalidParams("only select config options supported")
 	}
-	sid := string(params.ValueId.SessionId)
-	cid := string(params.ValueId.ConfigId)
-	val := string(params.ValueId.Value)
-
+	sid, cid, val := string(params.ValueId.SessionId), string(params.ValueId.ConfigId), string(params.ValueId.Value)
 	allowed := s.allowedConfigValues(cid)
 	if allowed == nil {
 		return sdk.SetSessionConfigOptionResponse{}, sdk.NewInvalidParams(fmt.Sprintf("unsupported configId %q", cid))
@@ -489,7 +410,6 @@ func (s *Server) SetSessionConfigOption(_ context.Context, params sdk.SetSession
 	if !slices.Contains(allowed, val) {
 		return sdk.SetSessionConfigOptionResponse{}, sdk.NewInvalidParams(fmt.Sprintf("unsupported value %q for configId %q", val, cid))
 	}
-
 	rec, ok := s.store.update(sid, func(r *SessionRecord) {
 		if cid == "model" && s.cfg.IgnoreModelChanges {
 			return
@@ -502,17 +422,14 @@ func (s *Server) SetSessionConfigOption(_ context.Context, params sdk.SetSession
 	if !ok {
 		return sdk.SetSessionConfigOptionResponse{}, sdk.NewInvalidParams("session not found")
 	}
-	return sdk.SetSessionConfigOptionResponse{
-		ConfigOptions: s.buildConfigOptions(rec.Config),
-	}, nil
+	return sdk.SetSessionConfigOptionResponse{ConfigOptions: s.buildConfigOptions(rec.Config)}, nil
 }
 
 func (s *Server) Prompt(ctx context.Context, params sdk.PromptRequest) (sdk.PromptResponse, error) {
 	promptText := joinPromptText(params.Prompt)
-
 	var priorHist []string
 	rec, ok := s.store.update(string(params.SessionId), func(r *SessionRecord) {
-		priorHist = append([]string(nil), r.History...)
+		priorHist = slices.Clone(r.History)
 		r.TurnCount++
 		r.History = append(r.History, promptText)
 	})
@@ -521,139 +438,56 @@ func (s *Server) Prompt(ctx context.Context, params sdk.PromptRequest) (sdk.Prom
 	}
 
 	turnCtx, cancel := context.WithCancel(ctx)
-	s.registerCancel(params.SessionId, cancel)
+	s.setCancel(params.SessionId, cancel)
 	defer func() {
-		s.unregisterCancel(params.SessionId)
+		s.setCancel(params.SessionId, nil)
 		cancel()
 	}()
 
 	tc := &TurnContext{
-		SessionID:  params.SessionId,
-		Cwd:        rec.Cwd,
-		Turn:       rec.TurnCount,
-		PromptText: promptText,
-		History:    priorHist,
-		Config:     rec.Config,
-		Conn:       s.connection(),
-		Server:     s,
+		SessionID: params.SessionId, Cwd: rec.Cwd, Turn: rec.TurnCount,
+		PromptText: promptText, History: priorHist, Config: rec.Config,
+		Conn: s.connection(), Server: s,
 	}
-
 	if s.cfg.OnTurn != nil {
 		return s.cfg.OnTurn(turnCtx, tc)
 	}
-
 	switch s.cfg.Scenario {
-	case ScenarioVerifyFailThenPass:
-		return s.runVerifyFailThenPass(turnCtx, tc)
-	case ScenarioReworkEscalation:
-		return s.runReworkEscalation(turnCtx, tc)
 	case ScenarioPermissionBlock:
 		return s.runPermissionBlock(turnCtx, tc)
-	case ScenarioClarification:
-		return s.runClarification(turnCtx, tc)
 	case ScenarioQuotaExhausted:
 		return s.runQuotaExhausted(turnCtx, tc)
-	case ScenarioSilentStall:
-		return s.runSilentStall(turnCtx, tc)
-	case ScenarioScript:
-		return s.runScript(turnCtx, tc)
 	default:
 		return s.runNormalFix(turnCtx, tc)
 	}
 }
 
-// --- Built-in deterministic scenario implementations ---
-
 func (s *Server) runNormalFix(ctx context.Context, tc *TurnContext) (sdk.PromptResponse, error) {
-	if err := s.applyFileEdits(tc.Cwd, s.cfg.FileEdits); err != nil {
-		return sdk.PromptResponse{}, sdk.NewInternalError(err.Error())
-	}
-
 	toolID := s.nextToolCallID()
-	rawInput := s.buildExecuteRawInput("go test ./...", nil, tc.Cwd)
-	s.sendToolStart(ctx, tc.SessionID, toolID, s.defaultExecToolName(), sdk.ToolKindExecute, "Run tests", rawInput, nil)
+	s.sendToolStart(ctx, tc.SessionID, toolID, s.defaultExecToolName(), sdk.ToolKindExecute, "Run tests", s.buildExecuteRawInput("go test ./...", nil, tc.Cwd))
 	s.sendToolComplete(ctx, tc.SessionID, toolID, sdk.ToolCallStatusCompleted, `{"exit_code":0,"output":"PASS"}`)
 
 	var msg strings.Builder
 	msg.WriteString("FIX_APPLIED")
 	if strings.Contains(strings.ToLower(tc.PromptText), "recall") && len(tc.History) > 0 {
-		msg.WriteString(" RECALLED_HISTORY: ")
-		msg.WriteString(strings.Join(tc.History, " | "))
+		msg.WriteString(" RECALLED_HISTORY: " + strings.Join(tc.History, " | "))
 	}
 	if model := tc.Config["model"]; model != "" {
 		msg.WriteString(" [model=" + model + "]")
 	}
-	s.sendMessage(ctx, tc.SessionID, msg.String())
-	return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
-}
-
-func (s *Server) runVerifyFailThenPass(ctx context.Context, tc *TurnContext) (sdk.PromptResponse, error) {
-	failRounds := s.cfg.FailRounds
-	if failRounds <= 0 {
-		failRounds = 1
-	}
-
-	toolID := s.nextToolCallID()
-	rawInput := s.buildExecuteRawInput("go test -v ./...", nil, tc.Cwd)
-	s.sendToolStart(ctx, tc.SessionID, toolID, s.defaultExecToolName(), sdk.ToolKindExecute, "Verify tests", rawInput, nil)
-
-	if tc.Turn <= failRounds {
-		s.sendToolComplete(ctx, tc.SessionID, toolID, sdk.ToolCallStatusFailed, `{"exit_code":1,"failed":"TestExportEmptyOrdersWritesOnlyHeader"}`)
-		s.sendMessage(ctx, tc.SessionID, fmt.Sprintf(
-			"VERIFY_FAIL round=%d/%d failed_tests=TestExportEmptyOrdersWritesOnlyHeader repro='go test -run TestExportEmptyOrdersWritesOnlyHeader ./...' @fixer please fix",
-			tc.Turn, failRounds,
-		))
-		return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
-	}
-
-	s.sendToolComplete(ctx, tc.SessionID, toolID, sdk.ToolCallStatusCompleted, `{"exit_code":0,"output":"PASS"}`)
-	s.sendMessage(ctx, tc.SessionID, fmt.Sprintf("VERIFY_PASS round=%d all tests passed", tc.Turn))
-	return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
-}
-
-func (s *Server) runReworkEscalation(ctx context.Context, tc *TurnContext) (sdk.PromptResponse, error) {
-	limit := s.cfg.FailRounds
-	if limit <= 0 {
-		limit = 3
-	}
-
-	toolID := s.nextToolCallID()
-	rawInput := s.buildExecuteRawInput("go test -v ./...", nil, tc.Cwd)
-	s.sendToolStart(ctx, tc.SessionID, toolID, s.defaultExecToolName(), sdk.ToolKindExecute, "Verify tests", rawInput, nil)
-	s.sendToolComplete(ctx, tc.SessionID, toolID, sdk.ToolCallStatusFailed, `{"exit_code":1,"failed":"TestExportEscapesSpecialCharacters"}`)
-
-	if tc.Turn >= limit {
-		s.sendMessage(ctx, tc.SessionID, fmt.Sprintf(
-			"VERIFY_FAIL round=%d/%d REWORK_ESCALATED failed_tests=TestExportEscapesSpecialCharacters @lead rework limit reached",
-			tc.Turn, limit,
-		))
-	} else {
-		s.sendMessage(ctx, tc.SessionID, fmt.Sprintf(
-			"VERIFY_FAIL round=%d/%d failed_tests=TestExportEscapesSpecialCharacters @fixer rework required",
-			tc.Turn, limit,
-		))
-	}
+	tc.SendMessage(ctx, msg.String())
 	return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
 }
 
 func (s *Server) runPermissionBlock(ctx context.Context, tc *TurnContext) (sdk.PromptResponse, error) {
 	toolID := s.nextToolCallID()
-	toolName := s.cfg.PermissionToolName
-	if toolName == "" {
-		toolName = s.defaultExecToolName()
-	}
+	toolName := cmp.Or(s.cfg.PermissionToolName, s.defaultExecToolName())
 	cmdStr := s.cfg.PermissionCommand
 	if cmdStr == "" && len(s.cfg.PermissionCommandArgs) == 0 {
 		cmdStr = "git push origin main"
 	}
-
 	rawInput := s.buildExecuteRawInput(cmdStr, s.cfg.PermissionCommandArgs, tc.Cwd)
-	var locs []sdk.ToolCallLocation
-	if s.cfg.PermissionPath != "" {
-		locs = []sdk.ToolCallLocation{{Path: s.cfg.PermissionPath}}
-	}
-
-	s.sendToolStart(ctx, tc.SessionID, toolID, toolName, sdk.ToolKindExecute, "Execute command", rawInput, locs)
+	s.sendToolStart(ctx, tc.SessionID, toolID, toolName, sdk.ToolKindExecute, "Execute command", rawInput)
 
 	permResp, err := tc.Conn.RequestPermission(ctx, sdk.RequestPermissionRequest{
 		SessionId: tc.SessionID,
@@ -663,7 +497,6 @@ func (s *Server) runPermissionBlock(ctx context.Context, tc *TurnContext) (sdk.P
 			Kind:       sdk.PatchSet(sdk.ToolKindExecute),
 			Title:      sdk.PatchSet("Execute command"),
 			RawInput:   sdk.PatchSet(rawInput),
-			Locations:  sdk.PatchSet(locs),
 		},
 		Options: defaultPermissionOptions(),
 	})
@@ -674,172 +507,36 @@ func (s *Server) runPermissionBlock(ctx context.Context, tc *TurnContext) (sdk.P
 		}
 		return sdk.PromptResponse{}, err
 	}
-
 	if permResp.Outcome.Cancelled != nil {
 		s.recordPermissionOutcome(tc.SessionID, "cancelled")
 		s.sendToolComplete(ctx, tc.SessionID, toolID, sdk.ToolCallStatusFailed, `{"cancelled":true}`)
 		return sdk.PromptResponse{StopReason: sdk.StopReasonCancelled}, nil
 	}
-
 	selected := ""
 	if permResp.Outcome.Selected != nil {
 		selected = string(permResp.Outcome.Selected.OptionId)
 	}
 	s.recordPermissionOutcome(tc.SessionID, selected)
-
 	if strings.HasPrefix(selected, "allow") {
 		s.sendToolComplete(ctx, tc.SessionID, toolID, sdk.ToolCallStatusCompleted, `{"allowed":true}`)
-		s.sendMessage(ctx, tc.SessionID, "PERMISSION_ALLOWED: "+selected)
+		tc.SendMessage(ctx, "PERMISSION_ALLOWED: "+selected)
 	} else {
 		s.sendToolComplete(ctx, tc.SessionID, toolID, sdk.ToolCallStatusFailed, `{"allowed":false}`)
-		s.sendMessage(ctx, tc.SessionID, "PERMISSION_REJECTED: "+selected)
+		tc.SendMessage(ctx, "PERMISSION_REJECTED: "+selected)
 	}
-	return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
-}
-
-func (s *Server) runClarification(ctx context.Context, tc *TurnContext) (sdk.PromptResponse, error) {
-	if tc.Turn == 1 {
-		q := s.cfg.ClarificationQuestion
-		if q == "" {
-			q = "Should empty CSV exports output only the header row without a trailing blank line?"
-		}
-		msg := fmt.Sprintf("@lead CLARIFICATION_REQUESTED: %s", q)
-		if len(s.cfg.ClarificationOptions) > 0 {
-			msg += " options=[" + strings.Join(s.cfg.ClarificationOptions, ", ") + "]"
-		}
-		s.sendMessage(ctx, tc.SessionID, msg)
-		return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
-	}
-
-	s.sendMessage(ctx, tc.SessionID, "CLARIFICATION_RESOLVED: applied lead guidance -> "+tc.PromptText)
 	return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
 }
 
 func (s *Server) runQuotaExhausted(ctx context.Context, tc *TurnContext) (sdk.PromptResponse, error) {
-	quotaTurn := s.cfg.QuotaTurn
-	if quotaTurn <= 0 {
-		quotaTurn = 1
-	}
+	quotaTurn := max(s.cfg.QuotaTurn, 1)
 	if tc.Turn < quotaTurn {
-		s.sendMessage(ctx, tc.SessionID, fmt.Sprintf("PARTIAL_PROGRESS turn=%d", tc.Turn))
+		tc.SendMessage(ctx, fmt.Sprintf("PARTIAL_PROGRESS turn=%d", tc.Turn))
 		return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
 	}
-	msg := s.cfg.QuotaMessage
-	if msg == "" {
-		msg = "quota exceeded: rate limit reached for model"
-	}
-	return sdk.PromptResponse{}, sdk.NewRequestError(429, msg, map[string]any{
-		"code":   "quota_exhausted",
-		"driver": string(s.cfg.Dialect),
+	return sdk.PromptResponse{}, sdk.NewRequestError(429, "quota exceeded: rate limit reached for model", map[string]any{
+		"code": "quota_exhausted", "driver": string(s.cfg.Dialect),
 	})
 }
-
-func (s *Server) runSilentStall(ctx context.Context, _ *TurnContext) (sdk.PromptResponse, error) {
-	if s.cfg.StallTimeoutMS > 0 {
-		timer := time.NewTimer(time.Duration(s.cfg.StallTimeoutMS) * time.Millisecond)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-			return sdk.PromptResponse{StopReason: sdk.StopReasonCancelled}, nil
-		case <-timer.C:
-			return sdk.PromptResponse{StopReason: sdk.StopReasonEndTurn}, nil
-		}
-	}
-	<-ctx.Done()
-	return sdk.PromptResponse{StopReason: sdk.StopReasonCancelled}, nil
-}
-
-func (s *Server) runScript(ctx context.Context, tc *TurnContext) (sdk.PromptResponse, error) {
-	if len(s.cfg.Script) == 0 {
-		return s.runNormalFix(ctx, tc)
-	}
-	idx := tc.Turn - 1
-	if idx >= len(s.cfg.Script) {
-		idx = len(s.cfg.Script) - 1
-	}
-	step := s.cfg.Script[idx]
-
-	if step.DelayMS > 0 {
-		timer := time.NewTimer(time.Duration(step.DelayMS) * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return sdk.PromptResponse{StopReason: sdk.StopReasonCancelled}, nil
-		case <-timer.C:
-		}
-	}
-
-	if step.ErrorCode != 0 || step.ErrorMessage != "" {
-		code := step.ErrorCode
-		if code == 0 {
-			code = -32603
-		}
-		return sdk.PromptResponse{}, sdk.NewRequestError(code, step.ErrorMessage, nil)
-	}
-
-	if err := s.applyFileEdits(tc.Cwd, step.FileEdits); err != nil {
-		return sdk.PromptResponse{}, sdk.NewInternalError(err.Error())
-	}
-
-	for _, th := range step.ThoughtChunks {
-		if tc.Conn != nil {
-			_ = tc.Conn.SessionUpdate(ctx, sdk.SessionNotification{
-				SessionId: tc.SessionID,
-				Update:    sdk.UpdateAgentThoughtText(th),
-			})
-		}
-	}
-
-	if step.RequestPermission {
-		toolID := s.nextToolCallID()
-		toolName := step.PermissionTool
-		if toolName == "" {
-			toolName = s.defaultExecToolName()
-		}
-		rawInput := s.buildExecuteRawInput(step.PermissionCommand, nil, tc.Cwd)
-		var locs []sdk.ToolCallLocation
-		if step.PermissionPath != "" {
-			locs = []sdk.ToolCallLocation{{Path: step.PermissionPath}}
-		}
-		s.sendToolStart(ctx, tc.SessionID, toolID, toolName, sdk.ToolKindExecute, "Scripted tool", rawInput, locs)
-		resp, err := tc.Conn.RequestPermission(ctx, sdk.RequestPermissionRequest{
-			SessionId: tc.SessionID,
-			ToolCall: sdk.ToolCallUpdate{
-				ToolCallId: toolID,
-				Name:       sdk.PatchSet(toolName),
-				Kind:       sdk.PatchSet(sdk.ToolKindExecute),
-				RawInput:   sdk.PatchSet(rawInput),
-				Locations:  sdk.PatchSet(locs),
-			},
-			Options: defaultPermissionOptions(),
-		})
-		if err != nil {
-			return sdk.PromptResponse{}, err
-		}
-		if resp.Outcome.Cancelled != nil {
-			s.recordPermissionOutcome(tc.SessionID, "cancelled")
-			return sdk.PromptResponse{StopReason: sdk.StopReasonCancelled}, nil
-		}
-		if resp.Outcome.Selected != nil {
-			s.recordPermissionOutcome(tc.SessionID, string(resp.Outcome.Selected.OptionId))
-		}
-	}
-
-	for _, chunk := range step.MessageChunks {
-		s.sendMessage(ctx, tc.SessionID, chunk)
-	}
-	if step.EchoHistory && len(tc.History) > 0 {
-		s.sendMessage(ctx, tc.SessionID, "HISTORY:"+strings.Join(tc.History, "|"))
-	}
-
-	sr := sdk.StopReason(step.StopReason)
-	if sr == "" {
-		sr = sdk.StopReasonEndTurn
-	}
-	return sdk.PromptResponse{StopReason: sr}, nil
-}
-
-// --- Helpers ---
 
 func (s *Server) defaultExecToolName() string {
 	if s.cfg.Dialect == DialectCodex {
@@ -850,8 +547,7 @@ func (s *Server) defaultExecToolName() string {
 
 func (s *Server) buildExecuteRawInput(cmdStr string, argv []string, cwd string) json.RawMessage {
 	payload := map[string]any{}
-	switch s.cfg.Dialect {
-	case DialectCodex:
+	if s.cfg.Dialect == DialectCodex {
 		if len(argv) > 0 {
 			payload["command"] = argv
 		} else {
@@ -860,7 +556,7 @@ func (s *Server) buildExecuteRawInput(cmdStr string, argv []string, cwd string) 
 		if cwd != "" {
 			payload["cwd"] = cwd
 		}
-	default: // antigravity / generic
+	} else {
 		if cmdStr == "" && len(argv) > 0 {
 			cmdStr = strings.Join(argv, " ")
 		}
@@ -876,20 +572,11 @@ func (s *Server) buildExecuteRawInput(cmdStr string, argv []string, cwd string) 
 func (s *Server) defaultConfigValues() map[string]string {
 	switch s.cfg.Dialect {
 	case DialectCodex:
-		return map[string]string{
-			"model":            "gpt-5-codex",
-			"reasoning_effort": "medium",
-			"mode":             s.cfg.InitialMode,
-		}
+		return map[string]string{"model": "gpt-5-codex", "reasoning_effort": "medium", "mode": s.cfg.InitialMode}
 	case DialectNoThinking:
-		return map[string]string{
-			"model": "basic-model",
-		}
+		return map[string]string{"model": "basic-model"}
 	default:
-		return map[string]string{
-			"model":         "gemini-pro",
-			"thought_level": "medium",
-		}
+		return map[string]string{"model": "gemini-pro", "thought_level": "medium"}
 	}
 }
 
@@ -929,21 +616,14 @@ func (s *Server) buildConfigOptions(current map[string]string) []sdk.SessionConf
 		}
 		choices := make(sdk.SessionConfigSelectOptionsUngrouped, 0, len(values))
 		for _, v := range values {
-			choices = append(choices, sdk.SessionConfigSelectOption{
-				Value: sdk.SessionConfigValueId(v),
-				Name:  v,
-			})
-		}
-		cur := current[id]
-		if cur == "" {
-			cur = values[0]
+			choices = append(choices, sdk.SessionConfigSelectOption{Value: sdk.SessionConfigValueId(v), Name: v})
 		}
 		opts = append(opts, sdk.SessionConfigOption{
 			Select: &sdk.SessionConfigOptionSelect{
 				Id:           sdk.SessionConfigId(id),
 				Name:         name,
 				Category:     &category,
-				CurrentValue: sdk.SessionConfigValueId(cur),
+				CurrentValue: sdk.SessionConfigValueId(cmp.Or(current[id], values[0])),
 				Options:      sdk.SessionConfigSelectOptions{Ungrouped: &choices},
 				Type:         "select",
 			},
@@ -956,66 +636,27 @@ func (s *Server) buildConfigOptions(current map[string]string) []sdk.SessionConf
 	return opts
 }
 
-func (s *Server) applyFileEdits(cwd string, edits map[string]string) error {
-	if len(edits) == 0 || cwd == "" {
-		return nil
-	}
-	for rel, content := range edits {
-		target := rel
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(cwd, rel)
-		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (s *Server) sendMessage(ctx context.Context, sid sdk.SessionId, text string) {
+func (s *Server) sendUpdate(ctx context.Context, sid sdk.SessionId, update sdk.SessionUpdate) {
 	if conn := s.connection(); conn != nil {
-		_ = conn.SessionUpdate(ctx, sdk.SessionNotification{
-			SessionId: sid,
-			Update:    sdk.UpdateAgentMessageText(text),
-		})
+		_ = conn.SessionUpdate(ctx, sdk.SessionNotification{SessionId: sid, Update: update})
 	}
 }
 
-func (s *Server) sendToolStart(ctx context.Context, sid sdk.SessionId, id sdk.ToolCallId, name string, kind sdk.ToolKind, title string, rawInput json.RawMessage, locs []sdk.ToolCallLocation) {
-	if conn := s.connection(); conn != nil {
-		_ = conn.SessionUpdate(ctx, sdk.SessionNotification{
-			SessionId: sid,
-			Update: sdk.SessionUpdate{
-				ToolCall: &sdk.SessionUpdateToolCall{
-					ToolCallId: id,
-					Name:       sdk.Ptr(name),
-					Kind:       kind,
-					Title:      title,
-					Status:     sdk.ToolCallStatusInProgress,
-					RawInput:   rawInput,
-					Locations:  locs,
-				},
-			},
-		})
-	}
+func (s *Server) sendToolStart(ctx context.Context, sid sdk.SessionId, id sdk.ToolCallId, name string, kind sdk.ToolKind, title string, rawInput json.RawMessage) {
+	s.sendUpdate(ctx, sid, sdk.SessionUpdate{
+		ToolCall: &sdk.SessionUpdateToolCall{
+			ToolCallId: id, Name: sdk.Ptr(name), Kind: kind, Title: title,
+			Status: sdk.ToolCallStatusInProgress, RawInput: rawInput,
+		},
+	})
 }
 
 func (s *Server) sendToolComplete(ctx context.Context, sid sdk.SessionId, id sdk.ToolCallId, status sdk.ToolCallStatus, rawOutput string) {
-	if conn := s.connection(); conn != nil {
-		_ = conn.SessionUpdate(ctx, sdk.SessionNotification{
-			SessionId: sid,
-			Update: sdk.SessionUpdate{
-				ToolCallUpdate: &sdk.SessionToolCallUpdate{
-					ToolCallId: id,
-					Status:     sdk.PatchSet(status),
-					RawOutput:  sdk.PatchSet(json.RawMessage(rawOutput)),
-				},
-			},
-		})
-	}
+	s.sendUpdate(ctx, sid, sdk.SessionUpdate{
+		ToolCallUpdate: &sdk.SessionToolCallUpdate{
+			ToolCallId: id, Status: sdk.PatchSet(status), RawOutput: sdk.PatchSet(json.RawMessage(rawOutput)),
+		},
+	})
 }
 
 func (s *Server) recordPermissionOutcome(sid sdk.SessionId, outcome string) {
@@ -1028,15 +669,13 @@ func (s *Server) nextToolCallID() sdk.ToolCallId {
 	return sdk.ToolCallId(fmt.Sprintf("call-%d", s.toolSeq.Add(1)))
 }
 
-func (s *Server) registerCancel(sid sdk.SessionId, cancel context.CancelFunc) {
+func (s *Server) setCancel(sid sdk.SessionId, cancel context.CancelFunc) {
 	s.cancelMu.Lock()
-	s.activeCancel[sid] = cancel
-	s.cancelMu.Unlock()
-}
-
-func (s *Server) unregisterCancel(sid sdk.SessionId) {
-	s.cancelMu.Lock()
-	delete(s.activeCancel, sid)
+	if cancel == nil {
+		delete(s.activeCancel, sid)
+	} else {
+		s.activeCancel[sid] = cancel
+	}
 	s.cancelMu.Unlock()
 }
 

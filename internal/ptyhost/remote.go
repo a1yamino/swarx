@@ -14,7 +14,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -69,31 +68,28 @@ func handshake(ctx context.Context, socketPath string) (*Remote, error) {
 	if !filepath.IsAbs(socketPath) {
 		return nil, fmt.Errorf("PTY holder requires an absolute socket path")
 	}
-	fi, err := os.Lstat(socketPath)
-	if err == nil {
-		if fi.Mode()&os.ModeSocket == 0 {
-			return nil, fmt.Errorf("PTY holder path %s is occupied by a non-socket", socketPath)
-		}
-		if err := checkHolderDir(filepath.Dir(socketPath)); err != nil {
-			return nil, err
-		}
-		r := newRemote(socketPath)
-		probe, cancel := context.WithTimeout(ctx, 2*time.Second)
-		var who holderIdentity
-		err = r.call(probe, http.MethodGet, holderAPI+"identity", nil, &who)
-		cancel()
-		if err == nil {
-			if who.Version != holderVersion || who.PID <= 0 || who.ID == "" {
-				r.Close()
-				return nil, fmt.Errorf("incompatible PTY holder at %s (protocol %d, expected %d)", socketPath, who.Version, holderVersion)
-			}
-			r.PID, r.InstanceID = who.PID, who.ID
-			r.legacyForeground = runtime.GOOS == "darwin" && !who.CodexForeground
-			return r, nil
-		}
-		r.Close()
+	if err := statHolderSocket(socketPath); err != nil {
+		return nil, err
 	}
-	return nil, err
+	if err := checkHolderDir(filepath.Dir(socketPath)); err != nil {
+		return nil, err
+	}
+	r := newRemote(socketPath)
+	probe, cancel := context.WithTimeout(ctx, 2*time.Second)
+	var who holderIdentity
+	err := r.call(probe, http.MethodGet, holderAPI+"identity", nil, &who)
+	cancel()
+	if err != nil {
+		r.Close()
+		return nil, err
+	}
+	if who.Version != holderVersion || who.PID <= 0 || who.ID == "" {
+		r.Close()
+		return nil, fmt.Errorf("incompatible PTY holder at %s (protocol %d, expected %d)", socketPath, who.Version, holderVersion)
+	}
+	r.PID, r.InstanceID = who.PID, who.ID
+	r.legacyForeground = runtime.GOOS == "darwin" && !who.CodexForeground
+	return r, nil
 }
 
 func connectRemote(ctx context.Context, socketPath string, checkLauncher bool) (*Remote, error) {
@@ -147,8 +143,10 @@ func OpenRemote(ctx context.Context, executable, socketPath string) (*Remote, er
 		if !errors.Is(err, syscall.EWOULDBLOCK) {
 			return nil, err
 		}
-		if err := waitForHolder(ctx); err != nil {
-			return nil, err
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(25 * time.Millisecond):
 		}
 	}
 	defer launch.Close()
@@ -160,9 +158,6 @@ func OpenRemote(ctx context.Context, executable, socketPath string) (*Remote, er
 	}
 	cmd := exec.Command(executable, "__pty-holder", socketPath)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	// No inherited terminal, pipes, or daemon parent-death signal. Keep the
-	// release's MYGO_GHOSTTY_VT and other configured environment variables.
-	var startupErr bytes.Buffer
 	// A file descriptor, rather than a pipe, lets the child outlive cmd.Wait
 	// and the daemon. Startup diagnostics are kept in its private directory.
 	log, err := os.OpenFile(socketPath+".log", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
@@ -180,6 +175,7 @@ func OpenRemote(ctx context.Context, executable, socketPath string) (*Remote, er
 	for {
 		select {
 		case err := <-exited:
+			var startupErr bytes.Buffer
 			if f, e := os.Open(socketPath + ".log"); e == nil {
 				_, _ = io.Copy(&startupErr, io.LimitReader(f, 4096))
 				f.Close()
@@ -201,17 +197,9 @@ func OpenRemote(ctx context.Context, executable, socketPath string) (*Remote, er
 	}
 }
 
-func waitForHolder(ctx context.Context) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(25 * time.Millisecond):
-		return nil
-	}
-}
-
 func (r *Remote) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	if !isPTYPath(req.URL.Path) {
+	id, action, ok := parsePTYPath(req.URL.Path)
+	if !ok {
 		http.NotFound(w, req)
 		return
 	}
@@ -219,20 +207,15 @@ func (r *Remote) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	stop := context.AfterFunc(r.lifetime, cancel)
 	defer stop()
 	defer cancel()
-	if r.legacyForeground && req.Method == http.MethodGet {
-		if rest, ok := strings.CutPrefix(req.URL.Path, protocol.PathPTYSessions+"/"); ok {
-			id := strings.TrimSuffix(rest, "/")
-			if id != "" && !strings.Contains(id, "/") {
-				var meta protocol.PTYSession
-				if err := r.call(ctx, http.MethodGet, req.URL.EscapedPath(), nil, &meta); err != nil {
-					writeJSONError(w, err)
-					return
-				}
-				enrichLegacyForeground(r.PID, []protocol.PTYSession{meta})
-				writeJSON(w, http.StatusOK, meta)
-				return
-			}
+	if r.legacyForeground && req.Method == http.MethodGet && id != "" && action == "" {
+		var meta protocol.PTYSession
+		if err := r.call(ctx, http.MethodGet, req.URL.EscapedPath(), nil, &meta); err != nil {
+			writeJSONError(w, err)
+			return
 		}
+		enrichLegacyForeground(r.PID, []protocol.PTYSession{meta})
+		writeJSON(w, http.StatusOK, meta)
+		return
 	}
 	r.proxy.ServeHTTP(w, req.WithContext(ctx))
 }
@@ -280,6 +263,11 @@ func (r *Remote) command(ctx context.Context, action string, req holderCommand, 
 	return r.call(ctx, http.MethodPost, holderAPI+action, req, result)
 }
 
+func commandResult[T any](r *Remote, ctx context.Context, action string, req holderCommand) (T, error) {
+	var out T
+	return out, r.command(ctx, action, req, &out)
+}
+
 func (r *Remote) Sessions(ctx context.Context) ([]protocol.PTYSession, error) {
 	var result protocol.ListPTYResponse
 	err := r.call(ctx, http.MethodGet, protocol.PathPTYSessions, nil, &result)
@@ -290,9 +278,7 @@ func (r *Remote) Sessions(ctx context.Context) ([]protocol.PTYSession, error) {
 }
 
 func (r *Remote) StartSession(ctx context.Context, req protocol.CreatePTYRequest, id, workspaceID string) (protocol.PTYSession, error) {
-	var session protocol.PTYSession
-	err := r.command(ctx, "start", holderCommand{ID: id, WorkspaceID: workspaceID, Create: req}, &session)
-	return session, err
+	return commandResult[protocol.PTYSession](r, ctx, "start", holderCommand{ID: id, WorkspaceID: workspaceID, Create: req})
 }
 
 func (r *Remote) EndSession(ctx context.Context, id string) error {
@@ -300,9 +286,7 @@ func (r *Remote) EndSession(ctx context.Context, id string) error {
 }
 
 func (r *Remote) IdleShell(ctx context.Context, id string) (bool, error) {
-	var idle bool
-	err := r.command(ctx, "idle-shell", holderCommand{ID: id}, &idle)
-	return idle, err
+	return commandResult[bool](r, ctx, "idle-shell", holderCommand{ID: id})
 }
 
 func (r *Remote) SetSessionTask(ctx context.Context, id, taskID string) error {
@@ -310,26 +294,13 @@ func (r *Remote) SetSessionTask(ctx context.Context, id, taskID string) error {
 }
 
 func (r *Remote) SkipsPermissions(ctx context.Context, id, taskID string) (bool, error) {
-	var skips bool
-	err := r.command(ctx, "skips-permissions", holderCommand{ID: id, TaskID: taskID}, &skips)
-	return skips, err
-}
-
-func (r *Remote) managedCandidate(ctx context.Context, id, taskID string, e protocol.ManagedSession) (bindingCandidate, error) {
-	var candidate bindingCandidate
-	err := r.command(ctx, "binding", holderCommand{ID: id, TaskID: taskID, Evidence: e}, &candidate)
-	return candidate, err
-}
-
-func (r *Remote) ManagedBinding(ctx context.Context, id, taskID string, e protocol.ManagedSession) (*protocol.SessionBinding, error) {
-	candidate, err := r.managedCandidate(ctx, id, taskID, e)
-	return candidate.Binding, err
+	return commandResult[bool](r, ctx, "skips-permissions", holderCommand{ID: id, TaskID: taskID})
 }
 
 func (r *Remote) ObserveManagedBinding(ctx context.Context, id, taskID string, e protocol.ManagedSession, record func(protocol.SessionBinding) (bool, error)) error {
 	r.bindingMu.Lock()
 	defer r.bindingMu.Unlock()
-	candidate, err := r.managedCandidate(ctx, id, taskID, e)
+	candidate, err := commandResult[bindingCandidate](r, ctx, "binding", holderCommand{ID: id, TaskID: taskID, Evidence: e})
 	if err != nil || candidate.Binding == nil {
 		return err
 	}

@@ -82,6 +82,50 @@ func decodeCLIEnvelope(t *testing.T, out []byte) protocol.CLIResponse {
 	return env
 }
 
+func runAppOK(t *testing.T, sock string, args ...string) string {
+	t.Helper()
+	app, stdout, stderr := newTestApp(sock, nil)
+	if code := app.Run(context.Background(), args); code != 0 {
+		t.Fatalf("cmd %v failed (code=%d) stdout=%s stderr=%s", args, code, stdout.String(), stderr.String())
+	}
+	return stdout.String()
+}
+
+func runAppJSON[T any](t *testing.T, sock string, args ...string) T {
+	t.Helper()
+	env := decodeCLIEnvelope(t, []byte(runAppOK(t, sock, args...)))
+	if !env.OK {
+		t.Fatalf("cmd %v returned ok=false: %+v", args, env)
+	}
+	var out T
+	if raw, err := json.Marshal(env.Data); err == nil {
+		_ = json.Unmarshal(raw, &out)
+	}
+	return out
+}
+
+func runAppErr(t *testing.T, sock string, wantCode protocol.ErrorCode, args ...string) protocol.CLIResponse {
+	t.Helper()
+	app, stdout, _ := newTestApp(sock, nil)
+	if code := app.Run(context.Background(), args); code != 1 {
+		t.Fatalf("expected exit 1 for %v, got %d", args, code)
+	}
+	env := decodeCLIEnvelope(t, stdout.Bytes())
+	if env.OK || env.Error == nil || env.Error.Code != wantCode {
+		t.Fatalf("expected %s for %v, got %+v", wantCode, args, env)
+	}
+	return env
+}
+
+func fakeStat(entries map[string]os.FileInfo) func(string) (os.FileInfo, error) {
+	return func(p string) (os.FileInfo, error) {
+		if info, ok := entries[p]; ok {
+			return info, nil
+		}
+		return nil, os.ErrNotExist
+	}
+}
+
 func TestDaemonRunnerHookAndMissingRunner(t *testing.T) {
 	if DefaultDaemonRunner == nil {
 		t.Fatal("expected DefaultDaemonRunner to be wired by daemon_wire.go init()")
@@ -152,107 +196,48 @@ func TestDaemonRunnerHookAndMissingRunner(t *testing.T) {
 }
 
 func TestProfilesAndTaskSubcommandsJSONAndHuman(t *testing.T) {
+	routes := map[string]struct {
+		status int
+		body   any
+	}{
+		"POST " + protocol.PathProfiles: {http.StatusOK, protocol.ListProfilesResponse{
+			Profiles:   []protocol.ProfileView{{ID: "self", Agent: "agy", Available: true, BestFor: "general"}},
+			Candidates: []protocol.DetectedCLI{{Agent: "codex", Binary: "codex", Installed: true, ACPAvailable: true}},
+		}},
+		"POST " + protocol.PathProfilesSet:   {http.StatusOK, protocol.ProfileView{ID: "codex-v", Agent: "codex", BestFor: "verify", Available: true}},
+		"POST " + protocol.PathProfilesAllow: {http.StatusOK, protocol.ListProfilesResponse{Profiles: []protocol.ProfileView{{ID: "self", Agent: "agy"}, {ID: "codex-v", Agent: "codex"}}}},
+		"POST " + protocol.PathProfilesValidate: {http.StatusOK, protocol.ValidateProfilesResponse{
+			Valid: true, Profiles: []protocol.ProfileView{{ID: "self", Agent: "agy", Available: true}},
+			Issues: []protocol.ProfileIssue{{ProfileID: "codex-v", Severity: "warning", Code: "thinking_unsupported", Message: "ignored"}},
+		}},
+		"POST " + protocol.PathTasks: {http.StatusCreated, protocol.CreateTaskResponse{Task: protocol.Task{ID: "t-1", Title: "Fix CSV", Status: protocol.TaskActive, LeadApprovalMode: protocol.ApprovalLeadDelegated, AllowLeadMerge: true}}},
+		"GET " + protocol.PathTasks:  {http.StatusOK, protocol.ListTasksResponse{Tasks: []protocol.Task{{ID: "t-1", Title: "Fix CSV", Status: protocol.TaskActive, LeadApprovalMode: protocol.ApprovalManual}}}},
+		"GET /v1/tasks/t-1": {http.StatusOK, protocol.TaskSnapshot{
+			Task: protocol.Task{ID: "t-1", Title: "Fix CSV", Status: protocol.TaskActive}, LatestBoardSeq: 3,
+			Workers: []protocol.Worker{{ID: "w-1", Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Status: protocol.WorkerRunning, BranchName: "swarm/t-1/fixer", HeadSHA: "abcdef123456"}},
+		}},
+		"POST /v1/tasks/t-1/workers":                    {http.StatusCreated, protocol.SpawnWorkerResponse{Worker: protocol.Worker{ID: "w-1", Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Status: protocol.WorkerRunning}}},
+		"POST /v1/tasks/t-1/wait":                       {http.StatusOK, protocol.WaitResponse{Event: protocol.WaitEvent{Type: protocol.EventReadyForLead, TaskID: "t-1", Seq: 4, WorkerName: "fixer", Summary: "ready"}}},
+		"GET /v1/tasks/t-1/inbox":                       {http.StatusOK, protocol.InboxResponse{TaskID: "t-1", MemberID: "lead", UnreadPosts: []protocol.BoardPost{{Seq: 4, AuthorID: "w-1", Kind: protocol.PostClarification, Body: "quote empty?"}}}},
+		"POST /v1/tasks/t-1/board":                      {http.StatusCreated, protocol.PostMessageResponse{Post: protocol.BoardPost{Seq: 5, TaskID: "t-1", Kind: protocol.PostProgress, Body: "yes"}}},
+		"GET /v1/tasks/t-1/board":                       {http.StatusOK, protocol.ListBoardResponse{TaskID: "t-1", Posts: []protocol.BoardPost{{Seq: 5, AuthorID: "lead", Recipients: []string{"fixer"}, Kind: protocol.PostProgress, Body: "yes"}}}},
+		"POST /v1/tasks/t-1/reply":                      {http.StatusOK, protocol.PostMessageResponse{Post: protocol.BoardPost{Seq: 6, TaskID: "t-1", Kind: protocol.PostReply, Body: "use RFC 4180"}}},
+		"GET /v1/tasks/t-1/diff":                        {http.StatusOK, protocol.DiffResponse{TaskID: "t-1", Diffs: []protocol.BranchDiff{{WorkerName: "fixer", BranchName: "swarm/t-1/fixer", BaseSHA: "1111111", HeadSHA: "2222222", Stat: "1 file", Patch: "+csv"}}}},
+		"POST /v1/tasks/t-1/permissions/perm-1/approve": {http.StatusOK, protocol.ApprovePermissionResponse{Permission: protocol.PermissionRequest{ID: "perm-1", Decision: protocol.DecisionAllow, DecidedBy: protocol.DecidedByUser}}},
+		"POST /v1/tasks/t-1/approval-mode":              {http.StatusOK, protocol.SetApprovalModeResponse{Task: protocol.Task{ID: "t-1", LeadApprovalMode: protocol.ApprovalAlwaysAllow}}},
+		"POST /v1/tasks/t-1/merge":                      {http.StatusOK, protocol.MergeResponse{Merged: true, TaskStatus: protocol.TaskActive, BranchName: "swarm/t-1/fixer", MergedSHA: "9999999"}},
+		"POST /v1/tasks/t-1/workers/w-1/switch-profile": {http.StatusOK, protocol.WorkerActionResponse{Worker: protocol.Worker{ID: "w-1", ProfileID: "codex-v", Status: protocol.WorkerRunning}, Handoff: "context_injection"}},
+		"POST /v1/tasks/t-1/complete":                   {http.StatusOK, protocol.Task{ID: "t-1", Status: protocol.TaskCompleted}},
+	}
 	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
-		switch {
-		case r.Method == http.MethodPost && r.URL.Path == protocol.PathProfiles:
-			testutil.WriteJSON(w, http.StatusOK, protocol.ListProfilesResponse{
-				Profiles:   []protocol.ProfileView{{ID: "self", Agent: "agy", Available: true, BestFor: "general"}},
-				Candidates: []protocol.DetectedCLI{{Agent: "codex", Binary: "codex", Installed: true, ACPAvailable: true}},
-			})
-		case r.Method == http.MethodPost && r.URL.Path == protocol.PathProfilesSet:
-			testutil.WriteJSON(w, http.StatusOK, protocol.ProfileView{ID: "codex-v", Agent: "codex", BestFor: "verify", Available: true})
-		case r.Method == http.MethodPost && r.URL.Path == protocol.PathProfilesAllow:
-			testutil.WriteJSON(w, http.StatusOK, protocol.ListProfilesResponse{
-				Profiles: []protocol.ProfileView{{ID: "self", Agent: "agy"}, {ID: "codex-v", Agent: "codex"}},
-			})
-		case r.Method == http.MethodPost && r.URL.Path == protocol.PathProfilesValidate:
-			testutil.WriteJSON(w, http.StatusOK, protocol.ValidateProfilesResponse{
-				Valid:    true,
-				Profiles: []protocol.ProfileView{{ID: "self", Agent: "agy", Available: true}},
-				Issues:   []protocol.ProfileIssue{{ProfileID: "codex-v", Severity: "warning", Code: "thinking_unsupported", Message: "ignored"}},
-			})
-		case r.Method == http.MethodPost && r.URL.Path == protocol.PathTasks:
-			testutil.WriteJSON(w, http.StatusCreated, protocol.CreateTaskResponse{
-				Task: protocol.Task{ID: "t-1", Title: "Fix CSV", Status: protocol.TaskActive, LeadApprovalMode: protocol.ApprovalLeadDelegated, AllowLeadMerge: true},
-			})
-		case r.Method == http.MethodGet && r.URL.Path == protocol.PathTasks:
-			testutil.WriteJSON(w, http.StatusOK, protocol.ListTasksResponse{
-				Tasks: []protocol.Task{{ID: "t-1", Title: "Fix CSV", Status: protocol.TaskActive, LeadApprovalMode: protocol.ApprovalManual}},
-			})
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-1":
-			testutil.WriteJSON(w, http.StatusOK, protocol.TaskSnapshot{
-				Task:           protocol.Task{ID: "t-1", Title: "Fix CSV", Status: protocol.TaskActive},
-				Workers:        []protocol.Worker{{ID: "w-1", Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Status: protocol.WorkerRunning, BranchName: "swarm/t-1/fixer", HeadSHA: "abcdef123456"}},
-				LatestBoardSeq: 3,
-			})
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/workers":
-			testutil.WriteJSON(w, http.StatusCreated, protocol.SpawnWorkerResponse{
-				Worker: protocol.Worker{ID: "w-1", Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Status: protocol.WorkerRunning},
-			})
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/wait":
-			testutil.WriteJSON(w, http.StatusOK, protocol.WaitResponse{
-				Event: protocol.WaitEvent{Type: protocol.EventReadyForLead, TaskID: "t-1", Seq: 4, WorkerName: "fixer", Summary: "ready"},
-			})
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-1/inbox":
-			testutil.WriteJSON(w, http.StatusOK, protocol.InboxResponse{
-				TaskID:      "t-1",
-				MemberID:    "lead",
-				UnreadPosts: []protocol.BoardPost{{Seq: 4, AuthorID: "w-1", Kind: protocol.PostClarification, Body: "quote empty?"}},
-			})
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/board":
-			testutil.WriteJSON(w, http.StatusCreated, protocol.PostMessageResponse{
-				Post: protocol.BoardPost{Seq: 5, TaskID: "t-1", Kind: protocol.PostProgress, Body: "yes"},
-			})
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-1/board":
-			testutil.WriteJSON(w, http.StatusOK, protocol.ListBoardResponse{
-				TaskID: "t-1",
-				Posts:  []protocol.BoardPost{{Seq: 5, AuthorID: "lead", Recipients: []string{"fixer"}, Kind: protocol.PostProgress, Body: "yes"}},
-			})
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/reply":
-			testutil.WriteJSON(w, http.StatusOK, protocol.PostMessageResponse{
-				Post: protocol.BoardPost{Seq: 6, TaskID: "t-1", Kind: protocol.PostReply, Body: "use RFC 4180"},
-			})
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-1/diff":
-			testutil.WriteJSON(w, http.StatusOK, protocol.DiffResponse{
-				TaskID: "t-1",
-				Diffs:  []protocol.BranchDiff{{WorkerName: "fixer", BranchName: "swarm/t-1/fixer", BaseSHA: "1111111", HeadSHA: "2222222", Stat: "1 file", Patch: "+csv"}},
-			})
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/permissions/perm-1/approve":
-			testutil.WriteJSON(w, http.StatusOK, protocol.ApprovePermissionResponse{
-				Permission: protocol.PermissionRequest{ID: "perm-1", Decision: protocol.DecisionAllow, DecidedBy: protocol.DecidedByUser},
-			})
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/approval-mode":
-			testutil.WriteJSON(w, http.StatusOK, protocol.SetApprovalModeResponse{
-				Task: protocol.Task{ID: "t-1", LeadApprovalMode: protocol.ApprovalAlwaysAllow},
-			})
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/merge":
-			testutil.WriteJSON(w, http.StatusOK, protocol.MergeResponse{
-				Merged: true, TaskStatus: protocol.TaskActive, BranchName: "swarm/t-1/fixer", MergedSHA: "9999999",
-			})
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/workers/w-1/switch-profile":
-			testutil.WriteJSON(w, http.StatusOK, protocol.WorkerActionResponse{
-				Worker: protocol.Worker{ID: "w-1", ProfileID: "codex-v", Status: protocol.WorkerRunning}, Handoff: "context_injection",
-			})
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/complete":
-			testutil.WriteJSON(w, http.StatusOK, protocol.Task{ID: "t-1", Status: protocol.TaskCompleted})
-		default:
-			testutil.WriteJSON(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, r.URL.Path)})
+		if resp, ok := routes[r.Method+" "+r.URL.Path]; ok {
+			testutil.WriteJSON(w, resp.status, resp.body)
+			return
 		}
+		testutil.WriteJSON(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, r.URL.Path)})
 	})
 
-	runJSON := func(args ...string) protocol.CLIResponse {
-		t.Helper()
-		app, stdout, stderr := newTestApp(md.sock, nil)
-		code := app.Run(context.Background(), args)
-		if code != 0 {
-			t.Fatalf("cmd %v failed (code=%d) stdout=%s stderr=%s", args, code, stdout.String(), stderr.String())
-		}
-		env := decodeCLIEnvelope(t, stdout.Bytes())
-		if !env.OK {
-			t.Fatalf("cmd %v returned ok=false: %+v", args, env)
-		}
-		return env
-	}
+	runJSON := func(args ...string) { runAppJSON[any](t, md.sock, args...) }
 
 	// Global --json works BOTH before and after subcommand.
 	runJSON("--json", "profiles", "list", "--detect")
@@ -503,21 +488,10 @@ func TestNativeDriverInDoctorAndProfiles(t *testing.T) {
 
 func TestDoctorSubcommandRunningAndStoppedDaemon(t *testing.T) {
 	// 1. Stopped daemon: must NOT auto-start, reports daemon_running=false and detected CLIs via LookPath only.
-	appStopped, stdoutStopped, _ := newTestApp("/tmp/definitely-missing-osw.sock", nil)
-	if code := appStopped.Run(context.Background(), []string{"--json", "doctor", "--lead-agent", "codex"}); code != 0 {
-		t.Fatalf("doctor with stopped daemon should exit 0, got %d", code)
-	}
-	envStopped := decodeCLIEnvelope(t, stdoutStopped.Bytes())
-	if !envStopped.OK {
-		t.Fatalf("expected ok=true from doctor: %+v", envStopped)
-	}
-	dataBytes, _ := json.Marshal(envStopped.Data)
-	var rep DoctorReport
-	_ = json.Unmarshal(dataBytes, &rep)
+	rep := runAppJSON[DoctorReport](t, "/tmp/definitely-missing-osw.sock", "--json", "doctor", "--lead-agent", "codex")
 	if rep.DaemonRunning || !rep.GitAvailable || len(rep.DetectedCLIs) != 4 {
 		t.Fatalf("unexpected stopped doctor report: %+v", rep)
 	}
-	// Verify codex detected npx fallback when codex-acp not in fake LookPath.
 	var codexFound bool
 	for _, c := range rep.DetectedCLIs {
 		if c.Agent == protocol.AgentCodex {
@@ -549,29 +523,14 @@ func TestDoctorSubcommandRunningAndStoppedDaemon(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	})
-	appUp, stdoutUp, _ := newTestApp(md.sock, nil)
-	if code := appUp.Run(context.Background(), []string{"--json", "doctor"}); code != 0 {
-		t.Fatalf("doctor with running daemon failed: %d", code)
-	}
-	envUp := decodeCLIEnvelope(t, stdoutUp.Bytes())
-	dataUp, _ := json.Marshal(envUp.Data)
-	var repUp DoctorReport
-	_ = json.Unmarshal(dataUp, &repUp)
+	repUp := runAppJSON[DoctorReport](t, md.sock, "--json", "doctor")
 	if !repUp.DaemonRunning || !repUp.DaemonStale || repUp.DaemonHealth == nil || repUp.DaemonHealth.PID != 777 || !repUp.DaemonHealth.ForegroundProviderSupported || repUp.Validation == nil || !repUp.Validation.Valid {
 		t.Fatalf("unexpected stale running doctor report: %+v", repUp)
 	}
 
 	// 3. Matching build_id clears daemon_stale.
 	daemonBuild = "cli-build-new"
-	appFresh, stdoutFresh, _ := newTestApp(md.sock, nil)
-	if code := appFresh.Run(context.Background(), []string{"--json", "doctor"}); code != 0 {
-		t.Fatalf("doctor with fresh daemon failed: %d", code)
-	}
-	envFresh := decodeCLIEnvelope(t, stdoutFresh.Bytes())
-	dataFresh, _ := json.Marshal(envFresh.Data)
-	var repFresh DoctorReport
-	_ = json.Unmarshal(dataFresh, &repFresh)
-	if repFresh.DaemonStale {
+	if repFresh := runAppJSON[DoctorReport](t, md.sock, "--json", "doctor"); repFresh.DaemonStale {
 		t.Fatalf("expected daemon_stale=false when build_id matches, got %+v", repFresh)
 	}
 }
@@ -616,14 +575,7 @@ func TestSwarxTaskIDEnvFallbackInCLI(t *testing.T) {
 
 	t.Setenv("SWARX_TASK_ID", "t-env-9")
 
-	runJSON := func(args ...string) {
-		t.Helper()
-		app, stdout, stderr := newTestApp(md.sock, nil)
-		code := app.Run(context.Background(), args)
-		if code != 0 {
-			t.Fatalf("cmd %v failed (code=%d) stdout=%s stderr=%s", args, code, stdout.String(), stderr.String())
-		}
-	}
+	runJSON := func(args ...string) { runAppOK(t, md.sock, args...) }
 
 	// create-task omits --lead-agent and --approval-mode -> preserves hosted defaults via reuse_task_id.
 	runJSON("--json", "create-task", "--title", "Upgraded", "--goal", "Test reuse")
@@ -671,77 +623,33 @@ func TestResolveGUILaunchCommand(t *testing.T) {
 	binInfo, err := os.Stat(binFile)
 	testutil.NoError(t, err)
 
-	// macOS prefers installed /Applications/Swarx.app and forwards --socket & --task.
-	cmd, args, err := resolveGUILaunchCommand(
-		"darwin",
-		"/usr/local/bin/swarx",
-		"/tmp/swarxd.sock",
-		"task_42",
-		false,
-		func(p string) (os.FileInfo, error) {
-			if p == macOSAppBundlePath {
-				return appInfo, nil
-			}
-			return nil, os.ErrNotExist
-		},
-		nil,
-	)
-	testutil.NoError(t, err, "resolveGUILaunchCommand darwin app")
-	wantArgs := []string{"-a", macOSAppBundlePath, "--args", "--socket", "/tmp/swarxd.sock", "--task", "task_42"}
-	if cmd != "open" || strings.Join(args, "|") != strings.Join(wantArgs, "|") {
-		t.Fatalf("unexpected macOS app launch: cmd=%q args=%v (want %v)", cmd, args, wantArgs)
-	}
-
-	// Falls back to sibling swarx-gui executable when bundle is absent.
-	cmd, args, err = resolveGUILaunchCommand(
-		"darwin",
-		filepath.Join(tmp, "swarx"),
-		"",
-		"task_sibling",
-		false,
-		func(p string) (os.FileInfo, error) {
-			if p == binFile {
-				return binInfo, nil
-			}
-			return nil, os.ErrNotExist
-		},
-		nil,
-	)
-	testutil.NoError(t, err, "resolveGUILaunchCommand sibling")
-	if cmd != binFile || strings.Join(args, "|") != "--task|task_sibling" {
-		t.Fatalf("unexpected sibling launch: cmd=%q args=%v", cmd, args)
-	}
-
-	// Falls back to LookPath("swarx-gui"), and fails cleanly when missing.
-	cmd, args, err = resolveGUILaunchCommand(
-		"linux",
-		"/nonexistent/swarx",
-		"/tmp/s.sock",
-		"",
-		false,
-		func(string) (os.FileInfo, error) { return nil, os.ErrNotExist },
-		func(name string) (string, error) {
-			if name == "swarx-gui" {
+	for _, tc := range []struct {
+		name, goos, exe, sock, task string
+		stat                        func(string) (os.FileInfo, error)
+		lookPath                    func(string) (string, error)
+		wantCmd, wantArgs           string
+		wantErr                     bool
+	}{
+		{"darwin app", "darwin", "/usr/local/bin/swarx", "/tmp/swarxd.sock", "task_42", fakeStat(map[string]os.FileInfo{macOSAppBundlePath: appInfo}), nil, "open", "-a|" + macOSAppBundlePath + "|--args|--socket|/tmp/swarxd.sock|--task|task_42", false},
+		{"sibling", "darwin", filepath.Join(tmp, "swarx"), "", "task_sibling", fakeStat(map[string]os.FileInfo{binFile: binInfo}), nil, binFile, "--task|task_sibling", false},
+		{"lookpath", "linux", "/nonexistent/swarx", "/tmp/s.sock", "", fakeStat(nil), func(n string) (string, error) {
+			if n == "swarx-gui" {
 				return "/opt/bin/swarx-gui", nil
 			}
 			return "", os.ErrNotExist
-		},
-	)
-	if err != nil || cmd != "/opt/bin/swarx-gui" || strings.Join(args, "|") != "--socket|/tmp/s.sock" {
-		t.Fatalf("unexpected LookPath launch: cmd=%q args=%v err=%v", cmd, args, err)
-	}
-
-	_, _, err = resolveGUILaunchCommand(
-		"linux",
-		"/nonexistent/swarx",
-		"",
-		"",
-		false,
-		func(string) (os.FileInfo, error) { return nil, os.ErrNotExist },
-		func(string) (string, error) { return "", os.ErrNotExist },
-	)
-	if err == nil {
-		t.Fatal("expected error when neither bundle nor swarx-gui exists")
+		}, "/opt/bin/swarx-gui", "--socket|/tmp/s.sock", false},
+		{"missing", "linux", "/nonexistent/swarx", "", "", fakeStat(nil), func(string) (string, error) { return "", os.ErrNotExist }, "", "", true},
+	} {
+		cmd, args, err := resolveGUILaunchCommand(tc.goos, tc.exe, tc.sock, tc.task, false, tc.stat, tc.lookPath)
+		if tc.wantErr {
+			if err == nil {
+				t.Fatalf("%s: expected error", tc.name)
+			}
+			continue
+		}
+		if err != nil || cmd != tc.wantCmd || strings.Join(args, "|") != tc.wantArgs {
+			t.Fatalf("%s: got cmd=%q args=%v err=%v", tc.name, cmd, args, err)
+		}
 	}
 }
 
@@ -749,80 +657,36 @@ func TestStopAndRetryCLI(t *testing.T) {
 	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/workers/w-1/stop":
-			testutil.WriteJSON(w, http.StatusOK, protocol.WorkerActionResponse{
-				Worker: protocol.Worker{ID: "w-1", Name: "alice", Status: protocol.WorkerStopped},
-			})
+			testutil.WriteJSON(w, http.StatusOK, protocol.WorkerActionResponse{Worker: protocol.Worker{ID: "w-1", Name: "alice", Status: protocol.WorkerStopped}})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/workers/w-1/retry":
-			testutil.WriteJSON(w, http.StatusOK, protocol.WorkerActionResponse{
-				Worker:  protocol.Worker{ID: "w-1", Name: "alice", Status: protocol.WorkerRunning},
-				Resumed: true,
-			})
+			testutil.WriteJSON(w, http.StatusOK, protocol.WorkerActionResponse{Worker: protocol.Worker{ID: "w-1", Name: "alice", Status: protocol.WorkerRunning}, Resumed: true})
 		default:
 			testutil.WriteJSON(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, r.URL.Path)})
 		}
 	})
 
-	// 1. Missing required flags validation (must fail with ErrInvalidArgument and 0 HTTP calls).
 	for _, args := range [][]string{
 		{"--json", "stop", "--worker", "w-1"},
 		{"--json", "stop", "--task", "t-1"},
 		{"--json", "retry", "--worker", "w-1"},
 		{"--json", "retry", "--task", "t-1"},
 	} {
-		app, stdout, _ := newTestApp(md.sock, nil)
-		if code := app.Run(context.Background(), args); code != 1 {
-			t.Fatalf("expected exit 1 for %v, got %d", args, code)
-		}
-		env := decodeCLIEnvelope(t, stdout.Bytes())
-		if env.OK || env.Error == nil || env.Error.Code != protocol.ErrInvalidArgument {
-			t.Fatalf("expected ErrInvalidArgument for %v, got %+v", args, env)
-		}
+		runAppErr(t, md.sock, protocol.ErrInvalidArgument, args...)
 	}
 
-	// 2. swarx --json stop
-	app, stdout, stderr := newTestApp(md.sock, nil)
-	if code := app.Run(context.Background(), []string{"--json", "stop", "--task", "t-1", "--worker", "w-1", "--reason", "stuck"}); code != 0 {
-		t.Fatalf("stop --json failed: code=%d stderr=%s", code, stderr.String())
+	runAppJSON[any](t, md.sock, "--json", "stop", "--task", "t-1", "--worker", "w-1", "--reason", "stuck")
+	if req := md.Last(); req.Method != http.MethodPost || req.Path != "/v1/tasks/t-1/workers/w-1/stop" || req.Body["reason"] != "stuck" {
+		t.Fatalf("unexpected stop request: %+v", req)
 	}
-	env := decodeCLIEnvelope(t, stdout.Bytes())
-	if !env.OK {
-		t.Fatalf("stop --json envelope not OK: %+v", env)
+	if out := runAppOK(t, md.sock, "stop", "--task", "t-1", "--worker", "w-1"); !strings.Contains(out, "Stopped worker w-1 (status=stopped)") {
+		t.Fatalf("unexpected stop text output: %q", out)
 	}
-	req := md.Last()
-	if req.Method != http.MethodPost || req.Path != "/v1/tasks/t-1/workers/w-1/stop" || req.Body["reason"] != "stuck" {
-		t.Fatalf("unexpected stop request: method=%s path=%s body=%+v", req.Method, req.Path, req.Body)
+	runAppJSON[any](t, md.sock, "--json", "retry", "--task", "t-1", "--worker", "w-1", "--prompt", "continue")
+	if req := md.Last(); req.Method != http.MethodPost || req.Path != "/v1/tasks/t-1/workers/w-1/retry" || req.Body["prompt"] != "continue" {
+		t.Fatalf("unexpected retry request: %+v", req)
 	}
-
-	// 3. swarx stop (human text)
-	app, stdout, stderr = newTestApp(md.sock, nil)
-	if code := app.Run(context.Background(), []string{"stop", "--task", "t-1", "--worker", "w-1"}); code != 0 {
-		t.Fatalf("stop text failed: code=%d stderr=%s", code, stderr.String())
-	}
-	if !strings.Contains(stdout.String(), "Stopped worker w-1 (status=stopped)") {
-		t.Fatalf("unexpected stop text output: %q", stdout.String())
-	}
-
-	// 4. swarx --json retry
-	app, stdout, stderr = newTestApp(md.sock, nil)
-	if code := app.Run(context.Background(), []string{"--json", "retry", "--task", "t-1", "--worker", "w-1", "--prompt", "continue"}); code != 0 {
-		t.Fatalf("retry --json failed: code=%d stderr=%s", code, stderr.String())
-	}
-	env = decodeCLIEnvelope(t, stdout.Bytes())
-	if !env.OK {
-		t.Fatalf("retry --json envelope not OK: %+v", env)
-	}
-	req = md.Last()
-	if req.Method != http.MethodPost || req.Path != "/v1/tasks/t-1/workers/w-1/retry" || req.Body["prompt"] != "continue" {
-		t.Fatalf("unexpected retry request: method=%s path=%s body=%+v", req.Method, req.Path, req.Body)
-	}
-
-	// 5. swarx retry (human text)
-	app, stdout, stderr = newTestApp(md.sock, nil)
-	if code := app.Run(context.Background(), []string{"retry", "--task", "t-1", "--worker", "w-1"}); code != 0 {
-		t.Fatalf("retry text failed: code=%d stderr=%s", code, stderr.String())
-	}
-	if !strings.Contains(stdout.String(), "Retried worker w-1 (resumed=true, status=running)") {
-		t.Fatalf("unexpected retry text output: %q", stdout.String())
+	if out := runAppOK(t, md.sock, "retry", "--task", "t-1", "--worker", "w-1"); !strings.Contains(out, "Retried worker w-1 (resumed=true, status=running)") {
+		t.Fatalf("unexpected retry text output: %q", out)
 	}
 }
 
@@ -873,17 +737,9 @@ func TestCLIBoardSeqsAndStatusWorkerStates(t *testing.T) {
 	})
 
 	// 1. board --seqs 1,4
-	app, stdout, stderr := newTestApp(md.sock, nil)
-	if code := app.Run(context.Background(), []string{"board", "--task", "t-1", "--seqs", "1, 4"}); code != 0 {
-		t.Fatalf("board --seqs failed: code=%d stderr=%s", code, stderr.String())
+	if out := runAppOK(t, md.sock, "board", "--task", "t-1", "--seqs", "1, 4"); gotSeqsQuery != "1,4" || !strings.Contains(out, "#1 (progress)") || !strings.Contains(out, "#4 (submit_verify)") {
+		t.Fatalf("unexpected board --seqs: query=%q out=%q", gotSeqsQuery, out)
 	}
-	if gotSeqsQuery != "1,4" {
-		t.Fatalf("expected seqs=1,4 query param, got %q", gotSeqsQuery)
-	}
-	if !strings.Contains(stdout.String(), "#1 (progress)") || !strings.Contains(stdout.String(), "#4 (submit_verify)") {
-		t.Fatalf("unexpected board --seqs output: %q", stdout.String())
-	}
-
 	// 2. Invalid --seqs flags
 	for _, badArgs := range [][]string{
 		{"--json", "board", "--task", "t-1", "--seqs", ""},
@@ -892,21 +748,10 @@ func TestCLIBoardSeqsAndStatusWorkerStates(t *testing.T) {
 		{"--json", "board", "--task", "t-1", "--seqs", "1", "--since-seq", "1"},
 		{"--json", "board", "--task", "t-1", "--seqs", "1", "--limit", "5"},
 	} {
-		appBad, outBad, _ := newTestApp(md.sock, nil)
-		if code := appBad.Run(context.Background(), badArgs); code != 1 {
-			t.Fatalf("expected error exit for %v, got %d", badArgs, code)
-		}
-		if env := decodeCLIEnvelope(t, outBad.Bytes()); env.OK || env.Error.Code != protocol.ErrInvalidArgument {
-			t.Fatalf("expected ErrInvalidArgument for %v, got %+v", badArgs, env)
-		}
+		runAppErr(t, md.sock, protocol.ErrInvalidArgument, badArgs...)
 	}
-
 	// 3. status shows WorkerStates visibility fields
-	appSt, outSt, errSt := newTestApp(md.sock, nil)
-	if code := appSt.Run(context.Background(), []string{"status", "--task", "t-1"}); code != 0 {
-		t.Fatalf("status failed: code=%d stderr=%s", code, errSt.String())
-	}
-	stText := outSt.String()
+	stText := runAppOK(t, md.sock, "status", "--task", "t-1")
 	for _, want := range []string{
 		"last_activity=2026-11-23T10:15:30Z",
 		"cursor=(6/5)",
@@ -923,19 +768,13 @@ func TestCLIBoardSeqsAndStatusWorkerStates(t *testing.T) {
 		}
 	}
 
-	appJSON, outJSON, errJSON := newTestApp(md.sock, nil)
-	if code := appJSON.Run(context.Background(), []string{"status", "--json", "--task", "t-1"}); code != 0 {
-		t.Fatalf("status --json failed: code=%d stderr=%s", code, errJSON.String())
+	statusData := runAppJSON[struct {
+		Workers []map[string]any `json:"workers"`
+	}](t, md.sock, "status", "--json", "--task", "t-1")
+	if len(statusData.Workers) != 3 {
+		t.Fatalf("expected 3 workers in status JSON, got %d", len(statusData.Workers))
 	}
-	var envelope struct {
-		Data struct {
-			Workers []map[string]any `json:"workers"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(outJSON.Bytes(), &envelope); err != nil || len(envelope.Data.Workers) != 3 {
-		t.Fatalf("invalid status JSON: %s (%v)", outJSON.String(), err)
-	}
-	isolated, shared, legacy := envelope.Data.Workers[0], envelope.Data.Workers[1], envelope.Data.Workers[2]
+	isolated, shared, legacy := statusData.Workers[0], statusData.Workers[1], statusData.Workers[2]
 	if isolated["worktree_scope"] != "isolated" || isolated["worktree_requested"] != "on" ||
 		isolated["branch_name"] != "swarm/t-1/fixer" || isolated["task_root_git_kind"] != "linked_worktree" ||
 		isolated["task_root_branch"] != nil ||
@@ -943,7 +782,7 @@ func TestCLIBoardSeqsAndStatusWorkerStates(t *testing.T) {
 		shared["worktree_requested"] != nil || shared["worktree_reason"] != "auto_verifier" ||
 		shared["task_root_git_kind"] != "linked_worktree" || shared["task_root_branch"] != "task-base" || shared["branch_name"] != nil ||
 		legacy["worktree_reason"] != nil || legacy["task_root_git_kind"] != nil || legacy["task_root_branch"] != nil {
-		t.Fatalf("invalid worktree selection in status JSON: %s", outJSON.String())
+		t.Fatalf("invalid worktree selection in status JSON: %+v", statusData.Workers)
 	}
 }
 
@@ -953,35 +792,20 @@ func TestPolicyShowSubcommand(t *testing.T) {
 		if r.Method == http.MethodGet && r.URL.Path == protocol.PathPolicyDefaults {
 			seenWorkspace = r.URL.Query().Get("workspace_path")
 			testutil.WriteJSON(w, http.StatusOK, protocol.PolicyDefaultsResponse{
-				WorkspacePath:        seenWorkspace,
-				ApprovalMode:         protocol.ApprovalLeadDelegated,
-				ApprovalModeSource:   "repo",
-				AllowLeadMerge:       true,
-				AllowLeadMergeSource: "global",
+				WorkspacePath: seenWorkspace, ApprovalMode: protocol.ApprovalLeadDelegated,
+				ApprovalModeSource: "repo", AllowLeadMerge: true, AllowLeadMergeSource: "global",
 			})
 			return
 		}
 		testutil.WriteJSON(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, r.URL.Path)})
 	})
 
-	app, stdout, stderr := newTestApp(md.sock, nil)
-	if code := app.Run(context.Background(), []string{"--json", "policy", "show", "--workspace", "/tmp/ws-x"}); code != 0 {
-		t.Fatalf("policy show --json failed: code=%d stderr=%s", code, stderr.String())
-	}
+	runAppJSON[any](t, md.sock, "--json", "policy", "show", "--workspace", "/tmp/ws-x")
 	if seenWorkspace != "/tmp/ws-x" {
 		t.Fatalf("expected workspace_path=/tmp/ws-x, got %q", seenWorkspace)
 	}
-	env := decodeCLIEnvelope(t, stdout.Bytes())
-	if !env.OK {
-		t.Fatalf("unexpected envelope: %+v", env)
-	}
-
-	appH, outH, errH := newTestApp(md.sock, nil)
-	if code := appH.Run(context.Background(), []string{"policy", "show"}); code != 0 {
-		t.Fatalf("policy show human failed: code=%d stderr=%s", code, errH.String())
-	}
-	if !strings.Contains(outH.String(), "lead_delegated (source=repo)") || !strings.Contains(outH.String(), "true (source=global)") {
-		t.Fatalf("unexpected policy show human output:\n%s", outH.String())
+	if out := runAppOK(t, md.sock, "policy", "show"); !strings.Contains(out, "lead_delegated (source=repo)") || !strings.Contains(out, "true (source=global)") {
+		t.Fatalf("unexpected policy show human output:\n%s", out)
 	}
 }
 
@@ -991,20 +815,7 @@ func TestTrayLaunchCommandAndSetupTrayPlist(t *testing.T) {
 	testutil.NoError(t, os.WriteFile(guiBin, []byte("#!/bin/sh\nexit 0\n"), 0o755))
 	guiInfo, err := os.Stat(guiBin)
 	testutil.NoError(t, err)
-	cmd, args, err := resolveGUILaunchCommand(
-		"darwin",
-		filepath.Join(tmp, "swarx"),
-		"/tmp/tray.sock",
-		"",
-		true,
-		func(p string) (os.FileInfo, error) {
-			if p == guiBin {
-				return guiInfo, nil
-			}
-			return nil, os.ErrNotExist
-		},
-		nil,
-	)
+	cmd, args, err := resolveGUILaunchCommand("darwin", filepath.Join(tmp, "swarx"), "/tmp/tray.sock", "", true, fakeStat(map[string]os.FileInfo{guiBin: guiInfo}), nil)
 	testutil.NoError(t, err, "resolveGUILaunchCommand tray")
 	if cmd != guiBin || strings.Join(args, "|") != "--tray|--socket|/tmp/tray.sock" {
 		t.Fatalf("unexpected tray launch args: cmd=%q args=%v", cmd, args)
@@ -1024,25 +835,13 @@ func TestTrayLaunchCommandAndSetupTrayPlist(t *testing.T) {
 	}
 	appInfo, err := os.Stat(appBundle)
 	testutil.NoError(t, err)
-	cmd, args, err = resolveGUILaunchCommand("darwin", bundledCLI, "/tmp/tray.sock", "", true, func(path string) (os.FileInfo, error) {
-		if path == macOSAppBundlePath {
-			return appInfo, nil
-		}
-		return nil, os.ErrNotExist
-	}, nil)
+	cmd, args, err = resolveGUILaunchCommand("darwin", bundledCLI, "/tmp/tray.sock", "", true, fakeStat(map[string]os.FileInfo{macOSAppBundlePath: appInfo}), nil)
 	if err != nil || cmd != "open" || strings.Join(args, "|") != "-a|"+macOSAppBundlePath+"|--hide|--args|--tray|--socket|/tmp/tray.sock" {
 		t.Fatalf("unexpected legacy tray launch: cmd=%q args=%v err=%v", cmd, args, err)
 	}
 
 	plistDir := filepath.Join(tmp, "LaunchAgents")
-	app1, out1, err1 := newTestApp("", nil)
-	if code := app1.Run(context.Background(), []string{"--json", "setup", "tray", "--enable", "--plist-dir", plistDir, "--gui-bin", guiBin}); code != 0 {
-		t.Fatalf("setup tray --enable failed: code=%d stderr=%s", code, err1.String())
-	}
-	env1 := decodeCLIEnvelope(t, out1.Bytes())
-	if !env1.OK {
-		t.Fatalf("expected ok envelope, got %+v", env1)
-	}
+	runAppJSON[any](t, "", "--json", "setup", "tray", "--enable", "--plist-dir", plistDir, "--gui-bin", guiBin)
 	plistPath := filepath.Join(plistDir, "io.swarx.tray.plist")
 	rawPlist, err := os.ReadFile(plistPath)
 	testutil.NoError(t, err, "read generated plist")

@@ -1,7 +1,6 @@
 package policy
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,86 +13,115 @@ import (
 const maxShellEvalDepth = 8
 
 type shellSegment struct {
-	args         []string
-	redirects    []string
-	pipedToShell bool
+	args      []string
+	redirects []string
+	fromPipe  bool
 }
+
+var (
+	shellBinaries = []string{"sh", "bash", "zsh", "dash", "ksh"}
+
+	verdictSeverity = map[protocol.Verdict]int{
+		protocol.VerdictAllow: 1,
+		protocol.VerdictAsk:   2,
+		protocol.VerdictDeny:  3,
+	}
+
+	readOnlyGitGlobalFlags = map[string]bool{
+		"--no-pager": true, "-P": true, "--paginate": true, "-p": true, "--bare": true,
+		"--no-replace-objects": true, "--literal-pathspecs": true, "--glob-pathspecs": true,
+		"--noglob-pathspecs": true, "--icase-pathspecs": true, "--no-optional-locks": true,
+		"--version": true, "-v": true, "--help": true, "-h": true,
+	}
+
+	readOnlyGitSubcommands = map[string]bool{
+		"status": true, "diff": true, "log": true, "show": true, "rev-parse": true,
+		"ls-files": true, "ls-tree": true, "merge-base": true, "describe": true,
+		"blame": true, "shortlog": true, "cat-file": true, "rev-list": true,
+		"show-ref": true, "for-each-ref": true, "name-rev": true, "check-ignore": true,
+		"grep": true, "diff-index": true, "diff-tree": true, "diff-files": true,
+	}
+
+	readOnlyGitBranchFlags = map[string]bool{
+		"-a": true, "--all": true, "-r": true, "--remotes": true, "-v": true, "-vv": true,
+		"--verbose": true, "--list": true, "-l": true, "--show-current": true,
+		"--merged": true, "--no-merged": true, "--contains": true, "--no-contains": true,
+		"--sort": true, "--format": true, "--color": true, "--no-color": true,
+	}
+
+	hardDeniedBinaries = map[string]bool{
+		"sudo": true, "su": true, "doas": true, "mkfs": true, "fdisk": true,
+		"parted": true, "shutdown": true, "reboot": true, "halt": true, "poweroff": true,
+	}
+
+	localTestBuildBinaries = map[string]bool{
+		"gofmt": true, "goimports": true, "golangci-lint": true, "staticcheck": true,
+		"pytest": true, "vitest": true, "jest": true, "tsc": true, "eslint": true,
+		"prettier": true, "mypy": true, "flake8": true,
+	}
+
+	readOnlyInspectBinaries = map[string]bool{
+		"ls": true, "pwd": true, "cat": true, "head": true, "tail": true, "grep": true,
+		"rg": true, "fd": true, "wc": true, "sort": true, "uniq": true, "diff": true,
+		"stat": true, "file": true, "tree": true, "which": true, "echo": true,
+		"true": true, "false": true,
+	}
+
+	packageScripts = []string{"test", "build", "lint", "typecheck", "check"}
+)
 
 // isSingleCleanCommand reports whether cmd is a single shell command with no
 // compound operators, pipes, redirections, subshell substitutions, or
-// catastrophic patterns. Used to prevent policy.yaml `allow` command_prefix /
-// command_pattern rules from being bypassed via `cmd && evil` or `cmd > /etc`.
+// catastrophic patterns.
 func isSingleCleanCommand(cmd string) bool {
 	cmd = strings.TrimSpace(cmd)
 	if cmd == "" || strings.Contains(cmd, ":(){") || strings.Contains(cmd, "--no-preserve-root") {
 		return false
 	}
 	segments, hasSubshell, parseErr := parseShellSegments(cmd)
-	if parseErr != nil || hasSubshell || len(segments) != 1 {
-		return false
-	}
-	if len(segments[0].redirects) > 0 || segments[0].pipedToShell {
-		return false
-	}
-	return true
+	return parseErr == nil && !hasSubshell && len(segments) == 1 && len(segments[0].redirects) == 0
 }
 
 // evaluateBaselineCommand implements the Option A default baseline for shell
-// commands:
-//   - Local test/build/lint commands, read-only git, and read-only inspection
-//     confined to workspace/worktree => allow
-//   - Credential dir access, symlink loops, broad/outside-workspace `rm -rf`,
-//     `git push -f`, pipe-to-shell, or catastrophic system commands => deny
-//     (non-delegable; never bypassed by always_allow)
-//   - `git push`, in-workspace `rm -rf`, out-of-workspace path arguments,
-//     subshells, unsafe git/go flags, and unknown/mutating commands => ask
-func (e *Engine) evaluateBaselineCommand(cmd string, baseDir string, allowedRoots []string) Evaluation {
+// commands.
+func (e *Engine) evaluateBaselineCommand(cmd, baseDir string, allowedRoots []string) Evaluation {
 	return e.evaluateBaselineCommandDepth(cmd, baseDir, allowedRoots, 0)
 }
 
-func (e *Engine) evaluateBaselineCommandDepth(cmd string, baseDir string, allowedRoots []string, depth int) Evaluation {
+func (e *Engine) evaluateBaselineCommandDepth(cmd, baseDir string, allowedRoots []string, depth int) Evaluation {
 	if depth > maxShellEvalDepth {
-		return baselineDeny("shell-recursion-limit", "nested shell command evaluation exceeded maximum depth")
+		return baseline(protocol.VerdictDeny, "shell-recursion-limit", "nested shell command evaluation exceeded maximum depth")
 	}
 
 	cmd = strings.TrimSpace(cmd)
-	// Quick detection of fork bomb or catastrophic raw patterns.
 	if strings.Contains(cmd, ":(){") || strings.Contains(cmd, "--no-preserve-root") {
-		return baselineDeny("dangerous-command", "catastrophic shell pattern denied by default baseline")
+		return baseline(protocol.VerdictDeny, "dangerous-command", "catastrophic shell pattern denied by default baseline")
 	}
 
 	segments, hasSubshell, parseErr := parseShellSegments(cmd)
 	if parseErr != nil {
-		return baselineAsk("unparseable-command", fmt.Sprintf("could not safely parse command: %v", parseErr))
+		return baseline(protocol.VerdictAsk, "unparseable-command", fmt.Sprintf("could not safely parse command: %v", parseErr))
 	}
 	if len(segments) == 0 {
-		return baselineAsk("empty-command", "empty shell command requires confirmation")
+		return baseline(protocol.VerdictAsk, "empty-command", "empty shell command requires confirmation")
 	}
 
-	// Evaluate every segment and combine using strictest verdict: deny > ask > allow.
 	var combined Evaluation
 	for _, seg := range segments {
-		combined = strictestEvaluation(combined, e.evaluateSingleSegment(seg, baseDir, allowedRoots, depth))
-		if combined.Verdict == protocol.VerdictDeny {
+		if combined.merge(e.evaluateSingleSegment(seg, baseDir, allowedRoots, depth)) {
 			return combined
 		}
 	}
 
 	if hasSubshell && combined.Verdict == protocol.VerdictAllow {
-		combined = baselineAsk("shell-substitution", "command uses shell substitution ($(...) or backticks)")
+		combined = baseline(protocol.VerdictAsk, "shell-substitution", "command uses shell substitution ($(...) or backticks)")
 	}
 
-	// Also ensure the command's working directory itself is inside workspace/worktree.
+	// Ensure the command's working directory itself is inside workspace/worktree.
 	if baseDir != "" && len(allowedRoots) > 0 {
-		resolvedCwd, err := ResolvePath(baseDir, "/", e.homeDir)
-		if err != nil {
-			return baselineDeny("unresolvable-cwd", fmt.Sprintf("cannot resolve command cwd %q: %v", baseDir, err))
-		}
-		if cred, label := isCredentialPath(resolvedCwd, e.homeDir); cred {
-			return baselineDeny("credential-dir", fmt.Sprintf("command cwd targets credential directory %s", label)).withPath(resolvedCwd)
-		}
-		if combined.Verdict == protocol.VerdictAllow && !isWithinAnyRoot(resolvedCwd, allowedRoots) {
-			return baselineAsk("out-of-workspace-cwd", fmt.Sprintf("command cwd %q is outside workspace/worktree", resolvedCwd)).withPath(resolvedCwd)
+		_, ev := e.checkPath(baseDir, "/", allowedRoots, true, false)
+		if ev.Verdict == protocol.VerdictDeny || (ev.Verdict != "" && combined.Verdict == protocol.VerdictAllow) {
+			return ev
 		}
 	}
 
@@ -101,27 +129,21 @@ func (e *Engine) evaluateBaselineCommandDepth(cmd string, baseDir string, allowe
 }
 
 func (e *Engine) evaluateSingleSegment(seg shellSegment, baseDir string, allowedRoots []string, depth int) Evaluation {
-	if seg.pipedToShell {
-		return baselineDeny("pipe-to-shell", "piping remote or generated output directly to a shell is denied")
-	}
-
-	// Accumulate non-allow verdicts across ALL checks and return early ONLY on
-	// VerdictDeny, so a delegable VerdictAsk (e.g. `> /tmp/out`) can NEVER mask
-	// a hard VerdictDeny (e.g. `cat ~/.ssh/id_rsa > /tmp/out`).
+	// Accumulate non-allow verdicts across all checks and return early only on
+	// VerdictDeny, so a delegable VerdictAsk can never mask a hard VerdictDeny.
 	var accum Evaluation
 
-	// 1) Check ALL redirection targets (e.g. `echo x > /tmp/out 2> ~/.ssh/authorized_keys`).
+	// 1) Check all redirection targets.
 	for _, redir := range seg.redirects {
 		if redir == "" || redir == "/dev/null" {
 			continue
 		}
-		if accum.merge(e.checkCommandPathArg(redir, baseDir, allowedRoots, true)) {
+		if _, ev := e.checkPath(redir, baseDir, allowedRoots, true, false); accum.merge(ev) {
 			return accum
 		}
 	}
 
-	// 2) Strip leading VAR=VALUE assignments and transparent wrappers
-	// (`env`, `command`, `nohup`, `exec`, `time`).
+	// 2) Strip leading VAR=VALUE assignments and transparent wrappers.
 	args, wrapper := e.unwrapCommandWrappers(seg.args, baseDir, allowedRoots)
 	if accum.merge(wrapper) {
 		return accum
@@ -130,87 +152,99 @@ func (e *Engine) evaluateSingleSegment(seg shellSegment, baseDir string, allowed
 		if accum.Verdict != "" {
 			return accum
 		}
-		return baselineAllow("env-assignment", "environment assignment only")
-	}
-
-	// 3) Scan ALL tokens for credential directory references or symlink loops
-	// regardless of command!
-	for _, arg := range args {
-		if ev, bad := e.checkArgForCredentialOrLoop(arg, baseDir); bad {
-			return ev
-		}
+		return baseline(protocol.VerdictAllow, "env-assignment", "environment assignment only")
 	}
 
 	bin := filepath.Base(args[0])
 	rest := args[1:]
 
-	// 4) Hard-denied dangerous binaries.
-	if isHardDeniedBinary(bin, rest) {
-		return baselineDeny("dangerous-command", fmt.Sprintf("dangerous command %q denied by default baseline", bin))
+	// 3) Pipe directly to a shell (even through env/VAR=VAL wrappers).
+	if seg.fromPipe && slices.Contains(shellBinaries, bin) {
+		return baseline(protocol.VerdictDeny, "pipe-to-shell", "piping remote or generated output directly to a shell is denied")
 	}
 
-	// 5) Shell wrappers (`sh -c`, `bash -lc`, `zsh -lc`, etc.): recursively
-	// evaluate the inner command string so hard-denied commands cannot hide
-	// behind a shell wrapper (and safe `zsh -lc "go test ./..."` works cleanly).
-	if isShellBinary(bin) {
+	// 4) Scan all tokens for credential directory references or symlink loops.
+	for _, arg := range args {
+		if candidate := extractPathFromFlagOrArg(arg, baseDir); candidate != "" {
+			if _, ev := e.checkPath(candidate, baseDir, nil, false, false); ev.Verdict == protocol.VerdictDeny {
+				return ev
+			}
+		}
+	}
+
+	// 5) Dispatch by binary.
+	var segEv Evaluation
+	switch {
+	case isHardDeniedBinary(bin, rest):
+		return baseline(protocol.VerdictDeny, "dangerous-command", fmt.Sprintf("dangerous command %q denied by default baseline", bin))
+	case slices.Contains(shellBinaries, bin):
 		if innerCmd, hasDashC, safeFlags := extractShellDashC(rest); hasDashC {
-			innerEv := e.evaluateBaselineCommandDepth(innerCmd, baseDir, allowedRoots, depth+1)
-			if innerEv.Verdict == protocol.VerdictDeny {
-				return innerEv
+			segEv = e.evaluateBaselineCommandDepth(innerCmd, baseDir, allowedRoots, depth+1)
+			if !safeFlags && segEv.Verdict == protocol.VerdictAllow {
+				segEv = baseline(protocol.VerdictAsk, "shell-wrapper", fmt.Sprintf("shell wrapper %q uses non-standard flags", bin))
 			}
-			if !safeFlags && innerEv.Verdict == protocol.VerdictAllow {
-				innerEv = baselineAsk("shell-wrapper", fmt.Sprintf("shell wrapper %q uses non-standard flags", bin))
+		} else {
+			segEv = baseline(protocol.VerdictAsk, "unknown-command", fmt.Sprintf("shell command %q requires confirmation", bin))
+		}
+	case bin == "rm":
+		segEv = e.evaluateRM(rest, baseDir, allowedRoots)
+	case bin == "git":
+		segEv = e.evaluateGit(rest, baseDir, allowedRoots)
+	default:
+		if bin == "go" {
+			if ev, handled := e.evaluateGo(rest, baseDir, allowedRoots, depth); handled {
+				segEv = ev
 			}
-			accum.merge(innerEv)
-			return accum
 		}
-		accum.merge(baselineAsk("unknown-command", fmt.Sprintf("shell command %q requires confirmation", bin)))
-		return accum
-	}
-
-	// 6) rm handling (broad/outside recursive rm => deny; scoped in-workspace rm => ask).
-	if bin == "rm" {
-		accum.merge(e.evaluateRM(rest, baseDir, allowedRoots))
-		return accum
-	}
-
-	// 7) git handling (read-only => allow; force push => deny; push/write/unsafe flags => ask).
-	if bin == "git" {
-		accum.merge(e.evaluateGit(rest, baseDir, allowedRoots))
-		return accum
-	}
-
-	// 8) go handling (check -exec / -toolexec / env -w before local-test-build allow).
-	if bin == "go" {
-		if ev, handled := e.evaluateGo(rest, baseDir, allowedRoots, depth); handled {
-			accum.merge(ev)
-			return accum
+		if segEv.Verdict == "" {
+			switch {
+			case isLocalTestBuildCommand(bin, rest):
+				segEv = e.allowIfContained(rest, baseDir, allowedRoots, "local-test-build", fmt.Sprintf("local build/test command %q allowed by Option A baseline", bin))
+			case isReadOnlyInspectCommand(bin, rest):
+				segEv = e.allowIfContained(rest, baseDir, allowedRoots, "readonly-inspect", fmt.Sprintf("read-only workspace command %q allowed by Option A baseline", bin))
+			default:
+				segEv = baseline(protocol.VerdictAsk, "unknown-command", fmt.Sprintf("command %q requires confirmation under Option A baseline", bin))
+			}
 		}
 	}
 
-	// 9) Local test / build / lint / format commands (must stay inside workspace).
-	if isLocalTestBuildCommand(bin, rest) {
-		if ev := e.checkArgsContainment(rest, baseDir, allowedRoots); ev.Verdict != "" {
-			accum.merge(ev)
-			return accum
-		}
-		accum.merge(baselineAllow("local-test-build", fmt.Sprintf("local build/test command %q allowed by Option A baseline", bin)))
-		return accum
-	}
-
-	// 10) Read-only filesystem inspection inside workspace/worktree.
-	if isReadOnlyInspectCommand(bin, rest) {
-		if ev := e.checkArgsContainment(rest, baseDir, allowedRoots); ev.Verdict != "" {
-			accum.merge(ev)
-			return accum
-		}
-		accum.merge(baselineAllow("readonly-inspect", fmt.Sprintf("read-only workspace command %q allowed by Option A baseline", bin)))
-		return accum
-	}
-
-	// 11) Everything else defaults to ask.
-	accum.merge(baselineAsk("unknown-command", fmt.Sprintf("command %q requires confirmation under Option A baseline", bin)))
+	accum.merge(segEv)
 	return accum
+}
+
+func (e *Engine) allowIfContained(args []string, baseDir string, allowedRoots []string, rule, reason string) Evaluation {
+	if ev := e.checkArgsContainment(args, baseDir, allowedRoots); ev.Verdict != "" {
+		return ev
+	}
+	return baseline(protocol.VerdictAllow, rule, reason)
+}
+
+// consumeFlagValue parses args[i] when it matches short (e.g. "-C", supporting
+// "-C val", "-C=val", and attached "-Cval" when attachedShort is true) or long
+// (e.g. "--chdir", supporting "--chdir val" and "--chdir=val"). Returns the
+// extracted value, the next index, and whether a value-bearing flag matched.
+func consumeFlagValue(args []string, i int, short, long string, attachedShort bool) (val string, next int, ok bool) {
+	a := args[i]
+	if (short != "" && a == short) || (long != "" && a == long) {
+		if i+1 < len(args) {
+			return args[i+1], i + 2, true
+		}
+		return "", i, false
+	}
+	if long != "" {
+		if v, found := strings.CutPrefix(a, long+"="); found {
+			return v, i + 1, true
+		}
+	}
+	if short != "" {
+		if v, found := strings.CutPrefix(a, short+"="); found {
+			return v, i + 1, true
+		}
+		if attachedShort && len(a) > len(short) && strings.HasPrefix(a, short) {
+			return a[len(short):], i + 1, true
+		}
+	}
+	return "", i, false
 }
 
 func (e *Engine) unwrapCommandWrappers(args []string, baseDir string, allowedRoots []string) ([]string, Evaluation) {
@@ -232,40 +266,23 @@ func (e *Engine) unwrapCommandWrappers(args []string, baseDir string, allowedRoo
 					i++
 					break
 				}
-				if a == "-i" || a == "-" || a == "-0" || a == "--ignore-environment" || a == "--null" {
+				if a == "-i" || a == "-" || a == "-0" || a == "--ignore-environment" || a == "--null" || isEnvAssignment(a) {
 					i++
 					continue
 				}
-				if (a == "-u" || a == "--unset") && i+1 < len(cur) {
-					i += 2
+				if _, next, ok := consumeFlagValue(cur, i, "-u", "--unset", false); ok {
+					i = next
 					continue
 				}
-				if strings.HasPrefix(a, "--unset=") {
-					i++
-					continue
-				}
-				if (a == "-C" || a == "--chdir") && i+1 < len(cur) {
-					if accum.merge(e.checkCommandPathArg(cur[i+1], baseDir, allowedRoots, false)) {
+				if val, next, ok := consumeFlagValue(cur, i, "-C", "--chdir", false); ok {
+					if _, ev := e.checkPath(val, baseDir, allowedRoots, false, false); accum.merge(ev) {
 						return nil, accum
 					}
-					i += 2
-					continue
-				}
-				if strings.HasPrefix(a, "--chdir=") {
-					val := strings.TrimPrefix(a, "--chdir=")
-					if accum.merge(e.checkCommandPathArg(val, baseDir, allowedRoots, false)) {
-						return nil, accum
-					}
-					i++
+					i = next
 					continue
 				}
 				if strings.HasPrefix(a, "-") {
-					// Unknown env flag (e.g. -S) cannot be auto-allowed, but keep scanning.
-					accum.merge(baselineAsk("env-flag", fmt.Sprintf("env flag %q requires confirmation", a)))
-					i++
-					continue
-				}
-				if isEnvAssignment(a) {
+					accum.merge(baseline(protocol.VerdictAsk, "env-flag", fmt.Sprintf("env flag %q requires confirmation", a)))
 					i++
 					continue
 				}
@@ -276,22 +293,20 @@ func (e *Engine) unwrapCommandWrappers(args []string, baseDir string, allowedRoo
 			i := 1
 			isLookup := false
 			for i < len(cur) {
-				a := cur[i]
-				if a == "--" {
+				switch cur[i] {
+				case "--":
 					i++
-					break
-				}
-				if a == "-v" || a == "-V" {
+					goto doneCommand
+				case "-v", "-V":
 					isLookup = true
 					i++
-					continue
-				}
-				if a == "-p" {
+				case "-p":
 					i++
-					continue
+				default:
+					goto doneCommand
 				}
-				break
 			}
+		doneCommand:
 			if isLookup {
 				// `command -v foo` is a read-only lookup, stop unwrapping.
 				return cur, accum
@@ -299,7 +314,7 @@ func (e *Engine) unwrapCommandWrappers(args []string, baseDir string, allowedRoo
 			cur = cur[i:]
 		case "nohup", "exec", "time":
 			if bin == "exec" {
-				accum.merge(baselineAsk("exec-wrapper", "exec wrapper requires confirmation"))
+				accum.merge(baseline(protocol.VerdictAsk, "exec-wrapper", "exec wrapper requires confirmation"))
 			}
 			cur = cur[1:]
 		default:
@@ -309,60 +324,44 @@ func (e *Engine) unwrapCommandWrappers(args []string, baseDir string, allowedRoo
 	return cur, accum
 }
 
-func isShellBinary(bin string) bool {
-	switch bin {
-	case "sh", "bash", "zsh", "dash", "ksh":
-		return true
-	default:
-		return false
-	}
-}
-
 func extractShellDashC(args []string) (innerCmd string, hasDashC bool, safeFlags bool) {
 	safeFlags = true
-	i := 0
-	for i < len(args) {
+	for i := 0; i < len(args); {
 		a := args[i]
 		if a == "--" {
 			return "", false, safeFlags
 		}
 		if a == "-c" || a == "--command" {
-			if i+1 < len(args) {
-				return args[i+1], true, safeFlags
+			if val, _, ok := consumeFlagValue(args, i, "-c", "--command", false); ok {
+				return val, true, safeFlags
 			}
 			return "", false, false
 		}
 		if a == "-o" || a == "+o" {
-			if i+1 < len(args) {
-				opt := args[i+1]
-				if opt != "pipefail" && opt != "errexit" && opt != "nounset" && opt != "noglob" {
-					safeFlags = false
-				}
-				i += 2
-				continue
+			val, next, ok := consumeFlagValue(args, i, "-o", "+o", false)
+			if !ok {
+				return "", false, false
 			}
-			return "", false, false
+			if !slices.Contains([]string{"pipefail", "errexit", "nounset", "noglob"}, val) {
+				safeFlags = false
+			}
+			i = next
+			continue
 		}
 		if strings.HasPrefix(a, "--") {
-			switch a {
-			case "--login", "--noprofile", "--norc", "--posix":
-				i++
-				continue
-			default:
+			if !slices.Contains([]string{"--login", "--noprofile", "--norc", "--posix"}, a) {
 				safeFlags = false
-				i++
-				continue
 			}
+			i++
+			continue
 		}
 		if strings.HasPrefix(a, "-") && len(a) > 1 {
-			flags := a[1:]
 			foundC := false
-			for _, r := range flags {
+			for _, r := range a[1:] {
 				switch r {
 				case 'c':
 					foundC = true
 				case 'l', 'e', 'u', 'x', 'f', 'p', 's':
-					// standard shell flags
 				default:
 					safeFlags = false
 				}
@@ -376,7 +375,6 @@ func extractShellDashC(args []string) (innerCmd string, hasDashC bool, safeFlags
 			i++
 			continue
 		}
-		// Hit positional script filename before any -c flag.
 		return "", false, safeFlags
 	}
 	return "", false, safeFlags
@@ -386,45 +384,40 @@ func (e *Engine) evaluateGo(args []string, baseDir string, allowedRoots []string
 	if len(args) == 0 {
 		return Evaluation{}, false
 	}
-	sub := args[0]
-	subArgs := args[1:]
+	sub, subArgs := args[0], args[1:]
 
-	// `go env -w` / `go env -u` mutate global Go configuration!
+	// `go env -w` / `go env -u` mutate global Go configuration.
 	if sub == "env" {
 		for _, a := range subArgs {
 			if a == "-w" || a == "-u" || strings.HasPrefix(a, "-w=") || strings.HasPrefix(a, "-u=") {
-				return baselineAsk("go-env-write", fmt.Sprintf("go env %s modifies Go configuration and requires confirmation", a)), true
+				return baseline(protocol.VerdictAsk, "go-env-write", fmt.Sprintf("go env %s modifies Go configuration and requires confirmation", a)), true
 			}
 		}
 	}
 
-	// `go test -exec=...` and `go build -toolexec=...` execute arbitrary programs!
+	// `go test -exec=...` and `go build -toolexec=...` execute arbitrary programs.
 	for i, a := range subArgs {
-		flag, execVal, attached := strings.Cut(a, "=")
-		switch flag {
-		case "-exec", "--exec", "-toolexec", "--toolexec":
-			if !attached && i+1 < len(subArgs) {
-				execVal = subArgs[i+1]
-			}
-		default:
+		execVal, _, ok := consumeFlagValue(subArgs, i, "-exec", "--exec", false)
+		if !ok {
+			execVal, _, ok = consumeFlagValue(subArgs, i, "-toolexec", "--toolexec", false)
+		}
+		if !ok && !slices.Contains([]string{"-exec", "--exec", "-toolexec", "--toolexec"}, a) {
 			continue
 		}
 		if strings.TrimSpace(execVal) != "" {
-			inner := e.evaluateBaselineCommandDepth(execVal, baseDir, allowedRoots, depth+1)
-			if inner.Verdict == protocol.VerdictDeny {
+			if inner := e.evaluateBaselineCommandDepth(execVal, baseDir, allowedRoots, depth+1); inner.Verdict == protocol.VerdictDeny {
 				return inner, true
 			}
 		}
-		return baselineAsk("go-exec-flag", fmt.Sprintf("go %s with %s executes an external program and requires confirmation", sub, a)), true
+		return baseline(protocol.VerdictAsk, "go-exec-flag", fmt.Sprintf("go %s with %s executes an external program and requires confirmation", sub, a)), true
 	}
-
 	return Evaluation{}, false
 }
 
 func (e *Engine) evaluateRM(args []string, baseDir string, allowedRoots []string) Evaluation {
 	recursive := false
-	var targets []string
 	afterDoubleDash := false
+	var targets []string
 
 	for _, a := range args {
 		if !afterDoubleDash && a == "--" {
@@ -432,13 +425,11 @@ func (e *Engine) evaluateRM(args []string, baseDir string, allowedRoots []string
 			continue
 		}
 		if !afterDoubleDash && strings.HasPrefix(a, "-") {
-			if a == "--recursive" || a == "-r" || a == "-R" {
-				recursive = true
-			} else if !strings.HasPrefix(a, "--") && (strings.ContainsRune(a, 'r') || strings.ContainsRune(a, 'R')) {
-				recursive = true
-			}
 			if a == "--no-preserve-root" {
-				return baselineDeny("destructive-rm", "rm --no-preserve-root is denied")
+				return baseline(protocol.VerdictDeny, "destructive-rm", "rm --no-preserve-root is denied")
+			}
+			if a == "--recursive" || (!strings.HasPrefix(a, "--") && strings.ContainsAny(a[1:], "rR")) {
+				recursive = true
 			}
 			continue
 		}
@@ -446,27 +437,22 @@ func (e *Engine) evaluateRM(args []string, baseDir string, allowedRoots []string
 	}
 
 	var accum Evaluation
-
 	for _, target := range targets {
 		raw := strings.TrimSpace(target)
-		if raw == "/" || raw == "/*" || raw == "~" || raw == "~/" || raw == "$HOME" || raw == "${HOME}" || raw == ".." || strings.HasPrefix(raw, "../") || raw == "." || raw == "./" || raw == "*" {
-			if recursive || raw == "/" || raw == "/*" || raw == "~" || raw == "$HOME" {
-				return baselineDeny("destructive-rm", fmt.Sprintf("broad destructive rm target %q is denied", raw))
-			}
+		broad := slices.Contains([]string{"/", "/*", "~", "~/", "$HOME", "${HOME}", "..", ".", "./", "*"}, raw) || strings.HasPrefix(raw, "../")
+		if broad && (recursive || slices.Contains([]string{"/", "/*", "~", "$HOME"}, raw)) {
+			return baseline(protocol.VerdictDeny, "destructive-rm", fmt.Sprintf("broad destructive rm target %q is denied", raw))
 		}
 
-		resolved, err := ResolvePath(raw, baseDir, e.homeDir)
-		if err != nil {
-			return baselineDeny("destructive-rm", fmt.Sprintf("unresolvable rm target %q: %v", raw, err))
+		resolved, ev := e.checkPath(raw, baseDir, allowedRoots, true, false)
+		if ev.Verdict == protocol.VerdictDeny {
+			return ev
 		}
-		if cred, label := isCredentialPath(resolved, e.homeDir); cred {
-			return baselineDeny("credential-dir", fmt.Sprintf("rm targets credential path %s", label)).withPath(resolved)
+		if recursive && len(allowedRoots) > 0 && !slices.ContainsFunc(allowedRoots, func(r string) bool { return isStrictlyInside(resolved, r) }) {
+			return baseline(protocol.VerdictDeny, "destructive-rm", fmt.Sprintf("recursive rm targeting workspace root or outside path %q is denied", resolved)).withPath(resolved)
 		}
-		if recursive && len(allowedRoots) > 0 && !isStrictlyInsideAnyRoot(resolved, allowedRoots) {
-			return baselineDeny("destructive-rm", fmt.Sprintf("recursive rm targeting workspace root or outside path %q is denied", resolved)).withPath(resolved)
-		}
-		if !recursive && len(allowedRoots) > 0 && !isWithinAnyRoot(resolved, allowedRoots) {
-			accum.merge(baselineAsk("out-of-workspace-path", fmt.Sprintf("rm targets path %q outside workspace", resolved)).withPath(resolved))
+		if !recursive && ev.Verdict != "" {
+			accum.merge(ev)
 		}
 	}
 
@@ -474,72 +460,39 @@ func (e *Engine) evaluateRM(args []string, baseDir string, allowedRoots []string
 		return accum
 	}
 	if recursive {
-		return baselineAsk("rm-recursive", "recursive rm inside workspace requires confirmation")
+		return baseline(protocol.VerdictAsk, "rm-recursive", "recursive rm inside workspace requires confirmation")
 	}
-	return baselineAsk("rm-file", "rm requires confirmation under Option A baseline")
+	return baseline(protocol.VerdictAsk, "rm-file", "rm requires confirmation under Option A baseline")
 }
 
 func (e *Engine) evaluateGit(args []string, baseDir string, allowedRoots []string) Evaluation {
-	// Accumulate non-allow global flag findings and return early ONLY on
+	// Accumulate non-allow global flag findings and return early only on
 	// VerdictDeny so `git -C /tmp push --force` still hits VerdictDeny.
 	var accum Evaluation
-
 	i := 0
 	for i < len(args) {
 		a := args[i]
-		if a == "-C" && i+1 < len(args) {
-			if accum.merge(e.checkCommandPathArg(args[i+1], baseDir, allowedRoots, false)) {
+		if val, next, ok := consumeGitPathFlag(args, i); ok {
+			if _, ev := e.checkPath(val, baseDir, allowedRoots, false, false); accum.merge(ev) {
 				return accum
 			}
-			i += 2
+			i = next
 			continue
 		}
-		if strings.HasPrefix(a, "-C") && len(a) > 2 {
-			if accum.merge(e.checkCommandPathArg(a[2:], baseDir, allowedRoots, false)) {
-				return accum
-			}
+		if readOnlyGitGlobalFlags[a] {
 			i++
 			continue
 		}
-		if (a == "--git-dir" || a == "--work-tree") && i+1 < len(args) {
-			if accum.merge(e.checkCommandPathArg(args[i+1], baseDir, allowedRoots, false)) {
-				return accum
-			}
-			i += 2
-			continue
-		}
-		if strings.HasPrefix(a, "--git-dir=") || strings.HasPrefix(a, "--work-tree=") {
-			val := a[strings.IndexByte(a, '=')+1:]
-			if accum.merge(e.checkCommandPathArg(val, baseDir, allowedRoots, false)) {
-				return accum
-			}
-			i++
-			continue
-		}
-		if isReadOnlyGitGlobalFlag(a) {
-			i++
-			continue
-		}
-		// Unsafe or unknown global git flags (e.g. `-c core.fsmonitor=...`,
-		// `--exec-path=/evil`, `--config-env=...`): escalate to ask and keep
-		// parsing to reach the subcommand.
 		if strings.HasPrefix(a, "-") {
-			if a == "-c" || a == "--exec-path" || a == "--namespace" || a == "--super-prefix" || a == "--config-env" {
-				if i+1 < len(args) {
-					if a == "--exec-path" {
-						if accum.merge(e.checkCommandPathArg(args[i+1], baseDir, allowedRoots, false)) {
-							return accum
-						}
-					}
-					i++
-				}
-			} else if strings.HasPrefix(a, "--exec-path=") {
-				val := strings.TrimPrefix(a, "--exec-path=")
-				if accum.merge(e.checkCommandPathArg(val, baseDir, allowedRoots, false)) {
+			if val, next, ok := consumeFlagValue(args, i, "", "--exec-path", false); ok {
+				if _, ev := e.checkPath(val, baseDir, allowedRoots, false, false); accum.merge(ev) {
 					return accum
 				}
+				i = next - 1
+			} else if slices.Contains([]string{"-c", "--namespace", "--super-prefix", "--config-env"}, a) && i+1 < len(args) {
+				i++
 			}
-			accum.merge(baselineAsk("git-unsafe-global-flag", fmt.Sprintf("git global flag %q requires confirmation", a)))
+			accum.merge(baseline(protocol.VerdictAsk, "git-unsafe-global-flag", fmt.Sprintf("git global flag %q requires confirmation", a)))
 			i++
 			continue
 		}
@@ -547,77 +500,53 @@ func (e *Engine) evaluateGit(args []string, baseDir string, allowedRoots []strin
 	}
 
 	if i >= len(args) {
-		accum.merge(baselineAllow("git-readonly", "bare git invocation allowed"))
+		accum.merge(baseline(protocol.VerdictAllow, "git-readonly", "bare git invocation allowed"))
 		return accum
 	}
 
-	sub := args[i]
-	subArgs := args[i+1:]
-
+	sub, subArgs := args[i], args[i+1:]
 	var subEv Evaluation
-	switch sub {
-	case "status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree",
-		"merge-base", "describe", "blame", "shortlog", "cat-file", "rev-list",
-		"show-ref", "for-each-ref", "name-rev", "check-ignore", "grep",
-		"diff-index", "diff-tree", "diff-files":
-		if ev := e.checkArgsContainment(subArgs, baseDir, allowedRoots); ev.Verdict != "" {
-			subEv = ev
-		} else {
-			subEv = baselineAllow("git-readonly", fmt.Sprintf("read-only git %s allowed by Option A baseline", sub))
-		}
-
-	case "branch":
-		if isReadOnlyGitBranch(subArgs) {
-			subEv = baselineAllow("git-readonly", "read-only git branch allowed")
-		} else {
-			subEv = baselineAsk("git-write", "mutating git branch operation requires confirmation")
-		}
-
-	case "remote":
-		if len(subArgs) == 0 || subArgs[0] == "-v" || subArgs[0] == "--verbose" || subArgs[0] == "show" || subArgs[0] == "get-url" {
-			subEv = baselineAllow("git-readonly", "read-only git remote allowed")
-		} else {
-			subEv = baselineAsk("git-write", "mutating git remote requires confirmation")
-		}
-
-	case "worktree":
-		if len(subArgs) > 0 && subArgs[0] == "list" {
-			subEv = baselineAllow("git-readonly", "read-only git worktree list allowed")
-		} else {
-			subEv = baselineAsk("git-write", "mutating git worktree requires confirmation")
-		}
-
-	case "stash":
-		if len(subArgs) > 0 && (subArgs[0] == "list" || subArgs[0] == "show") {
-			subEv = baselineAllow("git-readonly", "read-only git stash inspection allowed")
-		} else {
-			subEv = baselineAsk("git-write", "mutating git stash requires confirmation")
-		}
-
-	case "push":
+	switch {
+	case readOnlyGitSubcommands[sub]:
+		subEv = e.allowIfContained(subArgs, baseDir, allowedRoots, "git-readonly", fmt.Sprintf("read-only git %s allowed by Option A baseline", sub))
+	case sub == "branch":
+		subEv = gitReadOrWrite(isReadOnlyGitBranch(subArgs), "read-only git branch allowed", "mutating git branch operation requires confirmation")
+	case sub == "remote":
+		ro := len(subArgs) == 0 || slices.Contains([]string{"-v", "--verbose", "show", "get-url"}, subArgs[0])
+		subEv = gitReadOrWrite(ro, "read-only git remote allowed", "mutating git remote requires confirmation")
+	case sub == "worktree":
+		subEv = gitReadOrWrite(len(subArgs) > 0 && subArgs[0] == "list", "read-only git worktree list allowed", "mutating git worktree requires confirmation")
+	case sub == "stash":
+		ro := len(subArgs) > 0 && (subArgs[0] == "list" || subArgs[0] == "show")
+		subEv = gitReadOrWrite(ro, "read-only git stash inspection allowed", "mutating git stash requires confirmation")
+	case sub == "push":
 		if isForcePushArgs(subArgs) {
-			return baselineDeny("git-force-push", "git force push is denied by default baseline")
+			return baseline(protocol.VerdictDeny, "git-force-push", "git force push is denied by default baseline")
 		}
-		subEv = baselineAsk("git-push", "git push requires confirmation")
-
+		subEv = baseline(protocol.VerdictAsk, "git-push", "git push requires confirmation")
 	default:
-		subEv = baselineAsk("git-write", fmt.Sprintf("git %s requires confirmation under Option A baseline", sub))
+		subEv = baseline(protocol.VerdictAsk, "git-write", fmt.Sprintf("git %s requires confirmation under Option A baseline", sub))
 	}
 
 	accum.merge(subEv)
 	return accum
 }
 
-func isReadOnlyGitGlobalFlag(flag string) bool {
-	switch flag {
-	case "--no-pager", "-P", "--paginate", "-p", "--bare",
-		"--no-replace-objects", "--literal-pathspecs", "--glob-pathspecs",
-		"--noglob-pathspecs", "--icase-pathspecs", "--no-optional-locks",
-		"--version", "-v", "--help", "-h":
-		return true
-	default:
-		return false
+func consumeGitPathFlag(args []string, i int) (string, int, bool) {
+	if val, next, ok := consumeFlagValue(args, i, "-C", "", true); ok {
+		return val, next, true
 	}
+	if val, next, ok := consumeFlagValue(args, i, "", "--git-dir", false); ok {
+		return val, next, true
+	}
+	return consumeFlagValue(args, i, "", "--work-tree", false)
+}
+
+func gitReadOrWrite(readOnly bool, allowReason, askReason string) Evaluation {
+	if readOnly {
+		return baseline(protocol.VerdictAllow, "git-readonly", allowReason)
+	}
+	return baseline(protocol.VerdictAsk, "git-write", askReason)
 }
 
 func isForcePushArgs(args []string) bool {
@@ -628,17 +557,12 @@ func isForcePushArgs(args []string) bool {
 			continue
 		}
 		if !afterDoubleDash {
-			if a == "-f" || a == "--force" ||
-				a == "--force-with-lease" || strings.HasPrefix(a, "--force-with-lease=") ||
-				a == "--force-if-includes" {
-				return true
-			}
-			// Combined short flags like `-uf`, `-fu`, `-fv`.
-			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'f') {
+			if a == "-f" || a == "--force" || a == "--force-with-lease" ||
+				strings.HasPrefix(a, "--force-with-lease=") || a == "--force-if-includes" ||
+				(strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'f')) {
 				return true
 			}
 		}
-		// Force refspec syntax `+src:dst` or `+branch`.
 		if strings.HasPrefix(a, "+") {
 			return true
 		}
@@ -647,49 +571,29 @@ func isForcePushArgs(args []string) bool {
 }
 
 func isReadOnlyGitBranch(args []string) bool {
-	if len(args) == 0 {
-		return true
-	}
 	for _, a := range args {
-		switch a {
-		case "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose",
-			"--list", "-l", "--show-current", "--merged", "--no-merged",
-			"--contains", "--no-contains", "--sort", "--format", "--color", "--no-color":
+		if readOnlyGitBranchFlags[a] || strings.HasPrefix(a, "--sort=") || strings.HasPrefix(a, "--format=") || strings.HasPrefix(a, "--color=") {
 			continue
-		default:
-			if strings.HasPrefix(a, "--sort=") || strings.HasPrefix(a, "--format=") || strings.HasPrefix(a, "--color=") {
-				continue
-			}
-			return false
 		}
+		return false
 	}
 	return true
 }
 
 func isHardDeniedBinary(bin string, args []string) bool {
-	switch bin {
-	case "sudo", "su", "doas", "mkfs", "fdisk", "parted", "shutdown", "reboot", "halt", "poweroff":
-		return true
-	}
-	if strings.HasPrefix(bin, "mkfs.") {
+	if hardDeniedBinaries[bin] || strings.HasPrefix(bin, "mkfs.") {
 		return true
 	}
 	if bin == "dd" {
-		for _, a := range args {
-			if strings.HasPrefix(a, "of=/dev/") {
-				return true
-			}
-		}
+		return slices.ContainsFunc(args, func(a string) bool { return strings.HasPrefix(a, "of=/dev/") })
 	}
-	if bin == "diskutil" && len(args) > 0 && strings.HasPrefix(strings.ToLower(args[0]), "erase") {
-		return true
-	}
-	return false
+	return bin == "diskutil" && len(args) > 0 && strings.HasPrefix(strings.ToLower(args[0]), "erase")
 }
 
-var packageScripts = []string{"test", "build", "lint", "typecheck", "check"}
-
 func isLocalTestBuildCommand(bin string, args []string) bool {
+	if localTestBuildBinaries[bin] {
+		return true
+	}
 	first, second := "", ""
 	if len(args) > 0 {
 		first = args[0]
@@ -703,14 +607,12 @@ func isLocalTestBuildCommand(bin string, args []string) bool {
 			return slices.Contains([]string{"verify", "graph", "why"}, second)
 		}
 		return slices.Contains([]string{"test", "build", "vet", "fmt", "doc", "list", "version", "env"}, first)
-	case "gofmt", "goimports", "golangci-lint", "staticcheck", "pytest", "vitest", "jest", "tsc", "eslint", "prettier", "mypy", "flake8":
-		return true
 	case "ruff":
 		return first == "check" || first == "format"
 	case "python", "python3":
 		return first == "-m" && (second == "pytest" || second == "unittest")
 	case "npm":
-		return first == "test" || first == "run" && (slices.Contains(packageScripts, second) || second == "format" || second == "fmt")
+		return first == "test" || (first == "run" && (slices.Contains(packageScripts, second) || second == "format" || second == "fmt"))
 	case "pnpm", "yarn", "bun":
 		return slices.Contains(packageScripts, first)
 	case "cargo":
@@ -731,44 +633,19 @@ func isLocalTestBuildCommand(bin string, args []string) bool {
 }
 
 func isReadOnlyInspectCommand(bin string, args []string) bool {
+	if readOnlyInspectBinaries[bin] {
+		return true
+	}
 	switch bin {
-	case "ls", "pwd", "cat", "head", "tail", "grep", "rg", "fd", "wc", "sort", "uniq", "diff", "stat", "file", "tree", "which", "echo", "true", "false":
-		return true
 	case "command":
-		for _, a := range args {
-			if a == "-v" || a == "-V" {
-				return true
-			}
-		}
-		return false
+		return slices.ContainsFunc(args, func(a string) bool { return a == "-v" || a == "-V" })
 	case "find":
-		for _, a := range args {
-			if a == "-exec" || a == "-execdir" || a == "-ok" || a == "-delete" {
-				return false
-			}
-		}
-		return true
+		return !slices.ContainsFunc(args, func(a string) bool {
+			return a == "-exec" || a == "-execdir" || a == "-ok" || a == "-delete"
+		})
 	default:
 		return false
 	}
-}
-
-func (e *Engine) checkArgForCredentialOrLoop(arg, baseDir string) (Evaluation, bool) {
-	candidate := extractPathFromFlagOrArg(arg, baseDir)
-	if candidate == "" {
-		return Evaluation{}, false
-	}
-	resolved, err := ResolvePath(candidate, baseDir, e.homeDir)
-	if err != nil {
-		if errors.Is(err, ErrSymlinkLoop) {
-			return baselineDeny("unresolvable-path", fmt.Sprintf("command argument %q triggers symlink loop: %v", arg, err)), true
-		}
-		return Evaluation{}, false
-	}
-	if cred, label := isCredentialPath(resolved, e.homeDir); cred {
-		return baselineDeny("credential-dir", fmt.Sprintf("command argument %q targets sensitive credential path %s", arg, label)).withPath(resolved), true
-	}
-	return Evaluation{}, false
 }
 
 func (e *Engine) checkArgsContainment(args []string, baseDir string, allowedRoots []string) Evaluation {
@@ -777,32 +654,13 @@ func (e *Engine) checkArgsContainment(args []string, baseDir string, allowedRoot
 	}
 	var accum Evaluation
 	for _, arg := range args {
-		candidate := extractPathFromFlagOrArg(arg, baseDir)
-		if candidate == "" {
-			continue
-		}
-		if accum.merge(e.checkCommandPathArg(candidate, baseDir, allowedRoots, false)) {
-			return accum
+		if candidate := extractPathFromFlagOrArg(arg, baseDir); candidate != "" {
+			if _, ev := e.checkPath(candidate, baseDir, allowedRoots, false, false); accum.merge(ev) {
+				return accum
+			}
 		}
 	}
 	return accum
-}
-
-func (e *Engine) checkCommandPathArg(rawPath, baseDir string, allowedRoots []string, strictMissing bool) Evaluation {
-	resolved, err := ResolvePath(rawPath, baseDir, e.homeDir)
-	if err != nil {
-		if strictMissing || errors.Is(err, ErrSymlinkLoop) {
-			return baselineDeny("unresolvable-path", fmt.Sprintf("cannot resolve path %q: %v", rawPath, err))
-		}
-		return Evaluation{}
-	}
-	if cred, label := isCredentialPath(resolved, e.homeDir); cred {
-		return baselineDeny("credential-dir", fmt.Sprintf("path %q resolves into credential directory %s", rawPath, label)).withPath(resolved)
-	}
-	if len(allowedRoots) > 0 && !isWithinAnyRoot(resolved, allowedRoots) {
-		return baselineAsk("out-of-workspace-path", fmt.Sprintf("path %q resolves to %q outside workspace/worktree", rawPath, resolved)).withPath(resolved)
-	}
-	return Evaluation{}
 }
 
 func extractPathFromFlagOrArg(arg, baseDir string) string {
@@ -811,11 +669,8 @@ func extractPathFromFlagOrArg(arg, baseDir string) string {
 		return ""
 	}
 	if strings.HasPrefix(arg, "-") {
-		if idx := strings.IndexByte(arg, '='); idx >= 0 && idx+1 < len(arg) {
-			val := arg[idx+1:]
-			if looksLikePath(val) || existsInBaseDir(val, baseDir) {
-				return val
-			}
+		if _, val, ok := strings.Cut(arg, "="); ok && val != "" && (looksLikePath(val) || existsInBaseDir(val, baseDir)) {
+			return val
 		}
 		return ""
 	}
@@ -839,69 +694,35 @@ func looksLikePath(s string) bool {
 	if s == "" {
 		return false
 	}
-	if strings.HasPrefix(s, "/") ||
-		strings.HasPrefix(s, "~/") || s == "~" ||
+	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "~/") || s == "~" ||
 		strings.HasPrefix(s, "$HOME") || strings.HasPrefix(s, "${HOME}") ||
 		strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") || s == ".." {
 		return true
 	}
-	if strings.Contains(s, "://") {
-		return false
-	}
-	return strings.Contains(s, "/")
+	return !strings.Contains(s, "://") && strings.Contains(s, "/")
 }
 
 func stripEnvAssignments(args []string) []string {
 	i := 0
-	for i < len(args) {
-		if isEnvAssignment(args[i]) {
-			i++
-			continue
-		}
-		break
+	for i < len(args) && isEnvAssignment(args[i]) {
+		i++
 	}
 	return args[i:]
 }
 
 func isEnvAssignment(tok string) bool {
-	eq := strings.IndexByte(tok, '=')
-	if eq <= 0 {
+	name, _, ok := strings.Cut(tok, "=")
+	if !ok || name == "" {
 		return false
 	}
-	name := tok[:eq]
 	for idx, r := range name {
-		if idx == 0 && !((r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || r == '_') {
-			return false
-		}
-		if !((r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_') {
+		isAlpha := (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || r == '_'
+		isDigit := r >= '0' && r <= '9'
+		if (idx == 0 && !isAlpha) || (!isAlpha && !isDigit) {
 			return false
 		}
 	}
 	return true
-}
-
-func effectivePipedBinary(tokens []string) string {
-	cur := stripEnvAssignments(tokens)
-	for len(cur) > 0 {
-		b := filepath.Base(cur[0])
-		switch b {
-		case "env":
-			i := 1
-			for i < len(cur) && (strings.HasPrefix(cur[i], "-") || isEnvAssignment(cur[i])) {
-				if (cur[i] == "-u" || cur[i] == "-C" || cur[i] == "--unset" || cur[i] == "--chdir") && i+1 < len(cur) {
-					i += 2
-					continue
-				}
-				i++
-			}
-			cur = cur[i:]
-		case "command", "nohup", "exec", "time":
-			cur = cur[1:]
-		default:
-			return b
-		}
-	}
-	return ""
 }
 
 // parseShellSegments splits a shell command line into pipeline/compound
@@ -909,17 +730,14 @@ func effectivePipedBinary(tokens []string) string {
 // subshell substitutions.
 func parseShellSegments(input string) ([]shellSegment, bool, error) {
 	var segments []shellSegment
-	var curTokens []string
-	var curRedirects []string
+	var curTokens, curRedirects []string
 	var cur strings.Builder
-	inToken := false
-	inSingle := false
-	inDouble := false
-	escaped := false
-	hasSubshell := false
-	expectRedirect := false
-	prevWasPipe := false
+	var inToken, inSingle, inDouble, escaped, hasSubshell, expectRedirect, prevWasPipe bool
 
+	appendByte := func(ch byte) {
+		cur.WriteByte(ch)
+		inToken = true
+	}
 	flushToken := func() {
 		if !inToken {
 			return
@@ -934,31 +752,22 @@ func parseShellSegments(input string) ([]shellSegment, bool, error) {
 		}
 		curTokens = append(curTokens, tok)
 	}
-
 	flushSegment := func(nextIsPipe bool) {
 		flushToken()
 		if len(curTokens) > 0 || len(curRedirects) > 0 {
-			seg := shellSegment{
+			segments = append(segments, shellSegment{
 				args:      append([]string(nil), curTokens...),
 				redirects: append([]string(nil), curRedirects...),
-			}
-			if prevWasPipe && len(curTokens) > 0 {
-				if isShellBinary(effectivePipedBinary(curTokens)) {
-					seg.pipedToShell = true
-				}
-			}
-			segments = append(segments, seg)
+				fromPipe:  prevWasPipe,
+			})
 		}
-		curTokens = nil
-		curRedirects = nil
-		prevWasPipe = nextIsPipe
+		curTokens, curRedirects, prevWasPipe = nil, nil, nextIsPipe
 	}
 
 	for i := 0; i < len(input); i++ {
 		ch := input[i]
 		if escaped {
-			cur.WriteByte(ch)
-			inToken = true
+			appendByte(ch)
 			escaped = false
 			continue
 		}
@@ -966,8 +775,7 @@ func parseShellSegments(input string) ([]shellSegment, bool, error) {
 			if ch == '\'' {
 				inSingle = false
 			} else {
-				cur.WriteByte(ch)
-				inToken = true
+				appendByte(ch)
 			}
 			continue
 		}
@@ -977,19 +785,11 @@ func parseShellSegments(input string) ([]shellSegment, bool, error) {
 				escaped = true
 			case '"':
 				inDouble = false
-			case '`':
-				hasSubshell = true
-				cur.WriteByte(ch)
-				inToken = true
-			case '$':
-				if i+1 < len(input) && input[i+1] == '(' {
+			default:
+				if ch == '`' || (ch == '$' && i+1 < len(input) && input[i+1] == '(') {
 					hasSubshell = true
 				}
-				cur.WriteByte(ch)
-				inToken = true
-			default:
-				cur.WriteByte(ch)
-				inToken = true
+				appendByte(ch)
 			}
 			continue
 		}
@@ -998,21 +798,9 @@ func parseShellSegments(input string) ([]shellSegment, bool, error) {
 		case '\\':
 			escaped = true
 		case '\'':
-			inSingle = true
-			inToken = true
+			inSingle, inToken = true, true
 		case '"':
-			inDouble = true
-			inToken = true
-		case '`':
-			hasSubshell = true
-			cur.WriteByte(ch)
-			inToken = true
-		case '$':
-			if i+1 < len(input) && input[i+1] == '(' {
-				hasSubshell = true
-			}
-			cur.WriteByte(ch)
-			inToken = true
+			inDouble, inToken = true, true
 		case ' ', '\t', '\r':
 			flushToken()
 		case ';', '\n':
@@ -1020,10 +808,8 @@ func parseShellSegments(input string) ([]shellSegment, bool, error) {
 		case '&':
 			if i+1 < len(input) && input[i+1] == '&' {
 				i++
-				flushSegment(false)
-			} else {
-				flushSegment(false)
 			}
+			flushSegment(false)
 		case '|':
 			if i+1 < len(input) && input[i+1] == '|' {
 				i++
@@ -1048,8 +834,10 @@ func parseShellSegments(input string) ([]shellSegment, bool, error) {
 				expectRedirect = true
 			}
 		default:
-			cur.WriteByte(ch)
-			inToken = true
+			if ch == '`' || (ch == '$' && i+1 < len(input) && input[i+1] == '(') {
+				hasSubshell = true
+			}
+			appendByte(ch)
 		}
 	}
 
@@ -1068,24 +856,9 @@ func (accum *Evaluation) merge(ev Evaluation) bool {
 }
 
 func strictestEvaluation(a, b Evaluation) Evaluation {
-	if verdictSeverity(b.Verdict) > verdictSeverity(a.Verdict) {
-		return b
-	}
-	if b.Verdict == a.Verdict && b.NonDelegable && !a.NonDelegable {
+	if verdictSeverity[b.Verdict] > verdictSeverity[a.Verdict] ||
+		(b.Verdict == a.Verdict && b.NonDelegable && !a.NonDelegable) {
 		return b
 	}
 	return a
-}
-
-func verdictSeverity(v protocol.Verdict) int {
-	switch v {
-	case protocol.VerdictDeny:
-		return 3
-	case protocol.VerdictAsk:
-		return 2
-	case protocol.VerdictAllow:
-		return 1
-	default:
-		return 0
-	}
 }

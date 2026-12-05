@@ -5,7 +5,10 @@
 package sessionhook
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -37,11 +40,7 @@ type adapter struct {
 }
 
 func (a adapter) configPath(home string, getenv func(string) string) string {
-	dir := strings.TrimSpace(getenv(a.HomeEnv))
-	if dir == "" {
-		dir = filepath.Join(home, a.HomeDir)
-	}
-	return filepath.Join(dir, a.File)
+	return filepath.Join(cmp.Or(strings.TrimSpace(getenv(a.HomeEnv)), filepath.Join(home, a.HomeDir)), a.File)
 }
 
 // Result reports the outcome of an Install or Uninstall operation.
@@ -66,30 +65,29 @@ var adapters = []adapter{
 	{Provider: "claude", HomeEnv: "CLAUDE_CONFIG_DIR", HomeDir: ".claude", File: "settings.json"},
 }
 
-const sessionStart = "SessionStart"
-const hookTimeoutSec = 3
+const (
+	sessionStart   = "SessionStart"
+	hookTimeoutSec = 3
+)
+
+var lifecycleHookEvents = []string{
+	sessionStart,
+	"UserPromptSubmit",
+	"PreToolUse",
+	"Notification",
+	"PermissionRequest",
+	"Stop",
+	"SessionEnd",
+}
 
 // SupportedProviders returns the ordered list of providers with built-in hook
 // configuration adapters.
 func SupportedProviders() []string {
-	out := make([]string, 0, len(adapters))
-	for _, a := range adapters {
-		out = append(out, a.Provider)
+	out := make([]string, len(adapters))
+	for i, a := range adapters {
+		out[i] = a.Provider
 	}
 	return out
-}
-
-func findAdapter(provider string) (adapter, bool) {
-	p := strings.ToLower(strings.TrimSpace(provider))
-	if p == "claude-code" {
-		p = "claude"
-	}
-	for _, a := range adapters {
-		if a.Provider == p {
-			return a, true
-		}
-	}
-	return adapter{}, false
 }
 
 func (o Options) resolve() (home string, getenv func(string) string, lookPath func(string) (string, error), err error) {
@@ -101,10 +99,8 @@ func (o Options) resolve() (home string, getenv func(string) string, lookPath fu
 	if lookPath == nil {
 		lookPath = exec.LookPath
 	}
-	home = strings.TrimSpace(o.HomeDir)
-	if home == "" {
-		home, err = os.UserHomeDir()
-		if err != nil || home == "" {
+	if home = strings.TrimSpace(o.HomeDir); home == "" {
+		if home, err = os.UserHomeDir(); err != nil || home == "" {
 			return "", nil, nil, fmt.Errorf("locate user home directory: %w", err)
 		}
 	}
@@ -128,16 +124,6 @@ func resolveBinary(o Options) (string, error) {
 		return resolved, nil
 	}
 	return abs, nil
-}
-
-var lifecycleHookEvents = []string{
-	sessionStart,
-	"UserPromptSubmit",
-	"PreToolUse",
-	"Notification",
-	"PermissionRequest",
-	"Stop",
-	"SessionEnd",
 }
 
 // BuildCommandForEvent returns the self-guarding shell command for eventName
@@ -211,14 +197,13 @@ const (
 )
 
 func editHooks(opts Options, provider string, edit hookEdit) ([]Result, error) {
-	targets := adapters
 	detectedOnly := edit == installDetectedHooks
+	targets := adapters
 	if !detectedOnly {
-		target, err := selectHookAdapters(provider)
-		if err != nil {
+		var err error
+		if targets, err = selectHookAdapters(provider); err != nil {
 			return nil, err
 		}
-		targets = target
 	}
 
 	home, getenv, lookPath, err := opts.resolve()
@@ -228,8 +213,7 @@ func editHooks(opts Options, provider string, edit hookEdit) ([]Result, error) {
 	noChange := "not_installed"
 	var binaryPath string
 	if edit != uninstallHooks {
-		binaryPath, err = resolveBinary(opts)
-		if err != nil {
+		if binaryPath, err = resolveBinary(opts); err != nil {
 			return nil, err
 		}
 		noChange = "unchanged"
@@ -250,26 +234,43 @@ func editHooks(opts Options, provider string, edit hookEdit) ([]Result, error) {
 				continue
 			}
 		}
-		action := noChange
-		for _, event := range lifecycleHookEvents {
-			var outcome string
-			var err error
-			if edit == uninstallHooks {
-				outcome, err = removeHookFile(cfgPath, event)
-			} else {
-				outcome, err = upsertHookFile(cfgPath, event, BuildCommandForEvent(binaryPath, a.Provider, event), hookTimeoutSec)
+
+		doc, err := readJSONObject(cfgPath)
+		if err != nil {
+			if !detectedOnly {
+				return results, err
 			}
+			firstErr = cmp.Or(firstErr, err)
+			results = append(results, Result{Provider: a.Provider, ConfigPath: cfgPath, Action: noChange})
+			continue
+		}
+
+		action, dirty := noChange, false
+		for _, event := range lifecycleHookEvents {
+			cmd := ""
+			if edit != uninstallHooks {
+				cmd = BuildCommandForEvent(binaryPath, a.Provider, event)
+			}
+			outcome, changed, err := editEvent(doc, cfgPath, event, cmd)
 			if err != nil {
 				if !detectedOnly {
 					return results, err
 				}
-				if firstErr == nil {
-					firstErr = err
-				}
+				firstErr = cmp.Or(firstErr, err)
 				continue
 			}
+			dirty = dirty || changed
 			if event == sessionStart || action == noChange {
 				action = outcome
+			}
+		}
+		if dirty {
+			if err := writeJSONObjectAtomic(cfgPath, doc); err != nil {
+				if !detectedOnly {
+					return results, err
+				}
+				firstErr = cmp.Or(firstErr, err)
+				action = noChange
 			}
 		}
 		results = append(results, Result{Provider: a.Provider, ConfigPath: cfgPath, Action: action})
@@ -278,15 +279,19 @@ func editHooks(opts Options, provider string, edit hookEdit) ([]Result, error) {
 }
 
 func selectHookAdapters(provider string) ([]adapter, error) {
-	target := strings.ToLower(strings.TrimSpace(provider))
-	switch target {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	switch p {
 	case "":
 		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "provider is required (%s, or all)", strings.Join(SupportedProviders(), ", "))
 	case "all":
 		return adapters, nil
+	case "claude-code":
+		p = "claude"
 	}
-	if a, ok := findAdapter(target); ok {
-		return []adapter{a}, nil
+	for _, a := range adapters {
+		if a.Provider == p {
+			return []adapter{a}, nil
+		}
 	}
 	return nil, protocol.Errorf(protocol.ErrInvalidArgument, "unsupported hook provider %q (supported: %s, all)", provider, strings.Join(SupportedProviders(), ", "))
 }
@@ -313,112 +318,90 @@ func findMarkedHookEntry(groups []any) (entries []any, index int, command string
 
 func markedHookCommand(rawEntry any) string {
 	entry, _ := rawEntry.(map[string]any)
-	command, _ := entry["command"].(string)
-	if strings.Contains(command, Marker) {
+	if command, _ := entry["command"].(string); strings.Contains(command, Marker) {
 		return command
 	}
 	return ""
 }
 
-func upsertHookFile(path, eventKey, command string, timeoutSec int) (string, error) {
-	doc, err := readJSONObject(path)
-	if err != nil {
-		return "", err
+// editEvent mutates doc in memory for a single hook event. A non-empty command
+// upserts Swarx's entry; an empty command removes it.
+func editEvent(doc map[string]any, path, eventKey, command string) (action string, changed bool, err error) {
+	hooks, _ := doc["hooks"].(map[string]any)
+	if command == "" {
+		groups, _ := hooks[eventKey].([]any)
+		removed := false
+		keptGroups := make([]any, 0, len(groups))
+		for _, rawGroup := range groups {
+			if group, _ := rawGroup.(map[string]any); group != nil {
+				if entries, ok := group["hooks"].([]any); ok {
+					kept := slices.DeleteFunc(entries, func(rawEntry any) bool {
+						return markedHookCommand(rawEntry) != ""
+					})
+					removed = removed || len(kept) < len(entries)
+					if len(kept) == 0 && len(entries) > 0 {
+						// Drop the wrapper group only when it held solely Swarx's entry.
+						continue
+					}
+					group["hooks"] = kept
+				}
+			}
+			keptGroups = append(keptGroups, rawGroup)
+		}
+		if !removed {
+			return "not_installed", false, nil
+		}
+		if len(keptGroups) == 0 {
+			delete(hooks, eventKey)
+		} else {
+			hooks[eventKey] = keptGroups
+		}
+		return "removed", true, nil
 	}
 
-	hooks, _ := doc["hooks"].(map[string]any)
 	if hooks == nil {
 		if doc["hooks"] != nil {
-			return "", fmt.Errorf("%s: hooks field is not a JSON object", path)
+			return "", false, fmt.Errorf("%s: hooks field is not a JSON object", path)
 		}
 		hooks = make(map[string]any)
 		doc["hooks"] = hooks
 	}
 	groups, _ := hooks[eventKey].([]any)
 	if groups == nil && hooks[eventKey] != nil {
-		return "", fmt.Errorf("%s: hooks.%s is not a JSON array", path, eventKey)
+		return "", false, fmt.Errorf("%s: hooks.%s is not a JSON array", path, eventKey)
 	}
 
 	swarxEntry := map[string]any{
 		"type":    "command",
 		"command": command,
-		"timeout": timeoutSec,
+		"timeout": hookTimeoutSec,
 	}
 	entries, index, existing := findMarkedHookEntry(groups)
-	action := "installed"
 	if entries == nil {
 		hooks[eventKey] = append(groups, map[string]any{"hooks": []any{swarxEntry}})
-	} else {
-		if existing == command && entries[index].(map[string]any)["type"] == "command" {
-			return "unchanged", nil
-		}
-		entries[index] = swarxEntry
-		action = "updated"
+		return "installed", true, nil
 	}
-	if err := writeJSONObjectAtomic(path, doc); err != nil {
-		return "", err
+	if existing == command && entries[index].(map[string]any)["type"] == "command" {
+		return "unchanged", false, nil
 	}
-	return action, nil
-}
-
-func removeHookFile(path, eventKey string) (string, error) {
-	doc, err := readJSONObject(path)
-	if err != nil {
-		return "", err
-	}
-	hooks, _ := doc["hooks"].(map[string]any)
-	groups, _ := hooks[eventKey].([]any)
-
-	removed := false
-	keptGroups := make([]any, 0, len(groups))
-	for _, rawGroup := range groups {
-		group, _ := rawGroup.(map[string]any)
-		entries, ok := group["hooks"].([]any)
-		if ok {
-			kept := slices.DeleteFunc(entries, func(rawEntry any) bool {
-				return markedHookCommand(rawEntry) != ""
-			})
-			removed = removed || len(kept) < len(entries)
-			if len(kept) == 0 && len(entries) > 0 {
-				// Drop the wrapper group only when it held solely Swarx's entry.
-				continue
-			}
-			group["hooks"] = kept
-		}
-		keptGroups = append(keptGroups, rawGroup)
-	}
-
-	if !removed {
-		return "not_installed", nil
-	}
-	if len(keptGroups) == 0 {
-		delete(hooks, eventKey)
-	} else {
-		hooks[eventKey] = keptGroups
-	}
-	if err := writeJSONObjectAtomic(path, doc); err != nil {
-		return "", err
-	}
-	return "removed", nil
+	entries[index] = swarxEntry
+	return "updated", true, nil
 }
 
 func readJSONObject(path string) (map[string]any, error) {
 	raw, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return make(map[string]any), nil
+	if errors.Is(err, os.ErrNotExist) || (err == nil && len(bytes.TrimSpace(raw)) == 0) {
+		return map[string]any{}, nil
 	}
 	if err != nil {
 		return nil, err
-	}
-	if len(strings.TrimSpace(string(raw))) == 0 {
-		return make(map[string]any), nil
 	}
 	var doc map[string]any
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
 	if doc == nil {
-		doc = make(map[string]any)
+		return map[string]any{}, nil
 	}
 	return doc, nil
 }
@@ -436,24 +419,19 @@ func writeJSONObjectAtomic(path string, doc map[string]any) error {
 	if err != nil {
 		return err
 	}
-	encoded = append(encoded, '\n')
 
 	tmp, err := os.CreateTemp(dir, ".swarx-hook-*.tmp")
 	if err != nil {
 		return err
 	}
-	_, err = tmp.Write(encoded)
-	if err == nil {
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+
+	if _, err = tmp.Write(append(encoded, '\n')); err == nil {
 		err = tmp.Chmod(mode)
 	}
-	if closeErr := tmp.Close(); err == nil {
-		err = closeErr
+	if err = cmp.Or(err, tmp.Close()); err != nil {
+		return err
 	}
-	if err == nil {
-		err = os.Rename(tmp.Name(), path)
-	}
-	if err != nil {
-		_ = os.Remove(tmp.Name())
-	}
-	return err
+	return os.Rename(tmpName, path)
 }

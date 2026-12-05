@@ -15,24 +15,25 @@ import (
 	"github.com/a1yamino/swarx/internal/testutil"
 )
 
+func waitRing(t *testing.T, sess *Session, marker string) {
+	t.Helper()
+	waitUntil(t, 4*time.Second, marker, func() bool {
+		return strings.Contains(string(sess.ring.Bytes()), marker)
+	})
+}
+
 func TestShellReportsLastLocalWorkingDirectory(t *testing.T) {
 	start, err := filepath.EvalSymlinks(t.TempDir())
 	testutil.NoError(t, err)
 	next := filepath.Join(start, "next directory")
 	testutil.NoError(t, os.Mkdir(next, 0o700))
 	updates := make(chan protocol.PTYSession, 8)
-	mgr := NewManager(WithSessionCallback(func(meta protocol.PTYSession) {
-		updates <- meta
-	}))
+	mgr := NewManager(WithSessionCallback(func(meta protocol.PTYSession) { updates <- meta }))
 	defer mgr.Shutdown()
-	shell, err := mgr.Start(StartOptions{
-		Command: "/bin/sh", Args: []string{"-i"}, Cwd: start,
-		Env: map[string]string{"CWD_TEST_DEST": next}, DisableMirror: true,
+	shell := startTestShell(t, mgr, "", StartOptions{
+		Args: []string{"-i"}, Cwd: start, Env: map[string]string{"CWD_TEST_DEST": next}, DisableMirror: true,
 	})
-	testutil.NoError(t, err)
-	if _, err := shell.WriteInput([]byte("cd \"$CWD_TEST_DEST\"\n")); err != nil {
-		t.Fatal(err)
-	}
+	writeInput(t, shell, "cd \"$CWD_TEST_DEST\"\n")
 	timeout := time.After(4 * time.Second)
 	for {
 		select {
@@ -65,23 +66,16 @@ while [ ! -e "$AGY_TEST_CONTROL/exit" ]; do sleep 0.05; done
 	}
 
 	events := make(chan protocol.PTYActivity, 100)
-	mgr := NewManager(
-		WithSilenceDuration(120*time.Millisecond),
-		WithActivityCallback(func(activity protocol.PTYActivity) {
-			events <- activity
-		}),
-	)
+	mgr := NewManager(WithActivityCallback(func(activity protocol.PTYActivity) { events <- activity }))
+	mgr.silenceDuration = 120 * time.Millisecond
 	defer mgr.Shutdown()
+
 	start := func(command, control string) *Session {
 		t.Helper()
 		testutil.NoError(t, os.Mkdir(control, 0o700))
-		session, err := mgr.Start(StartOptions{
-			Command:       command,
-			Env:           map[string]string{"AGY_TEST_CONTROL": control, "PS1": "FOREGROUND_PROMPT> "},
-			DisableMirror: true,
+		return startTestShell(t, mgr, "", StartOptions{
+			Command: command, Env: map[string]string{"AGY_TEST_CONTROL": control, "PS1": "FOREGROUND_PROMPT> "}, DisableMirror: true,
 		})
-		testutil.NoError(t, err)
-		return session
 	}
 	waitActivity := func(session *Session, provider string, state protocol.AgentTabStatus, hookDriven bool) {
 		t.Helper()
@@ -100,12 +94,6 @@ while [ ! -e "$AGY_TEST_CONTROL/exit" ]; do sleep 0.05; done
 			}
 		}
 	}
-	input := func(session *Session, command string) {
-		t.Helper()
-		if _, err := session.WriteInput([]byte(command + "\n")); err != nil {
-			t.Fatal(err)
-		}
-	}
 
 	directControl := filepath.Join(dir, "direct")
 	direct := start(agy, directControl)
@@ -119,12 +107,10 @@ while [ ! -e "$AGY_TEST_CONTROL/exit" ]; do sleep 0.05; done
 
 	manualControl := filepath.Join(dir, "manual")
 	shell := start("/bin/sh", manualControl)
-	input(shell, "/bin/stty -echo; printf 'QUIET_%s\n' READY")
-	waitUntil(t, 3*time.Second, "shell disabled tty echo", func() bool {
-		return strings.Contains(string(shell.ring.Bytes()), "QUIET_READY")
-	})
+	writeInput(t, shell, "/bin/stty -echo; printf 'QUIET_%s\\n' READY\n")
+	waitRing(t, shell, "QUIET_READY")
 	waitActivity(shell, "shell", protocol.AgentTabIdle, false)
-	input(shell, strconv.Quote(agy))
+	writeInput(t, shell, strconv.Quote(agy)+"\n")
 	// Idle remains idle. The SSE callback still needs the provider change.
 	waitActivity(shell, protocol.AgentAntigravity, protocol.AgentTabIdle, false)
 	if activity := shell.Metadata().Activity; activity.ForegroundProvider != protocol.AgentAntigravity {
@@ -133,9 +119,8 @@ while [ ! -e "$AGY_TEST_CONTROL/exit" ]; do sleep 0.05; done
 	unblock(manualControl, "output")
 	waitActivity(shell, protocol.AgentAntigravity, protocol.AgentTabWorking, false)
 	waitActivity(shell, protocol.AgentAntigravity, protocol.AgentTabIdle, false)
-	if _, err := mgr.ReportActivity(shell.ID(), protocol.AgentTabWaiting, "agy:PermissionRequest"); err != nil {
-		t.Fatal(err)
-	}
+	_, err := mgr.ReportActivity(shell.ID(), protocol.AgentTabWaiting, "agy:PermissionRequest")
+	testutil.NoError(t, err)
 	waitActivity(shell, protocol.AgentAntigravity, protocol.AgentTabWaiting, true)
 	unblock(manualControl, "exit")
 	waitActivity(shell, "shell", protocol.AgentTabIdle, false)
@@ -150,18 +135,17 @@ while [ ! -e "$AGY_TEST_CONTROL/exit" ]; do sleep 0.05; done
 
 	// A separate foreground job can mention "agy" in an ordinary argument.
 	// Keep that job quiet and alive until the watcher reports its own provider.
-	input(shell, "/bin/sh -c 'IFS= read -r release' "+strconv.Quote(agy))
+	writeInput(t, shell, "/bin/sh -c 'IFS= read -r release' "+strconv.Quote(agy)+"\n")
 	waitActivity(shell, "", protocol.AgentTabIdle, false)
-	input(shell, ":")
+	writeInput(t, shell, ":\n")
 	waitActivity(shell, "shell", protocol.AgentTabIdle, false)
 
-	if _, err := mgr.ReportActivity(shell.ID(), protocol.AgentTabWaiting, "claude:PermissionRequest"); err != nil {
-		t.Fatal(err)
-	}
+	_, err = mgr.ReportActivity(shell.ID(), protocol.AgentTabWaiting, "claude:PermissionRequest")
+	testutil.NoError(t, err)
 	waitActivity(shell, "shell", protocol.AgentTabWaiting, true)
 	secondControl := filepath.Join(dir, "second-manual")
 	testutil.NoError(t, os.Mkdir(secondControl, 0o700))
-	input(shell, "AGY_TEST_CONTROL="+strconv.Quote(secondControl)+" "+strconv.Quote(agy))
+	writeInput(t, shell, "AGY_TEST_CONTROL="+strconv.Quote(secondControl)+" "+strconv.Quote(agy)+"\n")
 	waitActivity(shell, protocol.AgentAntigravity, protocol.AgentTabIdle, false)
 	unblock(secondControl, "output")
 	unblock(secondControl, "exit")
@@ -200,30 +184,17 @@ func TestShellForegroundCodexActivity(t *testing.T) {
 	codex := filepath.Join(t.TempDir(), "codex")
 	testutil.NoError(t, os.Symlink("/bin/sleep", codex))
 	// This deliberately uses the holder's callback-free configuration.
-	mgr := NewManager(WithSilenceDuration(120 * time.Millisecond))
+	mgr := NewManager()
+	mgr.silenceDuration = 120 * time.Millisecond
 	defer mgr.Shutdown()
-	shell, err := mgr.Start(StartOptions{
-		Command: "/bin/sh", Args: []string{"-i"},
-		Env: map[string]string{"PS1": "FOREGROUND_PROMPT> "}, DisableMirror: true,
+	shell := startTestShell(t, mgr, "", StartOptions{
+		Args: []string{"-i"}, Env: map[string]string{"PS1": "FOREGROUND_PROMPT> "}, DisableMirror: true,
 	})
-	testutil.NoError(t, err)
 	t.Cleanup(func() {
 		if t.Failed() {
 			t.Logf("terminal output: %q", shell.ring.Bytes())
 		}
 	})
-	input := func(data string) {
-		t.Helper()
-		if _, err := shell.WriteInput([]byte(data)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	waitOutput := func(marker string) {
-		t.Helper()
-		waitUntil(t, 4*time.Second, marker, func() bool {
-			return strings.Contains(string(shell.ring.Bytes()), marker)
-		})
-	}
 	waitProvider := func(provider string, state protocol.AgentTabStatus) {
 		t.Helper()
 		waitUntil(t, 4*time.Second, "provider "+strconv.Quote(provider)+" in state "+string(state), func() bool {
@@ -240,26 +211,26 @@ func TestShellForegroundCodexActivity(t *testing.T) {
 		}
 	}
 
-	input("/bin/stty -echo; printf 'QUIET_%s\\n' READY\n")
-	waitOutput("QUIET_READY")
+	writeInput(t, shell, "/bin/stty -echo; printf 'QUIET_%s\\n' READY\n")
+	waitRing(t, shell, "QUIET_READY")
 	waitProvider("shell", protocol.AgentTabIdle)
-	input("printf 'CODEX_%s\\n' STARTED; " + strconv.Quote(codex) + " 6\n")
-	waitOutput("CODEX_STARTED")
+	writeInput(t, shell, "printf 'CODEX_%s\\n' STARTED; "+strconv.Quote(codex)+" 6\n")
+	waitRing(t, shell, "CODEX_STARTED")
 	waitProvider(protocol.AgentCodex, protocol.AgentTabIdle)
 	report(protocol.AgentAntigravity, protocol.AgentCodex, protocol.AgentTabIdle, false)
 	report(protocol.AgentCodex, protocol.AgentCodex, protocol.AgentTabWaiting, true)
-	input("\x03")
+	writeInput(t, shell, "\x03")
 	waitProvider("shell", protocol.AgentTabIdle)
 	report(protocol.AgentCodex, "shell", protocol.AgentTabIdle, false)
 
-	input("/bin/sh -c '/bin/sleep 1; :' " + strconv.Quote(codex) + "\n")
+	writeInput(t, shell, "/bin/sh -c '/bin/sleep 1; :' "+strconv.Quote(codex)+"\n")
 	waitProvider("", protocol.AgentTabIdle)
 	waitProvider("shell", protocol.AgentTabIdle)
 
 	// Quote the assignment to keep interactive Bash from expanding "!".
-	input(strconv.Quote(codex) + " 6 & eval 'bg=$!'; kill -0 \"$bg\" && printf 'BACKGROUND_%s\\n' READY\n")
-	waitOutput("BACKGROUND_READY")
+	writeInput(t, shell, strconv.Quote(codex)+" 6 & eval 'bg=$!'; kill -0 \"$bg\" && printf 'BACKGROUND_%s\\n' READY\n")
+	waitRing(t, shell, "BACKGROUND_READY")
 	waitProvider("shell", protocol.AgentTabIdle)
 	report(protocol.AgentCodex, "shell", protocol.AgentTabIdle, false)
-	input("kill \"$bg\"\n")
+	writeInput(t, shell, "kill \"$bg\"\n")
 }

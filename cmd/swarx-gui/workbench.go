@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -514,31 +515,22 @@ func (w *Workbench) FocusTrayTask(taskID string) {
 	w.requestRedraw()
 }
 
-func (w *Workbench) setNotice(msg string) {
+func (w *Workbench) pushToast(msg string, toast ui.Toast) {
 	w.mu.Lock()
 	w.store.lastNotice = msg
-	if strings.TrimSpace(msg) != "" {
-		w.store.pendingToasts = append(w.store.pendingToasts, ui.Toast{
-			ID:    msg,
-			Title: msg,
-		})
+	if strings.TrimSpace(toast.Title) != "" {
+		w.store.pendingToasts = append(w.store.pendingToasts, toast)
 	}
 	w.mu.Unlock()
 	w.requestRedraw()
 }
 
+func (w *Workbench) setNotice(msg string) {
+	w.pushToast(msg, ui.Toast{ID: msg, Title: msg})
+}
+
 func (w *Workbench) setToastAction(msg, actionLabel string, action func()) {
-	w.mu.Lock()
-	w.store.lastNotice = msg
-	w.store.pendingToasts = append(w.store.pendingToasts, ui.Toast{
-		ID:       msg,
-		Title:    msg,
-		Timeout:  8 * time.Second,
-		Action:   actionLabel,
-		OnAction: action,
-	})
-	w.mu.Unlock()
-	w.requestRedraw()
+	w.pushToast(msg, ui.Toast{ID: msg, Title: msg, Timeout: 8 * time.Second, Action: actionLabel, OnAction: action})
 }
 
 // SelectTaskByID focuses taskID when launched or activated via CLI `swarx open`.
@@ -1029,63 +1021,61 @@ func (w *Workbench) HandleStreamEvent(ctx context.Context, ev protocol.StreamEve
 			}
 			w.notifyWaitEvent(we)
 		}
-		go func() {
-			rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			defer cancel()
+		w.runTimeout(ctx, 5*time.Second, func(rctx context.Context) {
 			if targetTaskID != "" {
 				_ = w.refreshSidebar(rctx)
 				_ = w.RefreshTask(rctx, targetTaskID)
 			} else {
 				_ = w.RefreshAll(rctx)
 			}
-		}()
+		})
 	case protocol.StreamPermissionUpdated:
 		var perm protocol.PermissionRequest
 		if json.Unmarshal(ev.Payload, &perm) == nil && perm.Decision == protocol.DecisionPending {
-			nid := "perm:" + perm.TaskID
-			dedup := "perm:" + perm.TaskID + ":" + perm.ID
+			nid, dedup := "perm:"+perm.TaskID, "perm:"+perm.TaskID+":"+perm.ID
 			if perm.TaskID == "" {
-				nid = "perm-" + perm.ID
-				dedup = nid
+				nid, dedup = "perm-"+perm.ID, "perm-"+perm.ID
 			}
-			w.sendNotificationDedup(
-				nid,
-				dedup,
-				"Swarx 权限待确认",
-				perm.ToolName,
-				perm.CommandOrPath,
-			)
+			w.sendNotificationDedup(nid, dedup, "Swarx 权限待确认", perm.ToolName, perm.CommandOrPath)
 		}
 		if ev.TaskID != "" {
 			w.refreshStreamTask(ctx, ev.TaskID)
 		}
 	default:
-		go func() {
-			rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			defer cancel()
+		w.runTimeout(ctx, 5*time.Second, func(rctx context.Context) {
 			if ev.TaskID != "" {
 				_ = w.RefreshTask(rctx, ev.TaskID)
 			} else {
 				_ = w.RefreshAll(rctx)
 			}
-		}()
+		})
 	}
 }
 
-func (w *Workbench) refreshStreamTask(ctx context.Context, taskID string) {
+func (w *Workbench) runTimeout(ctx context.Context, d time.Duration, fn func(context.Context)) {
 	go func() {
-		rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		rctx, cancel := context.WithTimeout(ctx, d)
 		defer cancel()
-		_ = w.RefreshTask(rctx, taskID)
+		fn(rctx)
 	}()
+}
+
+func (w *Workbench) refreshStreamTask(ctx context.Context, taskID string) {
+	w.runTimeout(ctx, 5*time.Second, func(rctx context.Context) { _ = w.RefreshTask(rctx, taskID) })
+}
+
+var waitEventNotifications = map[protocol.WaitEventType]struct{ prefix, title string }{
+	protocol.EventClarificationRequested: {"clarify:", "Swarx 设计问题待答复"},
+	protocol.EventReworkEscalated:        {"rework:", "Swarx 返工熔断升级"},
+	protocol.EventMergeConflict:          {"merge:", "Swarx 合并暂停"},
+	protocol.EventReadyForLead:           {"ready:", "Swarx 验证通过待终审"},
+	protocol.EventMonitorPing:            {"monitor:", "Swarx 任务静默提醒"},
 }
 
 func (w *Workbench) notifyWaitEvent(we protocol.WaitEvent) {
 	seqKey := fmt.Sprintf("%s:%s:%d", we.Type, we.TaskID, we.Seq)
-	switch we.Type {
-	case protocol.EventPermissionRequested:
-		body := we.Summary
-		dedup := seqKey
+	if we.Type == protocol.EventPermissionRequested {
+		body, dedup := we.Summary, seqKey
 		if we.Permission != nil {
 			body = fmt.Sprintf("%s: %s", we.Permission.ToolName, we.Permission.CommandOrPath)
 			if we.Permission.ID != "" {
@@ -1093,16 +1083,14 @@ func (w *Workbench) notifyWaitEvent(we protocol.WaitEvent) {
 			}
 		}
 		w.sendNotificationDedup("perm:"+we.TaskID, dedup, "Swarx 权限审批", we.WorkerName, body)
-	case protocol.EventClarificationRequested:
-		w.sendNotificationDedup("clarify:"+we.TaskID, seqKey, "Swarx 设计问题待答复", we.WorkerName, we.Summary)
-	case protocol.EventReworkEscalated:
-		w.sendNotificationDedup("rework:"+we.TaskID, seqKey, "Swarx 返工熔断升级", we.WorkerName, we.Summary)
-	case protocol.EventMergeConflict:
-		w.sendNotificationDedup("merge:"+we.TaskID, seqKey, "Swarx 合并暂停", we.WorkerName, we.Summary)
-	case protocol.EventReadyForLead:
-		w.sendNotificationDedup("ready:"+we.TaskID, seqKey, "Swarx 验证通过待终审", we.WorkerName, we.Summary)
-	case protocol.EventMonitorPing:
-		w.sendNotificationDedup("monitor:"+we.TaskID, seqKey, "Swarx 任务静默提醒", protocol.MemberMonitor, we.Summary)
+		return
+	}
+	if spec, ok := waitEventNotifications[we.Type]; ok {
+		sub := we.WorkerName
+		if we.Type == protocol.EventMonitorPing {
+			sub = protocol.MemberMonitor
+		}
+		w.sendNotificationDedup(spec.prefix+we.TaskID, seqKey, spec.title, sub, we.Summary)
 	}
 }
 
@@ -1885,20 +1873,8 @@ func (w *Workbench) renderToastViewport(c *ui.Context, rightInset float32) {
 					})
 				}
 				closeBtn := tp.CloseButton().Label("关闭提示").Size(24, 24).Justify(ui.Center).AlignItems(ui.Center).Radius(6)
-				closeBg := ui.Transparent
-				closeFg := t.TextMuted
-				if closeBtn.Pressed() {
-					closeBg = t.SurfacePressed
-					closeFg = t.Text
-				} else if closeBtn.Hovered() {
-					closeBg = t.SurfaceHover
-					closeFg = t.Text
-				}
-				closeBtn.Background(swarxAnimateColor(c, closeBtn, "toast-close-bg", closeBg))
-				swarxApplyPressScale(c, closeBtn)
-				closeBtn.Children(func() {
-					ui.Icon(c, iconClose).FontSize(13).TextColor(swarxAnimateColor(c, closeBtn, "toast-close-fg", closeFg))
-				})
+				closeFg := swarxGhostButtonColors(c, p, closeBtn, false)
+				closeBtn.Children(func() { ui.Icon(c, iconClose).FontSize(13).TextColor(closeFg) })
 			})
 		}
 	})
@@ -1920,30 +1896,8 @@ func (w *Workbench) renderReconnectBanner(c *ui.Context) {
 		Transition(swarxBannerTransition()).Children(func() {
 		ui.Icon(c, iconAlert).FontSize(14).TextColor(t.Danger).Shrink(0)
 		ui.Text(c, msg).FontSize(12).TextColor(t.Text).SingleLine().Grow(1)
-		btn := ui.ButtonBase(c.Key("reconnect-btn")).
-			Label("立即重连").
-			Padding(3, 10).
-			Radius(6).
-			Border(1, p.Hairline).
-			Shrink(0)
-		btnBg := p.CardBg
-		if btn.Pressed() {
-			btnBg = t.SurfacePressed
-		} else if btn.Hovered() {
-			btnBg = t.SurfaceHover
-		}
-		btn.Background(swarxAnimateColor(c, btn, "reconnect-bg", btnBg))
-		swarxApplyPressScale(c, btn)
-		btn.Children(func() {
-			ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
-				ui.Icon(c, iconRefresh).FontSize(12).TextColor(t.Danger)
-				ui.Text(c, "立即重连").FontSize(11).FontWeight(500).TextColor(t.Danger).SingleLine()
-			})
-		})
-		if btn.Clicked() {
-			w.runAction(func(ctx context.Context) {
-				_ = w.RefreshAll(ctx)
-			})
+		if swarxIconLabel(c, swarxSecondaryButton(c.Key("reconnect-btn"), p, "").Padding(3, 10).Radius(6).Border(1, p.Hairline), iconRefresh, 12, "立即重连", t.Danger, 500).Clicked() {
+			w.runAction(func(ctx context.Context) { _ = w.RefreshAll(ctx) })
 		}
 	})
 }
@@ -2052,30 +2006,16 @@ func (w *Workbench) renderLeftRail(c *ui.Context) {
 		}
 
 		if len(w.uiAttentionQueue) > 0 {
-			topItem := w.uiAttentionQueue[0]
+			danger := w.uiAttentionQueue[0].Severity == SeverityDanger
 			led := ledAttention
-			tint := p.WarningTint
-			hoverTint := t.Warning.Alpha(0.22)
-			keyFg := t.Warning
-			if topItem.Severity == SeverityDanger {
+			if danger {
 				led = ledRedline
-				tint = p.DangerTint
-				hoverTint = t.Danger.Alpha(0.22)
-				keyFg = t.Danger
 			}
+			keyFg := pickColor(danger, t.Danger, t.Warning)
+			tint := pickColor(danger, p.DangerTint, p.WarningTint)
 			ui.Column(c.Key("global-jump-wrap")).Padding(4, 8, 2, 8).FillWidth().
 				Transition(swarxBannerTransition()).Children(func() {
-				jump := ui.ButtonBase(c.Key("global-jump")).
-					Label("跳至下一个阻塞项").
-					Padding(5, 8).
-					Radius(7).
-					FillWidth()
-				jBg := tint
-				if jump.Pressed() || jump.Hovered() {
-					jBg = hoverTint
-				}
-				jump.Background(swarxAnimateColor(c, jump, "jump-bg", jBg)).Border(1, keyFg.Alpha(0.18))
-				swarxApplyPressScale(c, jump)
+				jump := swarxTintedButton(c.Key("global-jump"), "", keyFg, tint, 7, 5, 8).Label("跳至下一个阻塞项").FillWidth().Border(1, keyFg.Alpha(0.18))
 				jump.Children(func() {
 					ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
 						swarxLED(c, p, led)
@@ -2378,26 +2318,9 @@ func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm rail
 			}
 		})
 		if a := vm.Attention; a != nil {
-			attnFg := t.Warning
-			attnBg := p.WarningTint
-			if a.Severity == SeverityDanger {
-				attnFg = t.Danger
-				attnBg = p.DangerTint
-			}
-			attnBtn := ui.ButtonBase(c.Key("attention")).
-				Label("跳转处理 "+vm.Task.ID).
-				Padding(2, 7).
-				Radius(999).
-				Shrink(0)
-			if attnBtn.Pressed() || attnBtn.Hovered() {
-				attnBg = attnFg.Alpha(0.22)
-			}
-			attnBtn.Background(swarxAnimateColor(c, attnBtn, "attn-bg", attnBg))
-			swarxApplyPressScale(c, attnBtn)
-			attnBtn.Children(func() {
-				ui.Text(c, a.ActionLabel).FontSize(10.5).FontWeight(500).SingleLine().TextColor(attnFg)
-			})
-			if attnBtn.Clicked() {
+			danger := a.Severity == SeverityDanger
+			attnFg, attnBg := pickColor(danger, t.Danger, t.Warning), pickColor(danger, p.DangerTint, p.WarningTint)
+			if swarxTintedButton(c.Key("attention"), a.ActionLabel, attnFg, attnBg, 999, 2, 7).Label("跳转处理 "+vm.Task.ID).Border(0, ui.Transparent).Clicked() {
 				w.jumpToAttention(*a)
 			}
 		}
@@ -2839,13 +2762,7 @@ func (w *Workbench) renderWorkerConsolePane(c *ui.Context, wk protocol.Worker) {
 			}
 			swarxPill(c.Key("console-status"), workerStatusLabel(wk.Status), stFg, stBg)
 			if !stats.Empty() {
-				ui.Row(c.Key("console-diffstat")).AlignItems(ui.Center).Padding(2, 7).Radius(999).
-					Background(p.SurfaceSubtle).Gap(4).Shrink(0).Children(func() {
-					ui.Text(c, fmt.Sprintf("+%d", stats.Added)).Font("monospace").FontSize(10.5).FontWeight(500).SingleLine().TextColor(p.AddedColor).
-						ContentTransition(swarxNumericTransition())
-					ui.Text(c, fmt.Sprintf("-%d", stats.Deleted)).Font("monospace").FontSize(10.5).FontWeight(500).SingleLine().TextColor(p.DeletedColor).
-						ContentTransition(swarxNumericTransition())
-				})
+				swarxDiffStatsRow(c.Key("console-diffstat"), p, stats.Added, stats.Deleted, 10.5).Padding(2, 7).Radius(999).Background(p.SurfaceSubtle).Gap(4)
 			}
 		})
 
@@ -2878,21 +2795,7 @@ func (w *Workbench) renderWorkerConsolePane(c *ui.Context, wk protocol.Worker) {
 							swarxPill(c.Key("console-waiting"), "等待 @"+rtState.WaitingOn, t.Warning, p.WarningTint)
 						}
 						if rtState != nil && rtState.UnverifiedSubmitSeq > 0 {
-							subBtn := ui.ButtonBase(c.Key("console-unverified-submit")).
-								Padding(2, 7).
-								Radius(999).
-								Shrink(0)
-							subBg := p.AccentTint
-							if subBtn.Pressed() || subBtn.Hovered() {
-								subBg = t.Accent.Alpha(0.22)
-							}
-							subBtn.Background(swarxAnimateColor(c, subBtn, "sub-bg", subBg))
-							swarxApplyPressScale(c, subBtn)
-							subBtn.Children(func() {
-								ui.Text(c, fmt.Sprintf("待验收送验 #%d", rtState.UnverifiedSubmitSeq)).
-									FontSize(10.5).FontWeight(500).SingleLine().TextColor(t.Accent)
-							})
-							if subBtn.Clicked() {
+							if swarxTintedButton(c.Key("console-unverified-submit"), fmt.Sprintf("待验收送验 #%d", rtState.UnverifiedSubmitSeq), t.Accent, p.AccentTint, 999, 2, 7).Border(0, ui.Transparent).Clicked() {
 								w.jumpToBoardPost(rtState.UnverifiedSubmitSeq)
 							}
 						}
@@ -2904,9 +2807,7 @@ func (w *Workbench) renderWorkerConsolePane(c *ui.Context, wk protocol.Worker) {
 						ui.Text(c.Key("console-task-root"), taskRoot).FontSize(10.5).TextColor(t.TextMuted).Wrap()
 					}
 					if wk.LastError != "" {
-						ui.Row(c.Key("console-err-box")).Padding(6, 9).Radius(6).Background(p.DangerTint).FillWidth().Children(func() {
-							ui.Text(c.Key("console-err"), "最近错误: "+wk.LastError).FontSize(11).TextColor(t.Danger).Wrap()
-						})
+						swarxInlineBanner(c.Key("console-err-box"), "最近错误: "+wk.LastError, t.Danger, p.DangerTint).Padding(6, 9).Radius(6)
 					}
 					openPtr := w.workerDetailsOpenPtr(wk)
 					ui.Collapsible(c.Key("console-details-"+wk.ID), "运行详情", openPtr, func() {
@@ -3065,29 +2966,17 @@ func (w *Workbench) removeClarificationLocal(taskID, postID string) {
 }
 
 func (w *Workbench) removePendingPermissionLocal(taskID, permID string) {
-	w.mu.Lock()
-	if snap, ok := w.store.snapshots[taskID]; ok {
-		filtered := make([]protocol.PermissionRequest, 0, len(snap.PendingPermissions))
-		for _, p := range snap.PendingPermissions {
-			if p.ID != permID {
-				filtered = append(filtered, p)
-			}
+	notMatch := func(p protocol.PermissionRequest) bool { return p.ID == permID }
+	w.mutateStore(func() {
+		if snap, ok := w.store.snapshots[taskID]; ok {
+			snap.PendingPermissions = slices.DeleteFunc(slices.Clone(snap.PendingPermissions), notMatch)
+			w.store.snapshots[taskID] = snap
 		}
-		snap.PendingPermissions = filtered
-		w.store.snapshots[taskID] = snap
-	}
-	if inbox, ok := w.store.inboxes[taskID]; ok {
-		filtered := make([]protocol.PermissionRequest, 0, len(inbox.PendingPermissions))
-		for _, p := range inbox.PendingPermissions {
-			if p.ID != permID {
-				filtered = append(filtered, p)
-			}
+		if inbox, ok := w.store.inboxes[taskID]; ok {
+			inbox.PendingPermissions = slices.DeleteFunc(slices.Clone(inbox.PendingPermissions), notMatch)
+			w.store.inboxes[taskID] = inbox
 		}
-		inbox.PendingPermissions = filtered
-		w.store.inboxes[taskID] = inbox
-	}
-	w.store.bump()
-	w.mu.Unlock()
+	})
 }
 
 func (w *Workbench) pendingPermissions() []protocol.PermissionRequest {
@@ -3101,21 +2990,15 @@ func shortSHA(sha string) string {
 	return sha
 }
 
+var taskStatusLabels = map[protocol.TaskStatus]string{
+	protocol.TaskActive:              "进行中",
+	protocol.TaskWaitingConfirmation: "待确认",
+	protocol.TaskWaitingMerge:        "待合入",
+	protocol.TaskCompleted:           "已完工",
+	protocol.TaskFailed:              "失败",
+	protocol.TaskCancelled:           "已取消",
+}
+
 func taskStatusLabel(s protocol.TaskStatus) string {
-	switch s {
-	case protocol.TaskActive:
-		return "进行中"
-	case protocol.TaskWaitingConfirmation:
-		return "待确认"
-	case protocol.TaskWaitingMerge:
-		return "待合入"
-	case protocol.TaskCompleted:
-		return "已完工"
-	case protocol.TaskFailed:
-		return "失败"
-	case protocol.TaskCancelled:
-		return "已取消"
-	default:
-		return string(s)
-	}
+	return cmp.Or(taskStatusLabels[s], string(s))
 }

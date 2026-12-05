@@ -12,8 +12,17 @@ import (
 	"github.com/a1yamino/swarx/internal/testutil"
 )
 
-const resumeTestID = "fa20be41-315f-43dc-9ed7-9d16bdca53f0"
-const explicitResumeTurn = `{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT"}` + "\n"
+const (
+	resumeTestID       = "fa20be41-315f-43dc-9ed7-9d16bdca53f0"
+	explicitResumeTurn = `{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT"}` + "\n"
+)
+
+func assertResume(t *testing.T, dir, id string, status ResumeStatus, reason ResumeReason) {
+	t.Helper()
+	if got, want := InspectResume(context.Background(), dir, id), (ResumeInspection{status, reason}); got != want {
+		t.Fatalf("InspectResume(%q, %q) = %+v, want %+v", dir, id, got, want)
+	}
+}
 
 func TestInspectResume(t *testing.T) {
 	longEvent := fmt.Sprintf("{\"step_index\":0,\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"content\":%q}\n", strings.Repeat("x", 2<<20))
@@ -50,10 +59,7 @@ func TestInspectResume(t *testing.T) {
 				}
 				testutil.NoError(t, db.Close())
 			}
-			got := InspectResume(context.Background(), dir, resumeTestID)
-			if want := (ResumeInspection{tc.status, tc.reason}); got != want {
-				t.Fatalf("InspectResume() = %+v, want %+v", got, want)
-			}
+			assertResume(t, dir, resumeTestID, tc.status, tc.reason)
 			for _, suffix := range []string{"-wal", "-shm", "-journal"} {
 				if _, err := os.Lstat(path + suffix); !os.IsNotExist(err) {
 					t.Fatalf("inspection created a SQLite sidecar %q: %v", suffix, err)
@@ -66,21 +72,15 @@ func TestInspectResume(t *testing.T) {
 func TestInspectResumeRejectsForeignPaths(t *testing.T) {
 	dir := t.TempDir()
 	for _, id := range []string{"../" + resumeTestID, resumeTestID + ".db", resumeTestID + "\n", ""} {
-		if got := InspectResume(context.Background(), dir, id); got != (ResumeInspection{ResumeUnknown, ResumeInvalidLocation}) {
-			t.Fatalf("invalid ID should not inspect the filesystem, got %+v", got)
-		}
+		assertResume(t, dir, id, ResumeUnknown, ResumeInvalidLocation)
 	}
-	if got := InspectResume(context.Background(), ".", resumeTestID); got != (ResumeInspection{ResumeUnknown, ResumeInvalidLocation}) {
-		t.Fatalf("relative data directory should fail closed, got %+v", got)
-	}
-	foreignDir := t.TempDir()
-	file := resumeDBPath(foreignDir)
+	assertResume(t, ".", resumeTestID, ResumeUnknown, ResumeInvalidLocation)
+
+	file := resumeDBPath(t.TempDir())
 	testutil.NoError(t, openResumeTestDB(t, file, "CREATE TABLE steps (idx INTEGER PRIMARY KEY)").Close())
-	mkdirResumeFixture(t, filepath.Join(dir, "conversations"))
+	testutil.NoError(t, os.MkdirAll(filepath.Join(dir, "conversations"), 0o700))
 	testutil.NoError(t, os.Symlink(file, resumeDBPath(dir)))
-	if got := InspectResume(context.Background(), dir, resumeTestID); got != (ResumeInspection{ResumeUnknown, ResumeInvalidLocation}) {
-		t.Fatalf("another SQLite file is not evidence for this conversation, got %+v", got)
-	}
+	assertResume(t, dir, resumeTestID, ResumeUnknown, ResumeInvalidLocation)
 }
 
 func TestInspectResumeDoesNotClassifyUncheckpointedWALAsEmpty(t *testing.T) {
@@ -95,17 +95,13 @@ func TestInspectResumeDoesNotClassifyUncheckpointedWALAsEmpty(t *testing.T) {
 	if err != nil || info.Size() == 0 {
 		t.Fatalf("test does not have uncheckpointed writes: %v", err)
 	}
-	if got := InspectResume(context.Background(), dir, resumeTestID); got != (ResumeInspection{ResumeUnknown, ResumeSQLiteBusy}) {
-		t.Fatalf("WAL steps are not an empty DB, got %+v", got)
-	}
+	assertResume(t, dir, resumeTestID, ResumeUnknown, ResumeSQLiteBusy)
 	after, err := os.Stat(path + "-wal")
 	if err != nil || info.Size() != after.Size() || !info.ModTime().Equal(after.ModTime()) {
 		t.Fatalf("inspection changed the WAL: %v", err)
 	}
 	execResumeSQL(t, db, "PRAGMA wal_checkpoint(TRUNCATE)")
-	if got := InspectResume(context.Background(), dir, resumeTestID); got != (ResumeInspection{ResumeHistory, ResumeSQLiteHistory}) {
-		t.Fatalf("checkpointed SQLite history: %+v", got)
-	}
+	assertResume(t, dir, resumeTestID, ResumeHistory, ResumeSQLiteHistory)
 }
 
 func resumeDBPath(dir string) string {
@@ -127,7 +123,7 @@ func writeResumeEvidence(t *testing.T, dir, proto, transcript string) {
 
 func openResumeTestDB(t *testing.T, path string, queries ...string) *sql.DB {
 	t.Helper()
-	mkdirResumeFixture(t, filepath.Dir(path))
+	testutil.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
 	db, err := sql.Open("sqlite", path)
 	testutil.NoError(t, err)
 	db.SetMaxOpenConns(1)
@@ -147,11 +143,6 @@ func execResumeSQL(t *testing.T, db *sql.DB, queries ...string) {
 
 func writeResumeFixture(t *testing.T, path, contents string) {
 	t.Helper()
-	mkdirResumeFixture(t, filepath.Dir(path))
+	testutil.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
 	testutil.NoError(t, os.WriteFile(path, []byte(contents), 0o600))
-}
-
-func mkdirResumeFixture(t *testing.T, dir string) {
-	t.Helper()
-	testutil.NoError(t, os.MkdirAll(dir, 0o700))
 }

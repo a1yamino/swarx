@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -126,7 +127,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 			return entry.run(call, ctx, subArgs)
 		}
 	}
-	return call.fail(protocol.Errorf(protocol.ErrInvalidArgument, "unknown command %q (run 'swarx --help' for usage)", cmd))
+	return call.failArg("unknown command %q (run 'swarx --help' for usage)", cmd)
 }
 
 var commands = []struct {
@@ -250,22 +251,63 @@ func (a *invocation) result(data any, err error, human func(io.Writer)) int {
 	return a.succeed(data, human)
 }
 
+func writeJSON(w io.Writer, v any, indent bool) {
+	enc := json.NewEncoder(w)
+	if indent {
+		enc.SetIndent("", "  ")
+	}
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+}
+
 func (a *invocation) succeed(data any, human func(w io.Writer)) int {
 	if a.jsonOut {
-		enc := json.NewEncoder(a.Stdout)
-		enc.SetEscapeHTML(false)
-		_ = enc.Encode(protocol.CLIResponse{OK: true, Data: data})
+		writeJSON(a.Stdout, protocol.CLIResponse{OK: true, Data: data}, false)
 		return 0
 	}
 	if human != nil {
 		human(a.Stdout)
 	} else if data != nil {
-		enc := json.NewEncoder(a.Stdout)
-		enc.SetIndent("", "  ")
-		enc.SetEscapeHTML(false)
-		_ = enc.Encode(data)
+		writeJSON(a.Stdout, data, true)
 	}
 	return 0
+}
+
+func (a *invocation) failArg(format string, args ...any) int {
+	if len(args) == 0 {
+		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, format))
+	}
+	return a.fail(protocol.Errorf(protocol.ErrInvalidArgument, format, args...))
+}
+
+func (a *invocation) requireNonEmpty(pairs ...string) (int, bool) {
+	for i := 0; i+1 < len(pairs); i += 2 {
+		if strings.TrimSpace(pairs[i+1]) == "" {
+			return a.failArg("--%s is required", pairs[i]), false
+		}
+	}
+	return 0, true
+}
+
+func resolveBodyArg(fs *flag.FlagSet, body string) string {
+	if body == "" && fs.NArg() > 0 {
+		return strings.Join(fs.Args(), " ")
+	}
+	return body
+}
+
+func fallback(val, def string) string {
+	if val == "" {
+		return def
+	}
+	return val
+}
+
+func labelIf(cond bool, t, f string) string {
+	if cond {
+		return t
+	}
+	return f
 }
 
 func (a *invocation) fail(err error) int {
@@ -274,9 +316,7 @@ func (a *invocation) fail(err error) int {
 		pe = protocol.NewError(protocol.CodeOf(err), err.Error())
 	}
 	if a.jsonOut {
-		enc := json.NewEncoder(a.Stdout)
-		enc.SetEscapeHTML(false)
-		_ = enc.Encode(protocol.CLIResponse{OK: false, Error: pe})
+		writeJSON(a.Stdout, protocol.CLIResponse{OK: false, Error: pe}, false)
 		return 1
 	}
 	fmt.Fprintf(a.Stderr, "error [%s]: %s\n", pe.Code, pe.Message)
@@ -342,10 +382,7 @@ func (b *optionalBoolFlag) String() string {
 	if !b.set {
 		return ""
 	}
-	if b.value {
-		return "true"
-	}
-	return "false"
+	return strconv.FormatBool(b.value)
 }
 
 func (b *optionalBoolFlag) IsBoolFlag() bool { return true }
