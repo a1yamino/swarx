@@ -13,6 +13,7 @@ import (
 
 	"github.com/a1yamino/swarx/internal/policy"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestSubmitVerifyMetadataAndVerifierWakeupPrompt(t *testing.T) {
@@ -35,24 +36,18 @@ func TestSubmitVerifyMetadataAndVerifierWakeupPrompt(t *testing.T) {
 	wt.diffPatch = "diff --git a/exporter.go b/exporter.go\n" + strings.Repeat("+line\n", 400)
 	coord, repoDir, _ := newTestCoordinator(t, rt, wt, -1)
 
-	taskResp, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	taskResp := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir,
 		Title:         "Handoff metadata",
 		Goal:          "Carry worktree, samples, and verify commands on the board",
 		LeadAgent:     protocol.AgentAntigravity,
 		WorktreeMode:  protocol.WorktreeAuto,
 	})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
 	taskID := taskResp.Task.ID
 
-	verifier, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	verifier := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "Verify changes",
 	})
-	if err != nil {
-		t.Fatalf("SpawnWorker verifier: %v", err)
-	}
 	// The verifier receives an actual evidence directory under its workspace.
 	select {
 	case prompt := <-verifierPrompts:
@@ -63,36 +58,24 @@ func TestSubmitVerifyMetadataAndVerifierWakeupPrompt(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("verifier initial turn did not run")
 	}
-	waitUntil(t, 2*time.Second, "verifier idle", func() bool {
-		gw, _ := coord.Store().GetWorker(ctx, verifier.Worker.ID)
-		return gw.Status == protocol.WorkerIdle
-	})
+	waitWorkersStatus(t, ctx, coord, protocol.WorkerIdle, verifier.Worker.ID)
 
 	// Shared-directory worker (fixer-1 under WorktreeAuto) writes cleaned repoDir as worktree_path.
-	fixerShared, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	fixerShared := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer-shared", Role: protocol.RoleFixer, ProfileID: "self", Brief: "Shared fix",
 	})
-	if err != nil {
-		t.Fatalf("SpawnWorker fixer-shared: %v", err)
-	}
 	// Isolated worktree worker (fixer-iso) writes isolated worktree path.
-	fixerIso, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	fixerIso := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer-iso", Role: protocol.RoleFixer, ProfileID: "self", Brief: "Isolated fix", Worktree: protocol.WorktreeOn,
 	})
-	if err != nil {
-		t.Fatalf("SpawnWorker fixer-iso: %v", err)
-	}
 
-	subShared, err := coord.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{
+	subShared := mustSubmitVerify(t, ctx, coord, taskID, protocol.SubmitVerifyRequest{
 		WorkerID:       fixerShared.Worker.ID,
 		Summary:        "Shared submit with blank optional slices",
 		SamplePaths:    []string{"  ", "\t"},
 		VerifyCommands: []string{""},
 	})
-	if err != nil {
-		t.Fatalf("SubmitVerify shared: %v", err)
-	}
-	if got := metaString(subShared.Post.Metadata, "worktree_path"); got != filepath.Clean(repoDir) {
+	if got := subShared.Post.MetaString("worktree_path"); got != filepath.Clean(repoDir) {
 		t.Fatalf("expected shared worktree_path=%q, got %q", filepath.Clean(repoDir), got)
 	}
 	if _, hasSamples := subShared.Post.Metadata["sample_paths"]; hasSamples {
@@ -108,22 +91,19 @@ func TestSubmitVerifyMetadataAndVerifierWakeupPrompt(t *testing.T) {
 		t.Fatal("verifier did not wake for shared submit")
 	}
 
-	subIso, err := coord.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{
+	subIso := mustSubmitVerify(t, ctx, coord, taskID, protocol.SubmitVerifyRequest{
 		WorkerID:       fixerIso.Worker.ID,
 		Summary:        "Isolated CSV fix ready",
 		SamplePaths:    []string{"  testdata/empty.csv ", "", " testdata/quoted.csv"},
 		VerifyCommands: []string{" CGO_ENABLED=0 go test -run TestCSV ./...", "  "},
 	})
-	if err != nil {
-		t.Fatalf("SubmitVerify iso: %v", err)
-	}
-	if got := metaString(subIso.Post.Metadata, "worktree_path"); got != fixerIso.Worker.WorktreePath {
+	if got := subIso.Post.MetaString("worktree_path"); got != fixerIso.Worker.WorktreePath {
 		t.Fatalf("expected isolated worktree_path=%q, got %q", fixerIso.Worker.WorktreePath, got)
 	}
-	if samples := metaStringSlice(subIso.Post.Metadata, "sample_paths"); len(samples) != 2 || samples[0] != "testdata/empty.csv" || samples[1] != "testdata/quoted.csv" {
+	if samples := subIso.Post.MetaStrings("sample_paths"); len(samples) != 2 || samples[0] != "testdata/empty.csv" || samples[1] != "testdata/quoted.csv" {
 		t.Fatalf("unexpected cleaned sample_paths: %+v", samples)
 	}
-	if cmds := metaStringSlice(subIso.Post.Metadata, "verify_commands"); len(cmds) != 1 || cmds[0] != "CGO_ENABLED=0 go test -run TestCSV ./..." {
+	if cmds := subIso.Post.MetaStrings("verify_commands"); len(cmds) != 1 || cmds[0] != "CGO_ENABLED=0 go test -run TestCSV ./..." {
 		t.Fatalf("unexpected cleaned verify_commands: %+v", cmds)
 	}
 
@@ -160,19 +140,13 @@ func TestListBoardBySeqsDoesNotAdvanceCursor(t *testing.T) {
 	ctx := context.Background()
 	coord, repoDir, _ := newTestCoordinator(t, nil, nil, -1)
 
-	taskResp, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	taskResp := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir, Title: "Seq fetch", Goal: "Preserve cursor", LeadAgent: protocol.AgentAntigravity,
 	})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
 	taskID := taskResp.Task.ID
-	fixer, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	fixer := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "brief #1",
 	})
-	if err != nil {
-		t.Fatalf("SpawnWorker: %v", err)
-	}
 	for i := 2; i <= 5; i++ {
 		if _, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
 			AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Body: "update",
@@ -193,9 +167,7 @@ func TestListBoardBySeqsDoesNotAdvanceCursor(t *testing.T) {
 	}
 
 	resp, err := coord.ListBoardBySeqs(ctx, taskID, []int64{5, 2, 5}, fixer.Worker.Name)
-	if err != nil {
-		t.Fatalf("ListBoardBySeqs: %v", err)
-	}
+	testutil.NoError(t, err, "ListBoardBySeqs")
 	if resp.LatestSeq != 5 || len(resp.Posts) != 2 || resp.Posts[0].Seq != 2 || resp.Posts[1].Seq != 5 {
 		t.Fatalf("unexpected ListBoardBySeqs response: %+v", resp)
 	}
@@ -211,68 +183,51 @@ func TestReportVerifySubmitPostSeqValidationAndAssociation(t *testing.T) {
 	wt := newStubWorktree()
 	coord, repoDir, _ := newTestCoordinator(t, nil, wt, -1)
 
-	taskResp, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	taskResp := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir, Title: "Submit seq link", Goal: "Validate and link submit_post_seq",
 		LeadAgent: protocol.AgentAntigravity, ReworkLimit: 2, WorktreeMode: protocol.WorktreeOn,
 	})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
 	taskID := taskResp.Task.ID
 
-	fixerA, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	fixerA := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer-a", Role: protocol.RoleFixer, ProfileID: "self", Brief: "a", Worktree: protocol.WorktreeOn,
 	})
-	fixerB, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	fixerB := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer-b", Role: protocol.RoleFixer, ProfileID: "self", Brief: "b", Worktree: protocol.WorktreeOn,
 	})
-	verifier, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	verifier := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "v", Worktree: protocol.WorktreeOff,
 	})
 
-	subA1, err := coord.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{
+	subA1 := mustSubmitVerify(t, ctx, coord, taskID, protocol.SubmitVerifyRequest{
 		WorkerID: fixerA.Worker.ID, Summary: "A first try",
 	})
-	if err != nil {
-		t.Fatalf("SubmitVerify A1: %v", err)
-	}
-	subB1, err := coord.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{
+	subB1 := mustSubmitVerify(t, ctx, coord, taskID, protocol.SubmitVerifyRequest{
 		WorkerID: fixerB.Worker.ID, Summary: "B first try",
 	})
-	if err != nil {
-		t.Fatalf("SubmitVerify B1: %v", err)
-	}
 
-	// Negative submit_post_seq -> ErrInvalidArgument.
-	if _, err := coord.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
-		VerifierID: verifier.Worker.ID, TargetID: fixerA.Worker.ID, RefSHA: subA1.RefSHA,
-		Result: protocol.VerifyFail, Summary: "neg", SubmitPostSeq: -1,
-	}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
-		t.Fatalf("expected ErrInvalidArgument for negative submit_post_seq, got %v", err)
-	}
-
-	// Non-submit_verify post (brief #1) -> ErrInvalidArgument.
-	if _, err := coord.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
-		VerifierID: verifier.Worker.ID, TargetID: fixerA.Worker.ID, RefSHA: subA1.RefSHA,
-		Result: protocol.VerifyFail, Summary: "wrong kind", SubmitPostSeq: 1,
-	}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
-		t.Fatalf("expected ErrInvalidArgument when submit_post_seq points to brief, got %v", err)
-	}
-
-	// Another worker's submit_verify -> ErrInvalidArgument.
-	if _, err := coord.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
-		VerifierID: verifier.Worker.ID, TargetID: fixerA.Worker.ID, RefSHA: subA1.RefSHA,
-		Result: protocol.VerifyFail, Summary: "wrong author", SubmitPostSeq: subB1.Post.Seq,
-	}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
-		t.Fatalf("expected ErrInvalidArgument when submit_post_seq belongs to another worker, got %v", err)
+	for _, tc := range []struct {
+		seq     int64
+		summary string
+	}{
+		{-1, "neg"},
+		{1, "wrong kind"}, // The first board post is a worker brief.
+		{subB1.Post.Seq, "wrong author"},
+	} {
+		if _, err := coord.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
+			VerifierID: verifier.Worker.ID, TargetID: fixerA.Worker.ID, RefSHA: subA1.RefSHA,
+			Result: protocol.VerifyFail, Summary: tc.summary, SubmitPostSeq: tc.seq,
+		}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
+			t.Fatalf("ReportVerify with %s (submit_post_seq=%d) = %v, want ErrInvalidArgument", tc.summary, tc.seq, err)
+		}
 	}
 
 	// Explicit submit_post_seq from fixerA's OLD submission after fixerA submits a new SHA -> ErrSHADrift!
-	subA2, err := coord.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{
+	subA2 := mustSubmitVerify(t, ctx, coord, taskID, protocol.SubmitVerifyRequest{
 		WorkerID: fixerA.Worker.ID, Summary: "A second try",
 	})
-	if err != nil {
-		t.Fatalf("SubmitVerify A2: %v", err)
+	if subA2.RefSHA == subA1.RefSHA {
+		t.Fatalf("the two submissions must have different anchors, both had %q", subA2.RefSHA)
 	}
 	if _, err := coord.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
 		VerifierID: verifier.Worker.ID, TargetID: fixerA.Worker.ID, RefSHA: subA2.RefSHA,
@@ -286,10 +241,8 @@ func TestReportVerifySubmitPostSeqValidationAndAssociation(t *testing.T) {
 		VerifierID: verifier.Worker.ID, TargetID: fixerA.Worker.ID, RefSHA: subA2.RefSHA,
 		Result: protocol.VerifyFail, Summary: "fail 1 auto link",
 	})
-	if err != nil {
-		t.Fatalf("ReportVerify fail 1: %v", err)
-	}
-	if got := metaInt64(fail1.Post.Metadata, "submit_post_seq"); got != subA2.Post.Seq {
+	testutil.NoError(t, err, "ReportVerify fail 1")
+	if got := fail1.Post.MetaInt64("submit_post_seq"); got != subA2.Post.Seq {
 		t.Fatalf("expected auto-linked submit_post_seq=%d on failPost, got %d (%+v)", subA2.Post.Seq, got, fail1.Post.Metadata)
 	}
 	formattedFail := formatPostsForPrompt([]protocol.BoardPost{fail1.Post})
@@ -298,7 +251,7 @@ func TestReportVerifySubmitPostSeqValidationAndAssociation(t *testing.T) {
 	}
 
 	// Explicit SubmitPostSeq on 2nd failure trips escalation; escPost MUST inherit submit_post_seq!
-	subA3, _ := coord.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{
+	subA3 := mustSubmitVerify(t, ctx, coord, taskID, protocol.SubmitVerifyRequest{
 		WorkerID: fixerA.Worker.ID, Summary: "A third try",
 	})
 	escResp, err := coord.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
@@ -308,7 +261,7 @@ func TestReportVerifySubmitPostSeqValidationAndAssociation(t *testing.T) {
 	if err != nil || !escResp.Escalated {
 		t.Fatalf("expected escalation on 2nd fail, got %+v (%v)", escResp, err)
 	}
-	if got := metaInt64(escResp.Post.Metadata, "submit_post_seq"); got != subA3.Post.Seq {
+	if got := escResp.Post.MetaInt64("submit_post_seq"); got != subA3.Post.Seq {
 		t.Fatalf("expected escPost to inherit submit_post_seq=%d, got %d", subA3.Post.Seq, got)
 	}
 
@@ -317,10 +270,8 @@ func TestReportVerifySubmitPostSeqValidationAndAssociation(t *testing.T) {
 		VerifierID: verifier.Worker.ID, TargetID: fixerB.Worker.ID, RefSHA: subB1.RefSHA,
 		Result: protocol.VerifyPass, Summary: "B passed", SubmitPostSeq: subB1.Post.Seq,
 	})
-	if err != nil {
-		t.Fatalf("ReportVerify pass B: %v", err)
-	}
-	if got := metaInt64(passResp.Post.Metadata, "submit_post_seq"); got != subB1.Post.Seq {
+	testutil.NoError(t, err, "ReportVerify pass B")
+	if got := passResp.Post.MetaInt64("submit_post_seq"); got != subB1.Post.Seq {
 		t.Fatalf("expected passPost submit_post_seq=%d, got %d", subB1.Post.Seq, got)
 	}
 
@@ -329,20 +280,18 @@ func TestReportVerifySubmitPostSeqValidationAndAssociation(t *testing.T) {
 		VerifierID: verifier.Worker.ID, TargetID: fixerA.Worker.ID, RefSHA: subA3.RefSHA,
 		Result: protocol.VerifyPass, Summary: "ok",
 	})
-	if err != nil {
-		t.Fatalf("ReportVerify A3 pass: %v", err)
-	}
-	if got := metaInt64(noSubPass.Post.Metadata, "submit_post_seq"); got != subA3.Post.Seq {
+	testutil.NoError(t, err, "ReportVerify A3 pass")
+	if got := noSubPass.Post.MetaInt64("submit_post_seq"); got != subA3.Post.Seq {
 		t.Fatalf("expected A3 pass auto-linked to subA3 seq=%d, got %d", subA3.Post.Seq, got)
 	}
 
-	taskNoSub, _ := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	taskNoSub := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir, Title: "No submit", Goal: "Shared no submit", LeadAgent: protocol.AgentAntigravity, WorktreeMode: protocol.WorktreeOff,
 	})
-	sharedFixer, _ := coord.SpawnWorker(ctx, taskNoSub.Task.ID, protocol.SpawnWorkerRequest{
+	sharedFixer := mustSpawnWorker(t, ctx, coord, taskNoSub.Task.ID, protocol.SpawnWorkerRequest{
 		Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "work",
 	})
-	sharedVer, _ := coord.SpawnWorker(ctx, taskNoSub.Task.ID, protocol.SpawnWorkerRequest{
+	sharedVer := mustSpawnWorker(t, ctx, coord, taskNoSub.Task.ID, protocol.SpawnWorkerRequest{
 		Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "verify",
 	})
 	// Anchored headSHA without any SubmitVerify post on board -> submit_post_seq stays omitted (0).
@@ -350,22 +299,20 @@ func TestReportVerifySubmitPostSeqValidationAndAssociation(t *testing.T) {
 		VerifierID: sharedVer.Worker.ID, TargetID: sharedFixer.Worker.ID, RefSHA: sharedFixer.Worker.HeadSHA,
 		Result: protocol.VerifyPass, Summary: "direct pass without submit",
 	})
-	if err != nil {
-		t.Fatalf("ReportVerify without submit post: %v", err)
-	}
+	testutil.NoError(t, err, "ReportVerify without submit post")
 	if _, exists := noSubPass2.Post.Metadata["submit_post_seq"]; exists {
 		t.Fatalf("expected submit_post_seq omitted when no submit_verify exists, got %+v", noSubPass2.Post.Metadata)
 	}
 
 	// Non-git shared workspace (wt == nil): empty RefSHA SubmitVerify + empty RefSHA ReportVerify auto-links submit_post_seq!
 	coordNoGit, repoDirNoGit, _ := newTestCoordinator(t, nil, nil, -1)
-	tNoGit, _ := coordNoGit.CreateTask(ctx, protocol.CreateTaskRequest{
+	tNoGit := mustCreateTask(t, ctx, coordNoGit, protocol.CreateTaskRequest{
 		WorkspacePath: repoDirNoGit, Title: "Non-git shared", Goal: "Auto-link empty ref_sha", LeadAgent: protocol.AgentAntigravity, WorktreeMode: protocol.WorktreeOff,
 	})
-	ngFixer, _ := coordNoGit.SpawnWorker(ctx, tNoGit.Task.ID, protocol.SpawnWorkerRequest{
+	ngFixer := mustSpawnWorker(t, ctx, coordNoGit, tNoGit.Task.ID, protocol.SpawnWorkerRequest{
 		Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "work",
 	})
-	ngVer, _ := coordNoGit.SpawnWorker(ctx, tNoGit.Task.ID, protocol.SpawnWorkerRequest{
+	ngVer := mustSpawnWorker(t, ctx, coordNoGit, tNoGit.Task.ID, protocol.SpawnWorkerRequest{
 		Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "verify",
 	})
 	ngSub, err := coordNoGit.SubmitVerify(ctx, tNoGit.Task.ID, protocol.SubmitVerifyRequest{
@@ -377,10 +324,8 @@ func TestReportVerifySubmitPostSeqValidationAndAssociation(t *testing.T) {
 	ngPass, err := coordNoGit.ReportVerify(ctx, tNoGit.Task.ID, protocol.ReportVerifyRequest{
 		VerifierID: ngVer.Worker.ID, TargetID: ngFixer.Worker.ID, Result: protocol.VerifyPass, Summary: "non-git pass",
 	})
-	if err != nil {
-		t.Fatalf("non-git ReportVerify: %v", err)
-	}
-	if got := metaInt64(ngPass.Post.Metadata, "submit_post_seq"); got != ngSub.Post.Seq {
+	testutil.NoError(t, err, "non-git ReportVerify")
+	if got := ngPass.Post.MetaInt64("submit_post_seq"); got != ngSub.Post.Seq {
 		t.Fatalf("expected non-git ReportVerify auto-linked to submit_post_seq=%d, got %d", ngSub.Post.Seq, got)
 	}
 }
@@ -389,17 +334,14 @@ func TestWorkerActivityIsolationChunkFoldingAndThrottle(t *testing.T) {
 	ctx := context.Background()
 	coord, repoDir, _ := newTestCoordinator(t, nil, nil, -1)
 
-	created, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	created := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir, Title: "Activity isolation", Goal: "Per-worker buffers and throttle", LeadAgent: protocol.AgentAntigravity,
 	})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
 	taskID := created.Task.ID
-	wA, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	wA := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer-a", Role: protocol.RoleFixer, ProfileID: "self", Brief: "a",
 	})
-	wB, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	wB := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer-b", Role: protocol.RoleFixer, ProfileID: "self", Brief: "b",
 	})
 
@@ -437,10 +379,7 @@ func TestWorkerActivityIsolationChunkFoldingAndThrottle(t *testing.T) {
 		})
 	}
 
-	snap, err := coord.GetTaskSnapshot(ctx, taskID)
-	if err != nil {
-		t.Fatalf("GetTaskSnapshot: %v", err)
-	}
+	snap := mustGetTaskSnapshot(t, ctx, coord, taskID)
 
 	var aToolCount, aChunkCount, bToolCount int
 	for _, ev := range snap.RecentActivities {
@@ -489,7 +428,7 @@ func TestWorkerActivityIsolationChunkFoldingAndThrottle(t *testing.T) {
 		t.Fatalf("expected chunk at +500ms throttled in SQLite (stay %v), got %v", t0, dbW.LastActivityAt)
 	}
 	// In-memory snapshot MUST reflect tHalf immediately!
-	snap2, _ := coord.GetTaskSnapshot(ctx, taskID)
+	snap2 := mustGetTaskSnapshot(t, ctx, coord, taskID)
 	var memMerged *time.Time
 	for _, w := range snap2.Workers {
 		if w.ID == wA.Worker.ID {
@@ -532,41 +471,35 @@ func TestTaskSnapshotWorkerStatesWaitingOnAndUnverifiedSubmit(t *testing.T) {
 	wt := newStubWorktree()
 	coord, repoDir, _ := newTestCoordinator(t, nil, wt, -1)
 
-	taskResp, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	taskResp := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir, Title: "Snapshot states", Goal: "Expose waiting_on and cursors",
 		LeadAgent: protocol.AgentAntigravity, LeadApprovalMode: protocol.ApprovalManual,
 		AllowLeadMerge: false, WorktreeMode: protocol.WorktreeOn,
 	})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
 	taskID := taskResp.Task.ID
 
-	verifier, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	verifier := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "verify", Worktree: protocol.WorktreeOff,
 	})
-	fSubmit, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	fSubmit := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer-submit", Role: protocol.RoleFixer, ProfileID: "self", Brief: "submit", Worktree: protocol.WorktreeOn, Verifier: verifier.Worker.Name,
 	})
-	fClar, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	fClar := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer-clar", Role: protocol.RoleFixer, ProfileID: "self", Brief: "clar", Worktree: protocol.WorktreeOn,
 	})
-	fMerge, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	fMerge := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer-merge", Role: protocol.RoleFixer, ProfileID: "self", Brief: "merge", Worktree: protocol.WorktreeOn, Verifier: verifier.Worker.Name,
 	})
 
-	subPending, err := coord.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{
+	subPending := mustSubmitVerify(t, ctx, coord, taskID, protocol.SubmitVerifyRequest{
 		WorkerID: fSubmit.Worker.ID, Summary: "waiting on verifier",
 	})
-	if err != nil {
-		t.Fatalf("SubmitVerify fSubmit: %v", err)
-	}
 	if _, err := coord.AskLead(ctx, taskID, protocol.AskLeadRequest{
 		WorkerID: fClar.Worker.ID, Question: "Need input?",
 	}); err != nil {
 		t.Fatalf("AskLead fClar: %v", err)
 	}
-	subMerge, _ := coord.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{
+	subMerge := mustSubmitVerify(t, ctx, coord, taskID, protocol.SubmitVerifyRequest{
 		WorkerID: fMerge.Worker.ID, Summary: "ready to merge",
 	})
 	if _, err := coord.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
@@ -581,10 +514,7 @@ func TestTaskSnapshotWorkerStatesWaitingOnAndUnverifiedSubmit(t *testing.T) {
 		Kind: "tool_call", ToolName: "go_test", Timestamp: time.Now().UTC(),
 	})
 
-	snap, err := coord.GetTaskSnapshot(ctx, taskID)
-	if err != nil {
-		t.Fatalf("GetTaskSnapshot: %v", err)
-	}
+	snap := mustGetTaskSnapshot(t, ctx, coord, taskID)
 	if len(snap.MemberCursors) == 0 {
 		t.Fatal("expected MemberCursors populated in TaskSnapshot")
 	}
@@ -613,11 +543,8 @@ func TestTaskSnapshotWorkerStatesWaitingOnAndUnverifiedSubmit(t *testing.T) {
 			ToolName: "shell", Action: policy.ActionCommand, Command: "git push origin x",
 		})
 	}()
-	waitUntil(t, 2*time.Second, "verifier waiting_permission", func() bool {
-		w, _ := coord.Store().GetWorker(ctx, verifier.Worker.ID)
-		return w.Status == protocol.WorkerWaitingPermission
-	})
-	snapPerm, _ := coord.GetTaskSnapshot(ctx, taskID)
+	waitWorkersStatus(t, ctx, coord, protocol.WorkerWaitingPermission, verifier.Worker.ID)
+	snapPerm := mustGetTaskSnapshot(t, ctx, coord, taskID)
 	for _, st := range snapPerm.WorkerStates {
 		if st.WorkerID == verifier.Worker.ID && st.WaitingOn != protocol.MemberUser {
 			t.Fatalf("expected verifier waiting_permission in manual mode waiting_on=user, got %+v", st)
@@ -668,15 +595,15 @@ func TestMonitorPingsIdleVerifierWhilePeerBusyAndRevivesStoppedVerifier(t *testi
 		coord, repoDir, _ := newTestCoordinator(t, rt, wt, 80*time.Millisecond)
 		defer close(releaseBusy)
 
-		taskResp, _ := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+		taskResp := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 			WorkspacePath: repoDir, Title: "Peer busy blindspot", Goal: "Ping silent verifier even while peer active", LeadAgent: protocol.AgentAntigravity,
 		})
 		taskID := taskResp.Task.ID
 
-		fixerSub, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+		fixerSub := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 			Name: "fixer-sub", Role: protocol.RoleFixer, ProfileID: "self", Brief: "sub",
 		})
-		verifier, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+		verifier := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 			Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "verify",
 		})
 		waitUntil(t, 2*time.Second, "verifier initial idle", func() bool {
@@ -685,12 +612,9 @@ func TestMonitorPingsIdleVerifierWhilePeerBusyAndRevivesStoppedVerifier(t *testi
 		})
 
 		// Fixer-sub submits -> verifier runs turn 2 without calling ReportVerify and becomes idle.
-		sub, err := coord.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{
+		sub := mustSubmitVerify(t, ctx, coord, taskID, protocol.SubmitVerifyRequest{
 			WorkerID: fixerSub.Worker.ID, Summary: "awaiting review",
 		})
-		if err != nil {
-			t.Fatalf("SubmitVerify: %v", err)
-		}
 		waitUntil(t, 2*time.Second, "verifier turn 2 idle", func() bool {
 			gw, _ := coord.Store().GetWorker(ctx, verifier.Worker.ID)
 			return verifierTurns.Load() == 2 && gw.Status == protocol.WorkerIdle
@@ -729,10 +653,8 @@ func TestMonitorPingsIdleVerifierWhilePeerBusyAndRevivesStoppedVerifier(t *testi
 		waitUntil(t, 2*time.Second, "verifier woken by @monitor despite busy peer", func() bool {
 			return verifierTurns.Load() >= 3
 		})
-		board, _ := coord.ListBoard(ctx, taskID, 0, 0, "")
 		var verifierPing *protocol.BoardPost
-		for i := range board.Posts {
-			p := board.Posts[i]
+		for _, p := range readTestBoard(t, ctx, coord, taskID) {
 			if p.Kind == protocol.PostMonitorPing && hasDirectRecipient(p.Recipients, "verifier") {
 				verifierPing = &p
 			}
@@ -743,9 +665,9 @@ func TestMonitorPingsIdleVerifierWhilePeerBusyAndRevivesStoppedVerifier(t *testi
 		if verifierPing == nil {
 			t.Fatal("expected @monitor ping for verifier")
 		}
-		if metaInt64(verifierPing.Metadata, "submit_post_seq") != sub.Post.Seq ||
-			metaString(verifierPing.Metadata, "author_worker_id") != fixerSub.Worker.ID ||
-			metaString(verifierPing.Metadata, "author_worker_name") != fixerSub.Worker.Name {
+		if verifierPing.MetaInt64("submit_post_seq") != sub.Post.Seq ||
+			verifierPing.MetaString("author_worker_id") != fixerSub.Worker.ID ||
+			verifierPing.MetaString("author_worker_name") != fixerSub.Worker.Name {
 			t.Fatalf("expected monitor_ping metadata to include submit_post_seq/author_worker_id/name, got %+v", verifierPing.Metadata)
 		}
 	})
@@ -768,14 +690,14 @@ func TestMonitorPingsIdleVerifierWhilePeerBusyAndRevivesStoppedVerifier(t *testi
 		wt := newStubWorktree()
 		coord, repoDir, _ := newTestCoordinator(t, rt, wt, 80*time.Millisecond)
 
-		taskResp, _ := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+		taskResp := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 			WorkspacePath: repoDir, Title: "Stopped verifier", Goal: "Revive stopped verifier", LeadAgent: protocol.AgentAntigravity,
 		})
 		taskID := taskResp.Task.ID
-		fixer, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+		fixer := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 			Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "fix",
 		})
-		verifier, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+		verifier := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 			Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "verify",
 		})
 		waitUntil(t, 2*time.Second, "verifier initial turn", func() bool {
@@ -803,16 +725,16 @@ func TestMonitorPingsIdleVerifierWhilePeerBusyAndRevivesStoppedVerifier(t *testi
 		waitUntil(t, 2*time.Second, "stopped verifier revived by monitor_ping", func() bool {
 			return verifierTurns.Load() >= 3
 		})
-		board, _ := coord.ListBoard(ctx, taskID, 0, 0, "")
+		posts := readTestBoard(t, ctx, coord, taskID)
 		var sawPing bool
-		for _, p := range board.Posts {
+		for _, p := range posts {
 			if p.Kind == protocol.PostMonitorPing && hasDirectRecipient(p.Recipients, verifier.Worker.Name) {
 				sawPing = true
 				break
 			}
 		}
 		if !sawPing {
-			t.Fatalf("expected monitor_ping post targeting stopped verifier, got %+v", board.Posts)
+			t.Fatalf("expected monitor_ping post targeting stopped verifier, got %+v", posts)
 		}
 	})
 }
@@ -838,12 +760,9 @@ func TestExplicitRecipientsInitialPromptCostDisciplineAndUserOnlyApproval(t *tes
 	})
 	coord, repoDir, _ := newTestCoordinator(t, rt, nil, -1)
 
-	taskResp, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	taskResp := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir, Title: "P0-3 rules", Goal: "Cost discipline and mention boundaries", LeadAgent: protocol.AgentAntigravity,
 	})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
 	taskID := taskResp.Task.ID
 
 	if _, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{

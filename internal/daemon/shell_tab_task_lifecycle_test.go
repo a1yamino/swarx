@@ -10,6 +10,7 @@ import (
 
 	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestShellTabTaskCreationSyncsPTYPreventsDuplicateAndBindsSession(t *testing.T) {
@@ -20,9 +21,7 @@ func TestShellTabTaskCreationSyncsPTYPreventsDuplicateAndBindsSession(t *testing
 	binDir := t.TempDir()
 	fakeAGYSrc := filepath.Join(binDir, "agy.go")
 	fakeAGY := filepath.Join(binDir, "agy")
-	if err := os.WriteFile(fakeAGYSrc, []byte("package main\nimport \"time\"\nfunc main(){ time.Sleep(30 * time.Second) }\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(fakeAGYSrc, []byte("package main\nimport \"time\"\nfunc main(){ time.Sleep(30 * time.Second) }\n"), 0o600))
 	if out, err := exec.Command("go", "build", "-o", fakeAGY, fakeAGYSrc).CombinedOutput(); err != nil {
 		t.Fatalf("build fake agy: %v\n%s", err, out)
 	}
@@ -33,9 +32,7 @@ func TestShellTabTaskCreationSyncsPTYPreventsDuplicateAndBindsSession(t *testing
 		Provider:      "shell",
 		Cwd:           repoDir,
 	})
-	if err != nil {
-		t.Fatalf("CreateAgentTab: %v", err)
-	}
+	testutil.NoError(t, err, "CreateAgentTab")
 
 	ptyResp, err := baseCli.CreatePTYSession(ctx, protocol.CreatePTYRequest{
 		TabID:         tab.ID,
@@ -46,9 +43,7 @@ func TestShellTabTaskCreationSyncsPTYPreventsDuplicateAndBindsSession(t *testing
 		Cols:          80,
 		Rows:          24,
 	})
-	if err != nil {
-		t.Fatalf("CreatePTYSession: %v", err)
-	}
+	testutil.NoError(t, err, "CreatePTYSession")
 	t.Cleanup(func() {
 		if srv.PTYManager() != nil {
 			_ = srv.PTYManager().CloseSession(ptyResp.Session.ID)
@@ -86,9 +81,7 @@ func TestShellTabTaskCreationSyncsPTYPreventsDuplicateAndBindsSession(t *testing
 		LeadAgent:     protocol.AgentAntigravity,
 		LeadProfile:   "self",
 	})
-	if err != nil {
-		t.Fatalf("CreateTask from shell tab PTY: %v", err)
-	}
+	testutil.NoError(t, err, "CreateTask from shell tab PTY")
 	taskID := created.Task.ID
 
 	// 1. Live PTY and persisted row must now carry task_id.
@@ -109,9 +102,7 @@ func TestShellTabTaskCreationSyncsPTYPreventsDuplicateAndBindsSession(t *testing
 
 	// 3. Managed session binding must be recorded on both task_session_bindings and agent_tabs.
 	snap, err := baseCli.GetTask(ctx, taskID)
-	if err != nil {
-		t.Fatalf("GetTask: %v", err)
-	}
+	testutil.NoError(t, err, "GetTask")
 	if snap.SessionBinding == nil || snap.SessionBinding.Provider != protocol.AgentAntigravity ||
 		snap.SessionBinding.ExternalSessionID != "conv-shell-1" {
 		t.Fatalf("expected task_session_bindings populated, got %+v", snap.SessionBinding)
@@ -130,9 +121,7 @@ func TestShellTabTaskCreationSyncsPTYPreventsDuplicateAndBindsSession(t *testing
 		Provider:          protocol.AgentAntigravity,
 		ExternalSessionID: "conv-shell-2",
 	})
-	if err != nil {
-		t.Fatalf("BindAgentTabSession /new: %v", err)
-	}
+	testutil.NoError(t, err, "BindAgentTabSession /new")
 	if afterNew.ActiveTaskID != "" {
 		t.Fatalf("expected active_task_id cleared, got %+v", afterNew)
 	}

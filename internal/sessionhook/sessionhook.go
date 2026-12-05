@@ -29,15 +29,19 @@ type Options struct {
 	LookPath   func(string) (string, error)
 }
 
-// Adapter describes how a supported external CLI stores its SessionStart hook.
-type Adapter struct {
-	Provider      string
-	Binary        string
-	ConfigDir     func(home string, getenv func(string) string) string
-	ConfigFile    string
-	HookEventKey  string
-	TimeoutSec    int
-	RequireExists bool // When true, EnsureDetectedOnce only touches existing ConfigDir.
+type adapter struct {
+	Provider string
+	HomeEnv  string
+	HomeDir  string
+	File     string
+}
+
+func (a adapter) configPath(home string, getenv func(string) string) string {
+	dir := strings.TrimSpace(getenv(a.HomeEnv))
+	if dir == "" {
+		dir = filepath.Join(home, a.HomeDir)
+	}
+	return filepath.Join(dir, a.File)
 }
 
 // Result reports the outcome of an Install or Uninstall operation.
@@ -57,36 +61,13 @@ type ProviderStatus struct {
 	RegisteredBinary string `json:"registered_binary,omitempty"`
 }
 
-var adapters = []Adapter{
-	{
-		Provider: "codex",
-		Binary:   "codex",
-		ConfigDir: func(home string, getenv func(string) string) string {
-			if v := strings.TrimSpace(getenv("CODEX_HOME")); v != "" {
-				return filepath.Clean(v)
-			}
-			return filepath.Join(home, ".codex")
-		},
-		ConfigFile:    "hooks.json",
-		HookEventKey:  "SessionStart",
-		TimeoutSec:    3,
-		RequireExists: true,
-	},
-	{
-		Provider: "claude",
-		Binary:   "claude",
-		ConfigDir: func(home string, getenv func(string) string) string {
-			if v := strings.TrimSpace(getenv("CLAUDE_CONFIG_DIR")); v != "" {
-				return filepath.Clean(v)
-			}
-			return filepath.Join(home, ".claude")
-		},
-		ConfigFile:    "settings.json",
-		HookEventKey:  "SessionStart",
-		TimeoutSec:    3,
-		RequireExists: true,
-	},
+var adapters = []adapter{
+	{Provider: "codex", HomeEnv: "CODEX_HOME", HomeDir: ".codex", File: "hooks.json"},
+	{Provider: "claude", HomeEnv: "CLAUDE_CONFIG_DIR", HomeDir: ".claude", File: "settings.json"},
 }
+
+const sessionStart = "SessionStart"
+const hookTimeoutSec = 3
 
 // SupportedProviders returns the ordered list of providers with built-in hook
 // configuration adapters.
@@ -98,7 +79,7 @@ func SupportedProviders() []string {
 	return out
 }
 
-func findAdapter(provider string) (Adapter, bool) {
+func findAdapter(provider string) (adapter, bool) {
 	p := strings.ToLower(strings.TrimSpace(provider))
 	if p == "claude-code" {
 		p = "claude"
@@ -108,7 +89,7 @@ func findAdapter(provider string) (Adapter, bool) {
 			return a, true
 		}
 	}
-	return Adapter{}, false
+	return adapter{}, false
 }
 
 func (o Options) resolve() (home string, getenv func(string) string, lookPath func(string) (string, error), err error) {
@@ -149,14 +130,8 @@ func resolveBinary(o Options) (string, error) {
 	return abs, nil
 }
 
-// BuildCommand returns the self-guarding shell command registered for
-// SessionStart in external CLI hook files.
-func BuildCommand(binaryPath, provider string) string {
-	return BuildCommandForEvent(binaryPath, provider, "SessionStart")
-}
-
 var lifecycleHookEvents = []string{
-	"SessionStart",
+	sessionStart,
 	"UserPromptSubmit",
 	"PreToolUse",
 	"Notification",
@@ -171,7 +146,7 @@ var lifecycleHookEvents = []string{
 func BuildCommandForEvent(binaryPath, provider, eventName string) string {
 	quoted := shellQuote(binaryPath)
 	eventFlag := ""
-	if trimmed := strings.TrimSpace(eventName); trimmed != "" && !strings.EqualFold(trimmed, "SessionStart") {
+	if trimmed := strings.TrimSpace(eventName); trimmed != "" && !strings.EqualFold(trimmed, sessionStart) {
 		eventFlag = " --event " + shellQuote(trimmed)
 	}
 	return fmt.Sprintf(
@@ -181,9 +156,6 @@ func BuildCommandForEvent(binaryPath, provider, eventName string) string {
 }
 
 func shellQuote(s string) string {
-	if s == "" {
-		return "''"
-	}
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
@@ -195,10 +167,9 @@ func Status(opts Options) ([]ProviderStatus, error) {
 	}
 	out := make([]ProviderStatus, 0, len(adapters))
 	for _, a := range adapters {
-		dir := a.ConfigDir(home, getenv)
-		cfgPath := filepath.Join(dir, a.ConfigFile)
-		_, binErr := lookPath(a.Binary)
-		dirInfo, dirErr := os.Stat(dir)
+		cfgPath := a.configPath(home, getenv)
+		_, binErr := lookPath(a.Provider)
+		dirInfo, dirErr := os.Stat(filepath.Dir(cfgPath))
 		st := ProviderStatus{
 			Provider:        a.Provider,
 			BinaryInstalled: binErr == nil,
@@ -206,7 +177,7 @@ func Status(opts Options) ([]ProviderStatus, error) {
 			ConfigPath:      cfgPath,
 		}
 		if doc, err := readJSONObject(cfgPath); err == nil {
-			st.RegisteredBinary, st.HookInstalled = findMarkedHookCommand(doc, a.HookEventKey)
+			st.RegisteredBinary, st.HookInstalled = findMarkedHookCommand(doc, sessionStart)
 		}
 		out = append(out, st)
 	}
@@ -270,18 +241,15 @@ func editHooks(opts Options, provider string, edit hookEdit) ([]Result, error) {
 	}
 	var firstErr error
 	for _, a := range targets {
+		cfgPath := a.configPath(home, getenv)
 		if detectedOnly {
-			if _, err := lookPath(a.Binary); err != nil {
+			if _, err := lookPath(a.Provider); err != nil {
+				continue
+			}
+			if info, err := os.Stat(filepath.Dir(cfgPath)); err != nil || !info.IsDir() {
 				continue
 			}
 		}
-		dir := a.ConfigDir(home, getenv)
-		if detectedOnly {
-			if info, err := os.Stat(dir); err != nil || !info.IsDir() {
-				continue
-			}
-		}
-		cfgPath := filepath.Join(dir, a.ConfigFile)
 		action := noChange
 		for _, event := range lifecycleHookEvents {
 			var outcome string
@@ -289,7 +257,7 @@ func editHooks(opts Options, provider string, edit hookEdit) ([]Result, error) {
 			if edit == uninstallHooks {
 				outcome, err = removeHookFile(cfgPath, event)
 			} else {
-				outcome, err = upsertHookFile(cfgPath, event, BuildCommandForEvent(binaryPath, a.Provider, event), a.TimeoutSec)
+				outcome, err = upsertHookFile(cfgPath, event, BuildCommandForEvent(binaryPath, a.Provider, event), hookTimeoutSec)
 			}
 			if err != nil {
 				if !detectedOnly {
@@ -300,7 +268,7 @@ func editHooks(opts Options, provider string, edit hookEdit) ([]Result, error) {
 				}
 				continue
 			}
-			if event == a.HookEventKey || action == noChange {
+			if event == sessionStart || action == noChange {
 				action = outcome
 			}
 		}
@@ -309,7 +277,7 @@ func editHooks(opts Options, provider string, edit hookEdit) ([]Result, error) {
 	return results, firstErr
 }
 
-func selectHookAdapters(provider string) ([]Adapter, error) {
+func selectHookAdapters(provider string) ([]adapter, error) {
 	target := strings.ToLower(strings.TrimSpace(provider))
 	switch target {
 	case "":
@@ -318,7 +286,7 @@ func selectHookAdapters(provider string) ([]Adapter, error) {
 		return adapters, nil
 	}
 	if a, ok := findAdapter(target); ok {
-		return []Adapter{a}, nil
+		return []adapter{a}, nil
 	}
 	return nil, protocol.Errorf(protocol.ErrInvalidArgument, "unsupported hook provider %q (supported: %s, all)", provider, strings.Join(SupportedProviders(), ", "))
 }
@@ -394,9 +362,6 @@ func upsertHookFile(path, eventKey, command string, timeoutSec int) (string, err
 }
 
 func removeHookFile(path, eventKey string) (string, error) {
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		return "not_installed", nil
-	}
 	doc, err := readJSONObject(path)
 	if err != nil {
 		return "", err
@@ -491,10 +456,4 @@ func writeJSONObjectAtomic(path string, doc map[string]any) error {
 		_ = os.Remove(tmp.Name())
 	}
 	return err
-}
-
-// IsSupportedProvider reports whether provider is handled by a built-in adapter.
-func IsSupportedProvider(provider string) bool {
-	p := strings.ToLower(strings.TrimSpace(provider))
-	return p == "all" || slices.Contains(SupportedProviders(), p) || p == "claude-code"
 }

@@ -17,15 +17,11 @@ import (
 	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/mcp"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
-	// Unix socket paths on macOS have a ~104-byte limit, so use /tmp directly.
-	tmpRoot, err := os.MkdirTemp("/tmp", "osw-e2e-*")
-	if err != nil {
-		t.Fatalf("mkdtemp: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(tmpRoot) })
+	tmpRoot := testutil.ShortTempDir(t, "osw-e2e-*")
 
 	sockPath := filepath.Join(tmpRoot, "d.sock")
 	stateDir := filepath.Join(tmpRoot, "state")
@@ -110,9 +106,7 @@ func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
 	// 1. First CLI invocation (`status --json`) must lazy-start swarxd and succeed.
 	statusBytes := runCLI("", "", "status", "--json")
 	var listTasks protocol.ListTasksResponse
-	if err := json.Unmarshal(statusBytes, &listTasks); err != nil {
-		t.Fatalf("decode status tasks: %v", err)
-	}
+	testutil.NoError(t, json.Unmarshal(statusBytes, &listTasks), "decode status tasks")
 
 	// Verify SQLite state.db was created inside the isolated SWARX_STATE_DIR.
 	if _, err := os.Stat(filepath.Join(stateDir, "state.db")); err != nil {
@@ -122,9 +116,7 @@ func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
 	// 2. Verify `doctor --json` sees the running lazy-started daemon and its DBPath.
 	docBytes := runCLI("", "", "doctor", "--json")
 	var doc DoctorReport
-	if err := json.Unmarshal(docBytes, &doc); err != nil {
-		t.Fatalf("decode doctor report: %v", err)
-	}
+	testutil.NoError(t, json.Unmarshal(docBytes, &doc), "decode doctor report")
 	if !doc.DaemonRunning || doc.DaemonHealth == nil || doc.DaemonHealth.PID <= 0 {
 		t.Fatalf("expected running daemon in doctor report, got %+v", doc)
 	}
@@ -135,9 +127,7 @@ func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
 	assertCodexProfiles := func(raw json.RawMessage) {
 		t.Helper()
 		var list protocol.ListProfilesResponse
-		if err := json.Unmarshal(raw, &list); err != nil {
-			t.Fatalf("decode profiles list: %v", err)
-		}
+		testutil.NoError(t, json.Unmarshal(raw, &list), "decode profiles list")
 		if len(list.Profiles) != 1 || list.Profiles[0].ID != "self" || list.Profiles[0].Agent != protocol.AgentCodex {
 			t.Fatalf("expected only self/codex, got %+v", list.Profiles)
 		}
@@ -145,9 +135,7 @@ func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
 	assertCodexTask := func(raw json.RawMessage, reusedID string) string {
 		t.Helper()
 		var created protocol.CreateTaskResponse
-		if err := json.Unmarshal(raw, &created); err != nil {
-			t.Fatalf("decode created task: %v", err)
-		}
+		testutil.NoError(t, json.Unmarshal(raw, &created), "decode created task")
 		if created.Task.ID == "" || created.Task.LeadAgent != protocol.AgentCodex {
 			t.Fatalf("expected task with Codex lead, got %+v", created.Task)
 		}
@@ -172,18 +160,12 @@ func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
 		args := append([]string{"mcp", "--mode=lead", "--workspace", repoDir}, serverArgs...)
 		mcpCmd := command(mcpCtx, taskID, args...)
 		stdinPipe, err := mcpCmd.StdinPipe()
-		if err != nil {
-			t.Fatalf("mcp StdinPipe: %v", err)
-		}
+		testutil.NoError(t, err, "mcp StdinPipe")
 		stdoutPipe, err := mcpCmd.StdoutPipe()
-		if err != nil {
-			t.Fatalf("mcp StdoutPipe: %v", err)
-		}
+		testutil.NoError(t, err, "mcp StdoutPipe")
 		var mcpStderr bytes.Buffer
 		mcpCmd.Stderr = &mcpStderr
-		if err := mcpCmd.Start(); err != nil {
-			t.Fatalf("start swarx mcp: %v", err)
-		}
+		testutil.NoError(t, mcpCmd.Start(), "start swarx mcp")
 		defer func() {
 			_ = stdinPipe.Close()
 			if err := mcpCmd.Wait(); err != nil {
@@ -202,9 +184,7 @@ func TestCLILazyStartsRealDaemonE2E(t *testing.T) {
 			t.Helper()
 			sendRPC(msg)
 			line, err := reader.ReadBytes('\n')
-			if err != nil {
-				t.Fatalf("read mcp stdout: %v", err)
-			}
+			testutil.NoError(t, err, "read mcp stdout")
 			var response mcp.Response
 			if err := json.Unmarshal(line, &response); err != nil {
 				t.Fatalf("unmarshal mcp response %q: %v", line, err)

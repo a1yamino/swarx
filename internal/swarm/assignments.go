@@ -69,7 +69,7 @@ func (c *Coordinator) appendAssignment(ctx context.Context, task protocol.Task, 
 			}
 		}
 		for _, pending := range pendingAssignments(posts) {
-			if metaString(pending.Metadata, "target_worker_id") == worker.ID {
+			if pending.MetaString("target_worker_id") == worker.ID {
 				return protocol.Errorf(protocol.ErrConflict, "worker @%s still has pending assignment #%d", worker.Name, pending.Seq)
 			}
 		}
@@ -108,15 +108,15 @@ func checkImplementationWorkspace(posts []protocol.BoardPost, workers []protocol
 	submitted := make(map[int64]bool)
 	for _, post := range currentRoundPosts(posts) {
 		if post.Kind == protocol.PostSubmitVerify {
-			submitted[metaInt64(post.Metadata, "assignment_seq")] = true
+			submitted[post.MetaInt64("assignment_seq")] = true
 		}
 	}
 	// Older histories may already have granted new work while an earlier
 	// delivery needed rework. Let that writer finish and verify first.
 	var reworkSeq int64
 	for _, pending := range slices.Backward(pendingAssignments(posts)) {
-		if metaString(pending.Metadata, "assignment_type") != string(protocol.AssignmentImplementation) ||
-			!usingWorkspace(metaString(pending.Metadata, "target_worker_id")) {
+		if pending.MetaString("assignment_type") != string(protocol.AssignmentImplementation) ||
+			!usingWorkspace(pending.MetaString("target_worker_id")) {
 			continue
 		}
 		if !submitted[pending.Seq] {
@@ -132,7 +132,7 @@ func checkImplementationWorkspace(posts []protocol.BoardPost, workers []protocol
 	integration := latestIntegrationReview(posts)
 	var waiting unverifiedSubmit
 	for _, sub := range findReviewSubmits(posts, workers, true) {
-		if keyForSubmission(sub.Post).assignment > 0 && sub.Post.Seq > waiting.Post.Seq && sub.VerifierName != "" &&
+		if keyForSubmission(sub.Post).assignment > 0 && sub.Post.Seq > waiting.Post.Seq && sub.verifierName() != "" &&
 			!sub.Failed && usingWorkspace(sub.AuthorID) && !integration.resolves(sub) {
 			waiting = sub
 		}

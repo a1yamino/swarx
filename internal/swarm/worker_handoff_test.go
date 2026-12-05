@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestContextInjectionRestoresImplementationHandoff(t *testing.T) {
@@ -30,16 +31,10 @@ func TestContextInjectionRestoresImplementationHandoff(t *testing.T) {
 	}
 	assignment := postHandoffAssignment(t, coord, worker, protocol.AssignmentImplementation, "Preserve escaping in the exporter")
 	waitHandoffProcessed(t, coord, worker, assignment.Seq)
-	sub, err := coord.SubmitVerify(ctx, task.ID, protocol.SubmitVerifyRequest{WorkerID: worker.ID, AssignmentSeq: assignment.Seq, Summary: "Submitted initial exporter change"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	sub := mustSubmitVerify(t, ctx, coord, task.ID, protocol.SubmitVerifyRequest{WorkerID: worker.ID, AssignmentSeq: assignment.Seq, Summary: "Submitted initial exporter change"})
 	addHandoffTraffic(t, coord, task.ID)
 	longNote := "Relevant note " + strings.Repeat("转义", 2000) + "tail of long note"
-	note, err := coord.PostMessage(ctx, task.ID, protocol.PostMessageRequest{Kind: protocol.PostReply, Recipients: []string{worker.Name}, Body: longNote})
-	if err != nil {
-		t.Fatal(err)
-	}
+	note := mustPostMessage(t, ctx, coord, task.ID, protocol.PostMessageRequest{Kind: protocol.PostReply, Recipients: []string{worker.Name}, Body: longNote})
 	waitHandoffProcessed(t, coord, worker, note.Post.Seq)
 	retry := func() string {
 		t.Helper()
@@ -66,9 +61,7 @@ func TestContextInjectionRestoresImplementationHandoff(t *testing.T) {
 		VerifierID: protocol.MemberLead, TargetID: worker.ID, RefSHA: sub.RefSHA, SubmitPostSeq: sub.Post.Seq,
 		Result: protocol.VerifyFail, Summary: "Restore quote escaping for empty values",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	waitHandoffProcessed(t, coord, worker, fail.Post.Seq)
 	addHandoffTraffic(t, coord, task.ID)
 	prompt = retry()
@@ -90,12 +83,8 @@ func TestContextInjectionRestoresReviewCheckpoint(t *testing.T) {
 	waitHandoffProcessed(t, coord, worker, assignment.Seq)
 	report := protocol.PostMessageRequest{AuthorID: worker.ID, AssignmentSeq: assignment.Seq, Result: protocol.VerifyPass, Body: "Original boundary check passed"}
 	pass, err := coord.PostMessage(ctx, task.ID, report)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(workspace, "inputs.txt"), []byte("changed after review"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
+	testutil.NoError(t, os.WriteFile(filepath.Join(workspace, "inputs.txt"), []byte("changed after review"), 0o644))
 	if _, err := coord.PostMessage(ctx, task.ID, report); !protocol.IsCode(err, protocol.ErrSHADrift) {
 		t.Fatalf("changed review inputs must require a new checkpoint: %v", err)
 	}
@@ -134,38 +123,26 @@ func newHandoffTask(t *testing.T) (*Coordinator, protocol.Task, <-chan string) {
 		}}, nil
 	})
 	coord, workspace, _ := newTestCoordinator(t, runtime, newStubWorktree(), -1)
-	created, err := coord.CreateTask(context.Background(), protocol.CreateTaskRequest{
+	created := mustCreateTask(t, context.Background(), coord, protocol.CreateTaskRequest{
 		WorkspacePath: workspace, Title: "Handoff", Goal: "Continue current work", LeadAgent: protocol.AgentAntigravity,
 		WorktreeMode: protocol.WorktreeOff,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	return coord, created.Task, prompts
 }
 
 func spawnHandoffWorker(t *testing.T, coord *Coordinator, taskID, brief string) (protocol.Worker, string) {
 	t.Helper()
-	resp, err := coord.SpawnWorker(context.Background(), taskID, protocol.SpawnWorkerRequest{Name: "fixer", ProfileID: "self", Brief: brief})
-	if err != nil {
-		t.Fatal(err)
-	}
+	resp := mustSpawnWorker(t, context.Background(), coord, taskID, protocol.SpawnWorkerRequest{Name: "fixer", ProfileID: "self", Brief: brief})
 	w := resp.Worker
-	waitUntil(t, 2*time.Second, "initial worker idle", func() bool {
-		worker, _ := coord.Store().GetWorker(context.Background(), w.ID)
-		return worker.Status == protocol.WorkerIdle
-	})
+	waitWorkersStatus(t, context.Background(), coord, protocol.WorkerIdle, w.ID)
 	return w, w.WorktreePath
 }
 
 func postHandoffAssignment(t *testing.T, coord *Coordinator, worker protocol.Worker, kind protocol.AssignmentType, body string) protocol.BoardPost {
 	t.Helper()
-	res, err := coord.PostMessage(context.Background(), worker.TaskID, protocol.PostMessageRequest{
+	res := mustPostMessage(t, context.Background(), coord, worker.TaskID, protocol.PostMessageRequest{
 		Kind: protocol.PostAssignment, Recipients: []string{worker.ID}, AssignmentType: kind, Body: body,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	return res.Post
 }
 

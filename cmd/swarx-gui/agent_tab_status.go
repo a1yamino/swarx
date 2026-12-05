@@ -21,13 +21,11 @@ type AgentTabVisualState struct {
 // approval gates stay distinct from crashes/failures (`error`), which matches
 // the Swarm triage card where the redline badge lives.
 func EvaluateAgentTabStatus(
-	tab *protocol.AgentTab,
 	pty *protocol.PTYSession,
 	activity *protocol.PTYActivity,
 	snap *protocol.TaskSnapshot,
 	inbox *protocol.InboxResponse,
 ) AgentTabVisualState {
-	_ = tab
 	if activity == nil && pty != nil && pty.Activity != nil {
 		activity = pty.Activity
 	}
@@ -56,14 +54,9 @@ func EvaluateAgentTabStatus(
 			return AgentTabVisualState{Status: protocol.AgentTabError, Offline: offline}
 		}
 		if !snap.Task.Status.Closed() {
-			reworkLimit := snap.Task.ReworkLimit
-			if reworkLimit <= 0 {
-				reworkLimit = protocol.DefaultReworkLimit
-			}
+			reworkLimit := taskReworkLimit(snap.Task)
 			for _, wk := range activeRoundWorkers(snap) {
-				if wk.Status == protocol.WorkerFailed ||
-					wk.Status == protocol.WorkerQuotaExhausted ||
-					wk.ReworkCount >= reworkLimit {
+				if workerNeedsIntervention(wk, reworkLimit) {
 					return AgentTabVisualState{Status: protocol.AgentTabError, Offline: offline}
 				}
 			}

@@ -6,17 +6,29 @@ import (
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
-func TestEnumsValidationAndHelpers(t *testing.T) {
-	for _, s := range TaskStatuses {
-		if !s.Valid() {
-			t.Fatalf("expected TaskStatus %q to be valid", s)
+func checkEnum[T interface {
+	~string
+	Valid() bool
+}](t *testing.T, values []T, invalid ...T) {
+	t.Helper()
+	for _, value := range values {
+		if !value.Valid() {
+			t.Fatalf("%T(%q) should be valid", value, value)
 		}
 	}
-	if TaskStatus("unknown").Valid() {
-		t.Fatal("expected unknown TaskStatus to be invalid")
+	for _, value := range invalid {
+		if value.Valid() {
+			t.Fatalf("%T(%q) should be invalid", value, value)
+		}
 	}
+}
+
+func TestEnumsValidationAndHelpers(t *testing.T) {
+	checkEnum(t, TaskStatuses, "unknown")
 	if !TaskFailed.Terminal() || !TaskCancelled.Terminal() {
 		t.Fatal("expected failed/cancelled to be terminal")
 	}
@@ -31,14 +43,7 @@ func TestEnumsValidationAndHelpers(t *testing.T) {
 		t.Fatal("expected active/waiting task statuses not to be terminal or closed")
 	}
 
-	for _, s := range WorkerStatuses {
-		if !s.Valid() {
-			t.Fatalf("expected WorkerStatus %q to be valid", s)
-		}
-	}
-	if WorkerStatus("bogus").Valid() {
-		t.Fatal("expected bogus WorkerStatus to be invalid")
-	}
+	checkEnum(t, WorkerStatuses, "bogus")
 	if !WorkerRunning.Active() || !WorkerStarting.Active() || WorkerIdle.Active() {
 		t.Fatal("unexpected Active() behavior on WorkerStatus")
 	}
@@ -49,32 +54,11 @@ func TestEnumsValidationAndHelpers(t *testing.T) {
 		t.Fatal("unexpected Resumable() behavior on WorkerStatus")
 	}
 
-	for _, r := range WorkerRoles {
-		if !r.Valid() {
-			t.Fatalf("expected WorkerRole %q valid", r)
-		}
-	}
-	if WorkerRole("manager").Valid() {
-		t.Fatal("expected unknown WorkerRole invalid")
-	}
+	checkEnum(t, WorkerRoles, "manager")
 
-	for _, k := range PostKinds {
-		if !k.Valid() {
-			t.Fatalf("expected PostKind %q valid", k)
-		}
-	}
-	if PostKind("chat").Valid() {
-		t.Fatal("expected unknown PostKind invalid")
-	}
+	checkEnum(t, PostKinds, "chat")
 
-	for _, m := range ApprovalModes {
-		if !m.Valid() {
-			t.Fatalf("expected ApprovalMode %q valid", m)
-		}
-	}
-	if ApprovalMode("yolo").Valid() {
-		t.Fatal("expected unknown ApprovalMode invalid")
-	}
+	checkEnum(t, ApprovalModes, "yolo")
 	if ApprovalManual.LeadMayApprove() {
 		t.Fatal("manual mode must not allow lead approval")
 	}
@@ -82,47 +66,18 @@ func TestEnumsValidationAndHelpers(t *testing.T) {
 		t.Fatal("lead_delegated and always_allow must report LeadMayApprove=true")
 	}
 
-	for _, v := range Verdicts {
-		if !v.Valid() {
-			t.Fatalf("expected Verdict %q valid", v)
-		}
-	}
-	if Verdict("maybe").Valid() {
-		t.Fatal("expected unknown Verdict invalid")
-	}
+	checkEnum(t, Verdicts, "maybe")
 
-	for _, d := range Decisions {
-		if !d.Valid() {
-			t.Fatalf("expected Decision %q valid", d)
-		}
-	}
+	checkEnum(t, Decisions)
 	if DecisionPending.Resolved() || !DecisionAllow.Resolved() || !DecisionDeny.Resolved() {
 		t.Fatal("unexpected Resolved() behavior on Decision")
 	}
 
-	for _, by := range DecidedBys {
-		if !by.Valid() {
-			t.Fatalf("expected DecidedBy %q valid", by)
-		}
-	}
-	if DecidedBy("admin").Valid() {
-		t.Fatal("expected unknown DecidedBy invalid")
-	}
+	checkEnum(t, DecidedBys, "admin")
 
-	for _, m := range WorktreeModes {
-		if !m.Valid() {
-			t.Fatalf("expected WorktreeMode %q valid", m)
-		}
-	}
-	if WorktreeMode("always").Valid() {
-		t.Fatal("expected unknown WorktreeMode invalid")
-	}
+	checkEnum(t, WorktreeModes, "always")
 
-	for _, et := range WaitEventTypes {
-		if !et.Valid() {
-			t.Fatalf("expected WaitEventType %q valid", et)
-		}
-	}
+	checkEnum(t, WaitEventTypes)
 	if EventHeartbeat.NeedsLead() {
 		t.Fatal("heartbeat must not require lead action")
 	}
@@ -130,21 +85,9 @@ func TestEnumsValidationAndHelpers(t *testing.T) {
 		t.Fatal("actionable WaitEventTypes must report NeedsLead=true")
 	}
 
-	for _, st := range StreamEventTypes {
-		if !st.Valid() {
-			t.Fatalf("expected StreamEventType %q valid", st)
-		}
-	}
-	for _, ps := range PTYStatuses {
-		if !ps.Valid() {
-			t.Fatalf("expected PTYStatus %q valid", ps)
-		}
-	}
-	for _, ft := range PTYFrameTypes {
-		if !ft.Valid() {
-			t.Fatalf("expected PTYFrameType %q valid", ft)
-		}
-	}
+	checkEnum(t, StreamEventTypes)
+	checkEnum(t, PTYStatuses)
+	checkEnum(t, PTYFrameTypes)
 	if !VerifyPass.Valid() || !VerifyFail.Valid() || VerifyResult("skip").Valid() {
 		t.Fatal("unexpected VerifyResult.Valid()")
 	}
@@ -185,13 +128,9 @@ func TestEntitiesAndWaitEventJSONRoundTrip(t *testing.T) {
 	}
 
 	b, err := json.Marshal(task)
-	if err != nil {
-		t.Fatalf("marshal task: %v", err)
-	}
+	testutil.NoError(t, err, "marshal task")
 	var rawMap map[string]any
-	if err := json.Unmarshal(b, &rawMap); err != nil {
-		t.Fatalf("unmarshal task map: %v", err)
-	}
+	testutil.NoError(t, json.Unmarshal(b, &rawMap), "unmarshal task map")
 	if rawMap["lead_approval_mode"] != "lead_delegated" {
 		t.Fatalf("expected lead_approval_mode=lead_delegated, got %v", rawMap["lead_approval_mode"])
 	}
@@ -200,9 +139,7 @@ func TestEntitiesAndWaitEventJSONRoundTrip(t *testing.T) {
 	}
 
 	var decodedTask Task
-	if err := json.Unmarshal(b, &decodedTask); err != nil {
-		t.Fatalf("unmarshal task: %v", err)
-	}
+	testutil.NoError(t, json.Unmarshal(b, &decodedTask), "unmarshal task")
 	if decodedTask.LeadApprovalMode != ApprovalLeadDelegated || !decodedTask.AllowLeadMerge || decodedTask.ReworkLimit != 3 || decodedTask.LeadWaitSeq != 5 {
 		t.Fatalf("task round-trip mismatch: %+v", decodedTask)
 	}
@@ -226,13 +163,9 @@ func TestEntitiesAndWaitEventJSONRoundTrip(t *testing.T) {
 		UpdatedAt:        now,
 	}
 	wb, err := json.Marshal(worker)
-	if err != nil {
-		t.Fatalf("marshal worker: %v", err)
-	}
+	testutil.NoError(t, err, "marshal worker")
 	var wMap map[string]any
-	if err := json.Unmarshal(wb, &wMap); err != nil {
-		t.Fatalf("unmarshal worker map: %v", err)
-	}
+	testutil.NoError(t, json.Unmarshal(wb, &wMap), "unmarshal worker map")
 	for _, field := range []string{"branch_name", "base_sha", "head_sha", "verified_sha", "assigned_verifier"} {
 		if wMap[field] == "" || wMap[field] == nil {
 			t.Fatalf("expected worker JSON field %q to be populated", field)
@@ -264,13 +197,9 @@ func TestEntitiesAndWaitEventJSONRoundTrip(t *testing.T) {
 		Permission: &perm,
 	}
 	eb, err := json.Marshal(ev)
-	if err != nil {
-		t.Fatalf("marshal WaitEvent: %v", err)
-	}
+	testutil.NoError(t, err, "marshal WaitEvent")
 	var decodedEv WaitEvent
-	if err := json.Unmarshal(eb, &decodedEv); err != nil {
-		t.Fatalf("unmarshal WaitEvent: %v", err)
-	}
+	testutil.NoError(t, json.Unmarshal(eb, &decodedEv), "unmarshal WaitEvent")
 	if decodedEv.Type != EventPermissionRequested || decodedEv.Permission == nil || decodedEv.Permission.DecidedBy != DecidedByAlwaysAllow {
 		t.Fatalf("WaitEvent round-trip mismatch: %+v", decodedEv)
 	}
@@ -304,13 +233,9 @@ func TestEntitiesAndWaitEventJSONRoundTrip(t *testing.T) {
 		LatestBoardSeq: 4,
 	}
 	sb, err := json.Marshal(snap)
-	if err != nil {
-		t.Fatalf("marshal TaskSnapshot: %v", err)
-	}
+	testutil.NoError(t, err, "marshal TaskSnapshot")
 	var decodedSnap TaskSnapshot
-	if err := json.Unmarshal(sb, &decodedSnap); err != nil {
-		t.Fatalf("unmarshal TaskSnapshot: %v", err)
-	}
+	testutil.NoError(t, json.Unmarshal(sb, &decodedSnap), "unmarshal TaskSnapshot")
 	if len(decodedSnap.Workers) != 1 || decodedSnap.Workers[0].LastActivityAt == nil || !decodedSnap.Workers[0].LastActivityAt.Equal(lastActAt) {
 		t.Fatalf("expected Worker.LastActivityAt round-trip, got %+v", decodedSnap.Workers)
 	}

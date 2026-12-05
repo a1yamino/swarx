@@ -6,10 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"image/png"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -21,6 +21,7 @@ import (
 	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/protocol"
 	"github.com/a1yamino/swarx/internal/ptyhost"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestDefaultSocketPathEnvOverride(t *testing.T) {
@@ -37,41 +38,35 @@ func TestDefaultSocketPathEnvOverride(t *testing.T) {
 	}
 }
 
-func TestBuildAppBundle(t *testing.T) {
-	if err := terminal.Load(); err != nil {
-		t.Fatalf("terminal.Load failed: %v", err)
-	}
+func bundleFixture(t *testing.T) BundleOptions {
+	t.Helper()
+	testutil.NoError(t, terminal.Load(), "terminal.Load failed")
 	libPath, err := terminal.LibraryPath()
-	if err != nil {
-		t.Fatalf("terminal.LibraryPath failed: %v", err)
-	}
+	testutil.NoError(t, err, "terminal.LibraryPath failed")
+	root := t.TempDir()
+	binary := filepath.Join(root, "swarx-gui-bin")
+	testutil.NoError(t, os.WriteFile(binary, []byte("#!/bin/sh\necho ok\n"), 0o755), "write fake binary")
+	return BundleOptions{OutputDir: filepath.Join(root, "Swarx"), BinaryPath: binary, GhosttyLibPath: libPath}
+}
 
-	tmp := t.TempDir()
-	fakeBin := filepath.Join(tmp, "swarx-gui-bin")
-	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
-		t.Fatalf("write fake binary: %v", err)
-	}
+func readBundleFixtureFile(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	testutil.NoError(t, err, "read "+path)
+	return data
+}
 
-	outDir := filepath.Join(tmp, "Swarx")
-	appDir, err := BuildAppBundle(BundleOptions{
-		OutputDir:      outDir,
-		BinaryPath:     fakeBin,
-		GhosttyLibPath: libPath,
-		BundleID:       "io.swarx.test.workbench",
-		AppName:        "Swarx Test",
-		Version:        "0.2.0",
-	})
-	if err != nil {
-		t.Fatalf("BuildAppBundle failed: %v", err)
-	}
+func TestBuildAppBundle(t *testing.T) {
+	opts := bundleFixture(t)
+	opts.BundleID, opts.AppName, opts.Version = "io.swarx.test.workbench", "Swarx Test", "0.2.0"
+	appDir, err := BuildAppBundle(opts)
+	testutil.NoError(t, err, "BuildAppBundle failed")
 	if !strings.HasSuffix(appDir, ".app") {
 		t.Fatalf("expected .app suffix, got %q", appDir)
 	}
 
 	plistBytes, err := os.ReadFile(filepath.Join(appDir, "Contents", "Info.plist"))
-	if err != nil {
-		t.Fatalf("read Info.plist: %v", err)
-	}
+	testutil.NoError(t, err, "read Info.plist")
 	plist := string(plistBytes)
 	for _, want := range []string{
 		"<key>CFBundleIdentifier</key>",
@@ -91,38 +86,15 @@ func TestBuildAppBundle(t *testing.T) {
 		t.Error("workbench bundle must appear in the Dock")
 	}
 
-	execInfo, err := os.Stat(filepath.Join(appDir, "Contents", "MacOS", "swarx-gui"))
-	if err != nil {
-		t.Fatalf("stat bundled executable: %v", err)
-	}
-	if execInfo.Mode()&0o111 == 0 {
-		t.Fatalf("bundled executable mode %v is not executable", execInfo.Mode())
-	}
-
 	libInfo, err := os.Stat(filepath.Join(appDir, "Contents", "Resources", "libghostty-vt.dylib"))
-	if err != nil {
-		t.Fatalf("stat bundled libghostty-vt.dylib: %v", err)
-	}
+	testutil.NoError(t, err, "stat bundled libghostty-vt.dylib")
 	if libInfo.Size() == 0 {
 		t.Fatal("bundled libghostty-vt.dylib is empty")
 	}
 
-	iconBytes, err := os.ReadFile(filepath.Join(appDir, "Contents", "Resources", "AppIcon.icns"))
-	if err != nil {
-		t.Fatalf("read bundled AppIcon.icns: %v", err)
-	}
-	if !bytes.HasPrefix(iconBytes, []byte("icns")) {
-		t.Fatalf("bundled AppIcon.icns missing icns header: %x", iconBytes[:min(4, len(iconBytes))])
-	}
-	if !bytes.Equal(iconBytes, embeddedAppIconICNS) {
-		t.Fatalf("bundled AppIcon.icns bytes (%d) do not match embedded icon (%d)", len(iconBytes), len(embeddedAppIconICNS))
-	}
-
 	trayContents := filepath.Join(appDir, "Contents", "Helpers", "Swarx Tray.app", "Contents")
 	trayPlist, err := os.ReadFile(filepath.Join(trayContents, "Info.plist"))
-	if err != nil {
-		t.Fatalf("read tray Info.plist: %v", err)
-	}
+	testutil.NoError(t, err, "read tray Info.plist")
 	for _, want := range []string{
 		"<key>CFBundleDisplayName</key>\n\t<string>Swarx Tray</string>",
 		"<key>CFBundleName</key>\n\t<string>Swarx Tray</string>",
@@ -135,106 +107,59 @@ func TestBuildAppBundle(t *testing.T) {
 			t.Errorf("tray Info.plist missing %q", want)
 		}
 	}
-	trayIconBytes, err := os.ReadFile(filepath.Join(trayContents, "Resources", "AppIcon.icns"))
-	if err != nil {
-		t.Fatalf("read tray bundled AppIcon.icns: %v", err)
+	for _, contents := range []string{filepath.Join(appDir, "Contents"), trayContents} {
+		execPath := filepath.Join(contents, "MacOS", "swarx-gui")
+		info, err := os.Stat(execPath)
+		testutil.NoError(t, err, "stat "+execPath)
+		if info.Mode()&0o111 == 0 {
+			t.Errorf("%s mode %v is not executable", execPath, info.Mode())
+		}
+		iconPath := filepath.Join(contents, "Resources", "AppIcon.icns")
+		iconBytes := readBundleFixtureFile(t, iconPath)
+		if !bytes.HasPrefix(iconBytes, []byte("icns")) {
+			t.Errorf("%s missing icns header: %x", iconPath, iconBytes[:min(4, len(iconBytes))])
+		}
+		if !bytes.Equal(iconBytes, embeddedAppIconICNS) {
+			t.Errorf("%s bytes (%d) do not match embedded icon (%d)", iconPath, len(iconBytes), len(embeddedAppIconICNS))
+		}
 	}
-	if !bytes.Equal(trayIconBytes, embeddedAppIconICNS) {
-		t.Fatalf("tray bundled AppIcon.icns bytes (%d) do not match embedded icon (%d)", len(trayIconBytes), len(embeddedAppIconICNS))
-	}
-	trayExec := filepath.Join(trayContents, "MacOS", "swarx-gui")
-	trayExecInfo, err := os.Stat(trayExec)
-	if err != nil {
-		t.Fatalf("stat tray executable: %v", err)
-	}
-	if trayExecInfo.Mode()&0o111 == 0 {
-		t.Errorf("tray executable mode %v is not executable", trayExecInfo.Mode())
-	}
-	trayBytes, err := os.ReadFile(trayExec)
-	if err != nil {
-		t.Fatalf("read tray executable: %v", err)
-	}
-	if string(trayBytes) != "#!/bin/sh\necho ok\n" {
+	if got := readBundleFixtureFile(t, filepath.Join(trayContents, "MacOS", "swarx-gui")); string(got) != "#!/bin/sh\necho ok\n" {
 		t.Error("tray executable does not match the supplied GUI binary")
 	}
 }
 
 func TestBuildAppBundleCustomIconPath(t *testing.T) {
-	if err := terminal.Load(); err != nil {
-		t.Fatalf("terminal.Load failed: %v", err)
-	}
-	libPath, err := terminal.LibraryPath()
-	if err != nil {
-		t.Fatalf("terminal.LibraryPath failed: %v", err)
-	}
-
-	tmp := t.TempDir()
-	fakeBin := filepath.Join(tmp, "swarx-gui-bin")
-	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
-		t.Fatalf("write fake binary: %v", err)
-	}
-
-	customIcon := filepath.Join(tmp, "CustomSwarx.icns")
+	opts := bundleFixture(t)
+	opts.IconPath = filepath.Join(filepath.Dir(opts.BinaryPath), "CustomSwarx.icns")
 	customContent := []byte("icns\x00\x00\x00\x08")
-	if err := os.WriteFile(customIcon, customContent, 0o644); err != nil {
-		t.Fatalf("write custom icon: %v", err)
-	}
+	testutil.NoError(t, os.WriteFile(opts.IconPath, customContent, 0o644), "write custom icon")
 
-	appDir, err := BuildAppBundle(BundleOptions{
-		OutputDir:      filepath.Join(tmp, "Custom"),
-		BinaryPath:     fakeBin,
-		GhosttyLibPath: libPath,
-		IconPath:       customIcon,
-	})
-	if err != nil {
-		t.Fatalf("BuildAppBundle with custom icon failed: %v", err)
-	}
+	appDir, err := BuildAppBundle(opts)
+	testutil.NoError(t, err, "BuildAppBundle with custom icon failed")
 
-	plistBytes, err := os.ReadFile(filepath.Join(appDir, "Contents", "Info.plist"))
-	if err != nil {
-		t.Fatalf("read Info.plist: %v", err)
-	}
-	if !strings.Contains(string(plistBytes), "<string>CustomSwarx.icns</string>") {
-		t.Fatalf("Info.plist did not reference custom icon: %s", string(plistBytes))
-	}
-	gotIcon, err := os.ReadFile(filepath.Join(appDir, "Contents", "Resources", "CustomSwarx.icns"))
-	if err != nil {
-		t.Fatalf("read bundled custom icon: %v", err)
-	}
-	if !bytes.Equal(gotIcon, customContent) {
-		t.Fatalf("bundled custom icon mismatch: got %x want %x", gotIcon, customContent)
-	}
-	trayCustomPlist, err := os.ReadFile(filepath.Join(appDir, "Contents", "Helpers", "Swarx Tray.app", "Contents", "Info.plist"))
-	if err != nil {
-		t.Fatalf("read tray custom Info.plist: %v", err)
-	}
-	if !strings.Contains(string(trayCustomPlist), "<string>CustomSwarx.icns</string>") {
-		t.Fatalf("tray Info.plist did not reference custom icon: %s", string(trayCustomPlist))
-	}
-	trayCustomIcon, err := os.ReadFile(filepath.Join(appDir, "Contents", "Helpers", "Swarx Tray.app", "Contents", "Resources", "CustomSwarx.icns"))
-	if err != nil {
-		t.Fatalf("read tray custom icon: %v", err)
-	}
-	if !bytes.Equal(trayCustomIcon, customContent) {
-		t.Fatalf("tray bundled custom icon mismatch: got %x want %x", trayCustomIcon, customContent)
+	contents := filepath.Join(appDir, "Contents")
+	for _, bundle := range []string{contents, filepath.Join(contents, "Helpers", "Swarx Tray.app", "Contents")} {
+		plist := readBundleFixtureFile(t, filepath.Join(bundle, "Info.plist"))
+		if !strings.Contains(string(plist), "<string>CustomSwarx.icns</string>") {
+			t.Errorf("%s/Info.plist did not reference custom icon: %s", bundle, plist)
+		}
+		icon := readBundleFixtureFile(t, filepath.Join(bundle, "Resources", "CustomSwarx.icns"))
+		if !bytes.Equal(icon, customContent) {
+			t.Errorf("%s bundled custom icon mismatch: got %x want %x", bundle, icon, customContent)
+		}
 	}
 
 	// Missing explicit IconPath must fail instead of silently falling back to embedded icon.
-	if _, err := BuildAppBundle(BundleOptions{
-		OutputDir:      filepath.Join(tmp, "MissingIcon"),
-		BinaryPath:     fakeBin,
-		GhosttyLibPath: libPath,
-		IconPath:       filepath.Join(tmp, "does-not-exist.icns"),
-	}); err == nil {
+	opts.OutputDir = filepath.Join(filepath.Dir(opts.BinaryPath), "MissingIcon")
+	opts.IconPath = filepath.Join(filepath.Dir(opts.BinaryPath), "does-not-exist.icns")
+	if _, err := BuildAppBundle(opts); err == nil {
 		t.Fatal("expected error when explicit IconPath does not exist, got nil")
 	}
 }
 
 func TestEmbeddedAppIconGeometry(t *testing.T) {
 	img, err := png.Decode(bytes.NewReader(embeddedAppIconPNG))
-	if err != nil {
-		t.Fatalf("decode embedded AppIcon.png: %v", err)
-	}
+	testutil.NoError(t, err, "decode embedded AppIcon.png")
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
 	if w != h || w < 256 {
@@ -285,9 +210,7 @@ func TestEmbeddedAppIconGeometry(t *testing.T) {
 func TestRenderTrayTemplatePNG(t *testing.T) {
 	data := renderTrayTemplatePNG()
 	img, err := png.Decode(bytes.NewReader(data))
-	if err != nil {
-		t.Fatalf("decode tray template PNG: %v", err)
-	}
+	testutil.NoError(t, err, "decode tray template PNG")
 	b := img.Bounds()
 	if b.Dx() != 36 || b.Dy() != 36 {
 		t.Fatalf("expected 36x36 (@2x 18pt) tray template PNG, got %dx%d", b.Dx(), b.Dy())
@@ -317,8 +240,6 @@ func TestRenderTrayTemplatePNG(t *testing.T) {
 type testDaemonServer struct {
 	sockPath string
 	ptyMgr   *ptyhost.Manager
-	srv      *http.Server
-	ln       net.Listener
 
 	mu              sync.Mutex
 	tasks           []protocol.Task
@@ -352,17 +273,7 @@ type testDaemonServer struct {
 
 func startTestDaemonServer(t *testing.T) *testDaemonServer {
 	t.Helper()
-	sockDir, err := os.MkdirTemp("/tmp", "osw-gui-*")
-	if err != nil {
-		t.Fatalf("MkdirTemp: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	sockPath := filepath.Join(sockDir, "d.sock")
-
-	ln, err := net.Listen("unix", sockPath)
-	if err != nil {
-		t.Fatalf("listen unix: %v", err)
-	}
+	sockPath := filepath.Join(testutil.ShortTempDir(t, "osw-gui-*"), "d.sock")
 
 	now := time.Now().UTC()
 	wsDir := t.TempDir()
@@ -398,7 +309,6 @@ func startTestDaemonServer(t *testing.T) *testDaemonServer {
 	d := &testDaemonServer{
 		sockPath: sockPath,
 		ptyMgr:   ptyhost.NewManager(),
-		ln:       ln,
 		tasks:    []protocol.Task{task1, task2},
 		snapshots: map[string]protocol.TaskSnapshot{
 			"task_csv": {
@@ -546,12 +456,10 @@ func startTestDaemonServer(t *testing.T) *testDaemonServer {
 		approvedPerms:   make(map[string]protocol.ApprovePermissionRequest),
 	}
 
-	d.srv = &http.Server{Handler: http.HandlerFunc(d.serveHTTP)}
-	go func() { _ = d.srv.Serve(ln) }()
+	server := testutil.StartUnixHTTP(t, sockPath, http.HandlerFunc(d.serveHTTP))
 	t.Cleanup(func() {
 		d.ptyMgr.Shutdown()
-		_ = d.srv.Close()
-		_ = ln.Close()
+		_ = server.Close()
 	})
 	return d
 }
@@ -594,7 +502,7 @@ func (d *testDaemonServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		d.mu.Lock()
 		d.healthCalls++
 		d.mu.Unlock()
-		writeTestJSON(w, http.StatusOK, protocol.HealthResponse{
+		testutil.WriteJSON(w, http.StatusOK, protocol.HealthResponse{
 			Status:     "ok",
 			PID:        os.Getpid(),
 			StartedAt:  time.Now().UTC(),
@@ -620,7 +528,7 @@ func (d *testDaemonServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			cands = append([]protocol.DetectedCLI(nil), d.candidates...)
 		}
 		d.mu.Unlock()
-		writeTestJSON(w, http.StatusOK, protocol.ListProfilesResponse{Profiles: profs, Candidates: cands})
+		testutil.WriteJSON(w, http.StatusOK, protocol.ListProfilesResponse{Profiles: profs, Candidates: cands})
 	case path == protocol.PathPTYSessions || strings.HasPrefix(path, protocol.PathPTYSessions+"/"):
 		d.ptyMgr.ServeHTTP(w, r)
 	case path == protocol.PathTasks:
@@ -658,13 +566,13 @@ func (d *testDaemonServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				Workspace: protocol.Workspace{ID: "ws_created", RootPath: req.WorkspacePath, CreatedAt: now},
 			}
 			d.mu.Unlock()
-			writeTestJSON(w, http.StatusCreated, protocol.CreateTaskResponse{Task: task})
+			testutil.WriteJSON(w, http.StatusCreated, protocol.CreateTaskResponse{Task: task})
 			return
 		}
 		d.mu.Lock()
 		tasks := append([]protocol.Task(nil), d.tasks...)
 		d.mu.Unlock()
-		writeTestJSON(w, http.StatusOK, protocol.ListTasksResponse{Tasks: tasks})
+		testutil.WriteJSON(w, http.StatusOK, protocol.ListTasksResponse{Tasks: tasks})
 	case path == protocol.PathAgentTabs || strings.HasPrefix(path, protocol.PathAgentTabs+"/"):
 		d.serveAgentTabs(w, r)
 	case strings.HasPrefix(path, protocol.PathTasks+"/"):
@@ -675,13 +583,12 @@ func (d *testDaemonServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *testDaemonServer) serveAgentTabs(w http.ResponseWriter, r *http.Request) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if r.URL.Path == protocol.PathAgentTabs {
 		switch r.Method {
 		case http.MethodGet:
-			d.mu.Lock()
-			tabs := append([]protocol.AgentTab(nil), d.agentTabs...)
-			d.mu.Unlock()
-			writeTestJSON(w, http.StatusOK, protocol.ListAgentTabsResponse{Tabs: tabs})
+			testutil.WriteJSON(w, http.StatusOK, protocol.ListAgentTabsResponse{Tabs: d.agentTabs})
 		case http.MethodPost:
 			var req protocol.CreateAgentTabRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -689,7 +596,6 @@ func (d *testDaemonServer) serveAgentTabs(w http.ResponseWriter, r *http.Request
 				return
 			}
 			now := time.Now().UTC()
-			d.mu.Lock()
 			tab := protocol.AgentTab{
 				ID:                fmt.Sprintf("tab_created_%d", len(d.agentTabs)+1),
 				WorkspaceID:       "ws_1",
@@ -703,55 +609,25 @@ func (d *testDaemonServer) serveAgentTabs(w http.ResponseWriter, r *http.Request
 				UpdatedAt:         now,
 			}
 			d.agentTabs = append([]protocol.AgentTab{tab}, d.agentTabs...)
-			d.mu.Unlock()
-			writeTestJSON(w, http.StatusCreated, tab)
+			testutil.WriteJSON(w, http.StatusCreated, tab)
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
 		return
 	}
-	sub := strings.TrimPrefix(r.URL.Path, protocol.PathAgentTabs+"/")
-	id, rest, hasSlash := strings.Cut(sub, "/")
-	if hasSlash && rest == "session" && r.Method == http.MethodPost {
-		var req protocol.BindTabSessionRequest
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		d.mu.Lock()
-		for i := range d.agentTabs {
-			if d.agentTabs[i].ID == id {
-				if req.ExternalSessionID != "" && d.agentTabs[i].ExternalSessionID != "" && req.ExternalSessionID != d.agentTabs[i].ExternalSessionID {
-					d.agentTabs[i].ActiveTaskID = ""
-				}
-				if req.Provider != "" {
-					d.agentTabs[i].Provider = req.Provider
-				}
-				if req.ExternalSessionID != "" {
-					d.agentTabs[i].ExternalSessionID = req.ExternalSessionID
-				}
-				tab := d.agentTabs[i]
-				d.mu.Unlock()
-				writeTestJSON(w, http.StatusOK, tab)
-				return
-			}
-		}
-		d.mu.Unlock()
+
+	id := strings.TrimPrefix(r.URL.Path, protocol.PathAgentTabs+"/")
+	index := slices.IndexFunc(d.agentTabs, func(tab protocol.AgentTab) bool { return tab.ID == id })
+	if index < 0 {
 		http.NotFound(w, r)
 		return
 	}
-	if !hasSlash && r.Method == http.MethodDelete {
-		d.mu.Lock()
-		for i := range d.agentTabs {
-			if d.agentTabs[i].ID == id {
-				d.agentTabs = append(d.agentTabs[:i], d.agentTabs[i+1:]...)
-				d.mu.Unlock()
-				writeTestJSON(w, http.StatusOK, map[string]bool{"deleted": true})
-				return
-			}
-		}
-		d.mu.Unlock()
+	if r.Method != http.MethodDelete {
 		http.NotFound(w, r)
 		return
 	}
-	http.NotFound(w, r)
+	d.agentTabs = slices.Delete(d.agentTabs, index, index+1)
+	testutil.WriteJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 }
 
 func (d *testDaemonServer) serveSSE(w http.ResponseWriter, r *http.Request) {
@@ -826,120 +702,78 @@ func (d *testDaemonServer) serveSSE(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *testDaemonServer) serveTaskSubroute(w http.ResponseWriter, r *http.Request, rest string) {
-	parts := strings.Split(rest, "/")
-	taskID := parts[0]
+	taskID, action, hasAction := strings.Cut(rest, "/")
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if len(parts) == 1 && r.Method == http.MethodGet {
-		snap, ok := d.snapshots[taskID]
-		if !ok {
-			http.NotFound(w, r)
-			return
-		}
-		writeTestJSON(w, http.StatusOK, snap)
-		return
-	}
-	if len(parts) == 1 && r.Method == http.MethodPatch {
-		snap, ok := d.snapshots[taskID]
-		if !ok {
-			http.NotFound(w, r)
-			return
-		}
-		var req protocol.UpdateTaskRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		title := strings.TrimSpace(req.Title)
-		if title == "" {
-			http.Error(w, "title required", http.StatusBadRequest)
-			return
-		}
-		snap.Task.Title = title
-		snap.Task.UpdatedAt = time.Now().UTC()
-		d.snapshots[taskID] = snap
-		for i := range d.tasks {
-			if d.tasks[i].ID == taskID {
-				d.tasks[i].Title = title
-				d.tasks[i].UpdatedAt = snap.Task.UpdatedAt
+	snap, exists := d.snapshots[taskID]
+	if !hasAction {
+		switch {
+		case exists && r.Method == http.MethodGet:
+			testutil.WriteJSON(w, http.StatusOK, snap)
+		case exists && r.Method == http.MethodPatch:
+			var req protocol.UpdateTaskRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
 			}
+			title := strings.TrimSpace(req.Title)
+			if title == "" {
+				http.Error(w, "title required", http.StatusBadRequest)
+				return
+			}
+			snap.Task.Title = title
+			snap.Task.UpdatedAt = time.Now().UTC()
+			d.snapshots[taskID] = snap
+			d.updateListedTask(taskID, func(task *protocol.Task) {
+				task.Title, task.UpdatedAt = title, snap.Task.UpdatedAt
+			})
+			testutil.WriteJSON(w, http.StatusOK, snap.Task)
+		default:
+			http.NotFound(w, r)
 		}
-		writeTestJSON(w, http.StatusOK, snap.Task)
 		return
 	}
 
-	if len(parts) == 2 {
-		switch parts[1] {
-		case "board":
-			if r.Method == http.MethodPost {
-				var req protocol.PostMessageRequest
-				_ = json.NewDecoder(r.Body).Decode(&req)
-				d.boardPosts = append(d.boardPosts, req)
-				posts := d.boards[taskID]
-				seq := int64(len(posts) + 1)
-				if seq <= 4 {
-					seq = int64(len(posts) + 10)
-				}
-				post := protocol.BoardPost{
-					ID:         fmt.Sprintf("post_user_%d", seq),
-					TaskID:     taskID,
-					Seq:        seq,
-					AuthorID:   req.AuthorID,
-					Kind:       req.Kind,
-					Recipients: req.Recipients,
-					RefSHA:     req.RefSHA,
-					Body:       req.Body,
-					CreatedAt:  time.Now().UTC(),
-				}
-				d.boards[taskID] = append(posts, post)
-				writeTestJSON(w, http.StatusCreated, protocol.PostMessageResponse{Post: post})
-				return
+	switch action {
+	case "board":
+		if r.Method == http.MethodPost {
+			var req protocol.PostMessageRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			d.boardPosts = append(d.boardPosts, req)
+			posts := d.boards[taskID]
+			seq := int64(len(posts) + 1)
+			if seq <= 4 {
+				seq = int64(len(posts) + 10)
 			}
-			writeTestJSON(w, http.StatusOK, protocol.ListBoardResponse{
-				TaskID: taskID,
-				Posts:  d.boards[taskID],
-			})
+			post := protocol.BoardPost{
+				ID:         fmt.Sprintf("post_user_%d", seq),
+				TaskID:     taskID,
+				Seq:        seq,
+				AuthorID:   req.AuthorID,
+				Kind:       req.Kind,
+				Recipients: req.Recipients,
+				RefSHA:     req.RefSHA,
+				Body:       req.Body,
+				CreatedAt:  time.Now().UTC(),
+			}
+			d.boards[taskID] = append(posts, post)
+			testutil.WriteJSON(w, http.StatusCreated, protocol.PostMessageResponse{Post: post})
 			return
-		case "session-binding":
-			snap, ok := d.snapshots[taskID]
-			if !ok {
-				http.NotFound(w, r)
-				return
-			}
-			switch r.Method {
-			case http.MethodPut:
-				var req protocol.BindSessionRequest
-				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-					http.Error(w, err.Error(), http.StatusBadRequest)
-					return
-				}
-				b := protocol.SessionBinding{
-					TaskID:            taskID,
-					PTYSessionID:      req.PTYSessionID,
-					Provider:          strings.TrimSpace(req.Provider),
-					ExternalSessionID: strings.TrimSpace(req.ExternalSessionID),
-					Cwd:               strings.TrimSpace(req.Cwd),
-					ResumeArgv:        append([]string(nil), req.ResumeArgv...),
-					UpdatedAt:         time.Now().UTC(),
-				}
-				snap.SessionBinding = &b
-				d.snapshots[taskID] = snap
-				writeTestJSON(w, http.StatusOK, protocol.BindSessionResponse{Binding: b})
-			case http.MethodDelete:
-				snap.SessionBinding = nil
-				d.snapshots[taskID] = snap
-				writeTestJSON(w, http.StatusOK, map[string]any{"cleared": true, "task_id": taskID})
-			default:
-				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			}
-			return
-		case "complete":
+		}
+		testutil.WriteJSON(w, http.StatusOK, protocol.ListBoardResponse{
+			TaskID: taskID,
+			Posts:  d.boards[taskID],
+		})
+		return
+	case "complete", "cancel":
+		status := protocol.TaskCancelled
+		if action == "complete" {
 			var req protocol.CompleteTaskRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			if taskID == "task_csv" && !req.Interrupt {
-				writeTestJSON(w, http.StatusConflict, protocol.NewError(protocol.ErrConflict, "unresolved submission").
+				testutil.WriteJSON(w, http.StatusConflict, protocol.NewError(protocol.ErrConflict, "unresolved submission").
 					WithDetails(map[string]any{
 						"pending_submissions": []protocol.CompletionSubmit{{Seq: 2, Author: "fixer", Verifier: "verifier", Failed: true}},
 					}))
@@ -947,160 +781,138 @@ func (d *testDaemonServer) serveTaskSubroute(w http.ResponseWriter, r *http.Requ
 			}
 			d.completionReqs = append(d.completionReqs, req)
 			d.completedTasks = append(d.completedTasks, taskID)
-			snap := d.snapshots[taskID]
-			snap.Task.Status = protocol.TaskCompleted
-			d.snapshots[taskID] = snap
-			for i := range d.tasks {
-				if d.tasks[i].ID == taskID {
-					d.tasks[i].Status = protocol.TaskCompleted
-				}
-			}
-			writeTestJSON(w, http.StatusOK, snap.Task)
-			return
-		case "cancel":
+			status = protocol.TaskCompleted
+		} else {
 			d.cancelledTasks = append(d.cancelledTasks, taskID)
-			snap := d.snapshots[taskID]
-			snap.Task.Status = protocol.TaskCancelled
-			d.snapshots[taskID] = snap
-			for i := range d.tasks {
-				if d.tasks[i].ID == taskID {
-					d.tasks[i].Status = protocol.TaskCancelled
-				}
-			}
-			writeTestJSON(w, http.StatusOK, snap.Task)
-			return
-		case "inbox":
-			writeTestJSON(w, http.StatusOK, d.inboxes[taskID])
-			return
-		case "diff":
-			if workerID := r.URL.Query().Get("worker_id"); workerID != "" {
-				d.diffWorkerIDs = append(d.diffWorkerIDs, workerID)
-			}
-			writeTestJSON(w, http.StatusOK, protocol.DiffResponse{
-				TaskID: taskID,
-				Diffs:  d.diffs[taskID],
-			})
-			return
-		case "approval-mode":
-			var req protocol.SetApprovalModeRequest
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			snap := d.snapshots[taskID]
-			snap.Task.LeadApprovalMode = req.Mode
-			d.snapshots[taskID] = snap
-			d.modeHistory = append(d.modeHistory, req.Mode)
-			writeTestJSON(w, http.StatusOK, protocol.SetApprovalModeResponse{Task: snap.Task})
-			return
-		case "reply":
-			if d.failNextReply {
-				d.failNextReply = false
-				writeTestJSON(w, http.StatusServiceUnavailable, protocol.NewError(protocol.ErrDaemonUnavailable, "fixture reply unavailable"))
-				return
-			}
-			var req protocol.ReplyRequest
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			d.replies = append(d.replies, req)
-			inbox := d.inboxes[taskID]
-			if inbox.PendingClarifications != nil {
-				inbox.PendingClarifications = make([]protocol.BoardPost, 0)
-			} else {
-				inbox.UnreadPosts = nil
-			}
-			d.inboxes[taskID] = inbox
-			post := protocol.BoardPost{
-				ID:       "post_reply_1",
-				TaskID:   taskID,
-				Seq:      4,
-				AuthorID: req.AuthorID,
-				Kind:     protocol.PostReply,
-				Body:     req.Body,
-			}
-			d.boards[taskID] = append(d.boards[taskID], post)
-			writeTestJSON(w, http.StatusOK, protocol.PostMessageResponse{Post: post})
-			return
-		case "merge-authorization":
-			var req struct {
-				AllowLeadMerge bool `json:"allow_lead_merge"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			snap := d.snapshots[taskID]
-			snap.Task.AllowLeadMerge = req.AllowLeadMerge
-			d.snapshots[taskID] = snap
-			writeTestJSON(w, http.StatusOK, snap.Task)
-			return
-		case "merge":
-			var req protocol.MergeRequest
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			d.merges = append(d.merges, req)
-			inbox := d.inboxes[taskID]
-			inbox.WaitingMerge = nil
-			d.inboxes[taskID] = inbox
-			snap := d.snapshots[taskID]
-			snap.Task.Status = protocol.TaskActive
-			if req.AllowLeadFlag != nil {
-				snap.Task.AllowLeadMerge = *req.AllowLeadFlag
-			}
-			d.snapshots[taskID] = snap
-			writeTestJSON(w, http.StatusOK, protocol.MergeResponse{
-				Merged:     true,
-				TaskStatus: protocol.TaskActive,
-				BranchName: "swarm/task_csv/fixer",
-				MergedSHA:  "9f1c2ab0000001",
-			})
+		}
+		snap.Task.Status = status
+		d.snapshots[taskID] = snap
+		d.updateListedTask(taskID, func(task *protocol.Task) { task.Status = status })
+		testutil.WriteJSON(w, http.StatusOK, snap.Task)
+		return
+	case "inbox":
+		testutil.WriteJSON(w, http.StatusOK, d.inboxes[taskID])
+		return
+	case "diff":
+		if workerID := r.URL.Query().Get("worker_id"); workerID != "" {
+			d.diffWorkerIDs = append(d.diffWorkerIDs, workerID)
+		}
+		testutil.WriteJSON(w, http.StatusOK, protocol.DiffResponse{
+			TaskID: taskID,
+			Diffs:  d.diffs[taskID],
+		})
+		return
+	case "approval-mode":
+		var req protocol.SetApprovalModeRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		snap.Task.LeadApprovalMode = req.Mode
+		d.snapshots[taskID] = snap
+		d.modeHistory = append(d.modeHistory, req.Mode)
+		testutil.WriteJSON(w, http.StatusOK, protocol.SetApprovalModeResponse{Task: snap.Task})
+		return
+	case "reply":
+		if d.failNextReply {
+			d.failNextReply = false
+			testutil.WriteJSON(w, http.StatusServiceUnavailable, protocol.NewError(protocol.ErrDaemonUnavailable, "fixture reply unavailable"))
 			return
 		}
-	}
-
-	if len(parts) == 4 && parts[1] == "workers" {
-		wid, action := parts[2], parts[3]
-		snap := d.snapshots[taskID]
-		for i := range snap.Workers {
-			if snap.Workers[i].ID != wid {
-				continue
-			}
-			switch action {
-			case "stop":
-				d.stoppedWorkers = append(d.stoppedWorkers, wid)
-				snap.Workers[i].Status = protocol.WorkerStopped
-				d.snapshots[taskID] = snap
-				writeTestJSON(w, http.StatusOK, protocol.WorkerActionResponse{Worker: snap.Workers[i]})
-				return
-			case "retry":
-				var req protocol.RetryWorkerRequest
-				_ = json.NewDecoder(r.Body).Decode(&req)
-				d.retriedWorkers = append(d.retriedWorkers, wid)
-				d.retryPrompts[wid] = append(d.retryPrompts[wid], req.Prompt)
-				snap.Workers[i].Status = protocol.WorkerRunning
-				snap.Workers[i].ReworkCount = 0
-				d.snapshots[taskID] = snap
-				writeTestJSON(w, http.StatusOK, protocol.WorkerActionResponse{Worker: snap.Workers[i], Resumed: true})
-				return
-			case "switch-profile":
-				var req protocol.SwitchProfileRequest
-				_ = json.NewDecoder(r.Body).Decode(&req)
-				d.switchedWorkers[wid] = req.ProfileID
-				snap.Workers[i].ProfileID = req.ProfileID
-				snap.Workers[i].Status = protocol.WorkerRunning
-				d.snapshots[taskID] = snap
-				writeTestJSON(w, http.StatusOK, protocol.WorkerActionResponse{
-					Worker:  snap.Workers[i],
-					Resumed: true,
-					Handoff: "context_injection",
-				})
-				return
-			}
+		var req protocol.ReplyRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		d.replies = append(d.replies, req)
+		inbox := d.inboxes[taskID]
+		if inbox.PendingClarifications != nil {
+			inbox.PendingClarifications = make([]protocol.BoardPost, 0)
+		} else {
+			inbox.UnreadPosts = nil
 		}
+		d.inboxes[taskID] = inbox
+		post := protocol.BoardPost{
+			ID:       "post_reply_1",
+			TaskID:   taskID,
+			Seq:      4,
+			AuthorID: req.AuthorID,
+			Kind:     protocol.PostReply,
+			Body:     req.Body,
+		}
+		d.boards[taskID] = append(d.boards[taskID], post)
+		testutil.WriteJSON(w, http.StatusOK, protocol.PostMessageResponse{Post: post})
+		return
+	case "merge-authorization":
+		var req struct {
+			AllowLeadMerge bool `json:"allow_lead_merge"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		snap.Task.AllowLeadMerge = req.AllowLeadMerge
+		d.snapshots[taskID] = snap
+		testutil.WriteJSON(w, http.StatusOK, snap.Task)
+		return
+	case "merge":
+		var req protocol.MergeRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		d.merges = append(d.merges, req)
+		inbox := d.inboxes[taskID]
+		inbox.WaitingMerge = nil
+		d.inboxes[taskID] = inbox
+		snap.Task.Status = protocol.TaskActive
+		if req.AllowLeadFlag != nil {
+			snap.Task.AllowLeadMerge = *req.AllowLeadFlag
+		}
+		d.snapshots[taskID] = snap
+		testutil.WriteJSON(w, http.StatusOK, protocol.MergeResponse{
+			Merged:     true,
+			TaskStatus: protocol.TaskActive,
+			BranchName: "swarm/task_csv/fixer",
+			MergedSHA:  "9f1c2ab0000001",
+		})
+		return
 	}
 
-	if len(parts) == 4 && parts[1] == "permissions" && parts[3] == "approve" {
-		pid := parts[2]
+	kind, suffix, _ := strings.Cut(action, "/")
+	targetID, operation, _ := strings.Cut(suffix, "/")
+	switch kind {
+	case "workers":
+		index := slices.IndexFunc(snap.Workers, func(worker protocol.Worker) bool { return worker.ID == targetID })
+		if index < 0 {
+			break
+		}
+		worker := &snap.Workers[index]
+		var response protocol.WorkerActionResponse
+		switch operation {
+		case "stop":
+			d.stoppedWorkers = append(d.stoppedWorkers, targetID)
+			worker.Status = protocol.WorkerStopped
+		case "retry":
+			var req protocol.RetryWorkerRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			d.retriedWorkers = append(d.retriedWorkers, targetID)
+			d.retryPrompts[targetID] = append(d.retryPrompts[targetID], req.Prompt)
+			worker.Status, worker.ReworkCount = protocol.WorkerRunning, 0
+			response.Resumed = true
+		case "switch-profile":
+			var req protocol.SwitchProfileRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			d.switchedWorkers[targetID] = req.ProfileID
+			worker.ProfileID, worker.Status = req.ProfileID, protocol.WorkerRunning
+			response.Resumed, response.Handoff = true, "context_injection"
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		d.snapshots[taskID] = snap
+		response.Worker = *worker
+		testutil.WriteJSON(w, http.StatusOK, response)
+		return
+	case "permissions":
+		if operation != "approve" {
+			break
+		}
 		var req protocol.ApprovePermissionRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		d.approvedPerms[pid] = req
-		snap := d.snapshots[taskID]
+		d.approvedPerms[targetID] = req
 		var resolved protocol.PermissionRequest
 		remaining := snap.PendingPermissions[:0]
 		for _, p := range snap.PendingPermissions {
-			if p.ID == pid {
+			if p.ID == targetID {
 				p.Decision = req.Decision
 				p.DecidedBy = req.DecidedBy
 				resolved = p
@@ -1110,17 +922,51 @@ func (d *testDaemonServer) serveTaskSubroute(w http.ResponseWriter, r *http.Requ
 		}
 		snap.PendingPermissions = remaining
 		d.snapshots[taskID] = snap
-		writeTestJSON(w, http.StatusOK, protocol.ApprovePermissionResponse{Permission: resolved})
+		testutil.WriteJSON(w, http.StatusOK, protocol.ApprovePermissionResponse{Permission: resolved})
 		return
 	}
 
 	http.NotFound(w, r)
 }
 
-func writeTestJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+// A fixture task's list and detail views can be seeded independently.
+func (d *testDaemonServer) updateListedTask(id string, apply func(*protocol.Task)) {
+	for i := range d.tasks {
+		if d.tasks[i].ID == id {
+			apply(&d.tasks[i])
+		}
+	}
+}
+
+func loadWorkbenchFixture(t *testing.T, daemon *testDaemonServer, workspace, command string) *Workbench {
+	t.Helper()
+	return loadTestWorkbench(t, t.Context(), newTestDaemonClient(t, daemon.sockPath), workspace, command)
+}
+
+func refreshWorkbenchUI(t *testing.T, ctx context.Context, wb *Workbench) {
+	t.Helper()
+	testutil.NoError(t, wb.RefreshAll(ctx), "refresh workbench")
+}
+
+func clickUI(t *testing.T, tt *ui.Tester, label string) {
+	t.Helper()
+	if err := tt.Click(label); err != nil {
+		t.Fatalf("click %q: %v (visible texts: %q)", label, err, tt.Texts())
+	}
+}
+
+func rightClickUI(t *testing.T, tt *ui.Tester, label string) {
+	t.Helper()
+	if err := tt.RightClick(label); err != nil {
+		t.Fatalf("right click %q: %v", label, err)
+	}
+}
+
+func chooseMenuItemUI(t *testing.T, tt *ui.Tester, path ...string) {
+	t.Helper()
+	if err := tt.ChooseMenuItem(path...); err != nil {
+		t.Fatalf("choose menu item %q: %v", path, err)
+	}
 }
 
 func waitUI(t *testing.T, tt *ui.Tester, desc string, cond func() bool) {
@@ -1157,12 +1003,9 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 		Cols:        80,
 		Rows:        24,
 	})
-	if err != nil {
-		t.Fatalf("start hosted PTY: %v", err)
-	}
+	testutil.NoError(t, err, "start hosted PTY")
 
-	client := newDaemonClient(daemon.sockPath)
-	wb := NewWorkbench(client, t.TempDir(), "/bin/sh")
+	wb := newTestWorkbench(t, newTestDaemonClient(t, daemon.sockPath), t.TempDir(), "/bin/sh")
 
 	var (
 		notifyMu sync.Mutex
@@ -1175,17 +1018,10 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	defer wb.DetachPTY()
 
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatalf("RefreshAll failed: %v", err)
-	}
+	refreshWorkbenchUI(t, ctx, wb)
 
-	sseDone := make(chan struct{})
-	go func() {
-		defer close(sseDone)
-		wb.RunEventLoop(ctx)
-	}()
+	stopEvents := startTestWorkbenchEvents(t, ctx, wb)
 
 	tt := ui.NewTester(wb.View, 1380, 800)
 
@@ -1225,12 +1061,8 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 	waitUI(t, tt, "terminal find dismissed", func() bool {
 		return !wb.termFindOpen
 	})
-	if err := tt.Click("终端操作"); err != nil {
-		t.Fatalf("open terminal actions: %v", err)
-	}
-	if err := tt.Click("清屏"); err != nil {
-		t.Fatalf("click 清屏: %v", err)
-	}
+	clickUI(t, tt, "终端操作")
+	clickUI(t, tt, "清屏")
 	waitUI(t, tt, "terminal cleared via daemon ClearScreen", func() bool {
 		return wb.uiTerm != nil && !strings.Contains(wb.uiTerm.Text(), "工作台内嵌终端_OK")
 	})
@@ -1241,23 +1073,15 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 	if !hostedPTY.IsAlive() {
 		t.Fatal("DetachPTY killed daemon-hosted PTY process")
 	}
-	if err := wb.EnsurePTYAttached(ctx, "task_csv"); err != nil {
-		t.Fatalf("reattach failed: %v", err)
-	}
+	testutil.NoError(t, wb.EnsurePTYAttached(ctx, "task_csv"), "reattach failed")
 	waitUI(t, tt, "reattached terminal prompt", func() bool {
 		return wb.uiTerm != nil && strings.Contains(wb.uiTerm.Text(), "GUI$")
 	})
 
 	// 6. Test live SSE worker activity stream & Stop / Retry / Switch-Profile-Resume actions.
-	if err := tt.Click("跳转处理 task_csv"); err != nil {
-		t.Fatalf("open CSV blocker: %v", err)
-	}
-	if err := tt.Click("Members"); err != nil {
-		t.Fatalf("open Members: %v", err)
-	}
-	if err := tt.Click("成员 @fixer task_csv"); err != nil {
-		t.Fatalf("select @fixer in Members: %v", err)
-	}
+	clickUI(t, tt, "跳转处理 task_csv")
+	clickUI(t, tt, "Members")
+	clickUI(t, tt, "成员 @fixer task_csv")
 	actPayload, _ := json.Marshal(protocol.WorkerActivityEvent{
 		TaskID:     "task_csv",
 		WorkerID:   "w_fixer",
@@ -1283,15 +1107,11 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 		return tt.HasText("正在运行单元测试验证空行修复")
 	})
 
-	if err := tt.Click("停止 fixer"); err != nil {
-		t.Fatalf("click stop fixer: %v", err)
-	}
+	clickUI(t, tt, "停止 fixer")
 	waitUI(t, tt, "stop worker confirmation dialog opened", func() bool {
 		return tt.HasText("确认停止成员？") && tt.HasText("继续运行") && tt.HasText("确认停止")
 	})
-	if err := tt.Click("确认停止"); err != nil {
-		t.Fatalf("click confirm stop fixer: %v", err)
-	}
+	clickUI(t, tt, "确认停止")
 	waitUI(t, tt, "stop worker API called", func() bool {
 		daemon.mu.Lock()
 		stopped := len(daemon.stoppedWorkers) == 1 && daemon.stoppedWorkers[0] == "w_fixer"
@@ -1300,9 +1120,7 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 			wb.uiSnap != nil && len(wb.uiSnap.Workers) > 0 && wb.uiSnap.Workers[0].Status == protocol.WorkerStopped
 	})
 
-	if err := tt.Click("重试 fixer"); err != nil {
-		t.Fatalf("click retry fixer: %v", err)
-	}
+	clickUI(t, tt, "重试 fixer")
 	waitUI(t, tt, "retry worker API called", func() bool {
 		daemon.mu.Lock()
 		retried := len(daemon.retriedWorkers) == 1 && daemon.retriedWorkers[0] == "w_fixer"
@@ -1310,9 +1128,7 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 		return retried && !wb.review.workerOpsPending["w_fixer"]
 	})
 
-	if err := tt.Click("换预设续跑 fixer"); err != nil {
-		t.Fatalf("click switch-profile fixer: %v", err)
-	}
+	clickUI(t, tt, "换预设续跑 fixer")
 	waitUI(t, tt, "switch-profile API called", func() bool {
 		daemon.mu.Lock()
 		defer daemon.mu.Unlock()
@@ -1320,28 +1136,20 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 	})
 
 	// 7. Message board timeline tab.
-	if err := tt.Click("回到主终端"); err != nil {
-		t.Fatalf("return to lead terminal: %v", err)
-	}
-	if err := tt.Click("Board"); err != nil {
-		t.Fatalf("open Board: %v", err)
-	}
+	clickUI(t, tt, "回到主终端")
+	clickUI(t, tt, "Board")
 	waitUI(t, tt, "board posts visible", func() bool {
 		return tt.HasText("请修复空订单空行和 CSV 引号转义。") && tt.HasText("已提交修复分支，请复验。")
 	})
 
 	// 8. Diff preview tab rendered via ui/markdown.
-	if err := tt.Click("改动"); err != nil {
-		t.Fatalf("click Diff tab: %v", err)
-	}
+	clickUI(t, tt, "改动")
 	waitUI(t, tt, "markdown diff preview visible", func() bool {
 		return tt.HasText("Worktree 分支与 Diff 预览") && tt.HasText("Copy")
 	})
 
 	// 9. Board triage: Allow once, Reject, and always_allow switch.
-	if err := tt.Click("协作"); err != nil {
-		t.Fatalf("return to Board: %v", err)
-	}
+	clickUI(t, tt, "协作")
 	waitUI(t, tt, "permission cards rendered", func() bool {
 		return tt.HasText("go test ./...") && tt.HasText("git push origin main")
 	})
@@ -1349,9 +1157,7 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 		tt.Scroll(1100, 400, 0, r.Y-200)
 	}
 
-	if err := tt.Click("允许一次 perm_1"); err != nil {
-		t.Fatalf("click allow perm_1: %v", err)
-	}
+	clickUI(t, tt, "允许一次 perm_1")
 	waitUI(t, tt, "perm_1 allowed by user and dismissed", func() bool {
 		daemon.mu.Lock()
 		req, ok := daemon.approvedPerms["perm_1"]
@@ -1359,9 +1165,7 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 		return ok && req.Decision == protocol.DecisionAllow && req.DecidedBy == protocol.DecidedByUser && !tt.HasText("go test ./...")
 	})
 
-	if err := tt.Click("拒绝 perm_2"); err != nil {
-		t.Fatalf("click deny perm_2: %v", err)
-	}
+	clickUI(t, tt, "拒绝 perm_2")
 	waitUI(t, tt, "perm_2 denied by user and dismissed", func() bool {
 		daemon.mu.Lock()
 		req, ok := daemon.approvedPerms["perm_2"]
@@ -1369,15 +1173,11 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 		return ok && req.Decision == protocol.DecisionDeny && req.DecidedBy == protocol.DecidedByUser && !tt.HasText("git push origin main")
 	})
 
-	if err := tt.Click("审批与合入策略"); err != nil {
-		t.Fatalf("open policy popover: %v", err)
-	}
+	clickUI(t, tt, "审批与合入策略")
 	waitUI(t, tt, "policy popover opened", func() bool {
 		return tt.HasText("协作设置") && tt.HasText("持续同意")
 	})
-	if err := tt.Click("持续同意"); err != nil {
-		t.Fatalf("toggle always_allow on: %v", err)
-	}
+	clickUI(t, tt, "持续同意")
 	waitUI(t, tt, "approval mode switched to always_allow", func() bool {
 		daemon.mu.Lock()
 		n := len(daemon.modeHistory)
@@ -1389,9 +1189,7 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 		return n >= 1 && last == protocol.ApprovalAlwaysAllow && tt.HasText("策略: 持续同意")
 	})
 
-	if err := tt.Click("手动把关"); err != nil {
-		t.Fatalf("toggle always_allow off: %v", err)
-	}
+	clickUI(t, tt, "手动把关")
 	waitUI(t, tt, "approval mode restored to manual", func() bool {
 		daemon.mu.Lock()
 		n := len(daemon.modeHistory)
@@ -1412,23 +1210,17 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 		return tt.HasText("金额列是否保留两位小数？") && tt.HasText("swarm/task_csv/fixer")
 	})
 
-	if err := tt.Click("回复 fixer"); err != nil {
-		t.Fatalf("focus clarification input: %v", err)
-	}
+	clickUI(t, tt, "回复 fixer")
 	tt.Type("保留两位小数即可")
 	daemon.mu.Lock()
 	daemon.failNextReply = true
 	daemon.mu.Unlock()
-	if err := tt.Click("发送答复 post_clarify_1"); err != nil {
-		t.Fatalf("click send reply for failure case: %v", err)
-	}
+	clickUI(t, tt, "发送答复 post_clarify_1")
 	waitUI(t, tt, "failed reply leaves its card and draft", func() bool {
 		return strings.Contains(wb.uiNotice, "发送答复失败") && tt.HasText("金额列是否保留两位小数？") &&
 			wb.replyDrafts["post_clarify_1"] == "保留两位小数即可" && !wb.review.repliesPending["post_clarify_1"]
 	})
-	if err := tt.Click("发送答复 post_clarify_1"); err != nil {
-		t.Fatalf("click send reply: %v", err)
-	}
+	clickUI(t, tt, "发送答复 post_clarify_1")
 	waitUI(t, tt, "clarification reply submitted and dismissed", func() bool {
 		daemon.mu.Lock()
 		ok := len(daemon.replies) == 1 && daemon.replies[0].Body == "保留两位小数即可" && daemon.replies[0].AuthorID == protocol.MemberUser
@@ -1436,16 +1228,12 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 		return ok && !tt.HasText("金额列是否保留两位小数？")
 	})
 
-	if err := wb.RefreshTask(ctx, "task_csv"); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, wb.RefreshTask(ctx, "task_csv"))
 	tt.Frame()
 	if tt.HasText("金额列是否保留两位小数？") {
 		t.Fatal("answered clarification reappeared because its unread post was retained")
 	}
-	if err := tt.Click("查看分支 Diff swarm/task_csv/fixer"); err != nil {
-		t.Fatalf("open branch diff: %v", err)
-	}
+	clickUI(t, tt, "查看分支 Diff swarm/task_csv/fixer")
 	waitUI(t, tt, "selected branch diff loaded without another worker's changes", func() bool {
 		daemon.mu.Lock()
 		requested := len(daemon.diffWorkerIDs) == 1 && daemon.diffWorkerIDs[0] == "w_fixer"
@@ -1467,22 +1255,16 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 			AuthorID: "verifier", Body: "验证巡检汇总已更新"},
 	)
 	daemon.mu.Unlock()
-	if err := wb.RefreshTask(ctx, "task_csv"); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, wb.RefreshTask(ctx, "task_csv"))
 	waitUI(t, tt, "latest verification belongs to the selected worker and commit", func() bool {
 		return tt.HasText("验证通过 · @verifier") && tt.HasText("此提交的 CSV 回归测试通过") && !tt.HasText("此提交的验证未通过") &&
 			!tt.HasText("旧提交的验证未通过") && !tt.HasText("其他成员的验证未通过") && !tt.HasText("未找到此提交的验证记录。")
 	})
-	if err := tt.Click("前往合入操作"); err != nil {
-		t.Fatalf("return to merge actions: %v", err)
-	}
+	clickUI(t, tt, "前往合入操作")
 	daemon.mu.Lock()
 	daemon.diffs["task_csv"][0].HeadSHA = "512edf40000002"
 	daemon.mu.Unlock()
-	if err := tt.Click("查看分支 Diff swarm/task_csv/fixer"); err != nil {
-		t.Fatalf("open changed branch diff: %v", err)
-	}
+	clickUI(t, tt, "查看分支 Diff swarm/task_csv/fixer")
 	waitUI(t, tt, "drifted version cannot replace the pending merge preview", func() bool {
 		return tt.HasText("分支版本已变化，请刷新后重新查看。") && tt.HasText("512edf40000002") &&
 			!tt.HasText("exporter.go") && !tt.HasText("此提交的 CSV 回归测试通过")
@@ -1490,12 +1272,8 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 	daemon.mu.Lock()
 	daemon.diffs["task_csv"][0].HeadSHA = "9f1c2ab0000001"
 	daemon.mu.Unlock()
-	if err := tt.Click("前往合入操作"); err != nil {
-		t.Fatalf("return after version change: %v", err)
-	}
-	if err := tt.Click("仅本次合入 swarm/task_csv/fixer"); err != nil {
-		t.Fatalf("click one-time merge: %v", err)
-	}
+	clickUI(t, tt, "前往合入操作")
+	clickUI(t, tt, "仅本次合入 swarm/task_csv/fixer")
 	waitUI(t, tt, "one-time merge card has closed without enabling task-wide authorization", func() bool {
 		daemon.mu.Lock()
 		mergedOnce := len(daemon.merges) == 1 &&
@@ -1505,24 +1283,18 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 		daemon.mu.Unlock()
 		return mergedOnce && len(wb.uiInbox.WaitingMerge) == 0 && tt.HasText("策略: 手动把关 · 手动合入")
 	})
-	if err := tt.Click("审批与合入策略"); err != nil {
-		t.Fatalf("open policy popover for merge switch: %v", err)
-	}
+	clickUI(t, tt, "审批与合入策略")
 	waitUI(t, tt, "merge switch visible in popover", func() bool {
 		return tt.HasText("持续代合入开关")
 	})
-	if err := tt.Click("持续代合入开关"); err != nil {
-		t.Fatalf("enable task-wide authorization: %v", err)
-	}
+	clickUI(t, tt, "持续代合入开关")
 	waitUI(t, tt, "task authorization enabled via independent action", func() bool {
 		daemon.mu.Lock()
 		allowed := daemon.snapshots["task_csv"].Task.AllowLeadMerge
 		daemon.mu.Unlock()
 		return allowed && wb.uiSnap.Task.AllowLeadMerge && !wb.review.mergeAuthPending["task_csv"] && tt.HasText("策略: 手动把关 · 自动合入")
 	})
-	if err := tt.Click("持续代合入开关"); err != nil {
-		t.Fatalf("disable task-wide authorization: %v", err)
-	}
+	clickUI(t, tt, "持续代合入开关")
 	waitUI(t, tt, "task authorization restored without another merge", func() bool {
 		daemon.mu.Lock()
 		defer daemon.mu.Unlock()
@@ -1559,28 +1331,22 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 	})
 
 	// 12. Switch to second task in left vertical rail.
-	if err := tt.Click("性能基准回归"); err != nil {
-		t.Fatalf("click second task in rail: %v", err)
-	}
+	clickUI(t, tt, "性能基准回归")
 	waitUI(t, tt, "switched active task to task_bench", func() bool {
 		return wb.uiTaskID == "task_bench" && wb.uiTerm == nil && tt.HasText("终端未连接")
 	})
-	if err := wb.EnsurePTYAttached(ctx, "task_bench"); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, wb.EnsurePTYAttached(ctx, "task_bench"))
 	tt.Frame()
 	if wb.uiConn != nil || hostedPTY.Metadata().Status != protocol.PTYRunning {
 		t.Fatal("switching to a task without a terminal must detach the view and keep the original process running")
 	}
-	if err := tt.Click("修复 CSV 导出"); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, tt.Click("修复 CSV 导出"))
 	waitUI(t, tt, "return to the original task terminal", func() bool {
 		return wb.uiSessionID == hostedPTY.Metadata().ID && wb.uiTerm != nil
 	})
 
 	cancel()
-	<-sseDone
+	stopEvents()
 }
 
 func TestDiffLineStatsAndAttentionEvaluation(t *testing.T) {
@@ -1816,20 +1582,13 @@ func TestConversationRailBlockerNavigation(t *testing.T) {
 	}
 	daemon.mu.Unlock()
 
-	client := newDaemonClient(daemon.sockPath)
-	wb := NewWorkbench(client, wsDir, "/bin/sh")
+	wb := newTestWorkbench(t, newTestDaemonClient(t, daemon.sockPath), wsDir, "/bin/sh")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatalf("RefreshAll failed: %v", err)
-	}
+	refreshWorkbenchUI(t, ctx, wb)
 
-	sseDone := make(chan struct{})
-	go func() {
-		defer close(sseDone)
-		wb.RunEventLoop(ctx)
-	}()
+	stopEvents := startTestWorkbenchEvents(t, ctx, wb)
 
 	tt := ui.NewTester(wb.View, 1440, 960)
 
@@ -1867,60 +1626,46 @@ func TestConversationRailBlockerNavigation(t *testing.T) {
 		Type: protocol.StreamWorkerActivity, TaskID: "task_perm", Timestamp: time.Now().UTC(), Payload: actPayload,
 	})
 	// Global navigation opens the highest-priority blocker in Board.
-	if err := tt.Click("跳至下一个阻塞项"); err != nil {
-		t.Fatalf("click global attention jump: %v", err)
-	}
+	clickUI(t, tt, "跳至下一个阻塞项")
 	waitUI(t, tt, "global jump opened task_perm permissions in Board", func() bool {
 		return wb.uiTaskID == "task_perm" && wb.sideTab == sideTabBoard && tt.HasText("待确认权限请求（1）")
 	})
 	if tt.HasText("运行 CSV 回归测试") {
 		t.Fatal("background member activity appeared outside its member console")
 	}
-	if err := tt.Click("Members"); err != nil {
-		t.Fatalf("open Members: %v", err)
-	}
-	if err := tt.Click("成员 @fixer task_perm"); err != nil {
-		t.Fatalf("select @fixer in Members: %v", err)
-	}
+	clickUI(t, tt, "Members")
+	clickUI(t, tt, "成员 @fixer task_perm")
 	waitUI(t, tt, "background SSE activity available in the member console", func() bool {
 		return wb.focusedWorkerID == "w_perm" && tt.HasText("运行 CSV 回归测试")
 	})
 
 	// Quota blockers open their switch-profile intervention in Board.
-	if err := tt.Click("跳转处理 task_quota"); err != nil {
-		t.Fatalf("click jump task_quota: %v", err)
-	}
+	clickUI(t, tt, "跳转处理 task_quota")
 	waitUI(t, tt, "quota jump opened the profile intervention in Board", func() bool {
 		_, canSwitch := tt.Access("干预换预设 runner")
 		return wb.uiTaskID == "task_quota" && wb.sideTab == sideTabBoard && canSwitch
 	})
 
 	// Circuit breaker shows the rework count in Board.
-	if err := tt.Click("跳转处理 task_circuit"); err != nil {
-		t.Fatalf("click jump task_circuit: %v", err)
-	}
+	clickUI(t, tt, "跳转处理 task_circuit")
 	waitUI(t, tt, "circuit breaker jump opened the rework intervention in Board", func() bool {
 		return wb.uiTaskID == "task_circuit" && wb.sideTab == sideTabBoard && tt.HasText("返工 3/3")
 	})
 
 	// Waiting merge opens the corresponding branch controls in Board.
-	if err := tt.Click("跳转处理 task_merge"); err != nil {
-		t.Fatalf("click jump task_merge: %v", err)
-	}
+	clickUI(t, tt, "跳转处理 task_merge")
 	waitUI(t, tt, "merge jump opened the branch authorization in Board", func() bool {
 		return wb.uiTaskID == "task_merge" && wb.sideTab == sideTabBoard && tt.HasText("仅本次合入 swarm/m/merger")
 	})
 
 	// The clarification jump opens the pending question on Board.
-	if err := tt.Click("跳转处理 task_clarify"); err != nil {
-		t.Fatalf("click jump task_clarify: %v", err)
-	}
+	clickUI(t, tt, "跳转处理 task_clarify")
 	waitUI(t, tt, "blocker jump opened task_clarify clarification in Board", func() bool {
 		return wb.uiTaskID == "task_clarify" && wb.sideTab == sideTabBoard && tt.HasText("日期字段是否使用 RFC3339？")
 	})
 
 	cancel()
-	<-sseDone
+	stopEvents()
 }
 
 // TestEscalationBlockerRecoveryOnNonTerminalTask verifies that a live SSE
@@ -1955,19 +1700,12 @@ func TestEscalationBlockerRecoveryOnNonTerminalTask(t *testing.T) {
 	daemon.diffs = map[string][]protocol.BranchDiff{}
 	daemon.mu.Unlock()
 
-	client := newDaemonClient(daemon.sockPath)
-	wb := NewWorkbench(client, wsDir, "/bin/sh")
+	wb := newTestWorkbench(t, newTestDaemonClient(t, daemon.sockPath), wsDir, "/bin/sh")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatalf("RefreshAll failed: %v", err)
-	}
-	sseDone := make(chan struct{})
-	go func() {
-		defer close(sseDone)
-		wb.RunEventLoop(ctx)
-	}()
+	refreshWorkbenchUI(t, ctx, wb)
+	stopEvents := startTestWorkbenchEvents(t, ctx, wb)
 
 	tt := ui.NewTester(wb.View, 1380, 800)
 
@@ -2036,9 +1774,7 @@ func TestEscalationBlockerRecoveryOnNonTerminalTask(t *testing.T) {
 	})
 
 	// The recovered conversation's action now targets the merge panel.
-	if err := tt.Click("跳转处理 task_rec"); err != nil {
-		t.Fatalf("click jump task_rec after recovery: %v", err)
-	}
+	clickUI(t, tt, "跳转处理 task_rec")
 	waitUI(t, tt, "jump landed on the Board merge panel", func() bool {
 		return wb.sideTab == sideTabBoard && tt.HasText("仅本次合入 swarm/rec/fixer")
 	})
@@ -2067,16 +1803,14 @@ func TestEscalationBlockerRecoveryOnNonTerminalTask(t *testing.T) {
 	})
 	daemon.mu.Unlock()
 
-	if err := wb.RefreshTask(ctx, "task_rec"); err != nil {
-		t.Fatalf("RefreshTask failed: %v", err)
-	}
+	testutil.NoError(t, wb.RefreshTask(ctx, "task_rec"), "RefreshTask failed")
 	waitUI(t, tt, "PostReply via RefreshTask cleared the blocker action on an active task", func() bool {
 		_, hasJump := tt.Access("跳转处理 task_rec")
 		return !hasJump
 	})
 
 	cancel()
-	<-sseDone
+	stopEvents()
 }
 
 // TestSwarmBoardMemberDiffAndLifecycle exercises member-scoped history,
@@ -2119,19 +1853,14 @@ func TestSwarmBoardMemberDiffAndLifecycle(t *testing.T) {
 	)
 	daemon.mu.Unlock()
 
-	client := newDaemonClient(daemon.sockPath)
-	wb := NewWorkbench(client, t.TempDir(), "/bin/sh")
+	wb := newTestWorkbench(t, newTestDaemonClient(t, daemon.sockPath), t.TempDir(), "/bin/sh")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatalf("RefreshAll failed: %v", err)
-	}
+	refreshWorkbenchUI(t, ctx, wb)
 	tt := ui.NewTester(wb.View, 1440, 960)
 
-	if err := tt.Click("跳转处理 task_csv"); err != nil {
-		t.Fatalf("open the CSV blocker in Board: %v", err)
-	}
+	clickUI(t, tt, "跳转处理 task_csv")
 	waitUI(t, tt, "inline escalation reason & waiting merge visible in triage", func() bool {
 		return tt.HasText("原因摘要: 空订单时仍输出多余换行符") &&
 			tt.HasText("历史巡检记录仅发送给lead") &&
@@ -2140,35 +1869,23 @@ func TestSwarmBoardMemberDiffAndLifecycle(t *testing.T) {
 	})
 
 	// 1. The member console scopes history to @fixer while Board shows the task history.
-	if err := tt.Click("Members"); err != nil {
-		t.Fatalf("open Members: %v", err)
-	}
-	if err := tt.Click("成员 @fixer task_csv"); err != nil {
-		t.Fatalf("select @fixer in Members: %v", err)
-	}
+	clickUI(t, tt, "Members")
+	clickUI(t, tt, "成员 @fixer task_csv")
 	waitUI(t, tt, "member console scoped to @fixer", func() bool {
 		return wb.focusedWorkerID == "w_fixer" &&
 			tt.HasText("请修复空订单空行和 CSV 引号转义。") &&
 			!tt.HasText("历史巡检记录仅发送给lead")
 	})
-	if err := tt.Click("回到主终端"); err != nil {
-		t.Fatalf("return to lead terminal: %v", err)
-	}
-	if err := tt.Click("Board"); err != nil {
-		t.Fatalf("return to Board: %v", err)
-	}
+	clickUI(t, tt, "回到主终端")
+	clickUI(t, tt, "Board")
 	waitUI(t, tt, "Board restored full task history", func() bool {
 		return wb.focusedWorkerID == "" && tt.HasText("历史巡检记录仅发送给lead")
 	})
 
 	// 2. Direct message board posting from the interactive composer.
-	if err := tt.Click("填写消息板指令"); err != nil {
-		t.Fatalf("click board input: %v", err)
-	}
+	clickUI(t, tt, "填写消息板指令")
 	tt.Type("请先保留旧版 CSV 导出签名")
-	if err := tt.Click("发送消息板指令"); err != nil {
-		t.Fatalf("click 发送消息板指令: %v", err)
-	}
+	clickUI(t, tt, "发送消息板指令")
 	waitUI(t, tt, "board instruction posted and rendered", func() bool {
 		daemon.mu.Lock()
 		n := len(daemon.boardPosts)
@@ -2181,13 +1898,9 @@ func TestSwarmBoardMemberDiffAndLifecycle(t *testing.T) {
 	})
 
 	// 3. Guided retry directly from the inline circuit-breaker triage card.
-	if err := tt.Click("干预指导 fixer"); err != nil {
-		t.Fatalf("click guided retry input: %v", err)
-	}
+	clickUI(t, tt, "干预指导 fixer")
 	tt.Type("去掉末尾多余空行")
-	if err := tt.Click("干预重试 fixer"); err != nil {
-		t.Fatalf("click 干预重试 fixer: %v", err)
-	}
+	clickUI(t, tt, "干预重试 fixer")
 	waitUI(t, tt, "guided retry sent prompt to daemon", func() bool {
 		daemon.mu.Lock()
 		prompts := daemon.retryPrompts["w_fixer"]
@@ -2196,21 +1909,15 @@ func TestSwarmBoardMemberDiffAndLifecycle(t *testing.T) {
 	})
 
 	// 4. Open branch Diff and perform inline reject + inline merge without bouncing back.
-	if err := tt.Click("查看分支 Diff swarm/task_csv/fixer"); err != nil {
-		t.Fatalf("open branch diff: %v", err)
-	}
+	clickUI(t, tt, "查看分支 Diff swarm/task_csv/fixer")
 	waitUI(t, tt, "inline reject and inline merge controls visible in Diff tab", func() bool {
 		return wb.sideTab == sideTabDiff &&
 			tt.HasText("发送打回意见") &&
 			tt.HasText("Diff 合入并开启持续代合入 swarm/task_csv/fixer")
 	})
-	if err := tt.Click("填写打回意见"); err != nil {
-		t.Fatalf("click diff reject input: %v", err)
-	}
+	clickUI(t, tt, "填写打回意见")
 	tt.Type("补充空slice边界测试")
-	if err := tt.Click("发送打回意见"); err != nil {
-		t.Fatalf("click 发送打回意见: %v", err)
-	}
+	clickUI(t, tt, "发送打回意见")
 	waitUI(t, tt, "diff rejection posted with RefSHA and recipient", func() bool {
 		daemon.mu.Lock()
 		defer daemon.mu.Unlock()
@@ -2224,9 +1931,7 @@ func TestSwarmBoardMemberDiffAndLifecycle(t *testing.T) {
 			wb.sideTab == sideTabDiff && tt.HasText("已打回 @fixer 修改")
 	})
 
-	if err := tt.Click("Diff 合入并开启持续代合入 swarm/task_csv/fixer"); err != nil {
-		t.Fatalf("click inline merge-and-allow in Diff tab: %v", err)
-	}
+	clickUI(t, tt, "Diff 合入并开启持续代合入 swarm/task_csv/fixer")
 	waitUI(t, tt, "inline merge from Diff tab merged and authorized lead merge", func() bool {
 		daemon.mu.Lock()
 		defer daemon.mu.Unlock()
@@ -2237,25 +1942,15 @@ func TestSwarmBoardMemberDiffAndLifecycle(t *testing.T) {
 	})
 
 	// 5. Complete task_csv and verify its history is still accessible, then cancel task_bench.
-	if err := tt.Click("协作"); err != nil {
-		t.Fatalf("return to Board: %v", err)
-	}
-	if err := tt.Click("审批与合入策略"); err != nil {
-		t.Fatalf("open CSV conversation policy: %v", err)
-	}
-	if err := tt.Click("标记完工 task_csv"); err != nil {
-		t.Fatalf("click 标记完工 task_csv: %v", err)
-	}
+	clickUI(t, tt, "协作")
+	clickUI(t, tt, "审批与合入策略")
+	clickUI(t, tt, "标记完工 task_csv")
 	waitUI(t, tt, "server blockers shown in completion dialog", func() bool {
 		return tt.HasText("还有事项待处理") && tt.HasText("#2 @fixer · 验收退回")
 	})
-	if err := tt.Click("结单理由"); err != nil {
-		t.Fatalf("enter completion reason: %v", err)
-	}
+	clickUI(t, tt, "结单理由")
 	tt.Type("保留空行问题后续处理")
-	if err := tt.Click("中断并结单"); err != nil {
-		t.Fatalf("explicitly interrupt task_csv: %v", err)
-	}
+	clickUI(t, tt, "中断并结单")
 	waitUI(t, tt, "completed conversation remains in the list", func() bool {
 		daemon.mu.Lock()
 		done := len(daemon.completedTasks) == 1 && daemon.completedTasks[0] == "task_csv" &&
@@ -2266,12 +1961,8 @@ func TestSwarmBoardMemberDiffAndLifecycle(t *testing.T) {
 		return done && wb.uiSnap != nil && wb.uiSnap.Task.Status == protocol.TaskCompleted && hasConversation
 	})
 
-	if err := tt.Click("Members"); err != nil {
-		t.Fatalf("open completed conversation's Members: %v", err)
-	}
-	if err := tt.Click("成员 @fixer task_csv"); err != nil {
-		t.Fatalf("view completed @fixer history: %v", err)
-	}
+	clickUI(t, tt, "Members")
+	clickUI(t, tt, "成员 @fixer task_csv")
 	waitUI(t, tt, "completed member keeps its history and hides execution actions", func() bool {
 		_, hasStop := tt.Access("停止 fixer")
 		_, hasRetry := tt.Access("重试 fixer")
@@ -2281,30 +1972,18 @@ func TestSwarmBoardMemberDiffAndLifecycle(t *testing.T) {
 			!hasStop && !hasRetry && !hasSwitch && !hasSend
 	})
 
-	if err := tt.Click("性能基准回归"); err != nil {
-		t.Fatalf("select task_bench: %v", err)
-	}
+	clickUI(t, tt, "性能基准回归")
 	waitUI(t, tt, "task_bench active", func() bool {
 		return wb.uiSnap != nil && wb.uiSnap.Task.ID == "task_bench"
 	})
-	if err := tt.Click("协作"); err != nil {
-		t.Fatalf("open Swarm for task_bench: %v", err)
-	}
-	if err := tt.Click("Board"); err != nil {
-		t.Fatalf("open task_bench Board: %v", err)
-	}
-	if err := tt.Click("审批与合入策略"); err != nil {
-		t.Fatalf("open task_bench policy: %v", err)
-	}
-	if err := tt.Click("取消协作 task_bench"); err != nil {
-		t.Fatalf("click 取消协作 task_bench: %v", err)
-	}
+	clickUI(t, tt, "协作")
+	clickUI(t, tt, "Board")
+	clickUI(t, tt, "审批与合入策略")
+	clickUI(t, tt, "取消协作 task_bench")
 	waitUI(t, tt, "cancel task confirmation dialog shown", func() bool {
 		return tt.HasText("确认取消协作？") && tt.HasText("确认取消")
 	})
-	if err := tt.Click("确认取消"); err != nil {
-		t.Fatalf("confirm cancel task_bench: %v", err)
-	}
+	clickUI(t, tt, "确认取消")
 	waitUI(t, tt, "task_bench cancelled", func() bool {
 		daemon.mu.Lock()
 		cancelled := len(daemon.cancelledTasks) == 1 && daemon.cancelledTasks[0] == "task_bench"
@@ -2318,22 +1997,12 @@ func TestTerminalLaunchProjectGrouping(t *testing.T) {
 	t.Setenv("SHELL", "/bin/sh")
 	cli := startLeadTestDaemon(t)
 	ctx := context.Background()
-	wb := NewWorkbench(cli, workspace, "")
-	defer wb.DetachPTY()
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
+	wb := loadTestWorkbench(t, ctx, cli, workspace, "")
 
 	tt := ui.NewTester(wb.View, 1380, 800)
 	visible := func(label string) bool {
 		_, ok := tt.AccessByRole(ui.RoleButton, label)
 		return ok
-	}
-	click := func(label string) {
-		t.Helper()
-		if err := tt.Click(label); err != nil {
-			t.Fatalf("click %q: %v (visible %q)", label, err, tt.Texts())
-		}
 	}
 	waitUI(t, tt, "the empty workbench shows the terminal sidebar", func() bool {
 		return visible("文件") && visible("新建项目") && visible("打开命令面板") && wb.uiActiveTabID == "" && wb.uiTaskID == "" && wb.uiTerm == nil
@@ -2347,7 +2016,7 @@ func TestTerminalLaunchProjectGrouping(t *testing.T) {
 	if !ok {
 		t.Fatal("missing Files toolbar button")
 	}
-	click("文件")
+	clickUI(t, tt, "文件")
 	tt.Advance(time.Second)
 	waitUI(t, tt, "Files opens from the empty toolbar", func() bool {
 		fileButton, ok := tt.Find("文件")
@@ -2355,9 +2024,9 @@ func TestTerminalLaunchProjectGrouping(t *testing.T) {
 		return ok && split && wb.sideTab == sideTabFiles && wb.shouldShowInspector() &&
 			fileButton.X > openButton.X-2 && fileButton.X < openButton.X+2
 	})
-	click("改动")
+	clickUI(t, tt, "改动")
 	waitUI(t, tt, "directly switch to changes", func() bool { return wb.shouldShowInspector() && wb.sideTab == sideTabDiff })
-	click("改动")
+	clickUI(t, tt, "改动")
 	waitUI(t, tt, "clicking the selected control closes its pane", func() bool {
 		return visible("文件") && visible("改动") && !wb.shouldShowInspector()
 	})
@@ -2374,13 +2043,9 @@ func TestTerminalLaunchProjectGrouping(t *testing.T) {
 		}
 		sessionID := wb.uiSessionID
 		tab, err := cli.GetAgentTab(ctx, wb.uiActiveTabID)
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		session, err := cli.GetPTYSession(ctx, sessionID)
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		if tab.Provider != "shell" || tab.ActiveTaskID != "" || tab.Cwd != workspace || tab.PTYSessionID != sessionID ||
 			session.TabID != tab.ID || session.TaskID != "" || session.Cwd != workspace || session.Status != protocol.PTYRunning ||
 			!strings.HasPrefix(session.Command, "/bin/sh") {
@@ -2403,7 +2068,7 @@ func TestTerminalLaunchProjectGrouping(t *testing.T) {
 	if ptys, err := cli.ListPTYSessions(ctx, client.ListPTYFilter{}); err != nil || len(ptys.Sessions) != 0 {
 		t.Fatalf("adding a project started a PTY: %+v, %v", ptys, err)
 	}
-	click("在项目新建终端 " + workspace)
+	clickUI(t, tt, "在项目新建终端 "+workspace)
 	first, firstSession := checkShell("")
 	tt.Type("shell_tab_mark=42; printf 'initial-%s\\n' \"$shell_tab_mark\"")
 	tt.Key(0, ui.KeyEnter)
@@ -2411,7 +2076,7 @@ func TestTerminalLaunchProjectGrouping(t *testing.T) {
 		return wb.uiTerm != nil && strings.Contains(wb.uiTerm.Text(), "initial-42")
 	})
 
-	click("在项目新建终端 " + workspace)
+	clickUI(t, tt, "在项目新建终端 "+workspace)
 	second, secondSession := checkShell(first.ID)
 	if second.WorkspaceID != first.WorkspaceID || second.Title == first.Title || secondSession == firstSession {
 		t.Fatalf("expected distinct terminals grouped under one project, got %+v and %+v", first, second)
@@ -2422,18 +2087,14 @@ func TestTerminalLaunchProjectGrouping(t *testing.T) {
 	other, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
 		WorkspacePath: t.TempDir(), Title: "其他项目的任务", LeadAgent: "shell",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
+	refreshWorkbenchUI(t, ctx, wb)
 	waitUI(t, tt, "an unrelated project's task is visible", func() bool { return visible(other.Task.Title) })
 	if wb.uiActiveTabID != second.ID || !visible("文件") || tt.HasText("Swarm") {
 		t.Fatalf("the unrelated task changed terminal selection or exposed Swarm: %q", tt.Texts())
 	}
 
-	click("折叠项目 " + workspace)
+	clickUI(t, tt, "折叠项目 "+workspace)
 	waitUI(t, tt, "collapsing the project hides both terminals and keeps the selected instance", func() bool {
 		return visible("展开项目 "+workspace) && !visible(first.Title) && !visible(second.Title) &&
 			wb.uiActiveTabID == second.ID && wb.uiSessionID == secondSession
@@ -2481,13 +2142,9 @@ func TestConversationInspectorAndWorkerConsole(t *testing.T) {
 	}
 	daemon.mu.Unlock()
 
-	cli := newDaemonClient(daemon.sockPath)
-	wb := NewWorkbench(cli, wsDir, "/bin/sh")
-	defer wb.DetachPTY()
+	wb := newTestWorkbench(t, newTestDaemonClient(t, daemon.sockPath), wsDir, "/bin/sh")
 	ctx := context.Background()
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatalf("RefreshAll failed: %v", err)
-	}
+	refreshWorkbenchUI(t, ctx, wb)
 
 	tt := ui.NewTester(wb.View, 1380, 800)
 	waitUI(t, tt, "solo task shows the sidebar toggle with the inspector collapsed", func() bool {
@@ -2495,22 +2152,16 @@ func TestConversationInspectorAndWorkerConsole(t *testing.T) {
 		return wb.uiTaskID == soloTask.ID && canExpand &&
 			!wb.shouldShowInspector() && !tt.HasText("Members") && !tt.HasText("dirty.go")
 	})
-	if err := tt.Click("协作"); err != nil {
-		t.Fatalf("open collaboration: %v", err)
-	}
+	clickUI(t, tt, "协作")
 	waitUI(t, tt, "inspector expanded manually", func() bool {
 		_, canCollapse := tt.Access("协作")
 		return wb.shouldShowInspector() && tt.HasText("Board") && tt.HasText("Members") && tt.HasText("改动") && canCollapse
 	})
-	if err := tt.Click("改动"); err != nil {
-		t.Fatalf("open the shared workspace Diff: %v", err)
-	}
+	clickUI(t, tt, "改动")
 	waitUI(t, tt, "solo task shows the workspace patch on demand", func() bool {
 		return tt.HasText("dirty.go") && tt.HasText("+dirty line")
 	})
-	if err := tt.Click("改动"); err != nil {
-		t.Fatalf("close changes: %v", err)
-	}
+	clickUI(t, tt, "改动")
 	waitUI(t, tt, "inspector collapsed manually", func() bool {
 		_, canExpand := tt.Access("协作")
 		return !wb.shouldShowInspector() && !tt.HasText("Members") && canExpand
@@ -2560,25 +2211,17 @@ func TestConversationInspectorAndWorkerConsole(t *testing.T) {
 	}
 	wb.mu.Unlock()
 
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatalf("RefreshAll with coop task failed: %v", err)
-	}
+	testutil.NoError(t, wb.RefreshAll(ctx), "RefreshAll with coop task failed")
 	waitUI(t, tt, "task_coop visible in left rail", func() bool {
 		return tt.HasText("协同重构认证")
 	})
-	if err := tt.Click("协同重构认证"); err != nil {
-		t.Fatalf("select task_coop: %v", err)
-	}
+	clickUI(t, tt, "协同重构认证")
 	waitUI(t, tt, "collaborative conversation opens Swarm", func() bool {
 		return wb.uiTaskID == "task_coop" && wb.shouldShowInspector() && tt.HasText("Members")
 	})
 
-	if err := tt.Click("Members"); err != nil {
-		t.Fatalf("open collaborative conversation Members: %v", err)
-	}
-	if err := tt.Click("成员 @fixer task_coop"); err != nil {
-		t.Fatalf("click @fixer row: %v", err)
-	}
+	clickUI(t, tt, "Members")
+	clickUI(t, tt, "成员 @fixer task_coop")
 	waitUI(t, tt, "center pane switched to full @fixer execution console", func() bool {
 		return wb.focusedWorkerID == "w_coop_fixer" &&
 			tt.HasText("回到主终端") &&
@@ -2592,13 +2235,9 @@ func TestConversationInspectorAndWorkerConsole(t *testing.T) {
 	})
 
 	// Send direct instruction from the Worker Console bottom bar.
-	if err := tt.Click("向成员发指令 fixer"); err != nil {
-		t.Fatalf("click worker console input: %v", err)
-	}
+	clickUI(t, tt, "向成员发指令 fixer")
 	tt.Type("顺便检查 refresh token 过期边界")
-	if err := tt.Click("发送控制台指令 fixer"); err != nil {
-		t.Fatalf("click send console command: %v", err)
-	}
+	clickUI(t, tt, "发送控制台指令 fixer")
 	waitUI(t, tt, "direct worker console instruction posted", func() bool {
 		daemon.mu.Lock()
 		n := len(daemon.boardPosts)
@@ -2612,26 +2251,20 @@ func TestConversationInspectorAndWorkerConsole(t *testing.T) {
 			tt.HasText("顺便检查 refresh token 过期边界")
 	})
 
-	if err := tt.Click("成员 @reviewer task_coop"); err != nil {
-		t.Fatalf("click @reviewer row: %v", err)
-	}
+	clickUI(t, tt, "成员 @reviewer task_coop")
 	waitUI(t, tt, "shared member shows its own directory and decision", func() bool {
 		return wb.focusedWorkerID == reviewer.ID && tt.HasText("共享任务目录") &&
 			tt.HasText("继承任务的 auto · 验证员需要查看任务目录中的改动") &&
 			tt.HasText("派工时的任务根目录 · Git linked worktree · 分支 task-base") &&
 			!tt.HasText("成员指定 on · 设置为独立工作树")
 	})
-	if err := tt.Click("运行详情"); err != nil {
-		t.Fatalf("open working directory details: %v", err)
-	}
+	clickUI(t, tt, "运行详情")
 	waitUI(t, tt, "shared worktree path shown in member details", func() bool {
 		return tt.HasText("工作目录: " + shortenHomePath(wsDir))
 	})
 
 	// Return to foreground lead terminal.
-	if err := tt.Click("回到主终端"); err != nil {
-		t.Fatalf("click 回到主终端: %v", err)
-	}
+	clickUI(t, tt, "回到主终端")
 	waitUI(t, tt, "center pane returned to foreground terminal", func() bool {
 		return wb.focusedWorkerID == "" && !tt.HasText("完整执行流与工具调用")
 	})
@@ -2639,21 +2272,13 @@ func TestConversationInspectorAndWorkerConsole(t *testing.T) {
 
 func TestSSEReconnectResumesWithLastEventID(t *testing.T) {
 	daemon := startTestDaemonServer(t)
-	cli := newDaemonClient(daemon.sockPath)
-	wb := NewWorkbench(cli, "", "")
-	defer wb.DetachPTY()
+	wb := newTestWorkbench(t, newTestDaemonClient(t, daemon.sockPath), "", "")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatalf("RefreshAll failed: %v", err)
-	}
+	refreshWorkbenchUI(t, ctx, wb)
 
-	sseDone := make(chan struct{})
-	go func() {
-		defer close(sseDone)
-		wb.RunEventLoop(ctx)
-	}()
+	stopEvents := startTestWorkbenchEvents(t, ctx, wb)
 
 	tt := ui.NewTester(wb.View, 1380, 800)
 	waitUI(t, tt, "initial SSE subscription recorded", func() bool {
@@ -2755,7 +2380,7 @@ func TestSSEReconnectResumesWithLastEventID(t *testing.T) {
 	})
 
 	cancel()
-	<-sseDone
+	stopEvents()
 }
 
 func TestBoardSeqRenderingAndDiffVerificationJump(t *testing.T) {
@@ -2846,15 +2471,11 @@ func TestBoardSeqRenderingAndDiffVerificationJump(t *testing.T) {
 	daemon.boards["task_csv"] = posts
 	daemon.mu.Unlock()
 
-	cli := newDaemonClient(daemon.sockPath)
-	wb := NewWorkbench(cli, "", "")
-	defer wb.DetachPTY()
+	wb := newTestWorkbench(t, newTestDaemonClient(t, daemon.sockPath), "", "")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatalf("RefreshAll failed: %v", err)
-	}
+	refreshWorkbenchUI(t, ctx, wb)
 
 	tt := ui.NewTester(wb.View, 1380, 680)
 	waitUI(t, tt, "board posts with #seq and submit metadata rendered", func() bool {
@@ -2865,46 +2486,30 @@ func TestBoardSeqRenderingAndDiffVerificationJump(t *testing.T) {
 	})
 
 	// Switch to Diff tab, select fixer branch, and jump to submit post #2.
-	if err := tt.Click("改动"); err != nil {
-		t.Fatalf("open Diff tab: %v", err)
-	}
-	if err := tt.Click("切换分支 Diff swarm/task_csv/fixer"); err != nil {
-		t.Fatalf("select fixer branch pill: %v", err)
-	}
+	clickUI(t, tt, "改动")
+	clickUI(t, tt, "切换分支 Diff swarm/task_csv/fixer")
 	waitUI(t, tt, "diff verification jump buttons rendered for fixer", func() bool {
 		return tt.HasText("验证通过 · @verifier") && tt.HasText("查看验收 #13") && tt.HasText("查看送验 #2")
 	})
-	if err := tt.Click("查看送验 #2"); err != nil {
-		t.Fatalf("click 查看送验 #2: %v", err)
-	}
+	clickUI(t, tt, "查看送验 #2")
 	waitUI(t, tt, "jumped back to Board, highlighted #2, and scrolled it into view", func() bool {
 		return wb.sideTab == sideTabBoard && wb.highlightedBoardSeq == 2 && wb.jumpBoardSeq == 0 && wb.boardScroll.Y > 0
 	})
 
 	// Jump from Diff tab to verification pass post #13.
-	if err := tt.Click("改动"); err != nil {
-		t.Fatalf("reopen Diff tab: %v", err)
-	}
-	if err := tt.Click("查看验收 #13"); err != nil {
-		t.Fatalf("click 查看验收 #13: %v", err)
-	}
+	clickUI(t, tt, "改动")
+	clickUI(t, tt, "查看验收 #13")
 	waitUI(t, tt, "jumped back to Board and highlighted #13", func() bool {
 		return wb.sideTab == sideTabBoard && wb.highlightedBoardSeq == 13 && wb.jumpBoardSeq == 0
 	})
 
 	// Switch to other branch where submit_post_seq is omitted and verify fallback jump to #14.
-	if err := tt.Click("改动"); err != nil {
-		t.Fatalf("reopen Diff tab for fallback branch: %v", err)
-	}
-	if err := tt.Click("切换分支 Diff swarm/task_csv/other"); err != nil {
-		t.Fatalf("select other branch pill: %v", err)
-	}
+	clickUI(t, tt, "改动")
+	clickUI(t, tt, "切换分支 Diff swarm/task_csv/other")
 	waitUI(t, tt, "fallback verification and submit jump buttons rendered for other", func() bool {
 		return tt.HasText("验证失败 · @verifier") && tt.HasText("查看验收 #15") && tt.HasText("查看送验 #14")
 	})
-	if err := tt.Click("查看送验 #14"); err != nil {
-		t.Fatalf("click fallback 查看送验 #14: %v", err)
-	}
+	clickUI(t, tt, "查看送验 #14")
 	waitUI(t, tt, "fallback jump switched to Board and highlighted #14", func() bool {
 		return wb.sideTab == sideTabBoard && wb.highlightedBoardSeq == 14 && wb.jumpBoardSeq == 0
 	})
@@ -2931,29 +2536,21 @@ func TestMemberRuntimeStateDisplay(t *testing.T) {
 	daemon.snapshots["task_csv"] = snap
 	daemon.mu.Unlock()
 
-	cli := newDaemonClient(daemon.sockPath)
-	wb := NewWorkbench(cli, "", "")
-	defer wb.DetachPTY()
+	wb := newTestWorkbench(t, newTestDaemonClient(t, daemon.sockPath), "", "")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatalf("RefreshAll failed: %v", err)
-	}
+	refreshWorkbenchUI(t, ctx, wb)
 
 	tt := ui.NewTester(wb.View, 1380, 800)
-	if err := tt.Click("Members"); err != nil {
-		t.Fatalf("open Members tab: %v", err)
-	}
+	clickUI(t, tt, "Members")
 	wantClock := actTime.Local().Format("15:04:05")
 	waitUI(t, tt, "member row shows identity, status, and WaitingOn", func() bool {
 		return tt.HasText("@fixer") &&
 			tt.HasText("等待 @verifier")
 	})
 
-	if err := tt.Click("成员 @fixer task_csv"); err != nil {
-		t.Fatalf("open fixer worker console: %v", err)
-	}
+	clickUI(t, tt, "成员 @fixer task_csv")
 	waitUI(t, tt, "worker console shows runtime summary and collapsible details", func() bool {
 		return wb.focusedWorkerID == "w_fixer" &&
 			tt.HasText("待验收送验 #2") &&
@@ -2962,9 +2559,7 @@ func TestMemberRuntimeStateDisplay(t *testing.T) {
 	if tt.HasText("游标 5/4") {
 		t.Fatalf("expected 游标 5/4 to be collapsed under 运行详情 initially")
 	}
-	if err := tt.Click("运行详情"); err != nil {
-		t.Fatalf("expand 运行详情 in worker console: %v", err)
-	}
+	clickUI(t, tt, "运行详情")
 	tt.Advance(250 * time.Millisecond)
 	waitUI(t, tt, "worker console shows expanded runtime state details", func() bool {
 		return tt.HasText("游标 5/4") &&
@@ -2972,9 +2567,7 @@ func TestMemberRuntimeStateDisplay(t *testing.T) {
 			tt.HasText("最近活动: "+wantClock)
 	})
 
-	if err := tt.Click("待验收送验 #2"); err != nil {
-		t.Fatalf("click 待验收送验 #2: %v", err)
-	}
+	clickUI(t, tt, "待验收送验 #2")
 	waitUI(t, tt, "console submit link jumps to #2 on Board", func() bool {
 		return wb.sideTab == sideTabBoard && wb.highlightedBoardSeq == 2
 	})

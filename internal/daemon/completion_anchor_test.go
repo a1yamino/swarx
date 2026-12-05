@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestDaemonLeadCompletionChecksSubmissionAnchor(t *testing.T) {
@@ -16,32 +17,24 @@ func TestDaemonLeadCompletionChecksSubmissionAnchor(t *testing.T) {
 			ctx := context.Background()
 			_, lead, repoDir := startTestDaemon(t, nil)
 			initGitRepo(t, repoDir)
-			if err := os.WriteFile(filepath.Join(repoDir, "value.go"), []byte("package demo\nconst Version = 0\n"), 0o644); err != nil {
-				t.Fatal(err)
-			}
+			testutil.NoError(t, os.WriteFile(filepath.Join(repoDir, "value.go"), []byte("package demo\nconst Version = 0\n"), 0o644))
 			runGitInDir(t, repoDir, "add", "value.go")
 			runGitInDir(t, repoDir, "commit", "-m", "track test source")
 			task, err := lead.CreateTask(ctx, protocol.CreateTaskRequest{
 				WorkspacePath: repoDir, Title: "Lead acceptance", Goal: "Accept only the reviewed source version",
 				LeadAgent: protocol.AgentAntigravity, WorktreeMode: mode,
 			})
-			if err != nil {
-				t.Fatal(err)
-			}
+			testutil.NoError(t, err)
 			taskID := task.Task.ID
 			fixer, err := lead.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
 				Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "Update tracked source",
 				VerifyPaths: []string{"value.go"},
 			})
-			if err != nil {
-				t.Fatal(err)
-			}
+			testutil.NoError(t, err)
 			deadline := time.Now().Add(2 * time.Second)
 			for {
 				snap, err := lead.GetTask(ctx, taskID)
-				if err != nil {
-					t.Fatal(err)
-				}
+				testutil.NoError(t, err)
 				if snap.Workers[0].Status == protocol.WorkerIdle {
 					break
 				}
@@ -53,9 +46,7 @@ func TestDaemonLeadCompletionChecksSubmissionAnchor(t *testing.T) {
 			source := filepath.Join(fixer.Worker.WorktreePath, "value.go")
 			writeSource := func(contents string) {
 				t.Helper()
-				if err := os.WriteFile(source, []byte(contents), 0o644); err != nil {
-					t.Fatal(err)
-				}
+				testutil.NoError(t, os.WriteFile(source, []byte(contents), 0o644))
 			}
 			submit := func() *protocol.SubmitVerifyResponse {
 				t.Helper()
@@ -79,9 +70,7 @@ func TestDaemonLeadCompletionChecksSubmissionAnchor(t *testing.T) {
 			}
 			second := submit()
 			if mode == protocol.WorktreeOff {
-				if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# unrelated change\n"), 0o644); err != nil {
-					t.Fatal(err)
-				}
+				testutil.NoError(t, os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# unrelated change\n"), 0o644))
 			}
 			accept.AcceptSubmits = []int64{second.Post.Seq}
 			if completed, err := lead.CompleteTask(ctx, taskID, accept); err != nil || completed.Status != protocol.TaskCompleted {

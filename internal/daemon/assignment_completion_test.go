@@ -9,6 +9,7 @@ import (
 
 	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestAssignmentRequiresItsOwnDeliveryAndReview(t *testing.T) {
@@ -16,16 +17,12 @@ func TestAssignmentRequiresItsOwnDeliveryAndReview(t *testing.T) {
 	srv, lead, root := startTestDaemon(t, nil)
 	initGitRepo(t, root)
 	task, err := lead.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: root, Title: "Reassign research members", LeadAgent: "agy", WorktreeMode: protocol.WorktreeOff})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	id := task.Task.ID
 	spawn := func(name string) *client.Client {
 		t.Helper()
 		member, err := lead.SpawnWorker(ctx, id, protocol.SpawnWorkerRequest{Name: name, ProfileID: "self", VerifyPaths: []string{"original-scope.txt"}})
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		token, ok := srv.Coordinator().WorkerToken(member.Worker.ID)
 		if !ok {
 			t.Fatal("missing worker token")
@@ -38,9 +35,7 @@ func TestAssignmentRequiresItsOwnDeliveryAndReview(t *testing.T) {
 	assign := func(name string, kind protocol.AssignmentType) int64 {
 		t.Helper()
 		r, err := lead.PostMessage(ctx, id, protocol.PostMessageRequest{Kind: protocol.PostAssignment, AssignmentType: kind, Recipients: []string{name}, Body: "Implement or review the new CLI output"})
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		return r.Post.Seq
 	}
 	writeSeq := assign("writer", protocol.AssignmentImplementation)
@@ -75,13 +70,9 @@ func TestAssignmentRequiresItsOwnDeliveryAndReview(t *testing.T) {
 	if _, err := submit(reviewSeq); !protocol.IsCode(err, protocol.ErrConflict) {
 		t.Fatalf("unrelated delivery accepted: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "new-cli-output.txt"), []byte("first"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(filepath.Join(root, "new-cli-output.txt"), []byte("first"), 0644))
 	sub, err := submit(writeSeq)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	snap, err := lead.GetTask(ctx, id)
 	if err != nil || len(snap.PendingAssignments) != 1 || snap.PendingAssignments[0].Seq != reviewSeq {
 		t.Fatalf("wrong outstanding work: %+v %v", snap, err)
@@ -90,9 +81,7 @@ func TestAssignmentRequiresItsOwnDeliveryAndReview(t *testing.T) {
 	reminders := func() []protocol.BoardPost {
 		t.Helper()
 		history, err := lead.ListBoard(ctx, id, client.ListBoardOptions{SinceSeq: reviewSeq})
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		var out []protocol.BoardPost
 		for _, p := range history.Posts {
 			if p.Kind == protocol.PostMonitorPing && p.Metadata["assignment_seq"] == float64(reviewSeq) && len(p.Recipients) == 1 && p.Recipients[0] == "reviewer" {
@@ -122,9 +111,7 @@ func TestAssignmentRequiresItsOwnDeliveryAndReview(t *testing.T) {
 	}
 	reviewVersion = refresh(1)
 	report(protocol.VerifyPass, "Confirmed output on empty input")
-	if err := os.WriteFile(filepath.Join(root, "new-cli-output.txt"), []byte("revised"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(filepath.Join(root, "new-cli-output.txt"), []byte("revised"), 0644))
 	if _, err := lead.CompleteTask(ctx, id, accept); !protocol.IsCode(err, protocol.ErrSHADrift) {
 		t.Fatalf("expected submission drift: %v", err)
 	}
@@ -132,9 +119,7 @@ func TestAssignmentRequiresItsOwnDeliveryAndReview(t *testing.T) {
 		t.Fatal("stale implementation submission caused a recheck of the wrong candidate")
 	}
 	sub, err = submit(writeSeq)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	accept.AcceptSubmits = []int64{sub.Post.Seq}
 	reviewVersion = refresh(2)
 	blocked(accept, "outstanding assignments")
@@ -142,13 +127,9 @@ func TestAssignmentRequiresItsOwnDeliveryAndReview(t *testing.T) {
 		t.Fatal("duplicate notice for the same version")
 	}
 	// The same pass must trigger another notice when the candidate changes again.
-	if err := os.WriteFile(filepath.Join(root, "new-cli-output.txt"), []byte("final"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(filepath.Join(root, "new-cli-output.txt"), []byte("final"), 0644))
 	sub, err = submit(writeSeq)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	accept.AcceptSubmits = []int64{sub.Post.Seq}
 	reviewVersion = refresh(3)
 	report(protocol.VerifyFail, "Revised output still needs a heading")
@@ -165,13 +146,9 @@ func waitForIdleAfterPost(t *testing.T, srv *Server, id, name string, seq int64)
 	deadline := time.Now().Add(4 * time.Second)
 	for {
 		cursor, err := srv.store.GetMemberCursor(ctx, id, name)
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		w, err := srv.store.GetWorkerByName(ctx, id, name)
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		if cursor.LastProcessedSeq >= seq && w.Status == protocol.WorkerIdle {
 			return
 		}

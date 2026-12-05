@@ -66,12 +66,7 @@ type TransportFactory func(ctx context.Context, spec SessionSpec) (Transport, er
 
 // MCPServerConfig describes a stdio MCP server injected into a worker session
 // via ACP `NewSessionRequest.McpServers` / `LoadSessionRequest.McpServers`.
-type MCPServerConfig struct {
-	Name    string            `json:"name"`
-	Command string            `json:"command"`
-	Args    []string          `json:"args,omitempty"`
-	Env     map[string]string `json:"env,omitempty"`
-}
+type MCPServerConfig = protocol.MCPServerConfig
 
 // SessionSpec configures how a worker session is opened or resumed.
 type SessionSpec struct {

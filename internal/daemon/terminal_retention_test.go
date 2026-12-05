@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestTerminalRetentionLegacyParameterAndRetry(t *testing.T) {
@@ -21,9 +22,7 @@ func TestTerminalRetentionLegacyParameterAndRetry(t *testing.T) {
 		StateDir: dir, SocketPath: filepath.Join(dir, "d.sock"), HolderExecutable: "/unused",
 		Runtime: noopRuntime{}, MonitorInterval: -1, DisableGlobalConfig: true,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
 	call := func(method, path, body string, status int) protocol.AgentTab {
 		t.Helper()
@@ -34,9 +33,7 @@ func TestTerminalRetentionLegacyParameterAndRetry(t *testing.T) {
 		}
 		var tab protocol.AgentTab
 		if status < 300 {
-			if err := json.Unmarshal(resp.Body.Bytes(), &tab); err != nil {
-				t.Fatal(err)
-			}
+			testutil.NoError(t, json.Unmarshal(resp.Body.Bytes(), &tab))
 		}
 		return tab
 	}
@@ -49,9 +46,7 @@ func TestTerminalRetentionLegacyParameterAndRetry(t *testing.T) {
 	instance, err := srv.store.CreatePTYSession(ctx, protocol.PTYSession{
 		WorkspaceID: tab.WorkspaceID, TabID: tab.ID, Command: "/bin/sh", Cwd: dir, Status: protocol.PTYLost,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	if _, err := srv.store.SetStartedTabPTY(ctx, tab.ID, instance); err != nil {
 		t.Fatal(err)
 	}
@@ -83,9 +78,7 @@ func TestDirectPTYGetsStableTabAndBusyRemovalPreservesProcess(t *testing.T) {
 	started, err := cli.CreatePTYSession(ctx, protocol.CreatePTYRequest{
 		Cwd: root, Command: "/bin/sh", Args: []string{"-c", "read answer"},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	id := started.Session.ID
 	tabID := started.Session.TabID
 	if tabID == "" {
@@ -106,9 +99,7 @@ func TestDirectPTYGetsStableTabAndBusyRemovalPreservesProcess(t *testing.T) {
 	if err != nil || ended.TerminalStatus != protocol.PTYExited {
 		t.Fatalf("explicit end: %+v (%v)", ended, err)
 	}
-	if err := cli.DeleteAgentTab(ctx, tabID); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, cli.DeleteAgentTab(ctx, tabID))
 }
 
 func TestCompetingDaemonCannotOpenOrMigrateDatabase(t *testing.T) {

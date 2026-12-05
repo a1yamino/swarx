@@ -149,14 +149,11 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rawSegs := strings.Split(rel, "/")
-	segs := make([]string, 0, len(rawSegs))
-	for _, seg := range rawSegs {
-		unesc, err := url.PathUnescape(seg)
-		if err != nil {
-			unesc = seg
+	segs := strings.Split(rel, "/")
+	for i, seg := range segs {
+		if decoded, err := url.PathUnescape(seg); err == nil {
+			segs[i] = decoded
 		}
-		segs = append(segs, unesc)
 	}
 
 	taskID := strings.TrimSpace(segs[0])
@@ -307,11 +304,7 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var req protocol.SubmitVerifyRequest
-		if err := decodeJSONBody(r, &req, false); err != nil {
-			writeError(w, err)
-			return
-		}
-		if workerID, isWorker, err := s.authenticateWorkerRequest(r, taskID); err != nil {
+		if workerID, isWorker, err := s.readTaskPost(r, taskID, &req); err != nil {
 			writeError(w, err)
 			return
 		} else if isWorker {
@@ -349,11 +342,7 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var req protocol.ReportVerifyRequest
-		if err := decodeJSONBody(r, &req, false); err != nil {
-			writeError(w, err)
-			return
-		}
-		if workerID, isWorker, err := s.authenticateWorkerRequest(r, taskID); err != nil {
+		if workerID, isWorker, err := s.readTaskPost(r, taskID, &req); err != nil {
 			writeError(w, err)
 			return
 		} else if isWorker {
@@ -370,11 +359,7 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var req protocol.AskLeadRequest
-		if err := decodeJSONBody(r, &req, false); err != nil {
-			writeError(w, err)
-			return
-		}
-		if workerID, isWorker, err := s.authenticateWorkerRequest(r, taskID); err != nil {
+		if workerID, isWorker, err := s.readTaskPost(r, taskID, &req); err != nil {
 			writeError(w, err)
 			return
 		} else if isWorker {
@@ -452,13 +437,7 @@ func (s *Server) handleTaskWorkers(w http.ResponseWriter, r *http.Request, taskI
 		if !requireMethod(w, r, http.MethodPost) {
 			return
 		}
-		var req protocol.SpawnWorkerRequest
-		if err := decodeJSONBody(r, &req, false); err != nil {
-			writeError(w, err)
-			return
-		}
-		resp, err := s.coord.SpawnWorker(r.Context(), taskID, req)
-		writeJSONResult(w, http.StatusCreated, resp, err)
+		serveTaskJSON(w, r, http.StatusCreated, taskID, false, s.coord.SpawnWorker)
 		return
 	}
 
@@ -474,31 +453,13 @@ func (s *Server) handleTaskWorkers(w http.ResponseWriter, r *http.Request, taskI
 
 	switch op {
 	case "stop":
-		var req protocol.StopWorkerRequest
-		if err := decodeJSONBody(r, &req, true); err != nil {
-			writeError(w, err)
-			return
-		}
-		resp, err := s.coord.StopWorker(r.Context(), taskID, workerID, req)
-		writeJSONResult(w, http.StatusOK, resp, err)
+		serveTaskResourceJSON(w, r, taskID, workerID, true, s.coord.StopWorker)
 
 	case "retry":
-		var req protocol.RetryWorkerRequest
-		if err := decodeJSONBody(r, &req, true); err != nil {
-			writeError(w, err)
-			return
-		}
-		resp, err := s.coord.RetryWorker(r.Context(), taskID, workerID, req)
-		writeJSONResult(w, http.StatusOK, resp, err)
+		serveTaskResourceJSON(w, r, taskID, workerID, true, s.coord.RetryWorker)
 
 	case "switch-profile":
-		var req protocol.SwitchProfileRequest
-		if err := decodeJSONBody(r, &req, false); err != nil {
-			writeError(w, err)
-			return
-		}
-		resp, err := s.coord.SwitchWorkerProfile(r.Context(), taskID, workerID, req)
-		writeJSONResult(w, http.StatusOK, resp, err)
+		serveTaskResourceJSON(w, r, taskID, workerID, false, s.coord.SwitchWorkerProfile)
 
 	default:
 		http.NotFound(w, r)
@@ -574,19 +535,11 @@ func (s *Server) handleTaskBoard(w http.ResponseWriter, r *http.Request, taskID 
 		} else {
 			resp, err = s.coord.ListBoard(r.Context(), taskID, sinceSeq, limit, memberID)
 		}
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, resp)
+		writeJSONResult(w, http.StatusOK, resp, err)
 
 	case http.MethodPost:
 		var req protocol.PostMessageRequest
-		if err := decodeJSONBody(r, &req, false); err != nil {
-			writeError(w, err)
-			return
-		}
-		if workerID, isWorker, err := s.authenticateWorkerRequest(r, taskID); err != nil {
+		if workerID, isWorker, err := s.readTaskPost(r, taskID, &req); err != nil {
 			writeError(w, err)
 			return
 		} else if isWorker {
@@ -627,14 +580,7 @@ func (s *Server) handleTaskPermissions(w http.ResponseWriter, r *http.Request, t
 		if !requireMethod(w, r, http.MethodPost) {
 			return
 		}
-		permID := strings.TrimSpace(rest[0])
-		var req protocol.ApprovePermissionRequest
-		if err := decodeJSONBody(r, &req, false); err != nil {
-			writeError(w, err)
-			return
-		}
-		resp, err := s.coord.ApprovePermission(r.Context(), taskID, permID, req)
-		writeJSONResult(w, http.StatusOK, resp, err)
+		serveTaskResourceJSON(w, r, taskID, strings.TrimSpace(rest[0]), false, s.coord.ApprovePermission)
 		return
 	}
 
@@ -834,6 +780,14 @@ func (s *Server) rejectIfWorkerRequest(r *http.Request) error {
 	return nil
 }
 
+// Task posts decode the payload before checking the optional worker credentials.
+func (s *Server) readTaskPost(r *http.Request, taskID string, req any) (string, bool, error) {
+	if err := decodeJSONBody(r, req, false); err != nil {
+		return "", false, err
+	}
+	return s.authenticateWorkerRequest(r, taskID)
+}
+
 func (s *Server) authenticateWorkerRequest(r *http.Request, taskID string) (string, bool, error) {
 	workerID, token, isWorker := extractWorkerAuth(r)
 	if !isWorker {
@@ -899,27 +853,37 @@ func (s *Server) requireUserMethod(w http.ResponseWriter, r *http.Request, metho
 func userJSONPost[Req, Resp any](s *Server, allowEmpty bool, action func(context.Context, Req) (Resp, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.requireUserMethod(w, r, http.MethodPost) {
-			serveJSON(w, r, allowEmpty, action)
+			serveJSON(w, r, http.StatusOK, allowEmpty, action)
 		}
 	}
 }
 
 func serveUserTaskPost[Req, Resp any](s *Server, w http.ResponseWriter, r *http.Request, taskID string, allowEmpty bool, action func(context.Context, string, Req) (Resp, error)) {
 	if s.requireUserMethod(w, r, http.MethodPost) {
-		serveJSON(w, r, allowEmpty, func(ctx context.Context, req Req) (Resp, error) {
-			return action(ctx, taskID, req)
-		})
+		serveTaskJSON(w, r, http.StatusOK, taskID, allowEmpty, action)
 	}
 }
 
-func serveJSON[Req, Resp any](w http.ResponseWriter, r *http.Request, allowEmpty bool, action func(context.Context, Req) (Resp, error)) {
+func serveTaskJSON[Req, Resp any](w http.ResponseWriter, r *http.Request, status int, taskID string, allowEmpty bool, action func(context.Context, string, Req) (Resp, error)) {
+	serveJSON(w, r, status, allowEmpty, func(ctx context.Context, req Req) (Resp, error) {
+		return action(ctx, taskID, req)
+	})
+}
+
+func serveTaskResourceJSON[Req, Resp any](w http.ResponseWriter, r *http.Request, taskID, resourceID string, allowEmpty bool, action func(context.Context, string, string, Req) (Resp, error)) {
+	serveJSON(w, r, http.StatusOK, allowEmpty, func(ctx context.Context, req Req) (Resp, error) {
+		return action(ctx, taskID, resourceID, req)
+	})
+}
+
+func serveJSON[Req, Resp any](w http.ResponseWriter, r *http.Request, status int, allowEmpty bool, action func(context.Context, Req) (Resp, error)) {
 	var req Req
 	if err := decodeJSONBody(r, &req, allowEmpty); err != nil {
 		writeError(w, err)
 		return
 	}
 	resp, err := action(r.Context(), req)
-	writeJSONResult(w, http.StatusOK, resp, err)
+	writeJSONResult(w, status, resp, err)
 }
 
 func writeJSONResult(w http.ResponseWriter, status int, result any, err error) {

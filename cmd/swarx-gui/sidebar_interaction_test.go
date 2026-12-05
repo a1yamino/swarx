@@ -12,11 +12,9 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/a1yamino/swarx/internal/client"
-	"github.com/a1yamino/swarx/internal/daemon"
 	"github.com/a1yamino/swarx/internal/protocol"
 	"github.com/a1yamino/swarx/internal/ptyhost"
-	"github.com/a1yamino/swarx/internal/store"
-	"github.com/a1yamino/swarx/internal/swarm"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestPureAgentTabRailAttachmentAndDecoupledSwarmSwitcher(t *testing.T) {
@@ -33,9 +31,7 @@ func TestPureAgentTabRailAttachmentAndDecoupledSwarmSwitcher(t *testing.T) {
 		Cols:        80,
 		Rows:        24,
 	})
-	if err != nil {
-		t.Fatalf("start pure tab PTY: %v", err)
-	}
+	testutil.NoError(t, err, "start pure tab PTY")
 	_ = hostedPTY
 
 	daemon.mu.Lock()
@@ -87,14 +83,7 @@ func TestPureAgentTabRailAttachmentAndDecoupledSwarmSwitcher(t *testing.T) {
 	}
 	daemon.mu.Unlock()
 
-	cli := newDaemonClient(daemon.sockPath)
-	wb := NewWorkbench(cli, wsDir, "/bin/sh")
-	defer wb.DetachPTY()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatalf("RefreshAll: %v", err)
-	}
+	wb := loadWorkbenchFixture(t, daemon, wsDir, "/bin/sh")
 	wb.selectTab("tab_pure")
 
 	tt := ui.NewTester(wb.View, 1380, 820)
@@ -109,17 +98,13 @@ func TestPureAgentTabRailAttachmentAndDecoupledSwarmSwitcher(t *testing.T) {
 	origSession := wb.uiSessionID
 
 	// Expanding the right Swarm inspector on an unbound tab displays the project switcher.
-	if err := tt.Click("协作"); err != nil {
-		t.Fatalf("open collaboration: %v", err)
-	}
+	clickUI(t, tt, "协作")
 	waitUI(t, tt, "decoupled swarm switcher rendered", func() bool {
 		return wb.shouldShowInspector() && tt.HasText("项目协作切换") && tt.HasText("历史协作 Beta")
 	})
 
 	// Switch inspector to Alpha while keeping the pure AgentTab PTY uninterrupted.
-	if err := tt.Click("查看协作 历史协作 Alpha"); err != nil {
-		t.Fatalf("click Alpha switcher pill: %v", err)
-	}
+	clickUI(t, tt, "查看协作 历史协作 Alpha")
 	waitUI(t, tt, "inspector displays Alpha while active tab and PTY stay unchanged", func() bool {
 		return wb.uiTaskID == "task_hist_1" &&
 			wb.uiActiveTabID == "tab_pure" &&
@@ -141,32 +126,16 @@ func TestCreatingConversationFromStandaloneTabKeepsExactSelection(t *testing.T) 
 		tab, err := cli.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{
 			WorkspacePath: workspace, Cwd: workspace, Title: title, Provider: "shell", ActiveTaskID: taskID,
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		pty, err := cli.CreatePTYSession(ctx, protocol.CreatePTYRequest{
 			WorkspacePath: workspace, Cwd: workspace, TabID: tab.ID, TaskID: taskID, Command: "/bin/cat",
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		return *tab, pty.Session.ID
 	}
 	standalone, standalonePTY := makeTab("普通终端", "")
-	wb := NewWorkbench(cli, workspace, "/bin/sh")
-	defer wb.DetachPTY()
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
-	streamDone := make(chan struct{})
-	go func() {
-		defer close(streamDone)
-		wb.RunEventLoop(ctx)
-	}()
-	defer func() {
-		cancel()
-		<-streamDone
-	}()
+	wb := loadTestWorkbench(t, ctx, cli, workspace, "/bin/sh")
+	startTestWorkbenchEvents(t, ctx, wb)
 	view := ui.NewTester(wb.View, 1380, 800)
 	waitUI(t, view, "the standalone tab is selected and attached", func() bool {
 		return wb.uiActiveTabID == standalone.ID && wb.uiTaskID == "" && wb.uiSessionID == standalonePTY
@@ -175,9 +144,7 @@ func TestCreatingConversationFromStandaloneTabKeepsExactSelection(t *testing.T) 
 	waitUI(t, view, "the conversation form is ready", func() bool {
 		return wb.page == pageNewTask && view.HasText("开始对话")
 	})
-	if err := view.Click("开始对话"); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, view.Click("开始对话"))
 	waitUI(t, view, "the newly created conversation owns the selection and terminal", func() bool {
 		return wb.page == pageWorkbench && wb.uiTaskID != "" && wb.uiActiveTabID != standalone.ID &&
 			wb.uiSessionID != "" && wb.uiSessionID != standalonePTY
@@ -198,16 +165,12 @@ func TestCreatingConversationFromStandaloneTabKeepsExactSelection(t *testing.T) 
 	waitUI(t, view, "the neighbor's events do not replace the selected terminal", func() bool {
 		return view.HasText(neighbor.Title) && wb.uiActiveTabID == conversationTabID && wb.uiSessionID == conversationPTY
 	})
-	if err := view.Click(neighbor.Title); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, view.Click(neighbor.Title))
 	waitUI(t, view, "clicking the neighbor selects its exact instance", func() bool {
 		return wb.uiActiveTabID == neighbor.ID && wb.uiTaskID == taskID && wb.uiSessionID == neighborPTY
 	})
 	wb.selectTask(taskID)
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
+	refreshWorkbenchUI(t, ctx, wb)
 	view.Frame()
 	if wb.uiActiveTabID != neighbor.ID || wb.uiSessionID != neighborPTY {
 		t.Fatalf("refresh replaced selected tab or instance: %q %q", wb.uiActiveTabID, wb.uiSessionID)
@@ -218,17 +181,13 @@ func TestCreatingConversationFromStandaloneTabKeepsExactSelection(t *testing.T) 
 	waitUI(t, view, "an ended tab does not attach to an active neighbor on the same task", func() bool {
 		return wb.uiActiveTabID == neighbor.ID && wb.uiSessionID == "" && wb.uiTerm == nil
 	})
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
+	refreshWorkbenchUI(t, ctx, wb)
 	view.Frame()
 	if wb.uiActiveTabID != neighbor.ID || wb.uiTerm != nil {
 		t.Fatalf("refresh rebound the ended tab to a live PTY: %q %q", wb.uiActiveTabID, wb.uiSessionID)
 	}
 	remaining, err := cli.ListPTYSessions(ctx, client.ListPTYFilter{TaskID: taskID})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	for _, session := range remaining.Sessions {
 		if session.Status == protocol.PTYRunning && session.ID != conversationPTY {
 			t.Fatalf("selection or refresh started a new instance: %+v", remaining.Sessions)
@@ -238,24 +197,16 @@ func TestCreatingConversationFromStandaloneTabKeepsExactSelection(t *testing.T) 
 
 func TestWorktreeProjectRailActions(t *testing.T) {
 	ctx := context.Background()
-	state, err := os.MkdirTemp("/tmp", "swarx-rail-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(state) })
+	state := testutil.ShortTempDir(t, "swarx-rail-")
 	dirs, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	mainPath := filepath.Join(dirs, "canonical-project")
 	worktreePath := filepath.Join(dirs, "first-linked-checkout")
 	secondPath := filepath.Join(dirs, "second-linked-checkout")
 	historyPath := filepath.Join(dirs, "history-linked-checkout")
 	otherPath := filepath.Join(dirs, "unrelated-project")
 	for _, path := range []string{mainPath, otherPath} {
-		if err := os.Mkdir(path, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, os.Mkdir(path, 0o755))
 	}
 	git := func(args ...string) {
 		t.Helper()
@@ -271,75 +222,38 @@ func TestWorktreeProjectRailActions(t *testing.T) {
 	git("worktree", "add", "--quiet", "--detach", secondPath)
 	git("worktree", "add", "--quiet", "--detach", historyPath)
 
-	st, err := store.Open(ctx, filepath.Join(state, "db.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-	coord, err := swarm.New(swarm.Config{
-		Store: st, MonitorInterval: -1, DisableGlobalConfig: true,
-		LookPath: func(string) (string, error) { return "", exec.ErrNotFound },
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = coord.Close() })
-	srv, err := daemon.NewServer(daemon.Config{SocketPath: filepath.Join(state, "d.sock"), StateDir: state, Coordinator: coord})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := srv.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = srv.Shutdown(ctx) })
-	cli := newDaemonClient(srv.SocketPath())
+	cli := startStoredWorkbenchDaemon(t, ctx, state, func(string) (string, error) { return "", exec.ErrNotFound })
+
 	createTask := func(path, title string) protocol.Task {
 		t.Helper()
 		resp, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: path, Title: title, LeadAgent: "shell"})
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		return resp.Task
 	}
 	other := createTask(otherPath, "Unrelated shell task")
 	linked := createTask(worktreePath, "Linked shell task")
 	archived := createTask(secondPath, "Archived linked task")
-	if err := cli.SetTaskArchived(ctx, archived.ID, true); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, cli.SetTaskArchived(ctx, archived.ID, true))
 	tab, err := cli.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{
 		WorkspacePath: secondPath, Cwd: secondPath, Title: "Linked session tab", Provider: "shell", ResumeArgv: []string{"/bin/sh"},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	listed, err := cli.ListTasks(ctx, client.ListTasksFilter{IncludeWorkspaces: true})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	for _, ws := range listed.Workspaces {
 		if ws.RootPath == mainPath {
 			t.Fatalf("fixture registered a workspace at the main checkout: %+v", ws)
 		}
 	}
 
-	wb := NewWorkbench(cli, otherPath, "/bin/sh")
-	t.Cleanup(wb.DetachPTY)
+	wb := newTestWorkbench(t, cli, otherPath, "/bin/sh")
 	wb.nativeHistLoaded = true
 	wb.nativeHistAt = time.Now()
 	wb.nativeHistory = []nativeSessionEntry{{
 		Source: "shell", SessionID: "linked-history", Title: "Historical worktree tab", WorkspacePath: historyPath, ResumeArgv: []string{"/bin/sh"},
 	}}
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
+	refreshWorkbenchUI(t, ctx, wb)
 	tester := ui.NewTester(wb.View, 1380, 800)
-	click := func(label string) {
-		t.Helper()
-		if err := tester.Click(label); err != nil {
-			t.Fatalf("click %q: %v (visible %q)", label, err, tester.Texts())
-		}
-	}
 	visible := func(label string) bool {
 		_, ok := tester.AccessByRole(ui.RoleButton, label)
 		return ok
@@ -348,14 +262,14 @@ func TestWorktreeProjectRailActions(t *testing.T) {
 		return visible("折叠项目 "+mainPath) && visible(linked.Title) && visible(tab.Title) && visible(other.Title) &&
 			!visible("折叠项目 "+worktreePath) && !visible("折叠项目 "+secondPath)
 	})
-	click("折叠项目 " + mainPath)
+	clickUI(t, tester, "折叠项目 "+mainPath)
 	waitUI(t, tester, "all linked rows hidden by the project header", func() bool {
 		return visible("展开项目 "+mainPath) && !visible(linked.Title) && !visible(tab.Title) && visible(other.Title)
 	})
 	tester.Key(ui.Cmd, ui.Key1)
 	waitUI(t, tester, "number shortcut skips the folded project", func() bool { return wb.uiTaskID == other.ID })
 	tester.Key(ui.Cmd, ui.KeyK)
-	click("执行 " + archived.Title)
+	clickUI(t, tester, "执行 "+archived.Title)
 	waitUI(t, tester, "command palette reveals the archived row in its project", func() bool {
 		return wb.uiTaskID == archived.ID && visible("折叠项目 "+mainPath) && visible(archived.Title)
 	})
@@ -364,80 +278,62 @@ func TestWorktreeProjectRailActions(t *testing.T) {
 		t.Helper()
 		waitUI(t, tester, "attached terminal", func() bool { return wb.uiSessionID != "" && wb.uiTerm != nil })
 		session, err := cli.GetPTYSession(ctx, wb.uiSessionID)
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		if session.Cwd != want {
 			t.Fatalf("terminal started in %q, want %q", session.Cwd, want)
 		}
-		if err := cli.DeletePTYSession(ctx, session.ID); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, cli.DeletePTYSession(ctx, session.ID))
 	}
-	click(linked.Title)
+	clickUI(t, tester, linked.Title)
 	waitUI(t, tester, "worktree conversation selected", func() bool { return wb.uiTaskID == linked.ID })
-	click("打开终端")
+	clickUI(t, tester, "打开终端")
 	checkTerminalDir(worktreePath)
-	click(tab.Title)
+	clickUI(t, tester, tab.Title)
 	waitUI(t, tester, "worktree tab selected", func() bool { return wb.uiActiveTabID == tab.ID })
-	click("恢复会话")
+	clickUI(t, tester, "恢复会话")
 	checkTerminalDir(secondPath)
 	tester.Key(ui.Cmd, ui.KeyK)
-	click("执行 Historical worktree tab")
+	clickUI(t, tester, "执行 Historical worktree tab")
 	waitUI(t, tester, "history creates a tab in a previously unregistered checkout", func() bool {
 		return visible("Historical worktree tab") && wb.uiActiveTabID != "" && wb.uiActiveTabID != tab.ID
 	})
 	checkTerminalDir(historyPath)
 
-	click("在项目新建终端 " + mainPath)
+	clickUI(t, tester, "在项目新建终端 "+mainPath)
 	waitUI(t, tester, "project plus selects a new standalone shell in the main checkout", func() bool {
 		active := wb.activeAgentTab()
 		return wb.page == pageWorkbench && wb.uiTaskID == "" && active != nil && active.Title == "Shell" && active.Cwd == mainPath
 	})
 	checkTerminalDir(mainPath)
-	click("折叠项目 " + mainPath)
+	clickUI(t, tester, "折叠项目 "+mainPath)
 	waitUI(t, tester, "new tab is already part of the existing group", func() bool {
 		return visible("展开项目 "+mainPath) && !visible("Shell") && !visible(tab.Title) && !visible("Historical worktree tab") && visible(other.Title)
 	})
 	unrelatedTab, err := cli.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{
 		WorkspacePath: otherPath, Cwd: otherPath, Title: "Unrelated tab", Provider: "shell",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	observer := NewWorkbench(cli, otherPath, "/bin/sh")
-	t.Cleanup(observer.DetachPTY)
-	if err := observer.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
+	observer := loadTestWorkbench(t, ctx, cli, otherPath, "/bin/sh")
 	observerUI := ui.NewTester(observer.View, 1380, 800)
-	if err := observerUI.Click(tab.Title); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, observerUI.Click(tab.Title))
 	waitUI(t, observerUI, "observer selected a linked tab before project deletion", func() bool {
 		return observer.uiActiveTabID == tab.ID && observerUI.HasText(unrelatedTab.Title)
 	})
 	eventCtx, cancelEvents := context.WithCancel(ctx)
 	t.Cleanup(cancelEvents)
 	stream, err := cli.SubscribeEvents(eventCtx, client.SubscribeOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	go func() {
 		for ev := range stream.Events() {
 			observer.HandleStreamEvent(eventCtx, ev)
 		}
 	}()
-	if err := tester.RightClick("展开项目 " + mainPath); err != nil {
-		t.Fatal(err)
-	}
-	if err := tester.ChooseMenuItem("删除项目"); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, tester.RightClick("展开项目 "+mainPath))
+	testutil.NoError(t, tester.ChooseMenuItem("删除项目"))
 	waitUI(t, tester, "group-wide deletion confirmation", func() bool {
 		return visible("删除项目") && strings.Contains(wb.confirmDialog.message, "关联工作树")
 	})
-	click("删除项目")
+	clickUI(t, tester, "删除项目")
 	waitUI(t, tester, "deleted project's tasks, workspaces and tabs removed without SSE", func() bool {
 		return !visible("展开项目 "+mainPath) && !visible("折叠项目 "+mainPath) && len(wb.uiWorkspaces) == 1 &&
 			len(wb.uiAgentTabs) == 0 && len(wb.uiTasks) == 1 && wb.uiTaskID == other.ID && visible(other.Title)

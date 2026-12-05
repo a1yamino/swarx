@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -11,14 +12,13 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestFileBrowserNavigation(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join("src", "main.go")
-	if err := os.Mkdir(filepath.Join(root, "src"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.Mkdir(filepath.Join(root, "src"), 0o755))
 	writeBrowserFixture(t, root, path, "package main\n")
 	writeBrowserFixture(t, root, "binary.bin", "\x00\x01")
 	writeBrowserFixture(t, root, "empty.txt", "")
@@ -35,12 +35,6 @@ func TestFileBrowserNavigation(t *testing.T) {
 			w.renderFileBrowser(c, swarxPaletteOf(c))
 		}
 	}, 440, 480)
-	click := func(label string) {
-		t.Helper()
-		if err := tt.Click(label); err != nil {
-			t.Fatal(err)
-		}
-	}
 	available := func(label string) bool {
 		_, ok := tt.Access(label)
 		return ok
@@ -54,12 +48,12 @@ func TestFileBrowserNavigation(t *testing.T) {
 	if _, loaded := w.fileBrowser.directories["src"]; loaded {
 		t.Fatal("the collapsed directory was read before it was expanded")
 	}
-	click("展开目录 src")
+	clickUI(t, tt, "展开目录 src")
 	waitUI(t, tt, "expanded directory", func() bool { return available("预览文件 " + path) })
 	if folder, ok := tt.AccessByRole(ui.RoleDisclosure, "折叠目录 src"); !ok || !folder.Expanded {
 		t.Fatalf("expanded directory state is missing from accessibility: %+v", folder)
 	}
-	click("预览文件 " + path)
+	clickUI(t, tt, "预览文件 "+path)
 	waitUI(t, tt, "read-only text contents", func() bool { return showContent("package main\n") })
 	if lang := w.fileBrowser.preview.editor.Buffer.Language(); lang == nil || lang.Name != "Go" {
 		t.Fatalf("selected Go file uses %v for syntax highlighting", lang)
@@ -73,13 +67,13 @@ func TestFileBrowserNavigation(t *testing.T) {
 	waitUI(t, tt, "reopening Files restores the preview with the latest content", func() bool { return showContent("package reopened\n") })
 
 	writeBrowserFixture(t, root, path, "package refreshed\n")
-	click("刷新文件预览")
+	clickUI(t, tt, "刷新文件预览")
 	waitUI(t, tt, "updated contents", func() bool { return showContent("package refreshed\n") })
-	click("返回文件树")
+	clickUI(t, tt, "返回文件树")
 	waitUI(t, tt, "restored expanded directory shows a new file", func() bool {
 		return available("预览文件 "+path) && available("预览文件 "+filepath.Join("src", "new.go"))
 	})
-	click("折叠目录 src")
+	clickUI(t, tt, "折叠目录 src")
 	if available("预览文件 " + path) {
 		t.Fatal("a file in a collapsed directory remained visible")
 	}
@@ -88,26 +82,28 @@ func TestFileBrowserNavigation(t *testing.T) {
 		{"binary.bin", errWorkspaceFileText.Error()},
 		{"empty.txt", "空文件"},
 	} {
-		click("预览文件 " + fixture.name)
+		clickUI(t, tt, "预览文件 "+fixture.name)
 		waitUI(t, tt, fixture.name, func() bool { return tt.HasText(fixture.message) })
-		click("返回文件树")
+		clickUI(t, tt, "返回文件树")
 	}
-	click("预览文件 large.txt")
+	clickUI(t, tt, "预览文件 large.txt")
 	waitUI(t, tt, "bounded preview of a large text file", func() bool {
 		preview, ok := tt.Access("文件内容 large.txt")
 		return ok && preview.Value == large[:maxWorkspacePreviewBytes] &&
 			tt.HasText(fmt.Sprintf("仅显示文件开头（最多 %d KiB）", maxWorkspacePreviewBytes/1024))
 	})
-	click("返回文件树")
+	clickUI(t, tt, "返回文件树")
 	writeBrowserFixture(t, root, "new.txt", "new file")
-	click("刷新文件树")
+	clickUI(t, tt, "刷新文件树")
 	waitUI(t, tt, "new file after refreshing the tree", func() bool { return available("预览文件 new.txt") })
 }
 
 func TestFileBrowserKeepsLargeDirectoriesNavigable(t *testing.T) {
 	root := t.TempDir()
-	for i := range workspaceDirectoryPageSize + 1 {
-		writeBrowserFixture(t, root, fmt.Sprintf("file-%04d.txt", i), fmt.Sprint(i))
+	names := make([]string, workspaceDirectoryPageSize+1)
+	for i := range names {
+		names[i] = fmt.Sprintf("file-%04d.txt", i)
+		writeBrowserFixture(t, root, names[i], fmt.Sprint(i))
 	}
 	w := NewWorkbench(nil, "", "")
 	workspace := protocol.Workspace{ID: "project", RootPath: root}
@@ -116,25 +112,56 @@ func TestFileBrowserKeepsLargeDirectoriesNavigable(t *testing.T) {
 		w.syncFileBrowser(true, workspace)
 		w.renderFileBrowser(c, swarxPaletteOf(c))
 	}, 440, 360)
-	last := fmt.Sprintf("file-%04d.txt", workspaceDirectoryPageSize)
+	rootDirectory := func() *fileBrowserDirectory { return w.fileBrowser.directories[fileBrowserRoot] }
 	waitUI(t, tt, "the first page of directory entries", func() bool {
-		return tt.HasText("file-0000.txt")
+		dir := rootDirectory()
+		return dir != nil && !dir.loading
 	})
+	first := rootDirectory()
+	testutil.NoError(t, first.err)
+	if !first.listing.Truncated || len(first.listing.Entries) != workspaceDirectoryPageSize {
+		t.Fatalf("expected a truncated first page of %d entries, got %d (truncated=%v)",
+			workspaceDirectoryPageSize, len(first.listing.Entries), first.listing.Truncated)
+	}
+	if name := first.listing.Entries[0].Name; !tt.HasText(name) {
+		t.Fatalf("the first directory entry %q is not visible", name)
+	}
 	if count := len(tt.AccessAll()); count >= workspaceDirectoryPageSize {
 		t.Fatalf("a %d-entry directory created %d accessible elements in one viewport", workspaceDirectoryPageSize, count)
 	}
-	w.fileBrowser.tree.ScrollTo(workspaceDirectoryPageSize, ui.End)
+	listed := make(map[string]bool, len(first.listing.Entries))
+	for _, entry := range first.listing.Entries {
+		listed[entry.Name] = true
+	}
+	missing := slices.IndexFunc(names, func(name string) bool { return !listed[name] })
+	if missing < 0 {
+		t.Fatal("every fixture file already appeared on the first page")
+	}
+	target := names[missing]
+
+	w.fileBrowser.tree.ScrollTo(len(first.listing.Entries), ui.End)
 	tt.Frame()
-	if err := tt.Click("显示更多条目 ."); err != nil {
-		t.Fatal(err)
+	testutil.NoError(t, tt.Click("显示更多条目 ."))
+	waitUI(t, tt, "the expanded directory to finish loading", func() bool {
+		dir := rootDirectory()
+		return dir != nil && !dir.loading && (dir.err != nil || !dir.listing.Truncated)
+	})
+	expanded := rootDirectory()
+	testutil.NoError(t, expanded.err)
+	if expanded.listing.Truncated || len(expanded.listing.Entries) != len(names) {
+		t.Fatalf("expected all %d entries after expanding, got %d (truncated=%v)",
+			len(names), len(expanded.listing.Entries), expanded.listing.Truncated)
 	}
-	waitUI(t, tt, "file past the first page", func() bool { return tt.HasText(last) })
-	if err := tt.Click("预览文件 " + last); err != nil {
-		t.Fatal(err)
+	row := slices.IndexFunc(expanded.listing.Entries, func(entry workspaceFileEntry) bool { return entry.Name == target })
+	if row < 0 {
+		t.Fatalf("expanded directory did not include %q", target)
 	}
+	w.fileBrowser.tree.ScrollTo(row, ui.Center)
+	tt.Frame()
+	testutil.NoError(t, tt.Click("预览文件 "+target))
 	waitUI(t, tt, "preview of a file past the first page", func() bool {
-		preview, ok := tt.Access("文件内容 " + last)
-		return ok && preview.Value == fmt.Sprint(workspaceDirectoryPageSize)
+		preview, ok := tt.Access("文件内容 " + target)
+		return ok && preview.Value == fmt.Sprint(missing)
 	})
 }
 
@@ -198,7 +225,5 @@ func TestFileBrowserDiscardsStaleWorkspacePreview(t *testing.T) {
 
 func writeBrowserFixture(t *testing.T, root, path, contents string) {
 	t.Helper()
-	if err := os.WriteFile(filepath.Join(root, path), []byte(contents), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(filepath.Join(root, path), []byte(contents), 0o644))
 }

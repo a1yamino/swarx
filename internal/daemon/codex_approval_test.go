@@ -13,6 +13,7 @@ import (
 
 	"github.com/a1yamino/swarx/internal/acp"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 	"github.com/a1yamino/swarx/tests/fakeacp"
 )
 
@@ -39,9 +40,7 @@ func TestCodexApprovalPreservesReadOnlyMode(t *testing.T) {
 			return acp.PermissionResolution{Outcome: acp.PermissionCancelled}, nil
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	defer sess.Close()
 	if _, err := sess.Prompt(ctx, "Verify the active session mode"); err != nil {
 		t.Fatal(err)
@@ -66,18 +65,14 @@ func TestDaemonCodexApprovalRouting(t *testing.T) {
 		}),
 	)
 	registry := acp.NewRegistry()
-	if err := registry.Register(driver); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, registry.Register(driver))
 	_, cli, repo := startTestDaemon(t, func(cfg *Config) {
 		cfg.Runtime = nil
 		cfg.ACPPool = acp.NewClientPool(registry)
 		cfg.DisableGlobalConfig = true
 		cfg.WorkerMCPConfig = DefaultWorkerMCPConfig(cfg.SocketPath, "/usr/bin/false")
 	})
-	if err := os.MkdirAll(filepath.Join(repo, ".swarx"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.MkdirAll(filepath.Join(repo, ".swarx"), 0o755))
 	const rules = `rules:
   - id: deny-diff
     action: mcp_tool
@@ -99,23 +94,17 @@ func TestDaemonCodexApprovalRouting(t *testing.T) {
     tool: request_permissions
     verdict: allow
 `
-	if err := os.WriteFile(filepath.Join(repo, ".swarx", "policy.yaml"), []byte(rules), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(filepath.Join(repo, ".swarx", "policy.yaml"), []byte(rules), 0o600))
 	task, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
 		WorkspacePath: repo, Title: "Codex approval routing", Goal: "Check the approval boundary",
 		LeadAgent: protocol.AgentCodex, LeadApprovalMode: protocol.ApprovalAlwaysAllow, WorktreeMode: protocol.WorktreeOff,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	worker, err := cli.SpawnWorker(ctx, task.Task.ID, protocol.SpawnWorkerRequest{
 		Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", ForegroundModel: "gpt-5-codex",
 		Brief: "Exercise the worker approval boundary", Worktree: protocol.WorktreeOff,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	for _, tool := range []string{"mcp.untrusted.worker_read_board", "request_permissions"} {
 		wait, err := cli.Wait(ctx, task.Task.ID, protocol.WaitRequest{TimeoutSeconds: 5})
 		if err != nil || wait.Event.Type != protocol.EventPermissionRequested || wait.Event.Permission == nil {
@@ -138,16 +127,12 @@ func TestDaemonCodexApprovalRouting(t *testing.T) {
 	}
 	select {
 	case err := <-outcomes:
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
 	audit, err := cli.ListPermissions(ctx, task.Task.ID, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	want := map[string]struct {
 		decision protocol.Decision
 		actor    protocol.DecidedBy
@@ -251,9 +236,7 @@ func TestDaemonCodexGlobalPolicyAllowsExternalMCPAndSandboxExpansion(t *testing.
 		}),
 	)
 	registry := acp.NewRegistry()
-	if err := registry.Register(driver); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, registry.Register(driver))
 	globalPolicyPath := filepath.Join(t.TempDir(), "policy.yaml")
 	const globalPolicy = `default_approval_mode: always_allow
 default_allow_lead_merge: true
@@ -266,9 +249,7 @@ rules:
     tool: request_permissions
     verdict: allow
 `
-	if err := os.WriteFile(globalPolicyPath, []byte(globalPolicy), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(globalPolicyPath, []byte(globalPolicy), 0o600))
 
 	_, cli, repo := startTestDaemon(t, func(cfg *Config) {
 		cfg.Runtime = nil
@@ -277,26 +258,20 @@ rules:
 		cfg.DisableGlobalConfig = false
 		cfg.WorkerMCPConfig = DefaultWorkerMCPConfig(cfg.SocketPath, "/usr/bin/false")
 	})
-	if err := os.MkdirAll(filepath.Join(repo, ".swarx"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.MkdirAll(filepath.Join(repo, ".swarx"), 0o755))
 	const repoRules = `rules:
   - id: deny-blocked-mcp
     action: mcp_tool
     tool: mcp.blocked.secret
     verdict: deny
 `
-	if err := os.WriteFile(filepath.Join(repo, ".swarx", "policy.yaml"), []byte(repoRules), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(filepath.Join(repo, ".swarx", "policy.yaml"), []byte(repoRules), 0o600))
 
 	task, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
 		WorkspacePath: repo, Title: "Codex global policy allow", Goal: "Allow external MCP and sandbox expansion via global policy",
 		LeadAgent: protocol.AgentCodex, WorktreeMode: protocol.WorktreeOff,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	if task.Task.LeadApprovalMode != protocol.ApprovalAlwaysAllow || !task.Task.AllowLeadMerge {
 		t.Fatalf("expected task to inherit global policy defaults, got %+v", task.Task)
 	}
@@ -305,32 +280,26 @@ rules:
 		Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", ForegroundModel: "gpt-5-codex",
 		Brief: "Exercise global MCP and sandbox allow rules", Worktree: protocol.WorktreeOff,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 
 	select {
 	case err := <-outcomes:
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
 
 	audit, err := cli.ListPermissions(ctx, task.Task.ID, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	want := map[string]struct {
 		decision protocol.Decision
 		actor    protocol.DecidedBy
 		rule     string
 	}{
-		"mcp.thirdparty.query": {protocol.DecisionAllow, protocol.DecidedByPolicyAuto, "global:allow-external-mcp"},
-		"mcp.blocked.secret":   {protocol.DecisionDeny, protocol.DecidedByPolicyAuto, "repo:deny-blocked-mcp"},
+		"mcp.thirdparty.query":  {protocol.DecisionAllow, protocol.DecidedByPolicyAuto, "global:allow-external-mcp"},
+		"mcp.blocked.secret":    {protocol.DecisionDeny, protocol.DecidedByPolicyAuto, "repo:deny-blocked-mcp"},
 		"mcp.swarx.swarm_spawn": {protocol.DecisionDeny, protocol.DecidedByPolicyAuto, "baseline:forbidden-worker-tool"},
-		"request_permissions":  {protocol.DecisionAllow, protocol.DecidedByPolicyAuto, "global:allow-codex-sandbox"},
+		"request_permissions":   {protocol.DecisionAllow, protocol.DecidedByPolicyAuto, "global:allow-codex-sandbox"},
 	}
 	if len(audit.Permissions) != len(want) {
 		t.Fatalf("expected %d audit entries, got %+v", len(want), audit.Permissions)

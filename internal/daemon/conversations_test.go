@@ -13,23 +13,28 @@ import (
 
 	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
+
+func newSidebarTestClient(t *testing.T, srv *Server) *client.Client {
+	t.Helper()
+	cli := client.New(client.Options{SocketPath: srv.SocketPath(), DisableAutoStart: true, InteractiveUser: true})
+	t.Cleanup(func() { _ = cli.Close() })
+	return cli
+}
 
 func newSidebarTestTask(t *testing.T, ctx context.Context, cli *client.Client, root, title string) protocol.Task {
 	t.Helper()
 	resp, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
 		WorkspacePath: root, LeadAgent: protocol.AgentAntigravity, Title: title, Goal: "验证对话管理",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	return resp.Task
 }
 
 func TestSidebarLifecycleArchivePersists(t *testing.T) {
 	srv, lead, root := startTestDaemon(t, nil)
-	cli := client.New(client.Options{SocketPath: srv.SocketPath(), DisableAutoStart: true, InteractiveUser: true})
-	defer cli.Close()
+	cli := newSidebarTestClient(t, srv)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	task := newSidebarTestTask(t, ctx, cli, root, "待归档的对话")
@@ -45,9 +50,7 @@ func TestSidebarLifecycleArchivePersists(t *testing.T) {
 	}
 	subscriber, _, unsubscribe := srv.Coordinator().Events().Subscribe("", "", 8)
 	defer unsubscribe()
-	if err := cli.SetTaskArchived(ctx, task.ID, true); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, cli.SetTaskArchived(ctx, task.ID, true))
 	for notified := false; !notified; {
 		select {
 		case ev := <-subscriber:
@@ -84,34 +87,23 @@ func TestSidebarLifecycleArchivePersists(t *testing.T) {
 	}
 	assertTask(cli, true)
 
-	if err := srv.Shutdown(ctx); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, srv.Shutdown(ctx))
 	restarted, err := NewServer(srv.cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	t.Cleanup(func() { _ = restarted.Shutdown(context.Background()) })
-	if err := restarted.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, restarted.Start(ctx))
 	assertTask(cli, true)
-	if err := cli.SetTaskArchived(ctx, task.ID, false); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, cli.SetTaskArchived(ctx, task.ID, false))
 	assertTask(cli, false)
 }
 
 func TestSidebarLifecycleDeleteProtectsProjectAndTerminals(t *testing.T) {
 	srv, lead, root := startTestDaemon(t, nil)
-	cli := client.New(client.Options{SocketPath: srv.SocketPath(), DisableAutoStart: true, InteractiveUser: true})
-	defer cli.Close()
+	cli := newSidebarTestClient(t, srv)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	sentinel := filepath.Join(root, "用户文件.txt")
-	if err := os.WriteFile(sentinel, []byte("保留项目文件"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(sentinel, []byte("保留项目文件"), 0o600))
 	archived := newSidebarTestTask(t, ctx, cli, root, "存档")
 	active := newSidebarTestTask(t, ctx, cli, root, "终端正在使用")
 	neighbor := newSidebarTestTask(t, ctx, cli, t.TempDir(), "另一个项目")
@@ -122,18 +114,12 @@ func TestSidebarLifecycleDeleteProtectsProjectAndTerminals(t *testing.T) {
 	if err := lead.DeleteWorkspace(ctx, active.WorkspaceID); !protocol.IsCode(err, protocol.ErrForbidden) {
 		t.Fatalf("前台代理可绕过桌面用户删除项目: %v", err)
 	}
-	if err := cli.DeleteTask(ctx, unused.ID); err != nil {
-		t.Fatalf("空对话无法删除: %v", err)
-	}
-	if err := cli.SetTaskArchived(ctx, archived.ID, true); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, cli.DeleteTask(ctx, unused.ID), "空对话无法删除")
+	testutil.NoError(t, cli.SetTaskArchived(ctx, archived.ID, true))
 	pty, err := cli.CreatePTYSession(ctx, protocol.CreatePTYRequest{
 		TaskID: active.ID, WorkspacePath: root, Command: "/bin/sh", Args: []string{"-c", "read input"},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	if err := cli.DeleteTask(ctx, active.ID); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), "终端") {
 		t.Fatalf("对话删除没有拦截运行中的终端: %v", err)
 	}
@@ -144,25 +130,17 @@ func TestSidebarLifecycleDeleteProtectsProjectAndTerminals(t *testing.T) {
 		t.Fatalf("阻止删除后项目对话丢失: %+v，%v", list, err)
 	}
 	conn, err := cli.AttachPTY(ctx, pty.Session.ID, client.PTYAttachOptions{Mode: client.PTYAttachRaw})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	defer conn.Close()
-	if err := conn.WriteInput([]byte("exit\n")); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, conn.WriteInput([]byte("exit\n")))
 	for {
 		frame, err := conn.ReadFrame()
-		if err != nil {
-			t.Fatalf("期待终端退出通知: %v", err)
-		}
+		testutil.NoError(t, err, "期待终端退出通知")
 		if frame.Type == protocol.PTYFrameExited {
 			break
 		}
 	}
-	if err := cli.DeleteWorkspace(ctx, active.WorkspaceID); err != nil {
-		t.Fatalf("终端退出后项目无法删除: %v", err)
-	}
+	testutil.NoError(t, cli.DeleteWorkspace(ctx, active.WorkspaceID), "终端退出后项目无法删除")
 	for _, task := range []protocol.Task{unused, archived, active} {
 		if _, err := cli.GetTask(ctx, task.ID); !protocol.IsCode(err, protocol.ErrNotFound) {
 			t.Fatalf("删除后仍能访问对话 %s: %v", task.ID, err)
@@ -190,15 +168,12 @@ func TestSidebarLifecycleDeleteProtectsProjectAndTerminals(t *testing.T) {
 
 func TestSidebarLifecycleDeleteProtectsPendingClarification(t *testing.T) {
 	srv, _, root := startTestDaemon(t, nil)
-	cli := client.New(client.Options{SocketPath: srv.SocketPath(), DisableAutoStart: true, InteractiveUser: true})
-	defer cli.Close()
+	cli := newSidebarTestClient(t, srv)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	task := newSidebarTestTask(t, ctx, cli, root, "成员有待回复的对话")
 	member, err := cli.SpawnWorker(ctx, task.ID, protocol.SpawnWorkerRequest{Name: "member", ProfileID: "self", Worktree: protocol.WorktreeOff})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	if err := cli.DeleteTask(ctx, task.ID); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), "@member") {
 		t.Fatalf("未保护成员会话: %v", err)
 	}
@@ -209,9 +184,7 @@ func TestSidebarLifecycleDeleteProtectsPendingClarification(t *testing.T) {
 	worker := client.New(client.Options{SocketPath: srv.SocketPath(), DisableAutoStart: true, WorkerID: member.Worker.ID, WorkerToken: token})
 	defer worker.Close()
 	question, err := worker.AskLead(ctx, task.ID, protocol.AskLeadRequest{Question: "使用哪个起始分支？"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	if _, err := cli.StopWorker(ctx, task.ID, member.Worker.ID, protocol.StopWorkerRequest{}); err != nil {
 		t.Fatal(err)
 	}
@@ -228,9 +201,7 @@ func TestSidebarLifecycleDeleteProtectsPendingClarification(t *testing.T) {
 	if _, err := cli.CancelTask(ctx, task.ID, protocol.CancelTaskRequest{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := cli.DeleteTask(ctx, task.ID); err != nil {
-		t.Fatalf("取消协作后无法删除已结束的历史: %v", err)
-	}
+	testutil.NoError(t, cli.DeleteTask(ctx, task.ID), "取消协作后无法删除已结束的历史")
 	if _, err := srv.store.GetWorker(ctx, member.Worker.ID); !protocol.IsCode(err, protocol.ErrNotFound) {
 		t.Fatalf("成员记录未级联删除: %v", err)
 	}

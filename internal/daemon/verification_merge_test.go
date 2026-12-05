@@ -12,6 +12,7 @@ import (
 
 	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestDaemonLatestVerificationControlsLeadMerge(t *testing.T) {
@@ -25,18 +26,14 @@ func TestDaemonLatestVerificationControlsLeadMerge(t *testing.T) {
 				WorkspacePath: repoDir, Title: "Review current verdict", Goal: "Merge only approved changes",
 				LeadAgent: protocol.AgentAntigravity, WorktreeMode: protocol.WorktreeOn,
 			})
-			if err != nil {
-				t.Fatal(err)
-			}
+			testutil.NoError(t, err)
 			taskID := task.Task.ID
 			spawn := func(name string, role protocol.WorkerRole, worktree protocol.WorktreeMode) protocol.Worker {
 				t.Helper()
 				resp, err := lead.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
 					Name: name, Role: role, ProfileID: "self", Brief: name, Worktree: worktree,
 				})
-				if err != nil {
-					t.Fatal(err)
-				}
+				testutil.NoError(t, err)
 				return resp.Worker
 			}
 			workerClient := func(worker protocol.Worker) *client.Client {
@@ -56,9 +53,7 @@ func TestDaemonLatestVerificationControlsLeadMerge(t *testing.T) {
 				cmd := exec.Command("git", "rev-parse", "HEAD")
 				cmd.Dir = repoDir
 				out, err := cmd.Output()
-				if err != nil {
-					t.Fatal(err)
-				}
+				testutil.NoError(t, err)
 				return strings.TrimSpace(string(out))
 			}
 			base := head()
@@ -69,9 +64,7 @@ func TestDaemonLatestVerificationControlsLeadMerge(t *testing.T) {
 
 			const filename = "verified.txt"
 			const contents = "verified work\n"
-			if err := os.WriteFile(filepath.Join(fixer.WorktreePath, filename), []byte(contents), 0o644); err != nil {
-				t.Fatal(err)
-			}
+			testutil.NoError(t, os.WriteFile(filepath.Join(fixer.WorktreePath, filename), []byte(contents), 0o644))
 			sub, err := author.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{Summary: "add verified file"})
 			if err != nil || sub.RefSHA == "" {
 				t.Fatalf("submit: %+v (%v)", sub, err)
@@ -81,9 +74,7 @@ func TestDaemonLatestVerificationControlsLeadMerge(t *testing.T) {
 				resp, err := verify.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
 					TargetID: fixer.ID, RefSHA: sub.RefSHA, Result: result, Summary: string(result),
 				})
-				if err != nil {
-					t.Fatal(err)
-				}
+				testutil.NoError(t, err)
 				return resp
 			}
 			if pass := report(protocol.VerifyPass); pass.TaskStatus != protocol.TaskWaitingMerge {
@@ -100,17 +91,11 @@ func TestDaemonLatestVerificationControlsLeadMerge(t *testing.T) {
 					t.Fatal(err)
 				}
 				cfg := srv.cfg
-				if err := srv.Shutdown(ctx); err != nil {
-					t.Fatal(err)
-				}
+				testutil.NoError(t, srv.Shutdown(ctx))
 				srv, err = NewServer(cfg)
-				if err != nil {
-					t.Fatal(err)
-				}
+				testutil.NoError(t, err)
 				t.Cleanup(func() { _ = srv.Shutdown(ctx) })
-				if err := srv.Start(ctx); err != nil {
-					t.Fatal(err)
-				}
+				testutil.NoError(t, srv.Start(ctx))
 			} else if fail := report(protocol.VerifyFail); fail.Post.Kind != protocol.PostVerifyFail {
 				t.Fatalf("expected recorded failure: %+v", fail)
 			}

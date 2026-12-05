@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -53,24 +54,10 @@ type App struct {
 	LookPath      func(file string) (string, error)
 }
 
-func defaultApp() *App {
-	return &App{
-		Stdin:        os.Stdin,
-		Stdout:       os.Stdout,
-		Stderr:       os.Stderr,
-		DaemonRunner: DefaultDaemonRunner,
-		ClientFactory: func(opts client.Options) *client.Client {
-			return client.New(opts)
-		},
-		Getwd:    os.Getwd,
-		LookPath: defaultLookPath,
-	}
-}
-
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	app := defaultApp()
+	var app App
 	os.Exit(app.Run(ctx, os.Args[1:]))
 }
 
@@ -80,22 +67,35 @@ type globalOpts struct {
 	noAutoStart bool
 }
 
+// An invocation owns the options and daemon connection for one call to Run.
+type invocation struct {
+	*App
+	globalOpts
+	name       string
+	connection *client.Client
+}
+
 // Run parses arguments, dispatches the requested subcommand, writes formatted
 // output (human-readable or protocol.CLIResponse JSON), and returns an exit code.
 func (a *App) Run(ctx context.Context, args []string) int {
 	a.initDefaults()
 
-	var globals globalOpts
+	call := &invocation{App: a}
+	defer func() {
+		if call.connection != nil {
+			call.connection.Close()
+		}
+	}()
 	rootFS := flag.NewFlagSet("swarx", flag.ContinueOnError)
 	rootFS.SetOutput(io.Discard)
-	bindGlobalFlags(rootFS, &globals)
+	bindGlobalFlags(rootFS, &call.globalOpts)
 
 	if err := rootFS.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			a.printRootUsage(a.Stdout)
 			return 0
 		}
-		return a.fail(globals, protocol.WrapError(protocol.ErrInvalidArgument, "parse global flags", err))
+		return call.fail(protocol.WrapError(protocol.ErrInvalidArgument, "parse global flags", err))
 	}
 
 	rest := rootFS.Args()
@@ -112,78 +112,59 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		a.printRootUsage(a.Stdout)
 		return 0
 	case "version":
-		return a.succeed(globals, map[string]string{"version": Version}, func(w io.Writer) {
+		return call.succeed(map[string]string{"version": Version}, func(w io.Writer) {
 			fmt.Fprintf(w, "swarx %s\n", Version)
 		})
 	case "__pty-holder":
-		return a.cmdPTYHolder(ctx, &globals, subArgs)
-	case "daemon":
-		return a.cmdDaemon(ctx, &globals, subArgs)
-	case "mcp":
-		return a.cmdMCP(ctx, &globals, subArgs)
-	case "models":
-		return a.cmdProfilesList(ctx, &globals, subArgs)
-	case "profiles":
-		return a.cmdProfiles(ctx, &globals, subArgs)
-	case "policy":
-		return a.cmdPolicy(ctx, &globals, subArgs)
-	case "create", "create-task":
-		return a.cmdCreate(ctx, &globals, subArgs)
-	case "takeover":
-		return a.cmdTakeover(ctx, &globals, subArgs)
-	case "current-model":
-		return a.cmdCurrentModel(&globals, subArgs)
-	case "spawn":
-		return a.cmdSpawn(ctx, &globals, subArgs)
-	case "assign":
-		return a.cmdAssign(ctx, &globals, subArgs)
-	case "wait":
-		return a.cmdWait(ctx, &globals, subArgs)
-	case "inbox":
-		return a.cmdInbox(ctx, &globals, subArgs)
-	case "post":
-		return a.cmdPost(ctx, &globals, subArgs)
-	case "reply":
-		return a.cmdReply(ctx, &globals, subArgs)
-	case "status":
-		return a.cmdStatus(ctx, &globals, subArgs)
-	case "board":
-		return a.cmdBoard(ctx, &globals, subArgs)
-	case "diff":
-		return a.cmdDiff(ctx, &globals, subArgs)
-	case "approve":
-		return a.cmdApprove(ctx, &globals, subArgs)
-	case "approve-mode":
-		return a.cmdApproveMode(ctx, &globals, subArgs)
-	case "merge":
-		return a.cmdMerge(ctx, &globals, subArgs)
-	case "stop":
-		return a.cmdStop(ctx, &globals, subArgs)
-	case "retry":
-		return a.cmdRetry(ctx, &globals, subArgs)
-	case "switch":
-		return a.cmdSwitch(ctx, &globals, subArgs)
-	case "complete":
-		return a.cmdComplete(ctx, &globals, subArgs)
-	case "reopen":
-		return a.cmdReopen(ctx, &globals, subArgs)
-	case "attach":
-		return a.cmdAttach(ctx, &globals, subArgs)
-	case "term":
-		return a.cmdTerm(ctx, &globals, subArgs)
-	case "session":
-		return a.cmdSession(ctx, &globals, subArgs)
-	case "setup":
-		return a.cmdSetup(ctx, &globals, subArgs)
-	case "open":
-		return a.cmdOpen(ctx, &globals, subArgs)
-	case "tray":
-		return a.cmdTray(ctx, &globals, subArgs)
-	case "doctor":
-		return a.cmdDoctor(ctx, &globals, subArgs)
-	default:
-		return a.fail(globals, protocol.Errorf(protocol.ErrInvalidArgument, "unknown command %q (run 'swarx --help' for usage)", cmd))
+		return call.cmdPTYHolder(ctx, subArgs)
+	case "create-task":
+		cmd = "create"
 	}
+	for _, entry := range commands {
+		if entry.name == cmd {
+			call.name = entry.name
+			return entry.run(call, ctx, subArgs)
+		}
+	}
+	return call.fail(protocol.Errorf(protocol.ErrInvalidArgument, "unknown command %q (run 'swarx --help' for usage)", cmd))
+}
+
+var commands = []struct {
+	name, description string
+	run               func(*invocation, context.Context, []string) int
+}{
+	{"daemon", "Run the swarxd local daemon", (*invocation).cmdDaemon},
+	{"takeover", "Transfer ownership to this caller (--task <id> --from <current lead_owner>)", (*invocation).cmdTakeover},
+	{"mcp", "Start stdio JSON-RPC 2.0 MCP server (--mode=lead|worker)", (*invocation).cmdMCP},
+	{"models", "List authorized runtime model choices (profiles list)", (*invocation).cmdProfilesList},
+	{"profiles", "Manage member profiles (list | set | allow | validate)", (*invocation).cmdProfiles},
+	{"policy", "Inspect effective default approval and merge policy (show)", (*invocation).cmdPolicy},
+	{"create", "Create a new swarm task (alias: create-task)", (*invocation).cmdCreate},
+	{"current-model", "Read the model ID of the active foreground turn", (*invocation).cmdCurrentModel},
+	{"spawn", "Spawn a background worker on a task", (*invocation).cmdSpawn},
+	{"assign", "Give one existing member an implementation or review assignment", (*invocation).cmdAssign},
+	{"wait", "Wait for the next actionable swarm event or heartbeat", (*invocation).cmdWait},
+	{"inbox", "Fetch unread events, pending permissions, and waiting merges", (*invocation).cmdInbox},
+	{"post", "Append a message to a task's message board", (*invocation).cmdPost},
+	{"reply", "Answer a worker's clarification question", (*invocation).cmdReply},
+	{"status", "Show task snapshot (or list tasks when --task is omitted)", (*invocation).cmdStatus},
+	{"board", "Show task message board posts", (*invocation).cmdBoard},
+	{"diff", "Show worktree branch or workspace diffs", (*invocation).cmdDiff},
+	{"approve", "Approve or deny a pending permission request", (*invocation).cmdApprove},
+	{"approve-mode", "Toggle task approval mode (manual | lead_delegated | always_allow)", (*invocation).cmdApproveMode},
+	{"merge", "Merge a verified worktree branch into main workspace", (*invocation).cmdMerge},
+	{"stop", "Stop a running or waiting worker", (*invocation).cmdWorker},
+	{"retry", "Retry a failed, stopped, or quota-exhausted worker", (*invocation).cmdWorker},
+	{"switch", "Switch a worker to another allowlisted profile", (*invocation).cmdWorker},
+	{"complete", "Complete a task after final review", (*invocation).cmdComplete},
+	{"reopen", "Reopen a completed task into a new collaboration round", (*invocation).cmdReopen},
+	{"attach", "Attach raw terminal to a daemon-hosted foreground PTY session", (*invocation).cmdAttach},
+	{"term", "Start, find, attach, recover, or end hosted terminals", (*invocation).cmdTerm},
+	{"session", "Bind, clear, or manage hooks for external CLI sessions on a task", (*invocation).cmdSession},
+	{"setup", "Connect Codex, Antigravity, or Claude Code to Swarx on demand", (*invocation).cmdSetup},
+	{"open", "Open the desktop workbench (optionally focused on --task)", (*invocation).cmdGUI},
+	{"tray", "Start the menu bar companion tray mode silently (--tray)", (*invocation).cmdGUI},
+	{"doctor", "Inspect local environment, CLI availability, and daemon status", (*invocation).cmdDoctor},
 }
 
 func (a *App) initDefaults() {
@@ -197,15 +178,13 @@ func (a *App) initDefaults() {
 		a.Stderr = os.Stderr
 	}
 	if a.ClientFactory == nil {
-		a.ClientFactory = func(opts client.Options) *client.Client {
-			return client.New(opts)
-		}
+		a.ClientFactory = client.New
 	}
 	if a.Getwd == nil {
 		a.Getwd = os.Getwd
 	}
 	if a.LookPath == nil {
-		a.LookPath = defaultLookPath
+		a.LookPath = exec.LookPath
 	}
 }
 
@@ -215,24 +194,31 @@ func bindGlobalFlags(fs *flag.FlagSet, g *globalOpts) {
 	fs.BoolVar(&g.noAutoStart, "no-auto-start", g.noAutoStart, "Do not lazy-start swarxd if unreachable")
 }
 
-func (a *App) newFlagSet(name string, g *globalOpts) *flag.FlagSet {
+func (a *invocation) newFlagSet(name string) *flag.FlagSet {
 	fs := flag.NewFlagSet("swarx "+name, flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
-	bindGlobalFlags(fs, g)
+	bindGlobalFlags(fs, &a.globalOpts)
 	return fs
 }
 
-func (a *App) parseFlags(fs *flag.FlagSet, args []string, g *globalOpts) (int, bool) {
+func (a *invocation) parseFlags(fs *flag.FlagSet, args []string) (int, bool) {
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0, false
 		}
-		return a.fail(*g, protocol.WrapError(protocol.ErrInvalidArgument, "invalid flags", err)), false
+		return a.fail(protocol.WrapError(protocol.ErrInvalidArgument, "invalid flags", err)), false
 	}
 	return 0, true
 }
 
-func (a *App) newClient(g globalOpts, extra ...func(*client.Options)) *client.Client {
+func (a *invocation) client() *client.Client {
+	if a.connection == nil {
+		return a.openClient(a.globalOpts)
+	}
+	return a.connection
+}
+
+func (a *invocation) openClient(g globalOpts, extra ...func(*client.Options)) *client.Client {
 	opts := client.Options{
 		SocketPath:       g.socketPath,
 		DisableAutoStart: g.noAutoStart,
@@ -242,7 +228,8 @@ func (a *App) newClient(g globalOpts, extra ...func(*client.Options)) *client.Cl
 	for _, fn := range extra {
 		fn(&opts)
 	}
-	return a.ClientFactory(opts)
+	a.connection = a.ClientFactory(opts)
+	return a.connection
 }
 
 func (a *App) defaultWorkspace(explicit string) string {
@@ -255,8 +242,16 @@ func (a *App) defaultWorkspace(explicit string) string {
 	return ""
 }
 
-func (a *App) succeed(g globalOpts, data any, human func(w io.Writer)) int {
-	if g.jsonOut {
+// result formats a daemon response only after the request succeeds.
+func (a *invocation) result(data any, err error, human func(io.Writer)) int {
+	if err != nil {
+		return a.fail(err)
+	}
+	return a.succeed(data, human)
+}
+
+func (a *invocation) succeed(data any, human func(w io.Writer)) int {
+	if a.jsonOut {
 		enc := json.NewEncoder(a.Stdout)
 		enc.SetEscapeHTML(false)
 		_ = enc.Encode(protocol.CLIResponse{OK: true, Data: data})
@@ -273,12 +268,12 @@ func (a *App) succeed(g globalOpts, data any, human func(w io.Writer)) int {
 	return 0
 }
 
-func (a *App) fail(g globalOpts, err error) int {
+func (a *invocation) fail(err error) int {
 	var pe *protocol.Error
 	if !errors.As(err, &pe) {
 		pe = protocol.NewError(protocol.CodeOf(err), err.Error())
 	}
-	if g.jsonOut {
+	if a.jsonOut {
 		enc := json.NewEncoder(a.Stdout)
 		enc.SetEscapeHTML(false)
 		_ = enc.Encode(protocol.CLIResponse{OK: false, Error: pe})
@@ -295,39 +290,11 @@ Usage:
   swarx [--json] [--socket <path>] <command> [flags]
 
 Commands:
-  daemon         Run the swarxd local daemon
-  takeover       Transfer ownership to this caller (--task <id> --from <current lead_owner>)
-  mcp            Start stdio JSON-RPC 2.0 MCP server (--mode=lead|worker)
-  models         List authorized runtime model choices (profiles list)
-  profiles       Manage member profiles (list | set | allow | validate)
-  policy         Inspect effective default approval and merge policy (show)
-  create         Create a new swarm task (alias: create-task)
-  current-model  Read the model ID of the active foreground turn
-  spawn          Spawn a background worker on a task
-  assign         Give one existing member an implementation or review assignment
-  wait           Wait for the next actionable swarm event or heartbeat
-  inbox          Fetch unread events, pending permissions, and waiting merges
-  post           Append a message to a task's message board
-  reply          Answer a worker's clarification question
-  status         Show task snapshot (or list tasks when --task is omitted)
-  board          Show task message board posts
-  diff           Show worktree branch or workspace diffs
-  approve        Approve or deny a pending permission request
-  approve-mode   Toggle task approval mode (manual | lead_delegated | always_allow)
-  merge          Merge a verified worktree branch into main workspace
-  stop           Stop a running or waiting worker
-  retry          Retry a failed, stopped, or quota-exhausted worker
-  switch         Switch a worker to another allowlisted profile
-  complete       Complete a task after final review
-  reopen         Reopen a completed task into a new collaboration round
-  attach         Attach raw terminal to a daemon-hosted foreground PTY session
-  term           Start, find, attach, recover, or end hosted terminals
-  session        Bind, clear, or manage hooks for external CLI sessions on a task
-  setup          Connect Codex, Antigravity, or Claude Code to Swarx on demand
-  open           Open the desktop workbench (optionally focused on --task)
-  tray           Start the menu bar companion tray mode silently (--tray)
-  doctor         Inspect local environment, CLI availability, and daemon status
-
+`)
+	for _, cmd := range commands {
+		fmt.Fprintf(w, "  %-15s%s\n", cmd.name, cmd.description)
+	}
+	fmt.Fprint(w, `
 Run 'swarx <command> --help' for subcommand flags.
 `)
 }
@@ -394,17 +361,6 @@ func (b *optionalBoolFlag) Set(s string) error {
 		return fmt.Errorf("invalid boolean value %q", s)
 	}
 	return nil
-}
-
-func defaultStateDir() string {
-	if v := strings.TrimSpace(os.Getenv("SWARX_STATE_DIR")); v != "" {
-		return filepath.Clean(v)
-	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return filepath.Join(os.TempDir(), "swarx")
-	}
-	return filepath.Join(home, ".local", "state", "swarx")
 }
 
 func defaultConfigDir() string {

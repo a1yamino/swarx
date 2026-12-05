@@ -12,35 +12,29 @@ import (
 
 	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestWorkspaceDiffReadsOnlyRegisteredWorkspaceWithoutCreatingTask(t *testing.T) {
 	srv, _, repo := startTestDaemon(t, nil)
-	cli := client.New(client.Options{SocketPath: srv.SocketPath(), DisableAutoStart: true, InteractiveUser: true})
-	defer cli.Close()
+	cli := newSidebarTestClient(t, srv)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	write := func(path, content string) {
 		t.Helper()
-		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 	}
 	register := func(path string) string {
 		t.Helper()
 		ws, err := cli.EnsureWorkspace(ctx, path)
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		return ws.ID
 	}
 	read := func(id string) protocol.WorkspaceDiffResponse {
 		t.Helper()
 		resp, err := cli.WorkspaceDiff(ctx, id)
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		return *resp
 	}
 
@@ -71,9 +65,7 @@ func TestWorkspaceDiffReadsOnlyRegisteredWorkspaceWithoutCreatingTask(t *testing
 	}
 
 	scope := filepath.Join(repo, "scope")
-	if err := os.Mkdir(scope, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.Mkdir(scope, 0o700))
 	write(filepath.Join(scope, "tracked.txt"), "original\n")
 	runGitInDir(t, repo, "add", "initial.txt", "new.txt", "scope/tracked.txt")
 	runGitInDir(t, repo, "commit", "-m", "initial commit")
@@ -95,9 +87,7 @@ func TestWorkspaceDiffReadsOnlyRegisteredWorkspaceWithoutCreatingTask(t *testing
 	runGitInDir(t, repo, "config", "status.showUntrackedFiles", "no")
 	indexPath := filepath.Join(repo, ".git", "index")
 	before, err := os.ReadFile(indexPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	resp := read(scopeID)
 	if !slices.Equal(resp.Diff.ChangedFiles, []string{"scope/tracked.txt", "scope/untracked.txt"}) ||
 		!strings.Contains(resp.Diff.Patch, "+staged\n+unstaged\n") ||
@@ -109,9 +99,7 @@ func TestWorkspaceDiffReadsOnlyRegisteredWorkspaceWithoutCreatingTask(t *testing
 		t.Fatalf("reading diff changed Git index: %v", err)
 	}
 
-	if err := os.Rename(scope, scope+"-moved"); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.Rename(scope, scope+"-moved"))
 	if _, err := cli.WorkspaceDiff(ctx, scopeID); !protocol.IsCode(err, protocol.ErrInternal) {
 		t.Fatalf("registered directory moved: got %v, want an error", err)
 	}

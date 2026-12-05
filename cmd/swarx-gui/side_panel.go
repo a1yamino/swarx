@@ -24,23 +24,14 @@ type triageBundle struct {
 	total           int
 }
 
-func (w *Workbench) collectTriageData(focused *protocol.Worker) triageBundle {
+func taskTriage(task protocol.Task, snap *protocol.TaskSnapshot, inbox protocol.InboxResponse, focused *protocol.Worker) triageBundle {
 	var b triageBundle
-	if w.uiSnap == nil {
-		return b
-	}
-	limit := w.uiSnap.Task.ReworkLimit
-	if limit <= 0 {
-		limit = protocol.DefaultReworkLimit
-	}
-
-	for _, p := range w.pendingPermissions() {
-		if focused != nil && p.WorkerID != focused.ID {
-			continue
+	for _, pr := range collectPendingPerms(snap, inbox) {
+		if focused == nil || pr.WorkerID == focused.ID {
+			b.perms = append(b.perms, pr)
 		}
-		b.perms = append(b.perms, p)
 	}
-	for _, post := range w.clarificationPosts() {
+	for _, post := range inboxClarificationPosts(inbox) {
 		if focused != nil {
 			postWorkerID, _ := post.Metadata["worker_id"].(string)
 			if post.AuthorID != focused.Name && post.AuthorID != focused.ID && postWorkerID != focused.ID {
@@ -49,39 +40,41 @@ func (w *Workbench) collectTriageData(focused *protocol.Worker) triageBundle {
 		}
 		b.clarifications = append(b.clarifications, post)
 	}
-	for _, m := range w.uiInbox.WaitingMerge {
-		if focused != nil && m.WorkerID != focused.ID && m.WorkerName != focused.Name &&
-			(focused.BranchName == "" || m.BranchName != focused.BranchName) {
-			continue
-		}
-		b.merges = append(b.merges, m)
-	}
-	for _, wk := range w.uiSnap.Workers {
-		if focused != nil && wk.ID != focused.ID {
-			continue
-		}
-		if wk.ReworkCount >= limit || wk.Status == protocol.WorkerQuotaExhausted || wk.Status == protocol.WorkerFailed {
-			b.interventions = append(b.interventions, wk)
+	for _, m := range inbox.WaitingMerge {
+		if focused == nil || m.WorkerID == focused.ID || m.WorkerName == focused.Name ||
+			(focused.BranchName != "" && m.BranchName == focused.BranchName) {
+			b.merges = append(b.merges, m)
 		}
 	}
-
-	if !w.uiSnap.Task.Status.Closed() && len(b.interventions) == 0 && focused == nil {
-		w.mu.Lock()
-		escSeq, escFlagged := w.store.escalations[w.uiSnap.Task.ID]
-		w.mu.Unlock()
-		boardEsc, _, escBody, boardResolved, resolvedSeq := boardEscalationState(w.uiBoard)
-		if boardEsc || (escFlagged && (!boardResolved || (escSeq > 0 && resolvedSeq > 0 && escSeq > resolvedSeq))) {
-			if strings.TrimSpace(escBody) != "" {
-				b.escalationAlert = strings.TrimSpace(escBody)
-			} else {
-				b.escalationAlert = "返工达到熔断上限，等待处理"
+	if snap != nil {
+		limit := taskReworkLimit(task)
+		for _, wk := range snap.Workers {
+			if (focused == nil || wk.ID == focused.ID) && workerNeedsIntervention(wk, limit) {
+				b.interventions = append(b.interventions, wk)
 			}
 		}
 	}
-
 	b.total = len(b.perms) + len(b.clarifications) + len(b.merges) + len(b.interventions)
-	if b.escalationAlert != "" {
-		b.total++
+	return b
+}
+
+func (w *Workbench) collectTriageData(focused *protocol.Worker) triageBundle {
+	if w.uiSnap == nil {
+		return triageBundle{}
+	}
+	task := w.uiSnap.Task
+	b := taskTriage(task, w.uiSnap, w.uiInbox, focused)
+	if !task.Status.Closed() && len(b.interventions) == 0 && focused == nil {
+		w.mu.Lock()
+		escSeq, escFlagged := w.store.escalations[task.ID]
+		w.mu.Unlock()
+		if body, active := activeBoardEscalation(w.uiBoard, escFlagged, escSeq); active {
+			b.escalationAlert = strings.TrimSpace(body)
+			if b.escalationAlert == "" {
+				b.escalationAlert = "返工达到熔断上限，等待处理"
+			}
+			b.total++
+		}
 	}
 	return b
 }
@@ -148,57 +141,15 @@ func (w *Workbench) renderSidePanel(c *ui.Context) {
 					{"Members", "成员名册 (Members)", iconTabMembers},
 				}
 				seg := ui.SegmentedBase(c.Key("side-tab-picker"), &w.sideTab, len(tabs))
-				seg.Track.Label("侧栏视图").
-					Padding(2).
-					Gap(2).
-					Radius(7).
-					Background(p.SurfaceSubtle).
-					Border(1, p.Hairline).
-					Shrink(0)
-				seg.Track.Children(func() {
+				swarxSegmentTrack(seg.Track, p, 7).Label("侧栏视图").Children(func() {
 					for i, tab := range tabs {
 						s := seg.Segment(i)
 						active := w.sideTab == i
-						hoverBg := ui.Transparent
-						fg := t.TextMuted
-						switch {
-						case active:
-							fg = p.ActiveSegmentFg
-						case s.Pressed():
-							hoverBg = t.SurfacePressed
-							fg = t.Text
-						case s.Hovered():
-							hoverBg = t.SurfaceHover
-							fg = t.Text
-						}
-						hoverBg = swarxAnimateColor(c, s, "seg-bg", hoverBg)
-						fg = swarxAnimateColor(c, s, "seg-fg", fg)
-						s.Size(26, 20).
-							Radius(5).
-							Background(hoverBg).
-							Label(tab.label).
-							Tooltip(tab.tooltip)
-						if active {
-							s.ZIndex(-1)
-						}
-						swarxApplyPressScale(c, s)
+						s.Size(26, 20).Label(tab.label).Tooltip(tab.tooltip)
+						fg := swarxSegmentColors(c, s, p, active, "seg", 5)
 						s.Children(func() {
 							if active {
-								shadowAlpha := float32(0.14)
-								if p.Dark {
-									shadowAlpha = 0.28
-								}
-								ui.Box(c.Key(fmt.Sprintf("side-tab-pill-%d", i))).
-									Absolute().Left(0).Top(0).Right(0).Bottom(0).
-									ZIndex(-1).
-									Radius(5).
-									Background(p.ActiveSegmentBg).
-									Shadow(0, 1, 4, 0, ui.RGBA(0, 0, 0, shadowAlpha)).
-									PassThrough().
-									Transition(ui.ElementTransition{
-										Animation: &swarxSpringSnap,
-										Match:     sideTabIndicatorMatch{},
-									})
+								swarxSegmentIndicator(c.Key(fmt.Sprintf("side-tab-pill-%d", i)), p, 5, sideTabIndicatorMatch{})
 							}
 							ui.Icon(c, tab.icon).FontSize(12.5).TextColor(fg)
 						})
@@ -405,10 +356,7 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, triage tri
 	}
 
 	curMode := w.uiSnap.Task.LeadApprovalMode
-	limit := w.uiSnap.Task.ReworkLimit
-	if limit <= 0 {
-		limit = protocol.DefaultReworkLimit
-	}
+	limit := taskReworkLimit(w.uiSnap.Task)
 
 	profileIDs := make([]string, 0, len(w.uiProfiles))
 	for _, prof := range availableMemberProfiles(w.uiProfiles) {
@@ -424,9 +372,6 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, triage tri
 		// 1a. Pending permissions.
 		if len(triage.perms) > 0 {
 			swarxSectionLabel(c, fmt.Sprintf("待确认权限请求（%d）", len(triage.perms)))
-			if w.review.permsPending == nil {
-				w.review.permsPending = make(map[string]bool)
-			}
 			for idx, perm := range triage.perms {
 				pr := perm
 				pc := c.Key("triage-perm-" + pr.ID)
@@ -463,9 +408,6 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, triage tri
 						})
 					}
 					if len(pr.RawParams) > 0 {
-						if w.permRawOpen == nil {
-							w.permRawOpen = make(map[string]*bool)
-						}
 						openPtr := w.permRawOpen[pr.ID]
 						if openPtr == nil {
 							v := false
@@ -560,8 +502,6 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, triage tri
 			for _, item := range triage.merges {
 				m := item
 				mc := c.Key("triage-merge-" + m.WorkerID + "-" + m.BranchName)
-				mergeKey := taskID + "|" + m.WorkerID + "|" + m.BranchName
-				merging := w.review.mergesPending[mergeKey]
 				hasConflict := len(m.ConflictedFiles) > 0 || m.Reason == "merge_conflict"
 				stripe := p.LEDAttention
 				if hasConflict {
@@ -588,14 +528,7 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, triage tri
 						ui.Text(mc.Key("conflicts"), "冲突文件: "+strings.Join(m.ConflictedFiles, ", ")).FontSize(11).TextColor(t.Danger).Wrap()
 					}
 					ui.Row(mc.Key("actions")).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-						if swarxPrimaryButton(mc.Key("merge"), p, "仅本次合入", merging).Label("仅本次合入 " + m.BranchName).Clicked() {
-							w.mergeBranch(taskID, m, false)
-						}
-						if !w.uiSnap.Task.AllowLeadMerge {
-							if swarxSecondaryButton(mc.Key("merge-allow"), p, "合入并开启持续代合入", merging).Label("合入并开启持续代合入 " + m.BranchName).Clicked() {
-								w.mergeBranch(taskID, m, true)
-							}
-						}
+						w.renderMergeButtons(mc, p, taskID, m, w.uiSnap.Task.AllowLeadMerge, false)
 						if swarxGhostButton(mc.Key("viewdiff"), p, "查看分支 Diff", false).Label("查看分支 Diff " + m.BranchName).Clicked() {
 							w.showMergeDiff(taskID, m)
 						}
@@ -701,9 +634,6 @@ func (w *Workbench) decidePermission(taskID string, pr protocol.PermissionReques
 	default:
 		return
 	}
-	if w.review.permsPending == nil {
-		w.review.permsPending = make(map[string]bool)
-	}
 	if w.review.permsPending[pr.ID] {
 		return
 	}
@@ -779,51 +709,46 @@ func (w *Workbench) selectSwitchTarget(wk protocol.Worker, profileIDs []string) 
 }
 
 func (w *Workbench) triggerWorkerRetry(taskID string, wk protocol.Worker, prompt string) {
-	if w.review.workerOpsPending[wk.ID] {
-		return
-	}
-	w.review.workerOpsPending[wk.ID] = true
-	w.runAction(func(ctx context.Context) {
-		defer w.postUI(func() {
-			delete(w.review.workerOpsPending, wk.ID)
-		})
+	w.runWorkerIntervention(taskID, wk.ID, func(ctx context.Context) (string, error) {
 		if _, err := w.client.RetryWorker(ctx, taskID, wk.ID, protocol.RetryWorkerRequest{Prompt: prompt}); err != nil {
-			w.setNotice(fmt.Sprintf("重试 @%s 失败: %v", wk.Name, err))
-			return
+			return "", fmt.Errorf("重试 @%s 失败: %w", wk.Name, err)
 		}
-		w.mu.Lock()
-		delete(w.store.escalations, taskID)
-		w.mu.Unlock()
 		if prompt != "" {
-			w.setNotice(fmt.Sprintf("已附言触发 @%s 重试", wk.Name))
-		} else {
-			w.setNotice(fmt.Sprintf("已触发 @%s 重试", wk.Name))
+			return fmt.Sprintf("已附言触发 @%s 重试", wk.Name), nil
 		}
-		_ = w.RefreshTask(ctx, taskID)
+		return fmt.Sprintf("已触发 @%s 重试", wk.Name), nil
 	})
 }
 
 func (w *Workbench) triggerSwitchProfile(taskID string, wk protocol.Worker, targetProfile string) {
-	if w.review.workerOpsPending[wk.ID] {
-		return
-	}
-	w.review.workerOpsPending[wk.ID] = true
-	w.runAction(func(ctx context.Context) {
-		defer w.postUI(func() {
-			delete(w.review.workerOpsPending, wk.ID)
-		})
+	w.runWorkerIntervention(taskID, wk.ID, func(ctx context.Context) (string, error) {
 		resp, err := w.client.SwitchProfile(ctx, taskID, wk.ID, protocol.SwitchProfileRequest{
 			ProfileID: targetProfile,
 			Reason:    "switched from workbench",
 		})
 		if err != nil {
-			w.setNotice(fmt.Sprintf("切换 @%s 预设失败: %v", wk.Name, err))
+			return "", fmt.Errorf("切换 @%s 预设失败: %w", wk.Name, err)
+		}
+		return fmt.Sprintf("@%s 已切换至 %s (%s)", wk.Name, targetProfile, resp.Handoff), nil
+	})
+}
+
+func (w *Workbench) runWorkerIntervention(taskID, workerID string, apply func(context.Context) (string, error)) {
+	if w.review.workerOpsPending[workerID] {
+		return
+	}
+	w.review.workerOpsPending[workerID] = true
+	w.runAction(func(ctx context.Context) {
+		defer w.postUI(func() { delete(w.review.workerOpsPending, workerID) })
+		message, err := apply(ctx)
+		if err != nil {
+			w.setNotice(err.Error())
 			return
 		}
 		w.mu.Lock()
 		delete(w.store.escalations, taskID)
 		w.mu.Unlock()
-		w.setNotice(fmt.Sprintf("@%s 已切换至 %s (%s)", wk.Name, targetProfile, resp.Handoff))
+		w.setNotice(message)
 		_ = w.RefreshTask(ctx, taskID)
 	})
 }
@@ -907,12 +832,12 @@ func (w *Workbench) workerRuntimeState(wk protocol.Worker) *protocol.WorkerRunti
 }
 
 func memberStatusPillColors(t *ui.Theme, p swarxPalette, status protocol.WorkerStatus) (ui.Color, ui.Color) {
-	switch status {
-	case protocol.WorkerWaitingPermission, protocol.WorkerWaitingClarification:
+	switch workerPresentation[status].led {
+	case ledAttention:
 		return t.Warning, p.WarningTint
-	case protocol.WorkerFailed, protocol.WorkerQuotaExhausted:
+	case ledRedline:
 		return t.Danger, p.DangerTint
-	case protocol.WorkerRunning, protocol.WorkerStarting:
+	case ledRunning:
 		return t.Success, p.SuccessTint
 	default:
 		return t.TextMuted, p.SurfaceSubtle
@@ -956,11 +881,7 @@ func (w *Workbench) renderMemberRow(c *ui.Context, task protocol.Task, wk protoc
 		}
 		ui.Row(c).Gap(7).AlignItems(ui.Center).FillWidth().Children(func() {
 			ui.Icon(c, agentIconFor(wk.Driver)).FontSize(13).TextColor(t.Text).Shrink(0)
-			if wk.Status == protocol.WorkerStarting || wk.Status == protocol.WorkerRunning {
-				swarxLED(c, p, ledRunning)
-			} else {
-				swarxLED(c, p, workerLEDState(wk.Status))
-			}
+			swarxLED(c, p, workerPresentation[wk.Status].led)
 			ui.Column(c.Key("identity")).Gap(1).Grow(1).Children(func() {
 				ui.Row(c.Key("name-row")).Gap(6).AlignItems(ui.Center).Children(func() {
 					ui.Text(c, "@"+wk.Name).FontSize(11.5).FontWeight(600).TextColor(t.Text).SingleLine()
@@ -1141,19 +1062,6 @@ func boardPostKindStyle(t *ui.Theme, p swarxPalette, kind protocol.PostKind) (ui
 	}
 }
 
-func boardPostLEDState(kind protocol.PostKind) swarxLEDState {
-	switch kind {
-	case protocol.PostVerifyPass, protocol.PostReviewPass, protocol.PostTaskCompleted:
-		return ledRunning
-	case protocol.PostVerifyFail, protocol.PostReviewFail, protocol.PostEscalation:
-		return ledRedline
-	case protocol.PostClarification, protocol.PostMonitorPing, protocol.PostSubmitVerify, protocol.PostTaskReopened:
-		return ledAttention
-	default:
-		return ledHollow
-	}
-}
-
 func (w *Workbench) renderBoardPosts(c *ui.Context, pending []protocol.BoardPost) {
 	t := c.Theme()
 	p := swarxPaletteOf(c)
@@ -1168,7 +1076,7 @@ func (w *Workbench) renderBoardPosts(c *ui.Context, pending []protocol.BoardPost
 				continue
 			}
 			if post.Kind == protocol.PostTaskReopened {
-				roundNum := int(boardMetaInt64(post.Metadata, "round"))
+				roundNum := int(boardMetaInt64(&post, "round"))
 				divTitle := "开始新一轮协作"
 				if roundNum > 0 {
 					divTitle = fmt.Sprintf("第 %d 轮协作", roundNum)
@@ -1200,7 +1108,7 @@ func (w *Workbench) renderBoardPosts(c *ui.Context, pending []protocol.BoardPost
 			row.Children(func() {
 				// Left timeline rail node + vertical hairline connector.
 				ui.Column(pc.Key("rail")).Width(12).AlignItems(ui.Center).AlignSelf(ui.Stretch).Padding(4, 0, 0, 0).Gap(4).Shrink(0).Children(func() {
-					swarxLED(c, p, boardPostLEDState(post.Kind))
+					swarxLED(c, p, boardPresentation[post.Kind].led)
 					ui.Box(c).Width(1).Grow(1).Background(p.Hairline)
 				})
 				ui.Column(pc.Key("body")).Gap(4).Grow(1).FillWidth().Children(func() {
@@ -1219,7 +1127,7 @@ func (w *Workbench) renderBoardPosts(c *ui.Context, pending []protocol.BoardPost
 							swarxPill(pc.Key("sha"), "SHA "+shortSHA(post.RefSHA), t.TextMuted, p.SurfaceSubtle)
 						}
 						if post.Kind == protocol.PostVerifyPass || post.Kind == protocol.PostVerifyFail {
-							if submitSeq := boardMetaInt64(post.Metadata, "submit_post_seq"); submitSeq > 0 {
+							if submitSeq := boardMetaInt64(&post, "submit_post_seq"); submitSeq > 0 {
 								if swarxGhostButton(pc.Key("jump-submit"), p, fmt.Sprintf("原送验 #%d", submitSeq), false).
 									Padding(1, 6).Clicked() {
 									w.jumpToBoardPost(submitSeq)
@@ -1228,7 +1136,7 @@ func (w *Workbench) renderBoardPosts(c *ui.Context, pending []protocol.BoardPost
 						}
 					})
 					if post.Kind == protocol.PostSubmitVerify {
-						w.renderSubmitVerifyMeta(pc, post.Metadata)
+						w.renderSubmitVerifyMeta(pc, post)
 					}
 					markdown.View(pc.Key("md"), post.Body, &w.boardMDOpts)
 				})
@@ -1237,10 +1145,10 @@ func (w *Workbench) renderBoardPosts(c *ui.Context, pending []protocol.BoardPost
 	})
 }
 
-func (w *Workbench) renderSubmitVerifyMeta(c *ui.Context, meta map[string]any) {
-	wtPath := boardMetaString(meta, "worktree_path")
-	samples := boardMetaStringSlice(meta, "sample_paths")
-	cmds := boardMetaStringSlice(meta, "verify_commands")
+func (w *Workbench) renderSubmitVerifyMeta(c *ui.Context, post protocol.BoardPost) {
+	wtPath := post.MetaString("worktree_path")
+	samples := trimmedLabels(post.MetaStrings("sample_paths"))
+	cmds := trimmedLabels(post.MetaStrings("verify_commands"))
 	if wtPath == "" && len(samples) == 0 && len(cmds) == 0 {
 		return
 	}
@@ -1259,61 +1167,25 @@ func (w *Workbench) renderSubmitVerifyMeta(c *ui.Context, meta map[string]any) {
 	})
 }
 
-func boardMetaInt64(meta map[string]any, key string) int64 {
-	if len(meta) == 0 {
-		return 0
-	}
-	switch v := meta[key].(type) {
-	case int64:
-		return v
-	case int:
-		return int64(v)
-	case float64:
-		return int64(v)
-	case json.Number:
-		if n, err := v.Int64(); err == nil {
-			return n
+func boardMetaInt64(post *protocol.BoardPost, key string) int64 {
+	if number, ok := post.Metadata[key].(json.Number); ok {
+		n, err := number.Int64()
+		if err != nil {
+			return 0
 		}
-		return 0
-	default:
-		return 0
+		return n
 	}
+	return post.MetaInt64(key)
 }
 
-func boardMetaString(meta map[string]any, key string) string {
-	if len(meta) == 0 {
-		return ""
-	}
-	v, _ := meta[key].(string)
-	return strings.TrimSpace(v)
-}
-
-func boardMetaStringSlice(meta map[string]any, key string) []string {
-	if len(meta) == 0 {
-		return nil
-	}
-	switch raw := meta[key].(type) {
-	case []string:
-		var out []string
-		for _, item := range raw {
-			if s := strings.TrimSpace(item); s != "" {
-				out = append(out, s)
-			}
+func trimmedLabels(items []string) []string {
+	var labels []string
+	for _, item := range items {
+		if label := strings.TrimSpace(item); label != "" {
+			labels = append(labels, label)
 		}
-		return out
-	case []any:
-		out := make([]string, 0, len(raw))
-		for _, item := range raw {
-			if s, ok := item.(string); ok {
-				if trimmed := strings.TrimSpace(s); trimmed != "" {
-					out = append(out, trimmed)
-				}
-			}
-		}
-		return out
-	default:
-		return nil
 	}
+	return labels
 }
 
 func boardPostMatchesWorker(p protocol.BoardPost, wk protocol.Worker) bool {

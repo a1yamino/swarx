@@ -6,15 +6,15 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestCurrentModelUsesCallingToolStep(t *testing.T) {
 	dataDir := t.TempDir()
 	const conversation = "4a0d67ac-c7b9-4bca-a6d1-d1ff0360cc8d"
 	logDir := filepath.Join(dataDir, "brain", conversation, ".system_generated", "logs")
-	if err := os.MkdirAll(logDir, 0755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.MkdirAll(logDir, 0755))
 	transcript := fmt.Sprintf(`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE"}
 {"step_index":1,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"gemini-3.8-flash-low","tool_calls":[{"name":"run_command"}]}
 {"step_index":2,"type":"GENERIC","source":"MODEL","status":"DONE"}
@@ -23,9 +23,7 @@ func TestCurrentModelUsesCallingToolStep(t *testing.T) {
 {"step_index":5,"type":"GENERIC","source":"MODEL","status":"DONE","content":%q}
 {"step_index":7,"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","model":"gemini-4-neon-high","tool_calls":[{"name":"run_command"}]}
 {"step_index":9`, strings.Repeat("x", 2<<20))
-	if err := os.WriteFile(filepath.Join(logDir, "transcript.jsonl"), []byte(transcript), 0600); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(filepath.Join(logDir, "transcript.jsonl"), []byte(transcript), 0600))
 	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", conversation)
 	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", dataDir)
 

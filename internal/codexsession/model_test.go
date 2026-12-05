@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestCurrentModelUsesCallingThreadAndActiveTurn(t *testing.T) {
@@ -26,9 +28,7 @@ func TestCurrentModelUsesCallingThreadAndActiveTurn(t *testing.T) {
 {"type":"turn_context","payload":{"turn_id":"active","model":"child-model"}}
 `
 	rollout := filepath.Join(home, "child.jsonl")
-	if err := os.WriteFile(rollout, []byte(previous+active), 0600); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(rollout, []byte(previous+active), 0600))
 	state := openTestDB(t, home, "state_5.sqlite")
 	if _, err := state.Exec(`CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, model TEXT);
 		INSERT INTO threads VALUES ('child', ?, 'thread-default'), ('parent', 'parent.jsonl', 'parent-model')`, rollout); err != nil {
@@ -45,9 +45,7 @@ func TestCurrentModelUsesCallingThreadAndActiveTurn(t *testing.T) {
 		t.Fatalf("CurrentModel() = %q, %v; want child-model", model, err)
 	}
 
-	if err := os.WriteFile(rollout, []byte(strings.Replace(previous+active, `"turn_id":"active","model"`, `"turn_id":"past","model"`, 1)), 0600); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(rollout, []byte(strings.Replace(previous+active, `"turn_id":"active","model"`, `"turn_id":"past","model"`, 1)), 0600))
 	if model, err := CurrentModel(); err == nil || model != "" {
 		t.Fatalf("active turn without matching context: CurrentModel() = %q, %v; want error", model, err)
 	}
@@ -76,9 +74,7 @@ func TestLegacyRolloutRejectsCompletedTurn(t *testing.T) {
 func openTestDB(t *testing.T, home, filename string) *sql.DB {
 	t.Helper()
 	db, err := sql.Open("sqlite", filepath.Join(home, filename))
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	return db
 }

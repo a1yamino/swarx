@@ -72,7 +72,7 @@ func (c *Client) AttachPTY(ctx context.Context, sessionID string, opts PTYAttach
 		q.Set("rows", strconv.Itoa(opts.Rows))
 	}
 
-	reqPath := ptyPath(sessionID, "attach")
+	reqPath := ptyResource.path(sessionID, "attach")
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildURL(reqPath, q), nil)
 	if err != nil {
 		_ = conn.Close()
@@ -185,14 +185,7 @@ func (p *PTYConn) WriteInput(data []byte) error {
 
 // Resize sends an in-band terminal column/row resize event.
 func (p *PTYConn) Resize(cols, rows int) error {
-	if cols <= 0 || rows <= 0 {
-		return protocol.NewError(protocol.ErrInvalidArgument, fmt.Sprintf("invalid terminal dimensions %dx%d", cols, rows))
-	}
-	return p.SendFrame(protocol.PTYFrame{
-		Type: protocol.PTYFrameResize,
-		Cols: cols,
-		Rows: rows,
-	})
+	return p.ResizePixels(cols, rows, 0, 0)
 }
 
 // ResizePixels sends an in-band terminal resize event with cell pixel dimensions.
@@ -246,7 +239,7 @@ func (c *Client) SyncPTYTheme(ctx context.Context, sessionID string, payload any
 	if err := requireID("session_id", sessionID); err != nil {
 		return err
 	}
-	if err := c.doJSON(ctx, http.MethodPost, ptyPath(sessionID, "theme"), nil, payload, nil); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, ptyResource.path(sessionID, "theme"), nil, payload, nil); err != nil {
 		if protocol.IsCode(err, protocol.ErrNotFound) {
 			return nil
 		}

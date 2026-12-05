@@ -156,38 +156,63 @@ func WorkerDiffStats(worker protocol.Worker, diffs []protocol.BranchDiff) DiffLi
 	return ComputeDiffStats(matched)
 }
 
-// IsWorktreeWorker reports whether a worker runs in an isolated git worktree.
-func IsWorktreeWorker(w protocol.Worker) bool {
-	return w.WorkspaceScope() == protocol.WorktreeIsolated
-}
-
-// TaskWorkspaceEnv returns the environment badge ("worktree" vs "shared") and
-// primary git branch display string for a task.
-func TaskWorkspaceEnv(task protocol.Task, snap *protocol.TaskSnapshot, diffs []protocol.BranchDiff) (envBadge string, branch string) {
-	hasWorktree := task.ActiveWorktreeMode == protocol.WorktreeOn
+func taskBranch(snap *protocol.TaskSnapshot, diffs []protocol.BranchDiff) string {
 	if snap != nil {
 		for _, wk := range snap.Workers {
-			if IsWorktreeWorker(wk) {
-				hasWorktree = true
-				if branch == "" && wk.BranchName != "" {
-					branch = wk.BranchName
-				}
+			if wk.WorkspaceScope() == protocol.WorktreeIsolated && wk.BranchName != "" {
+				return wk.BranchName
 			}
 		}
 	}
-	if branch == "" {
-		for _, d := range diffs {
-			if d.BranchName != "" {
-				branch = d.BranchName
-				hasWorktree = true
-				break
-			}
+	for _, d := range diffs {
+		if d.BranchName != "" {
+			return d.BranchName
 		}
 	}
-	if hasWorktree {
-		return "worktree", branch
+	return ""
+}
+
+func taskReworkLimit(task protocol.Task) int {
+	if task.ReworkLimit <= 0 {
+		return protocol.DefaultReworkLimit
 	}
-	return "shared", branch
+	return task.ReworkLimit
+}
+
+func workerNeedsIntervention(worker protocol.Worker, reworkLimit int) bool {
+	return worker.ReworkCount >= reworkLimit || worker.Status == protocol.WorkerQuotaExhausted || worker.Status == protocol.WorkerFailed
+}
+
+var attentionPresentation = map[AttentionKind]struct {
+	badge, action string
+	priority      int
+}{
+	AttentionPermission:    {"等待权限", "去审批", 1},
+	AttentionCircuitBroken: {"返工熔断", "处理熔断", 2},
+	AttentionQuota:         {"配额耗尽", "换预设续跑", 3},
+	AttentionClarification: {"待答复", "答复澄清", 4},
+	AttentionWaitingMerge:  {"等待合入", "处理合入", 5},
+}
+
+func taskAttention(task protocol.Task, kind AttentionKind, severity AttentionSeverity, summary string) *AttentionItem {
+	status := attentionPresentation[kind]
+	return &AttentionItem{
+		TaskID: task.ID, TaskTitle: task.Title, Kind: kind, Severity: severity,
+		Badge: status.badge, Summary: summary, ActionLabel: status.action,
+		TargetTab: sideTabBoard, Priority: status.priority,
+	}
+}
+
+func mergeAttention(task protocol.Task, merge protocol.MergeConflictInfo) *AttentionItem {
+	severity := SeverityWarning
+	switch merge.Reason {
+	case "merge_conflict", "dirty_worktree", "sha_drift":
+		severity = SeverityDanger
+	}
+	item := taskAttention(task, AttentionWaitingMerge, severity,
+		fmt.Sprintf("%s · %s", merge.BranchName, mergeReasonLabel(merge.Reason)))
+	item.WorkerID, item.WorkerName = merge.WorkerID, merge.WorkerName
+	return item
 }
 
 // EvaluateWorkerAttention returns the active AttentionItem for a single worker,
@@ -198,6 +223,12 @@ func EvaluateWorkerAttention(
 	pendingPerms []protocol.PermissionRequest,
 	inbox protocol.InboxResponse,
 ) *AttentionItem {
+	workerAttention := func(kind AttentionKind, severity AttentionSeverity, summary string) *AttentionItem {
+		item := taskAttention(task, kind, severity, summary)
+		item.WorkerID, item.WorkerName = worker.ID, worker.Name
+		return item
+	}
+
 	// 1. Waiting permission (explicit status or matching pending request).
 	for _, p := range pendingPerms {
 		if p.Decision == protocol.DecisionPending && p.WorkerID == worker.ID {
@@ -205,56 +236,17 @@ func EvaluateWorkerAttention(
 			if p.NonDelegable {
 				sev = SeverityDanger
 			}
-			return &AttentionItem{
-				TaskID:      task.ID,
-				TaskTitle:   task.Title,
-				WorkerID:    worker.ID,
-				WorkerName:  worker.Name,
-				Kind:        AttentionPermission,
-				Severity:    sev,
-				Badge:       "等待权限",
-				Summary:     fmt.Sprintf("%s: %s", p.ToolName, truncateRunes(p.CommandOrPath, 32)),
-				ActionLabel: "去审批",
-				TargetTab:   sideTabBoard,
-				Priority:    1,
-			}
+			return workerAttention(AttentionPermission, sev, fmt.Sprintf("%s: %s", p.ToolName, truncateRunes(p.CommandOrPath, 32)))
 		}
 	}
 	if worker.Status == protocol.WorkerWaitingPermission {
-		return &AttentionItem{
-			TaskID:      task.ID,
-			TaskTitle:   task.Title,
-			WorkerID:    worker.ID,
-			WorkerName:  worker.Name,
-			Kind:        AttentionPermission,
-			Severity:    SeverityWarning,
-			Badge:       "等待权限",
-			Summary:     "权限确认挂起中",
-			ActionLabel: "去审批",
-			TargetTab:   sideTabBoard,
-			Priority:    1,
-		}
+		return workerAttention(AttentionPermission, SeverityWarning, "权限确认挂起中")
 	}
 
 	// 2. Rework circuit-breaker escalation.
-	limit := task.ReworkLimit
-	if limit <= 0 {
-		limit = protocol.DefaultReworkLimit
-	}
+	limit := taskReworkLimit(task)
 	if worker.ReworkCount >= limit {
-		return &AttentionItem{
-			TaskID:      task.ID,
-			TaskTitle:   task.Title,
-			WorkerID:    worker.ID,
-			WorkerName:  worker.Name,
-			Kind:        AttentionCircuitBroken,
-			Severity:    SeverityDanger,
-			Badge:       "返工熔断",
-			Summary:     fmt.Sprintf("返工已达 %d/%d 轮上限", worker.ReworkCount, limit),
-			ActionLabel: "处理熔断",
-			TargetTab:   sideTabBoard,
-			Priority:    2,
-		}
+		return workerAttention(AttentionCircuitBroken, SeverityDanger, fmt.Sprintf("返工已达 %d/%d 轮上限", worker.ReworkCount, limit))
 	}
 
 	// 3. Quota exhausted (or failed worker needing retry / profile switch).
@@ -263,53 +255,17 @@ func EvaluateWorkerAttention(
 		if worker.LastError != "" {
 			summary = truncateRunes(worker.LastError, 32)
 		}
-		return &AttentionItem{
-			TaskID:      task.ID,
-			TaskTitle:   task.Title,
-			WorkerID:    worker.ID,
-			WorkerName:  worker.Name,
-			Kind:        AttentionQuota,
-			Severity:    SeverityDanger,
-			Badge:       "配额耗尽",
-			Summary:     summary,
-			ActionLabel: "换预设续跑",
-			TargetTab:   sideTabBoard,
-			Priority:    3,
-		}
+		return workerAttention(AttentionQuota, SeverityDanger, summary)
 	}
 
 	// 4. Waiting clarification.
 	for _, post := range inboxClarificationPosts(inbox) {
 		if post.AuthorID == worker.Name || post.AuthorID == worker.ID {
-			return &AttentionItem{
-				TaskID:      task.ID,
-				TaskTitle:   task.Title,
-				WorkerID:    worker.ID,
-				WorkerName:  worker.Name,
-				Kind:        AttentionClarification,
-				Severity:    SeverityWarning,
-				Badge:       "待答复",
-				Summary:     truncateRunes(post.Body, 32),
-				ActionLabel: "答复澄清",
-				TargetTab:   sideTabBoard,
-				Priority:    4,
-			}
+			return workerAttention(AttentionClarification, SeverityWarning, truncateRunes(post.Body, 32))
 		}
 	}
 	if inbox.PendingClarifications == nil && worker.Status == protocol.WorkerWaitingClarification {
-		return &AttentionItem{
-			TaskID:      task.ID,
-			TaskTitle:   task.Title,
-			WorkerID:    worker.ID,
-			WorkerName:  worker.Name,
-			Kind:        AttentionClarification,
-			Severity:    SeverityWarning,
-			Badge:       "待答复",
-			Summary:     "等待负责人或用户澄清",
-			ActionLabel: "答复澄清",
-			TargetTab:   sideTabBoard,
-			Priority:    4,
-		}
+		return workerAttention(AttentionClarification, SeverityWarning, "等待负责人或用户澄清")
 	}
 
 	// 5. Waiting merge for this worker's branch.
@@ -317,23 +273,9 @@ func EvaluateWorkerAttention(
 		if (wm.WorkerID != "" && wm.WorkerID == worker.ID) ||
 			(wm.WorkerName != "" && wm.WorkerName == worker.Name) ||
 			(wm.BranchName != "" && worker.BranchName != "" && wm.BranchName == worker.BranchName) {
-			sev := SeverityWarning
-			if wm.Reason == "merge_conflict" || wm.Reason == "dirty_worktree" || wm.Reason == "sha_drift" {
-				sev = SeverityDanger
-			}
-			return &AttentionItem{
-				TaskID:      task.ID,
-				TaskTitle:   task.Title,
-				WorkerID:    worker.ID,
-				WorkerName:  worker.Name,
-				Kind:        AttentionWaitingMerge,
-				Severity:    sev,
-				Badge:       "等待合入",
-				Summary:     fmt.Sprintf("%s · %s", wm.BranchName, mergeReasonLabel(wm.Reason)),
-				ActionLabel: "处理合入",
-				TargetTab:   sideTabBoard,
-				Priority:    5,
-			}
+			item := mergeAttention(task, wm)
+			item.WorkerID, item.WorkerName = worker.ID, worker.Name
+			return item
 		}
 	}
 
@@ -354,6 +296,12 @@ func boardEscalationState(board []protocol.BoardPost) (active bool, escSeq int64
 		}
 	}
 	return false, 0, "", false, 0
+}
+
+// A newer board reply or passing verification clears an older live escalation.
+func activeBoardEscalation(board []protocol.BoardPost, flagged bool, seq int64) (string, bool) {
+	active, _, body, resolved, resolvedSeq := boardEscalationState(board)
+	return body, active || (flagged && (!resolved || (seq > 0 && resolvedSeq > 0 && seq > resolvedSeq)))
 }
 
 // EvaluateTaskAttention returns the highest-priority AttentionItem across a
@@ -406,100 +354,35 @@ func EvaluateTaskAttention(
 				break
 			}
 		}
-		consider(&AttentionItem{
-			TaskID:      task.ID,
-			TaskTitle:   task.Title,
-			WorkerID:    p.WorkerID,
-			Kind:        AttentionPermission,
-			Severity:    sev,
-			Badge:       fmt.Sprintf("等待权限(%d)", len(pendingPerms)),
-			Summary:     fmt.Sprintf("%s: %s", p.ToolName, truncateRunes(p.CommandOrPath, 30)),
-			ActionLabel: "去审批",
-			TargetTab:   sideTabBoard,
-			Priority:    1,
-		})
+		item := taskAttention(task, AttentionPermission, sev, fmt.Sprintf("%s: %s", p.ToolName, truncateRunes(p.CommandOrPath, 30)))
+		item.WorkerID = p.WorkerID
+		item.Badge = fmt.Sprintf("等待权限(%d)", len(pendingPerms))
+		consider(item)
 	}
 
-	// Task-level rework escalation post or live SSE rework_escalated event.
-	// Always inspect board even when flaggedEscalation is true so a newer
-	// PostReply or PostVerifyPass supersedes a stale SSE escalation flag.
-	boardEsc, _, escBody, boardResolved, resolvedSeq := boardEscalationState(board)
-	hasEscalationPost := boardEsc
-	if !hasEscalationPost && flaggedEscalation {
-		if !boardResolved {
-			hasEscalationPost = true
-		} else if sseSeq > 0 && resolvedSeq > 0 && sseSeq > resolvedSeq {
-			// A newer SSE escalation arrived after the latest resolved board post.
-			hasEscalationPost = true
-		}
-	}
+	escBody, hasEscalationPost := activeBoardEscalation(board, flaggedEscalation, sseSeq)
 	if hasEscalationPost {
 		summary := "返工达到熔断上限，等待裁决"
 		if escBody != "" {
 			summary = truncateRunes(escBody, 32)
 		}
-		consider(&AttentionItem{
-			TaskID:      task.ID,
-			TaskTitle:   task.Title,
-			Kind:        AttentionCircuitBroken,
-			Severity:    SeverityDanger,
-			Badge:       "返工熔断",
-			Summary:     summary,
-			ActionLabel: "处理熔断",
-			TargetTab:   sideTabBoard,
-			Priority:    2,
-		})
+		consider(taskAttention(task, AttentionCircuitBroken, SeverityDanger, summary))
 	}
 
 	// Pending clarification posts at task level.
 	if posts := inboxClarificationPosts(inbox); len(posts) > 0 {
 		post := posts[0]
-		consider(&AttentionItem{
-			TaskID:      task.ID,
-			TaskTitle:   task.Title,
-			WorkerName:  post.AuthorID,
-			Kind:        AttentionClarification,
-			Severity:    SeverityWarning,
-			Badge:       "待答复",
-			Summary:     fmt.Sprintf("@%s: %s", post.AuthorID, truncateRunes(post.Body, 26)),
-			ActionLabel: "答复澄清",
-			TargetTab:   sideTabBoard,
-			Priority:    4,
-		})
+		item := taskAttention(task, AttentionClarification, SeverityWarning, fmt.Sprintf("@%s: %s", post.AuthorID, truncateRunes(post.Body, 26)))
+		item.WorkerName = post.AuthorID
+		consider(item)
 	}
 
 	// Waiting merge at task level.
 	if len(inbox.WaitingMerge) > 0 {
 		wm := inbox.WaitingMerge[0]
-		sev := SeverityWarning
-		if wm.Reason == "merge_conflict" || wm.Reason == "dirty_worktree" || wm.Reason == "sha_drift" {
-			sev = SeverityDanger
-		}
-		consider(&AttentionItem{
-			TaskID:      task.ID,
-			TaskTitle:   task.Title,
-			WorkerID:    wm.WorkerID,
-			WorkerName:  wm.WorkerName,
-			Kind:        AttentionWaitingMerge,
-			Severity:    sev,
-			Badge:       "等待合入",
-			Summary:     fmt.Sprintf("%s · %s", wm.BranchName, mergeReasonLabel(wm.Reason)),
-			ActionLabel: "处理合入",
-			TargetTab:   sideTabBoard,
-			Priority:    5,
-		})
+		consider(mergeAttention(task, wm))
 	} else if task.Status == protocol.TaskWaitingMerge {
-		consider(&AttentionItem{
-			TaskID:      task.ID,
-			TaskTitle:   task.Title,
-			Kind:        AttentionWaitingMerge,
-			Severity:    SeverityWarning,
-			Badge:       "等待合入",
-			Summary:     "分支等待用户授权合入",
-			ActionLabel: "处理合入",
-			TargetTab:   sideTabBoard,
-			Priority:    5,
-		})
+		consider(taskAttention(task, AttentionWaitingMerge, SeverityWarning, "分支等待用户授权合入"))
 	}
 
 	return best

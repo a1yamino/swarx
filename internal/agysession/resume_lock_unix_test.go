@@ -11,15 +11,15 @@ import (
 	"os/exec"
 	"testing"
 	"time"
+
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestInspectResumeDeclinesLockedSQLite(t *testing.T) {
 	const lockDB = "SWARX_TEST_AGY_RESUME_LOCK_DB"
 	if path := os.Getenv(lockDB); path != "" {
 		db, err := sql.Open("sqlite", path)
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		defer db.Close()
 		db.SetMaxOpenConns(1)
 		execResumeSQL(t, db, "BEGIN EXCLUSIVE")
@@ -32,26 +32,18 @@ func TestInspectResumeDeclinesLockedSQLite(t *testing.T) {
 	dir := t.TempDir()
 	writeResumeEvidence(t, dir, "opaque", explicitResumeTurn)
 	path := resumeDBPath(dir)
-	if err := openResumeTestDB(t, path, "CREATE TABLE steps (idx INTEGER PRIMARY KEY)").Close(); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, openResumeTestDB(t, path, "CREATE TABLE steps (idx INTEGER PRIMARY KEY)").Close())
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestInspectResumeDeclinesLockedSQLite$")
 	child.Env = append(os.Environ(), lockDB+"="+path)
 	child.Stderr = os.Stderr
 	input, err := child.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	defer input.Close()
 	output, err := child.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := child.Start(); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
+	testutil.NoError(t, child.Start())
 	defer child.Wait()
 	defer input.Close()
 	var ready [1]byte

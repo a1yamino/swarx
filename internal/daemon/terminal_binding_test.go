@@ -9,38 +9,31 @@ import (
 	"time"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestTerminalNativeRecoveryFollowsBoundInstance(t *testing.T) {
 	srv, cli, cwd := startTestDaemon(t, nil)
 	ctx := t.Context()
 	fake := filepath.Join(t.TempDir(), "codex")
-	if err := os.WriteFile(fake, []byte("#!/bin/sh\nif [ $# -eq 0 ]; then touch hook-ready; fi\nread -r reply\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(fake, []byte("#!/bin/sh\nif [ $# -eq 0 ]; then touch hook-ready; fi\nread -r reply\n"), 0700))
 	argv := []string{fake, "resume", "conversation-7"}
 	makeTab := func() protocol.AgentTab {
 		t.Helper()
 		tab, err := cli.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{WorkspacePath: cwd, ExternalSessionID: "conversation-7", ResumeArgv: argv, Provider: "codex", KeepAfterLoss: true})
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		return *tab
 	}
 	start := func(tab protocol.AgentTab, args []string) string {
 		t.Helper()
 		result, err := cli.CreatePTYSession(ctx, protocol.CreatePTYRequest{TabID: tab.ID, Cwd: cwd, WorkspacePath: cwd, Argv: args})
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		return result.Session.ID
 	}
 	recoverArgv := func(id string, want []string) {
 		t.Helper()
 		tab, err := srv.store.GetAgentTab(ctx, id)
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		got, err := nativeRecoveryArgv(tab)
 		if err != nil || !slices.Equal(got, want) {
 			t.Fatalf("terminal %s: auto resume %q, want %q (%v)", id, got, want, err)
@@ -56,15 +49,11 @@ func TestTerminalNativeRecoveryFollowsBoundInstance(t *testing.T) {
 	recoverArgv(a.ID, argv)
 	recoverArgv(b.ID, argv)
 	task, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{TabID: a.ID, WorkspacePath: cwd, Title: "bound terminal", Goal: "test session binding", LeadAgent: "codex"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	if _, err := cli.BindTaskSession(ctx, task.Task.ID, protocol.BindSessionRequest{PTYSessionID: aID, ExternalSessionID: "conversation-7", Provider: "codex", ResumeArgv: argv}); err != nil {
 		t.Fatal(err)
 	}
-	if err := cli.ClearTaskSessionBinding(ctx, task.Task.ID); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, cli.ClearTaskSessionBinding(ctx, task.Task.ID))
 	recoverArgv(a.ID, nil)
 	recoverArgv(b.ID, argv)
 	if _, err := cli.EndAgentTab(ctx, b.ID); err != nil {

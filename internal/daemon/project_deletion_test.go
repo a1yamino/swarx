@@ -10,26 +10,21 @@ import (
 	"testing"
 	"time"
 
-	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestProjectDeletionProtectsAllWorktrees(t *testing.T) {
 	srv, lead, root := startTestDaemon(t, nil)
-	cli := client.New(client.Options{SocketPath: srv.SocketPath(), DisableAutoStart: true, InteractiveUser: true})
-	defer cli.Close()
+	cli := newSidebarTestClient(t, srv)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	initGitRepo(t, root)
 	for _, name := range []string{"app", "app-extra"} {
 		dir := filepath.Join(root, name)
-		if err := os.Mkdir(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte(name), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, os.Mkdir(dir, 0o755))
+		testutil.NoError(t, os.WriteFile(filepath.Join(dir, "README.md"), []byte(name), 0o644))
 	}
 	runGitInDir(t, root, "add", "app", "app-extra")
 	runGitInDir(t, root, "commit", "-m", "Add project directories")
@@ -41,9 +36,7 @@ func TestProjectDeletionProtectsAllWorktrees(t *testing.T) {
 	linkedPath := filepath.Join(linked, "app")
 	terminalPath := filepath.Join(terminalOnly, "app")
 	for _, dir := range []string{mainPath, linkedPath, terminalPath} {
-		if err := os.WriteFile(filepath.Join(dir, "unsaved.txt"), []byte(dir), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, os.WriteFile(filepath.Join(dir, "unsaved.txt"), []byte(dir), 0o600))
 	}
 
 	mainTask := newSidebarTestTask(t, ctx, cli, mainPath, "主检出对话")
@@ -55,9 +48,7 @@ func TestProjectDeletionProtectsAllWorktrees(t *testing.T) {
 			t.Fatalf("对话应保留各自的 workspace ID: %+v", task)
 		}
 	}
-	if err := cli.SetTaskArchived(ctx, linkedTask.ID, true); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, cli.SetTaskArchived(ctx, linkedTask.ID, true))
 	if err := lead.DeleteProject(ctx, mainTask.WorkspaceID); !protocol.IsCode(err, protocol.ErrForbidden) {
 		t.Fatalf("前台代理可删除项目: %v", err)
 	}
@@ -66,42 +57,12 @@ func TestProjectDeletionProtectsAllWorktrees(t *testing.T) {
 	}
 
 	tab, err := cli.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{WorkspacePath: terminalPath, Cwd: terminalPath, Title: "独立终端"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	pty, err := cli.CreatePTYSession(ctx, protocol.CreatePTYRequest{
-		TabID: tab.ID, WorkspacePath: terminalPath, Command: "/bin/bash", Args: []string{"-i"},
-		Env: map[string]string{"HOME": t.TempDir(), "HISTFILE": "/dev/null", "INPUTRC": "/dev/null"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	conn, err := cli.AttachPTY(ctx, pty.Session.ID, client.PTYAttachOptions{Mode: client.PTYAttachRaw})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	context.AfterFunc(ctx, func() { _ = conn.Close() })
-	terminalCommand := func(input, want string) {
-		t.Helper()
-		if err := conn.WriteInput([]byte(input)); err != nil {
-			t.Fatal(err)
-		}
-		var output strings.Builder
-		for !strings.Contains(output.String(), want) {
-			frame, err := conn.ReadFrame()
-			if err != nil {
-				t.Fatalf("等待终端显示 %q 时收到 %q: %v", want, output.String(), err)
-			}
-			if frame.Type == protocol.PTYFrameOutput || frame.Type == protocol.PTYFrameSnapshot {
-				output.Write(frame.Data)
-			}
-		}
-	}
+	testutil.NoError(t, err)
+	conn := openSidebarTestShell(t, ctx, cli, protocol.CreatePTYRequest{TabID: tab.ID, WorkspacePath: terminalPath})
 	// Split markers so input echo cannot satisfy an output assertion.
 	const prompt = "PROJECT_READY> "
-	terminalCommand("PS1='PROJECT_'\"READY> \"\n", prompt)
-	terminalCommand("/bin/sh -c 'printf \"PROJECT_%s\\n\" BUSY; exec /bin/sleep 30'\n", "PROJECT_BUSY")
+	runSidebarShellCommand(t, conn, "PS1='PROJECT_'\"READY> \"\n", prompt)
+	runSidebarShellCommand(t, conn, "/bin/sh -c 'printf \"PROJECT_%s\\n\" BUSY; exec /bin/sleep 30'\n", "PROJECT_BUSY")
 
 	assertTasksPresent := func(tasks ...protocol.Task) {
 		t.Helper()
@@ -118,12 +79,10 @@ func TestProjectDeletionProtectsAllWorktrees(t *testing.T) {
 		t.Fatalf("其他检出中的无任务终端应阻止整组删除: %v", err)
 	}
 	assertTasksPresent(mainTask, linkedTask, neighbor, standalone)
-	if current, err := cli.GetPTYSession(ctx, pty.Session.ID); err != nil || current.Status == protocol.PTYExited {
+	if current, err := cli.GetPTYSession(ctx, conn.SessionID()); err != nil || current.Status == protocol.PTYExited {
 		t.Fatalf("拒绝删除后终端应继续运行: %+v, %v", current, err)
 	}
-	if err := cli.DeleteWorkspace(ctx, mainTask.WorkspaceID); err != nil {
-		t.Fatalf("旧接口应只删除指定工作区: %v", err)
-	}
+	testutil.NoError(t, cli.DeleteWorkspace(ctx, mainTask.WorkspaceID), "旧接口应只删除指定工作区")
 	if _, err := cli.GetTask(ctx, mainTask.ID); !protocol.IsCode(err, protocol.ErrNotFound) {
 		t.Fatalf("旧接口未删除指定工作区的对话: %v", err)
 	}
@@ -132,12 +91,10 @@ func TestProjectDeletionProtectsAllWorktrees(t *testing.T) {
 	}
 	assertTasksPresent(linkedTask, neighbor, standalone)
 	mainTask = newSidebarTestTask(t, ctx, cli, mainPath, "主检出新对话")
-	terminalCommand("\x03", prompt)
+	runSidebarShellCommand(t, conn, "\x03", prompt)
 
 	member, err := cli.SpawnWorker(ctx, linkedTask.ID, protocol.SpawnWorkerRequest{Name: "member", ProfileID: "self", Worktree: protocol.WorktreeOff})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	if err := cli.DeleteProject(ctx, mainTask.WorkspaceID); !protocol.IsCode(err, protocol.ErrConflict) || !strings.Contains(err.Error(), "@member") {
 		t.Fatalf("其他检出中的协作成员应阻止整组删除: %v", err)
 	}
@@ -145,14 +102,12 @@ func TestProjectDeletionProtectsAllWorktrees(t *testing.T) {
 	if _, err := cli.StopWorker(ctx, linkedTask.ID, member.Worker.ID, protocol.StopWorkerRequest{}); err != nil {
 		t.Fatal(err)
 	}
-	terminalCommand("PS1='STILL_'\"OPEN> \"\n", "STILL_OPEN> ")
-	session, exists := srv.PTYManager().Get(pty.Session.ID)
+	runSidebarShellCommand(t, conn, "PS1='STILL_'\"OPEN> \"\n", "STILL_OPEN> ")
+	session, exists := srv.PTYManager().Get(conn.SessionID())
 	if !exists || !session.IsAlive() {
 		t.Fatal("两次拒绝删除后空闲 shell 应仍然存活")
 	}
-	if err := cli.DeleteProject(ctx, linkedTask.WorkspaceID); err != nil {
-		t.Fatalf("终端和协作结束后，应能从任一检出删除整组: %v", err)
-	}
+	testutil.NoError(t, cli.DeleteProject(ctx, linkedTask.WorkspaceID), "终端和协作结束后，应能从任一检出删除整组")
 	for _, task := range []protocol.Task{mainTask, linkedTask} {
 		if _, err := cli.GetTask(ctx, task.ID); !protocol.IsCode(err, protocol.ErrNotFound) {
 			t.Fatalf("整组删除后仍能访问对话 %s: %v", task.Title, err)
@@ -166,10 +121,10 @@ func TestProjectDeletionProtectsAllWorktrees(t *testing.T) {
 	if session.IsAlive() {
 		t.Fatal("整组删除后空闲 shell 仍在运行")
 	}
-	if _, err := cli.GetPTYSession(ctx, pty.Session.ID); !protocol.IsCode(err, protocol.ErrNotFound) {
+	if _, err := cli.GetPTYSession(ctx, conn.SessionID()); !protocol.IsCode(err, protocol.ErrNotFound) {
 		t.Fatalf("整组删除后仍能访问终端: %v", err)
 	}
-	if _, err := srv.store.GetPTYSession(ctx, pty.Session.ID); !protocol.IsCode(err, protocol.ErrNotFound) {
+	if _, err := srv.store.GetPTYSession(ctx, conn.SessionID()); !protocol.IsCode(err, protocol.ErrNotFound) {
 		t.Fatalf("整组删除后仍有终端持久化记录: %v", err)
 	}
 	if _, err := srv.store.GetAgentTab(ctx, tab.ID); !protocol.IsCode(err, protocol.ErrNotFound) {

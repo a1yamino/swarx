@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -219,19 +220,14 @@ func (m *Manager) Start(opts StartOptions) (*Session, error) {
 		cwd, _ = os.Getwd()
 	}
 
-	ptyEnv := make(map[string]string, len(opts.Env)+3)
-	for k, v := range opts.Env {
-		ptyEnv[k] = v
+	ptyEnv := maps.Clone(opts.Env)
+	if ptyEnv == nil {
+		ptyEnv = make(map[string]string)
 	}
 	ptyEnv["SWARX_PTY_SESSION_ID"] = opts.ID
-	if strings.TrimSpace(opts.TaskID) != "" {
-		if _, exists := ptyEnv["SWARX_TASK_ID"]; !exists {
-			ptyEnv["SWARX_TASK_ID"] = opts.TaskID
-		}
-	}
-	if strings.TrimSpace(opts.TabID) != "" {
-		if _, exists := ptyEnv["SWARX_TAB_ID"]; !exists {
-			ptyEnv["SWARX_TAB_ID"] = opts.TabID
+	for key, value := range map[string]string{"SWARX_TASK_ID": opts.TaskID, "SWARX_TAB_ID": opts.TabID} {
+		if _, exists := ptyEnv[key]; !exists && strings.TrimSpace(value) != "" {
+			ptyEnv[key] = value
 		}
 	}
 
@@ -344,6 +340,14 @@ func (m *Manager) Get(id string) (*Session, bool) {
 	return s, ok
 }
 
+func (m *Manager) lookup(id string) (*Session, error) {
+	s, ok := m.Get(id)
+	if !ok {
+		return nil, protocol.Errorf(protocol.ErrNotFound, "PTY session %q not found", id)
+	}
+	return s, nil
+}
+
 // List returns metadata snapshots for all tracked sessions, oldest first.
 func (m *Manager) List() []protocol.PTYSession {
 	m.mu.RLock()
@@ -371,18 +375,18 @@ func (m *Manager) List() []protocol.PTYSession {
 
 // Resize updates the dimensions of the specified PTY session.
 func (m *Manager) Resize(id string, cols, rows, cellW, cellH int) error {
-	s, ok := m.Get(id)
-	if !ok {
-		return protocol.Errorf(protocol.ErrNotFound, "PTY session %q not found", id)
+	s, err := m.lookup(id)
+	if err != nil {
+		return err
 	}
 	return s.ResizePixels(cols, rows, cellW, cellH)
 }
 
 // ClearScreen clears scrollback and lines above the prompt on the server VT.
 func (m *Manager) ClearScreen(id string) error {
-	s, ok := m.Get(id)
-	if !ok {
-		return protocol.Errorf(protocol.ErrNotFound, "PTY session %q not found", id)
+	s, err := m.lookup(id)
+	if err != nil {
+		return err
 	}
 	s.ClearScreen()
 	return nil
@@ -390,9 +394,9 @@ func (m *Manager) ClearScreen(id string) error {
 
 // UseTheme applies window theme colors to the server's headless terminal.
 func (m *Manager) UseTheme(id string, theme *terminal.Theme) error {
-	s, ok := m.Get(id)
-	if !ok {
-		return protocol.Errorf(protocol.ErrNotFound, "PTY session %q not found", id)
+	s, err := m.lookup(id)
+	if err != nil {
+		return err
 	}
 	s.UseTheme(theme)
 	return nil
@@ -424,11 +428,7 @@ func (m *Manager) Shutdown() {
 
 	var wg sync.WaitGroup
 	for _, s := range sessions {
-		wg.Add(1)
-		go func(sess *Session) {
-			defer wg.Done()
-			_ = sess.Close()
-		}(s)
+		wg.Go(func() { _ = s.Close() })
 	}
 	wg.Wait()
 }
@@ -439,9 +439,9 @@ func (m *Manager) ReportActivity(id string, state protocol.AgentTabStatus, sourc
 	if !state.Valid() {
 		return protocol.PTYActivity{}, protocol.Errorf(protocol.ErrInvalidArgument, "invalid pty activity state %q", state)
 	}
-	s, ok := m.Get(id)
-	if !ok {
-		return protocol.PTYActivity{}, protocol.Errorf(protocol.ErrNotFound, "PTY session %q not found", id)
+	s, err := m.lookup(id)
+	if err != nil {
+		return protocol.PTYActivity{}, err
 	}
 	return s.ReportHookActivity(state, source), nil
 }
@@ -893,23 +893,30 @@ func (s *Session) UseTheme(theme *terminal.Theme) {
 	s.vtMu.Unlock()
 }
 
-// FeedVT injects VT bytes directly into the server terminal and ring buffer
-// (exposed primarily for deterministic tests such as mode 2026 sync updates).
+// FeedVT injects VT bytes directly for deterministic terminal tests.
 func (s *Session) FeedVT(p []byte) {
-	if len(p) == 0 {
-		return
+	if len(p) > 0 {
+		s.feedOutput(slices.Clone(p), false)
 	}
+}
+
+// feedOutput owns p until the raw clients finish reading their queued frames.
+func (s *Session) feedOutput(p []byte, trackActivity bool) {
 	s.ring.Write(p)
 	s.vtMu.Lock()
 	if s.srvTerm != nil {
 		s.srvTerm.Feed(p)
 	}
 	s.vtMu.Unlock()
+
 	s.notifyMirrorClients()
+	if trackActivity {
+		s.noteOutputActivity()
+	}
 	s.broadcastRawFrame(protocol.PTYFrame{
 		Type:      protocol.PTYFrameOutput,
 		SessionID: s.id,
-		Data:      slices.Clone(p),
+		Data:      p,
 		Timestamp: time.Now().UTC(),
 	})
 }
@@ -920,24 +927,7 @@ func (s *Session) readLoop() {
 	for {
 		n, err := s.ptmx.Read(buf)
 		if n > 0 {
-			chunk := make([]byte, n)
-			copy(chunk, buf[:n])
-			s.ring.Write(chunk)
-
-			s.vtMu.Lock()
-			if s.srvTerm != nil {
-				s.srvTerm.Feed(chunk)
-			}
-			s.vtMu.Unlock()
-
-			s.notifyMirrorClients()
-			s.noteOutputActivity()
-			s.broadcastRawFrame(protocol.PTYFrame{
-				Type:      protocol.PTYFrameOutput,
-				SessionID: s.id,
-				Data:      chunk,
-				Timestamp: time.Now().UTC(),
-			})
+			s.feedOutput(slices.Clone(buf[:n]), true)
 		}
 		if err != nil {
 			break

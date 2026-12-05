@@ -24,7 +24,7 @@ func (s *Store) ListTasksAndWorkspaces(ctx context.Context) ([]protocol.Task, []
 	if tasks == nil {
 		tasks = []protocol.Task{}
 	}
-	workspaces, err := listWorkspaces(ctx, tx)
+	workspaces, err := queryRows(ctx, tx, scanWorkspace, workspaceSelect+" ORDER BY created_at DESC, id")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -34,14 +34,10 @@ func (s *Store) ListTasksAndWorkspaces(ctx context.Context) ([]protocol.Task, []
 	return tasks, workspaces, nil
 }
 
-func listWorkspaces(ctx context.Context, db rowQuerier) ([]protocol.Workspace, error) {
-	return queryRows(ctx, db, scanWorkspace, "SELECT "+workspaceSelectCols+" FROM workspaces ORDER BY created_at DESC, id")
-}
-
 // SetTaskArchived changes only the display flag, keeping the task's activity
 // time and lifecycle intact.
 func (s *Store) SetTaskArchived(ctx context.Context, taskID string, archived bool) error {
-	return s.execTaskUpdate(ctx, taskID, "UPDATE tasks SET archived = ? WHERE id = ?", archived, taskID)
+	return s.execExistingWrite(ctx, "task", taskID, "UPDATE tasks SET archived = ? WHERE id = ?", archived, taskID)
 }
 
 // TaskDeletionState is read inside the same write transaction as the delete.
@@ -55,9 +51,11 @@ type TaskDeletionState struct {
 	WaitingMerge      bool
 }
 
+const taskDeletionSelect = "SELECT id, title, status FROM tasks"
+
 func (s *Store) DeleteTask(ctx context.Context, taskID string, check func(TaskDeletionState) error) error {
 	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		task, err := scanDeletionTask(conn.QueryRowContext(ctx, "SELECT id, title, status FROM tasks WHERE id = ?", taskID))
+		task, err := scanDeletionTask(conn.QueryRowContext(ctx, taskDeletionSelect+" WHERE id = ?", taskID))
 		if errors.Is(err, sql.ErrNoRows) {
 			return protocol.NewError(protocol.ErrNotFound, "对话已不存在，请刷新列表")
 		}
@@ -120,7 +118,7 @@ func (s *Store) DeleteWorkspaces(ctx context.Context, workspaceID string, wholeP
 }
 
 func workspaceDeletionTargets(ctx context.Context, conn *sql.Conn, workspaceID string, wholeProject bool) ([]protocol.Workspace, error) {
-	query := "SELECT " + workspaceSelectCols + " FROM workspaces WHERE id = ?"
+	query := workspaceSelect + " WHERE id = ?"
 	args := []any{workspaceID}
 	if wholeProject {
 		query += " OR project_path = (SELECT NULLIF(project_path, '') FROM workspaces WHERE id = ?)"
@@ -130,7 +128,7 @@ func workspaceDeletionTargets(ctx context.Context, conn *sql.Conn, workspaceID s
 }
 
 func workspaceDeletionTasks(ctx context.Context, conn *sql.Conn, workspaceID string) ([]TaskDeletionState, error) {
-	return queryRows(ctx, conn, scanDeletionTask, "SELECT id, title, status FROM tasks WHERE workspace_id = ? ORDER BY created_at, id", workspaceID)
+	return queryRows(ctx, conn, scanDeletionTask, taskDeletionSelect+" WHERE workspace_id = ? ORDER BY created_at, id", workspaceID)
 }
 
 func scanDeletionTask(sc scanner) (TaskDeletionState, error) {

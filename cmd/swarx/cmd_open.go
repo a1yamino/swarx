@@ -25,81 +25,45 @@ type guiLaunchResult struct {
 	Mode    string   `json:"mode,omitempty"`
 }
 
-func (a *App) cmdOpen(_ context.Context, g *globalOpts, args []string) int {
-	var taskID string
-	fs := a.newFlagSet("open", g)
-	fs.StringVar(&taskID, "task", "", "Task ID to focus in the desktop workbench (default $SWARX_TASK_ID)")
-	if code, ok := a.parseFlags(fs, args, g); !ok {
+func (a *invocation) cmdGUI(_ context.Context, args []string) int {
+	tray := a.name == "tray"
+	res := guiLaunchResult{}
+	fs := a.newFlagSet(a.name)
+	if !tray {
+		fs.StringVar(&res.TaskID, "task", "", "Task ID to focus in the desktop workbench (default $SWARX_TASK_ID)")
+	}
+	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
 	}
-	if taskID == "" && fs.NArg() > 0 {
-		taskID = fs.Arg(0)
-	}
-	taskID = resolveTaskIDFlag(taskID)
-
-	exePath, _ := os.Executable()
-	bin, cmdArgs, err := resolveGUILaunchCommand(
-		runtime.GOOS,
-		exePath,
-		strings.TrimSpace(g.socketPath),
-		taskID,
-		os.Stat,
-		a.LookPath,
-	)
-	if err != nil {
-		return a.fail(*g, err)
-	}
-
-	if err := launchDetachedGUI(bin, cmdArgs...); err != nil {
-		return a.fail(*g, protocol.WrapError(protocol.ErrInternal, "launch swarx desktop workbench", err))
-	}
-
-	res := guiLaunchResult{
-		Command: bin,
-		Args:    cmdArgs,
-		TaskID:  taskID,
-		Socket:  strings.TrimSpace(g.socketPath),
-	}
-	return a.succeed(*g, res, func(w io.Writer) {
-		if taskID != "" {
-			fmt.Fprintf(w, "Opened Swarx workbench focused on task %s\n", taskID)
-			return
+	label := "desktop workbench"
+	if tray {
+		res.Mode = "tray"
+		label = "tray companion"
+	} else {
+		if res.TaskID == "" {
+			res.TaskID = fs.Arg(0)
 		}
-		fmt.Fprintln(w, "Opened Swarx workbench")
-	})
-}
-
-func (a *App) cmdTray(_ context.Context, g *globalOpts, args []string) int {
-	fs := a.newFlagSet("tray", g)
-	if code, ok := a.parseFlags(fs, args, g); !ok {
-		return code
+		res.TaskID = resolveTaskIDFlag(res.TaskID)
 	}
-	exePath, _ := os.Executable()
-	bin, cmdArgs, err := resolveGUILaunchCommandWithFlags(
-		runtime.GOOS,
-		exePath,
-		strings.TrimSpace(g.socketPath),
-		"",
-		true,
-		os.Stat,
-		a.LookPath,
-	)
+	exe, _ := os.Executable()
+	res.Socket = strings.TrimSpace(a.socketPath)
+	bin, argv, err := resolveGUILaunchCommand(runtime.GOOS, exe, res.Socket, res.TaskID, tray, os.Stat, a.LookPath)
 	if err != nil {
-		return a.fail(*g, err)
+		return a.fail(err)
 	}
-
-	if err := launchDetachedGUI(bin, cmdArgs...); err != nil {
-		return a.fail(*g, protocol.WrapError(protocol.ErrInternal, "launch swarx tray companion", err))
+	if err := launchDetachedGUI(bin, argv...); err != nil {
+		return a.fail(protocol.WrapError(protocol.ErrInternal, "launch swarx "+label, err))
 	}
-
-	res := guiLaunchResult{
-		Command: bin,
-		Args:    cmdArgs,
-		Socket:  strings.TrimSpace(g.socketPath),
-		Mode:    "tray",
-	}
-	return a.succeed(*g, res, func(w io.Writer) {
-		fmt.Fprintln(w, "Started Swarx menu bar tray companion (--tray)")
+	res.Command, res.Args = bin, argv
+	return a.succeed(res, func(w io.Writer) {
+		switch {
+		case tray:
+			fmt.Fprintln(w, "Started Swarx menu bar tray companion (--tray)")
+		case res.TaskID != "":
+			fmt.Fprintf(w, "Opened Swarx workbench focused on task %s\n", res.TaskID)
+		default:
+			fmt.Fprintln(w, "Opened Swarx workbench")
+		}
 	})
 }
 
@@ -118,17 +82,6 @@ func launchDetachedGUI(bin string, args ...string) error {
 }
 
 func resolveGUILaunchCommand(
-	goos string,
-	exePath string,
-	socketPath string,
-	taskID string,
-	statFn func(string) (os.FileInfo, error),
-	lookPathFn func(string) (string, error),
-) (string, []string, error) {
-	return resolveGUILaunchCommandWithFlags(goos, exePath, socketPath, taskID, false, statFn, lookPathFn)
-}
-
-func resolveGUILaunchCommandWithFlags(
 	goos string,
 	exePath string,
 	socketPath string,

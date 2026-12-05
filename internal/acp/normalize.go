@@ -18,63 +18,13 @@ import (
 // It intentionally ignores natural-language justifications and extracts only
 // structured tool metadata, rawInput JSON fields, and locations.
 func NormalizeToolCallUpdate(adapterName string, tc sdk.ToolCallUpdate) NormalizedToolCall {
-	var (
-		name      string
-		kind      string
-		title     string
-		rawInput  json.RawMessage
-		locations []sdk.ToolCallLocation
-	)
-	if v, ok := tc.Name.Value(); ok {
-		name = v
-	}
-	if v, ok := tc.Kind.Value(); ok {
-		kind = string(v)
-	}
-	if v, ok := tc.Title.Value(); ok {
-		title = v
-	}
-	if v, ok := tc.RawInput.Value(); ok && len(v) > 0 {
-		rawInput = append(json.RawMessage(nil), v...)
-	}
-	if v, ok := tc.Locations.Value(); ok {
-		locations = v
-	}
-
-	return normalizeToolCallFields(adapterName, string(tc.ToolCallId), name, kind, title, rawInput, locations)
-}
-
-// NormalizeSessionToolCall extracts trusted parameters from a
-// SessionUpdateToolCall notification.
-func NormalizeSessionToolCall(adapterName string, tc *sdk.SessionUpdateToolCall) NormalizedToolCall {
-	if tc == nil {
-		return NormalizedToolCall{}
-	}
-	var name string
-	if tc.Name != nil {
-		name = *tc.Name
-	}
-	var rawInput json.RawMessage
-	if len(tc.RawInput) > 0 {
-		rawInput = append(json.RawMessage(nil), tc.RawInput...)
-	}
-	return normalizeToolCallFields(adapterName, string(tc.ToolCallId), name, string(tc.Kind), tc.Title, rawInput, tc.Locations)
-}
-
-// NormalizeSessionToolCallUpdate extracts trusted parameters from a
-// SessionToolCallUpdate notification.
-func NormalizeSessionToolCallUpdate(adapterName string, tc *sdk.SessionToolCallUpdate) NormalizedToolCall {
-	if tc == nil {
-		return NormalizedToolCall{}
-	}
-	return NormalizeToolCallUpdate(adapterName, sdk.ToolCallUpdate{
-		ToolCallId: tc.ToolCallId,
-		Name:       tc.Name,
-		Kind:       tc.Kind,
-		Title:      tc.Title,
-		RawInput:   tc.RawInput,
-		Locations:  tc.Locations,
-	})
+	name, _ := tc.Name.Value()
+	kind, _ := tc.Kind.Value()
+	title, _ := tc.Title.Value()
+	raw, _ := tc.RawInput.Value()
+	locations, _ := tc.Locations.Value()
+	return normalizeToolCallFields(adapterName, string(tc.ToolCallId), name, string(kind), title,
+		append(json.RawMessage(nil), raw...), locations)
 }
 
 func normalizeToolCallFields(
@@ -183,13 +133,13 @@ func extractCommandAndCwd(adapter string, m map[string]any, out *NormalizedToolC
 		if s, ok := asNonEmptyString(raw); ok {
 			out.Command = s
 			// Check optional sibling `args` array if present.
-			if args := asArgvSlice(m["args"]); len(args) > 0 {
+			if args := stringItems(m["args"]); len(args) > 0 {
 				out.CommandArgs = append([]string{s}, args...)
 				out.Command = formatCommandArgs(out.CommandArgs)
 			}
 			return
 		}
-		if argv := asArgvSlice(raw); len(argv) > 0 {
+		if argv := stringItems(raw); len(argv) > 0 {
 			out.CommandArgs = argv
 			out.Command = formatCommandArgs(argv)
 			return
@@ -219,30 +169,25 @@ func extractPaths(m map[string]any, addPath func(string)) {
 	}
 	multiKeys := []string{"paths", "files", "file_paths", "TargetFiles"}
 	for _, k := range multiKeys {
-		for _, s := range asStringSlice(m[k]) {
+		for _, s := range stringItems(m[k]) {
 			addPath(s)
 		}
 	}
 }
 
 func extractMCPServerPrefix(toolName string) string {
-	if strings.HasPrefix(toolName, "mcp__") {
-		rest := strings.TrimPrefix(toolName, "mcp__")
-		idx := strings.Index(rest, "__")
-		if idx <= 0 {
-			return ""
-		}
-		return rest[:idx]
-	}
-	if !strings.HasPrefix(toolName, "mcp_") {
+	rest, ok := strings.CutPrefix(toolName, "mcp_")
+	if !ok {
 		return ""
 	}
-	rest := strings.TrimPrefix(toolName, "mcp_")
-	idx := strings.IndexByte(rest, '_')
-	if idx <= 0 {
-		return ""
+	separator := "_"
+	if after, double := strings.CutPrefix(rest, "_"); double {
+		rest, separator = after, "__"
 	}
-	return rest[:idx]
+	if server, _, found := strings.Cut(rest, separator); found {
+		return server
+	}
+	return ""
 }
 
 // normalizePiPath mirrors Pi 1.5.2's dist/utils/paths.js normalizePath rules:
@@ -391,49 +336,20 @@ func asNonEmptyString(v any) (string, bool) {
 	return s, s != ""
 }
 
-func asArgvSlice(v any) []string {
-	switch tv := v.(type) {
+// stringItems preserves empty arguments and ignores non-string JSON values.
+// The returned slice can be kept by the caller independently of the input.
+func stringItems(v any) []string {
+	switch items := v.(type) {
 	case []string:
-		if len(tv) == 0 {
-			return nil
-		}
-		out := make([]string, len(tv))
-		copy(out, tv)
-		return out
+		return slices.Clone(items)
 	case []any:
-		if len(tv) == 0 {
-			return nil
-		}
-		out := make([]string, 0, len(tv))
-		for _, item := range tv {
-			if s, ok := item.(string); ok {
-				out = append(out, s)
+		var stringsOnly []string
+		for _, item := range items {
+			if value, ok := item.(string); ok {
+				stringsOnly = append(stringsOnly, value)
 			}
 		}
-		return out
-	default:
-		return nil
-	}
-}
-
-func asStringSlice(v any) []string {
-	switch tv := v.(type) {
-	case []string:
-		out := make([]string, 0, len(tv))
-		for _, s := range tv {
-			if t := strings.TrimSpace(s); t != "" {
-				out = append(out, t)
-			}
-		}
-		return out
-	case []any:
-		out := make([]string, 0, len(tv))
-		for _, item := range tv {
-			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
-				out = append(out, s)
-			}
-		}
-		return out
+		return stringsOnly
 	default:
 		return nil
 	}
@@ -449,7 +365,7 @@ func formatCommandArgs(argv []string) string {
 
 // shellQuoteArg renders a single argv element using POSIX-safe single-quoting
 // whenever it is empty or contains whitespace or any shell metacharacter.
-// Inside single quotes, every character (including `\`, `"`, `$`, `` ` ``, `;`)
+// Inside single quotes, every character (including `\`, `"`, `$`, “ ` “, `;`)
 // is literal; embedded single quotes are represented as `'\”`.
 func shellQuoteArg(arg string) string {
 	if arg == "" {

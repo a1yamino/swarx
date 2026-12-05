@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
-	"fmt"
 	"strings"
 	"time"
 
@@ -163,15 +162,9 @@ func (c *Coordinator) EvaluateWorkerPermission(
 		_ = c.setTaskStatus(ctx, taskID, protocol.TaskWaitingConfirmation)
 	}
 
-	c.publishWaitEvent(ctx, protocol.WaitEvent{
-		Type:       protocol.EventPermissionRequested,
-		TaskID:     taskID,
-		Timestamp:  time.Now().UTC(),
-		Summary:    fmt.Sprintf("worker %s requested permission for %s (%s)", worker.Name, created.ToolName, created.CommandOrPath),
-		WorkerID:   worker.ID,
-		WorkerName: worker.Name,
-		Permission: &created,
-	})
+	waitEvent := permissionWaitEvent(created, worker.Name)
+	waitEvent.Timestamp = time.Now().UTC()
+	c.publishWaitEvent(ctx, waitEvent)
 
 	select {
 	case resolved := <-waitCh:
@@ -381,18 +374,6 @@ func (c *Coordinator) GetPolicyDefaults(_ context.Context, workspacePath string)
 		AllowLeadMerge:       defs.AllowLeadMerge,
 		AllowLeadMergeSource: defs.AllowLeadMergeSource,
 	}, nil
-}
-
-// HasWorkerToken reports whether the coordinator has issued an auth token for
-// workerID.
-func (c *Coordinator) HasWorkerToken(workerID string) bool {
-	if workerID == "" {
-		return false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	expected, ok := c.workerTokens[workerID]
-	return ok && expected != ""
 }
 
 // ValidateWorkerToken checks whether token matches the issued secret for

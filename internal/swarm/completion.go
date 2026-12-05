@@ -51,9 +51,9 @@ func (c *Coordinator) CompleteTask(ctx context.Context, taskID string, req proto
 		}
 	}
 	reviewIDs := latestReviewPasses(posts)
-	var reviewCheckpoints map[int64]int64
+	var checkedVersions map[int64]int64
 	if !req.Interrupt {
-		reviewCheckpoints, err = c.checkReviewsForCompletion(ctx, taskID, ws.RootPath, posts, req)
+		checkedVersions, err = c.checkReviewsForCompletion(ctx, taskID, ws.RootPath, posts, req)
 		if err != nil {
 			return protocol.Task{}, err
 		}
@@ -69,8 +69,9 @@ func (c *Coordinator) CompleteTask(ctx context.Context, taskID string, req proto
 	}, func(post *protocol.BoardPost, workers []protocol.Worker, posts []protocol.BoardPost) error {
 		post.Body = body
 		post.Metadata = nil
-		for seq, checkpoint := range reviewCheckpoints {
-			if latestReviewCheckpoint(posts, seq).Seq != checkpoint {
+		current := reviewCheckpoints(posts)
+		for seq, checkpoint := range checkedVersions {
+			if current[seq].Seq != checkpoint {
 				return protocol.NewError(protocol.ErrConflict, "review version changed during completion; retry after rechecking the workspace")
 			}
 		}
@@ -138,6 +139,7 @@ func (c *Coordinator) CompleteTask(ctx context.Context, taskID string, req proto
 // the write transaction reject outstanding implementation work or bad accepts.
 func (c *Coordinator) checkReviewsForCompletion(ctx context.Context, taskID, workspace string, posts []protocol.BoardPost, req protocol.CompleteTaskRequest) (map[int64]int64, error) {
 	posts = currentRoundPosts(posts)
+	checkpoints := reviewCheckpoints(posts)
 	versions := make(map[int64]int64)
 	var root, ref string
 	var stale []string
@@ -153,9 +155,9 @@ func (c *Coordinator) checkReviewsForCompletion(ctx context.Context, taskID, wor
 			}
 		}
 		seq := assignment.Seq
-		checkpoint := latestReviewCheckpoint(posts, seq)
+		checkpoint := checkpoints[seq]
 		versions[seq] = checkpoint.Seq
-		if checkpoint.RefSHA == ref && metaString(checkpoint.Metadata, "worktree_path") == root {
+		if checkpoint.RefSHA == ref && checkpoint.MetaString("worktree_path") == root {
 			continue
 		}
 		notification, err := c.enqueueReviewRecheck(ctx, taskID, seq, checkpoint.Seq, root, ref, func(workers []protocol.Worker, current []protocol.BoardPost) error {
@@ -190,7 +192,7 @@ func (c *Coordinator) verifyCompletionAnchors(ctx context.Context, taskID, repoR
 		acceptedSeq := sub.Seq
 		check := checkedCompletionAnchor{submitter: worker}
 		if anchor := covering[sub.Seq]; anchor.Seq > 0 {
-			anchorWorkerID := metaString(anchor.Metadata, "author_worker_id")
+			anchorWorkerID := anchor.MetaString("author_worker_id")
 			i := slices.IndexFunc(workers, func(w protocol.Worker) bool { return w.ID == anchorWorkerID })
 			if i < 0 {
 				return protocol.Errorf(protocol.ErrConflict, "cannot find the worker for workspace anchor #%d", anchor.Seq)
@@ -241,12 +243,12 @@ func completionWorkspaceAnchors(req protocol.CompleteTaskRequest, posts []protoc
 	latest := make(map[string]protocol.BoardPost)
 	var covered map[int64]protocol.BoardPost
 	for _, post := range slices.Backward(posts) {
-		worker := workersByID[metaString(post.Metadata, "author_worker_id")]
-		path := metaString(post.Metadata, "worktree_path")
-		paths := metaStringSlice(post.Metadata, "verify_paths")
+		worker := workersByID[post.MetaString("author_worker_id")]
+		path := post.MetaString("worktree_path")
+		paths := post.MetaStrings("verify_paths")
 		if post.Kind != protocol.PostSubmitVerify || post.RefSHA == "" ||
 			worker.ID == "" || !worktreeHandleFromWorker(worker, root).Shared || !integrationWorkerUsesWorkspace(worker, path) ||
-			metaString(post.Metadata, "branch_name") != "" || (len(paths) > 0 && !slices.Equal(paths, []string{"."})) {
+			post.MetaString("branch_name") != "" || (len(paths) > 0 && !slices.Equal(paths, []string{"."})) {
 			continue
 		}
 		if len(paths) == 0 && strings.HasPrefix(post.RefSHA, "scope:") {
@@ -262,10 +264,10 @@ func completionWorkspaceAnchors(req protocol.CompleteTaskRequest, posts []protoc
 		}
 		// A Git-wide patch anchor does not include Git-ignored paths
 		// captured by a whole-directory input anchor.
-		if !slices.Contains(req.AcceptSubmits, post.Seq) || !slices.Equal(paths, metaStringSlice(newest.Metadata, "verify_paths")) {
+		if !slices.Contains(req.AcceptSubmits, post.Seq) || !slices.Equal(paths, newest.MetaStrings("verify_paths")) {
 			continue
 		}
-		newestWorker := workersByID[metaString(newest.Metadata, "author_worker_id")]
+		newestWorker := workersByID[newest.MetaString("author_worker_id")]
 		verdict := latestSubmissionVerdict(posts, newest, newestWorker.ID, newestWorker.Name)
 		if slices.Contains(req.AcceptSubmits, newest.Seq) || verdict.Kind == protocol.PostVerifyPass ||
 			(!req.Interrupt && integration.resolves(unverifiedSubmit{Post: newest, Failed: verdict.Kind == protocol.PostVerifyFail, VerdictSeq: verdict.Seq})) {
@@ -306,8 +308,8 @@ func evaluateTaskCompletion(req protocol.CompleteTaskRequest, post *protocol.Boa
 		}
 		entry := protocol.CompletionSubmit{
 			Seq: sub.Post.Seq, Author: sub.AuthorName, RefSHA: sub.Post.RefSHA,
-			Verifier: sub.VerifierName, Failed: sub.Failed,
-			LeadCanAccept: sub.VerifierName == "" && !sub.Failed && hasDirectRecipient(sub.Post.Recipients, protocol.MemberLead),
+			Verifier: sub.verifierName(), Failed: sub.Failed,
+			LeadCanAccept: sub.verifierName() == "" && !sub.Failed && hasDirectRecipient(sub.Post.Recipients, protocol.MemberLead),
 		}
 		if accept[entry.Seq] && entry.LeadCanAccept {
 			accepted = append(accepted, entry)

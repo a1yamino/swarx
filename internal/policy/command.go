@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/a1yamino/swarx/internal/protocol"
@@ -52,98 +53,47 @@ func (e *Engine) evaluateBaselineCommand(cmd string, baseDir string, allowedRoot
 
 func (e *Engine) evaluateBaselineCommandDepth(cmd string, baseDir string, allowedRoots []string, depth int) Evaluation {
 	if depth > maxShellEvalDepth {
-		return Evaluation{
-			Verdict:      protocol.VerdictDeny,
-			MatchedRule:  "baseline:shell-recursion-limit",
-			Reason:       "nested shell command evaluation exceeded maximum depth",
-			NonDelegable: true,
-		}
+		return baselineDeny("shell-recursion-limit", "nested shell command evaluation exceeded maximum depth")
 	}
 
 	cmd = strings.TrimSpace(cmd)
-	if cmd == "" {
-		return Evaluation{
-			Verdict:     protocol.VerdictAsk,
-			MatchedRule: "baseline:empty-command",
-			Reason:      "empty shell command requires confirmation",
-		}
-	}
-
 	// Quick detection of fork bomb or catastrophic raw patterns.
 	if strings.Contains(cmd, ":(){") || strings.Contains(cmd, "--no-preserve-root") {
-		return Evaluation{
-			Verdict:      protocol.VerdictDeny,
-			MatchedRule:  "baseline:dangerous-command",
-			Reason:       "catastrophic shell pattern denied by default baseline",
-			NonDelegable: true,
-		}
+		return baselineDeny("dangerous-command", "catastrophic shell pattern denied by default baseline")
 	}
 
 	segments, hasSubshell, parseErr := parseShellSegments(cmd)
 	if parseErr != nil {
-		return Evaluation{
-			Verdict:     protocol.VerdictAsk,
-			MatchedRule: "baseline:unparseable-command",
-			Reason:      fmt.Sprintf("could not safely parse command: %v", parseErr),
-		}
+		return baselineAsk("unparseable-command", fmt.Sprintf("could not safely parse command: %v", parseErr))
 	}
 	if len(segments) == 0 {
-		return Evaluation{
-			Verdict:     protocol.VerdictAsk,
-			MatchedRule: "baseline:empty-command",
-			Reason:      "empty shell command requires confirmation",
-		}
+		return baselineAsk("empty-command", "empty shell command requires confirmation")
 	}
 
 	// Evaluate every segment and combine using strictest verdict: deny > ask > allow.
 	var combined Evaluation
-	for i, seg := range segments {
-		ev := e.evaluateSingleSegment(seg, baseDir, allowedRoots, depth)
-		if i == 0 {
-			combined = ev
-		} else {
-			combined = strictestEvaluation(combined, ev)
-		}
+	for _, seg := range segments {
+		combined = strictestEvaluation(combined, e.evaluateSingleSegment(seg, baseDir, allowedRoots, depth))
 		if combined.Verdict == protocol.VerdictDeny {
 			return combined
 		}
 	}
 
 	if hasSubshell && combined.Verdict == protocol.VerdictAllow {
-		combined = Evaluation{
-			Verdict:     protocol.VerdictAsk,
-			MatchedRule: "baseline:shell-substitution",
-			Reason:      "command uses shell substitution ($(...) or backticks)",
-		}
+		combined = baselineAsk("shell-substitution", "command uses shell substitution ($(...) or backticks)")
 	}
 
 	// Also ensure the command's working directory itself is inside workspace/worktree.
 	if baseDir != "" && len(allowedRoots) > 0 {
 		resolvedCwd, err := ResolvePath(baseDir, "/", e.homeDir)
 		if err != nil {
-			return Evaluation{
-				Verdict:      protocol.VerdictDeny,
-				MatchedRule:  "baseline:unresolvable-cwd",
-				Reason:       fmt.Sprintf("cannot resolve command cwd %q: %v", baseDir, err),
-				NonDelegable: true,
-			}
+			return baselineDeny("unresolvable-cwd", fmt.Sprintf("cannot resolve command cwd %q: %v", baseDir, err))
 		}
 		if cred, label := isCredentialPath(resolvedCwd, e.homeDir); cred {
-			return Evaluation{
-				Verdict:      protocol.VerdictDeny,
-				MatchedRule:  "baseline:credential-dir",
-				Reason:       fmt.Sprintf("command cwd targets credential directory %s", label),
-				NonDelegable: true,
-				ResolvedPath: resolvedCwd,
-			}
+			return baselineDeny("credential-dir", fmt.Sprintf("command cwd targets credential directory %s", label)).withPath(resolvedCwd)
 		}
 		if combined.Verdict == protocol.VerdictAllow && !isWithinAnyRoot(resolvedCwd, allowedRoots) {
-			return Evaluation{
-				Verdict:      protocol.VerdictAsk,
-				MatchedRule:  "baseline:out-of-workspace-cwd",
-				Reason:       fmt.Sprintf("command cwd %q is outside workspace/worktree", resolvedCwd),
-				ResolvedPath: resolvedCwd,
-			}
+			return baselineAsk("out-of-workspace-cwd", fmt.Sprintf("command cwd %q is outside workspace/worktree", resolvedCwd)).withPath(resolvedCwd)
 		}
 	}
 
@@ -152,58 +102,35 @@ func (e *Engine) evaluateBaselineCommandDepth(cmd string, baseDir string, allowe
 
 func (e *Engine) evaluateSingleSegment(seg shellSegment, baseDir string, allowedRoots []string, depth int) Evaluation {
 	if seg.pipedToShell {
-		return Evaluation{
-			Verdict:      protocol.VerdictDeny,
-			MatchedRule:  "baseline:pipe-to-shell",
-			Reason:       "piping remote or generated output directly to a shell is denied",
-			NonDelegable: true,
-		}
+		return baselineDeny("pipe-to-shell", "piping remote or generated output directly to a shell is denied")
 	}
 
 	// Accumulate non-allow verdicts across ALL checks and return early ONLY on
 	// VerdictDeny, so a delegable VerdictAsk (e.g. `> /tmp/out`) can NEVER mask
 	// a hard VerdictDeny (e.g. `cat ~/.ssh/id_rsa > /tmp/out`).
 	var accum Evaluation
-	hasAccum := false
-	merge := func(ev Evaluation) bool {
-		if !hasAccum {
-			accum = ev
-			hasAccum = true
-		} else {
-			accum = strictestEvaluation(accum, ev)
-		}
-		return accum.Verdict == protocol.VerdictDeny
-	}
 
 	// 1) Check ALL redirection targets (e.g. `echo x > /tmp/out 2> ~/.ssh/authorized_keys`).
 	for _, redir := range seg.redirects {
 		if redir == "" || redir == "/dev/null" {
 			continue
 		}
-		if ev, bad := e.checkCommandPathArg(redir, baseDir, allowedRoots, true); bad {
-			if merge(ev) {
-				return accum
-			}
+		if accum.merge(e.checkCommandPathArg(redir, baseDir, allowedRoots, true)) {
+			return accum
 		}
 	}
 
 	// 2) Strip leading VAR=VALUE assignments and transparent wrappers
 	// (`env`, `command`, `nohup`, `exec`, `time`).
-	args, wrapEv, wrapBad := e.unwrapCommandWrappers(seg.args, baseDir, allowedRoots)
-	if wrapBad {
-		if merge(wrapEv) {
-			return accum
-		}
+	args, wrapper := e.unwrapCommandWrappers(seg.args, baseDir, allowedRoots)
+	if accum.merge(wrapper) {
+		return accum
 	}
 	if len(args) == 0 {
-		if hasAccum {
+		if accum.Verdict != "" {
 			return accum
 		}
-		return Evaluation{
-			Verdict:     protocol.VerdictAllow,
-			MatchedRule: "baseline:env-assignment",
-			Reason:      "environment assignment only",
-		}
+		return baselineAllow("env-assignment", "environment assignment only")
 	}
 
 	// 3) Scan ALL tokens for credential directory references or symlink loops
@@ -219,12 +146,7 @@ func (e *Engine) evaluateSingleSegment(seg shellSegment, baseDir string, allowed
 
 	// 4) Hard-denied dangerous binaries.
 	if isHardDeniedBinary(bin, rest) {
-		return Evaluation{
-			Verdict:      protocol.VerdictDeny,
-			MatchedRule:  "baseline:dangerous-command",
-			Reason:       fmt.Sprintf("dangerous command %q denied by default baseline", bin),
-			NonDelegable: true,
-		}
+		return baselineDeny("dangerous-command", fmt.Sprintf("dangerous command %q denied by default baseline", bin))
 	}
 
 	// 5) Shell wrappers (`sh -c`, `bash -lc`, `zsh -lc`, etc.): recursively
@@ -237,92 +159,63 @@ func (e *Engine) evaluateSingleSegment(seg shellSegment, baseDir string, allowed
 				return innerEv
 			}
 			if !safeFlags && innerEv.Verdict == protocol.VerdictAllow {
-				innerEv = Evaluation{
-					Verdict:     protocol.VerdictAsk,
-					MatchedRule: "baseline:shell-wrapper",
-					Reason:      fmt.Sprintf("shell wrapper %q uses non-standard flags", bin),
-				}
+				innerEv = baselineAsk("shell-wrapper", fmt.Sprintf("shell wrapper %q uses non-standard flags", bin))
 			}
-			merge(innerEv)
+			accum.merge(innerEv)
 			return accum
 		}
-		merge(Evaluation{
-			Verdict:     protocol.VerdictAsk,
-			MatchedRule: "baseline:unknown-command",
-			Reason:      fmt.Sprintf("shell command %q requires confirmation", bin),
-		})
+		accum.merge(baselineAsk("unknown-command", fmt.Sprintf("shell command %q requires confirmation", bin)))
 		return accum
 	}
 
 	// 6) rm handling (broad/outside recursive rm => deny; scoped in-workspace rm => ask).
 	if bin == "rm" {
-		merge(e.evaluateRM(rest, baseDir, allowedRoots))
+		accum.merge(e.evaluateRM(rest, baseDir, allowedRoots))
 		return accum
 	}
 
 	// 7) git handling (read-only => allow; force push => deny; push/write/unsafe flags => ask).
 	if bin == "git" {
-		merge(e.evaluateGit(rest, baseDir, allowedRoots))
+		accum.merge(e.evaluateGit(rest, baseDir, allowedRoots))
 		return accum
 	}
 
 	// 8) go handling (check -exec / -toolexec / env -w before local-test-build allow).
 	if bin == "go" {
 		if ev, handled := e.evaluateGo(rest, baseDir, allowedRoots, depth); handled {
-			merge(ev)
+			accum.merge(ev)
 			return accum
 		}
 	}
 
 	// 9) Local test / build / lint / format commands (must stay inside workspace).
 	if isLocalTestBuildCommand(bin, rest) {
-		if ev, escaped := e.checkArgsContainment(rest, baseDir, allowedRoots); escaped {
-			merge(ev)
+		if ev := e.checkArgsContainment(rest, baseDir, allowedRoots); ev.Verdict != "" {
+			accum.merge(ev)
 			return accum
 		}
-		merge(Evaluation{
-			Verdict:     protocol.VerdictAllow,
-			MatchedRule: "baseline:local-test-build",
-			Reason:      fmt.Sprintf("local build/test command %q allowed by Option A baseline", bin),
-		})
+		accum.merge(baselineAllow("local-test-build", fmt.Sprintf("local build/test command %q allowed by Option A baseline", bin)))
 		return accum
 	}
 
 	// 10) Read-only filesystem inspection inside workspace/worktree.
 	if isReadOnlyInspectCommand(bin, rest) {
-		if ev, escaped := e.checkArgsContainment(rest, baseDir, allowedRoots); escaped {
-			merge(ev)
+		if ev := e.checkArgsContainment(rest, baseDir, allowedRoots); ev.Verdict != "" {
+			accum.merge(ev)
 			return accum
 		}
-		merge(Evaluation{
-			Verdict:     protocol.VerdictAllow,
-			MatchedRule: "baseline:readonly-inspect",
-			Reason:      fmt.Sprintf("read-only workspace command %q allowed by Option A baseline", bin),
-		})
+		accum.merge(baselineAllow("readonly-inspect", fmt.Sprintf("read-only workspace command %q allowed by Option A baseline", bin)))
 		return accum
 	}
 
 	// 11) Everything else defaults to ask.
-	merge(Evaluation{
-		Verdict:     protocol.VerdictAsk,
-		MatchedRule: "baseline:unknown-command",
-		Reason:      fmt.Sprintf("command %q requires confirmation under Option A baseline", bin),
-	})
+	accum.merge(baselineAsk("unknown-command", fmt.Sprintf("command %q requires confirmation under Option A baseline", bin)))
 	return accum
 }
 
-func (e *Engine) unwrapCommandWrappers(args []string, baseDir string, allowedRoots []string) ([]string, Evaluation, bool) {
+func (e *Engine) unwrapCommandWrappers(args []string, baseDir string, allowedRoots []string) ([]string, Evaluation) {
 	cur := args
 	var accum Evaluation
-	hasAccum := false
-	merge := func(ev Evaluation) {
-		if !hasAccum {
-			accum = ev
-			hasAccum = true
-		} else {
-			accum = strictestEvaluation(accum, ev)
-		}
-	}
 
 	for len(cur) > 0 {
 		cur = stripEnvAssignments(cur)
@@ -352,33 +245,23 @@ func (e *Engine) unwrapCommandWrappers(args []string, baseDir string, allowedRoo
 					continue
 				}
 				if (a == "-C" || a == "--chdir") && i+1 < len(cur) {
-					if ev, bad := e.checkCommandPathArg(cur[i+1], baseDir, allowedRoots, false); bad {
-						merge(ev)
-						if accum.Verdict == protocol.VerdictDeny {
-							return nil, accum, true
-						}
+					if accum.merge(e.checkCommandPathArg(cur[i+1], baseDir, allowedRoots, false)) {
+						return nil, accum
 					}
 					i += 2
 					continue
 				}
 				if strings.HasPrefix(a, "--chdir=") {
 					val := strings.TrimPrefix(a, "--chdir=")
-					if ev, bad := e.checkCommandPathArg(val, baseDir, allowedRoots, false); bad {
-						merge(ev)
-						if accum.Verdict == protocol.VerdictDeny {
-							return nil, accum, true
-						}
+					if accum.merge(e.checkCommandPathArg(val, baseDir, allowedRoots, false)) {
+						return nil, accum
 					}
 					i++
 					continue
 				}
 				if strings.HasPrefix(a, "-") {
 					// Unknown env flag (e.g. -S) cannot be auto-allowed, but keep scanning.
-					merge(Evaluation{
-						Verdict:     protocol.VerdictAsk,
-						MatchedRule: "baseline:env-flag",
-						Reason:      fmt.Sprintf("env flag %q requires confirmation", a),
-					})
+					accum.merge(baselineAsk("env-flag", fmt.Sprintf("env flag %q requires confirmation", a)))
 					i++
 					continue
 				}
@@ -411,23 +294,19 @@ func (e *Engine) unwrapCommandWrappers(args []string, baseDir string, allowedRoo
 			}
 			if isLookup {
 				// `command -v foo` is a read-only lookup, stop unwrapping.
-				return cur, accum, hasAccum
+				return cur, accum
 			}
 			cur = cur[i:]
 		case "nohup", "exec", "time":
 			if bin == "exec" {
-				merge(Evaluation{
-					Verdict:     protocol.VerdictAsk,
-					MatchedRule: "baseline:exec-wrapper",
-					Reason:      "exec wrapper requires confirmation",
-				})
+				accum.merge(baselineAsk("exec-wrapper", "exec wrapper requires confirmation"))
 			}
 			cur = cur[1:]
 		default:
-			return cur, accum, hasAccum
+			return cur, accum
 		}
 	}
-	return cur, accum, hasAccum
+	return cur, accum
 }
 
 func isShellBinary(bin string) bool {
@@ -514,55 +393,29 @@ func (e *Engine) evaluateGo(args []string, baseDir string, allowedRoots []string
 	if sub == "env" {
 		for _, a := range subArgs {
 			if a == "-w" || a == "-u" || strings.HasPrefix(a, "-w=") || strings.HasPrefix(a, "-u=") {
-				return Evaluation{
-					Verdict:     protocol.VerdictAsk,
-					MatchedRule: "baseline:go-env-write",
-					Reason:      fmt.Sprintf("go env %s modifies Go configuration and requires confirmation", a),
-				}, true
+				return baselineAsk("go-env-write", fmt.Sprintf("go env %s modifies Go configuration and requires confirmation", a)), true
 			}
 		}
 	}
 
 	// `go test -exec=...` and `go build -toolexec=...` execute arbitrary programs!
-	for i := 0; i < len(subArgs); i++ {
-		a := subArgs[i]
-		var execVal string
-		isExecFlag := false
-		switch {
-		case a == "-exec" || a == "--exec" || a == "-toolexec" || a == "--toolexec":
-			isExecFlag = true
-			if i+1 < len(subArgs) {
+	for i, a := range subArgs {
+		flag, execVal, attached := strings.Cut(a, "=")
+		switch flag {
+		case "-exec", "--exec", "-toolexec", "--toolexec":
+			if !attached && i+1 < len(subArgs) {
 				execVal = subArgs[i+1]
-				i++
 			}
-		case strings.HasPrefix(a, "-exec="):
-			isExecFlag = true
-			execVal = strings.TrimPrefix(a, "-exec=")
-		case strings.HasPrefix(a, "--exec="):
-			isExecFlag = true
-			execVal = strings.TrimPrefix(a, "--exec=")
-		case strings.HasPrefix(a, "-toolexec="):
-			isExecFlag = true
-			execVal = strings.TrimPrefix(a, "-toolexec=")
-		case strings.HasPrefix(a, "--toolexec="):
-			isExecFlag = true
-			execVal = strings.TrimPrefix(a, "--toolexec=")
+		default:
+			continue
 		}
-		if isExecFlag {
-			// Inspect the exec command recursively so hard-denied commands like
-			// `go test -exec="rm -rf /"` cannot be auto-approved under always_allow.
-			if strings.TrimSpace(execVal) != "" {
-				innerEv := e.evaluateBaselineCommandDepth(execVal, baseDir, allowedRoots, depth+1)
-				if innerEv.Verdict == protocol.VerdictDeny {
-					return innerEv, true
-				}
+		if strings.TrimSpace(execVal) != "" {
+			inner := e.evaluateBaselineCommandDepth(execVal, baseDir, allowedRoots, depth+1)
+			if inner.Verdict == protocol.VerdictDeny {
+				return inner, true
 			}
-			return Evaluation{
-				Verdict:     protocol.VerdictAsk,
-				MatchedRule: "baseline:go-exec-flag",
-				Reason:      fmt.Sprintf("go %s with %s executes an external program and requires confirmation", sub, a),
-			}, true
 		}
+		return baselineAsk("go-exec-flag", fmt.Sprintf("go %s with %s executes an external program and requires confirmation", sub, a)), true
 	}
 
 	return Evaluation{}, false
@@ -585,12 +438,7 @@ func (e *Engine) evaluateRM(args []string, baseDir string, allowedRoots []string
 				recursive = true
 			}
 			if a == "--no-preserve-root" {
-				return Evaluation{
-					Verdict:      protocol.VerdictDeny,
-					MatchedRule:  "baseline:destructive-rm",
-					Reason:       "rm --no-preserve-root is denied",
-					NonDelegable: true,
-				}
+				return baselineDeny("destructive-rm", "rm --no-preserve-root is denied")
 			}
 			continue
 		}
@@ -598,134 +446,72 @@ func (e *Engine) evaluateRM(args []string, baseDir string, allowedRoots []string
 	}
 
 	var accum Evaluation
-	hasAccum := false
-	merge := func(ev Evaluation) {
-		if !hasAccum {
-			accum = ev
-			hasAccum = true
-		} else {
-			accum = strictestEvaluation(accum, ev)
-		}
-	}
 
 	for _, target := range targets {
 		raw := strings.TrimSpace(target)
 		if raw == "/" || raw == "/*" || raw == "~" || raw == "~/" || raw == "$HOME" || raw == "${HOME}" || raw == ".." || strings.HasPrefix(raw, "../") || raw == "." || raw == "./" || raw == "*" {
 			if recursive || raw == "/" || raw == "/*" || raw == "~" || raw == "$HOME" {
-				return Evaluation{
-					Verdict:      protocol.VerdictDeny,
-					MatchedRule:  "baseline:destructive-rm",
-					Reason:       fmt.Sprintf("broad destructive rm target %q is denied", raw),
-					NonDelegable: true,
-				}
+				return baselineDeny("destructive-rm", fmt.Sprintf("broad destructive rm target %q is denied", raw))
 			}
 		}
 
 		resolved, err := ResolvePath(raw, baseDir, e.homeDir)
 		if err != nil {
-			return Evaluation{
-				Verdict:      protocol.VerdictDeny,
-				MatchedRule:  "baseline:destructive-rm",
-				Reason:       fmt.Sprintf("unresolvable rm target %q: %v", raw, err),
-				NonDelegable: true,
-			}
+			return baselineDeny("destructive-rm", fmt.Sprintf("unresolvable rm target %q: %v", raw, err))
 		}
 		if cred, label := isCredentialPath(resolved, e.homeDir); cred {
-			return Evaluation{
-				Verdict:      protocol.VerdictDeny,
-				MatchedRule:  "baseline:credential-dir",
-				Reason:       fmt.Sprintf("rm targets credential path %s", label),
-				NonDelegable: true,
-				ResolvedPath: resolved,
-			}
+			return baselineDeny("credential-dir", fmt.Sprintf("rm targets credential path %s", label)).withPath(resolved)
 		}
 		if recursive && len(allowedRoots) > 0 && !isStrictlyInsideAnyRoot(resolved, allowedRoots) {
-			return Evaluation{
-				Verdict:      protocol.VerdictDeny,
-				MatchedRule:  "baseline:destructive-rm",
-				Reason:       fmt.Sprintf("recursive rm targeting workspace root or outside path %q is denied", resolved),
-				NonDelegable: true,
-				ResolvedPath: resolved,
-			}
+			return baselineDeny("destructive-rm", fmt.Sprintf("recursive rm targeting workspace root or outside path %q is denied", resolved)).withPath(resolved)
 		}
 		if !recursive && len(allowedRoots) > 0 && !isWithinAnyRoot(resolved, allowedRoots) {
-			merge(Evaluation{
-				Verdict:      protocol.VerdictAsk,
-				MatchedRule:  "baseline:out-of-workspace-path",
-				Reason:       fmt.Sprintf("rm targets path %q outside workspace", resolved),
-				ResolvedPath: resolved,
-			})
+			accum.merge(baselineAsk("out-of-workspace-path", fmt.Sprintf("rm targets path %q outside workspace", resolved)).withPath(resolved))
 		}
 	}
 
-	if hasAccum {
+	if accum.Verdict != "" {
 		return accum
 	}
 	if recursive {
-		return Evaluation{
-			Verdict:     protocol.VerdictAsk,
-			MatchedRule: "baseline:rm-recursive",
-			Reason:      "recursive rm inside workspace requires confirmation",
-		}
+		return baselineAsk("rm-recursive", "recursive rm inside workspace requires confirmation")
 	}
-	return Evaluation{
-		Verdict:     protocol.VerdictAsk,
-		MatchedRule: "baseline:rm-file",
-		Reason:      "rm requires confirmation under Option A baseline",
-	}
+	return baselineAsk("rm-file", "rm requires confirmation under Option A baseline")
 }
 
 func (e *Engine) evaluateGit(args []string, baseDir string, allowedRoots []string) Evaluation {
 	// Accumulate non-allow global flag findings and return early ONLY on
 	// VerdictDeny so `git -C /tmp push --force` still hits VerdictDeny.
 	var accum Evaluation
-	hasAccum := false
-	merge := func(ev Evaluation) bool {
-		if !hasAccum {
-			accum = ev
-			hasAccum = true
-		} else {
-			accum = strictestEvaluation(accum, ev)
-		}
-		return accum.Verdict == protocol.VerdictDeny
-	}
 
 	i := 0
 	for i < len(args) {
 		a := args[i]
 		if a == "-C" && i+1 < len(args) {
-			if ev, bad := e.checkCommandPathArg(args[i+1], baseDir, allowedRoots, false); bad {
-				if merge(ev) {
-					return accum
-				}
+			if accum.merge(e.checkCommandPathArg(args[i+1], baseDir, allowedRoots, false)) {
+				return accum
 			}
 			i += 2
 			continue
 		}
 		if strings.HasPrefix(a, "-C") && len(a) > 2 {
-			if ev, bad := e.checkCommandPathArg(a[2:], baseDir, allowedRoots, false); bad {
-				if merge(ev) {
-					return accum
-				}
+			if accum.merge(e.checkCommandPathArg(a[2:], baseDir, allowedRoots, false)) {
+				return accum
 			}
 			i++
 			continue
 		}
 		if (a == "--git-dir" || a == "--work-tree") && i+1 < len(args) {
-			if ev, bad := e.checkCommandPathArg(args[i+1], baseDir, allowedRoots, false); bad {
-				if merge(ev) {
-					return accum
-				}
+			if accum.merge(e.checkCommandPathArg(args[i+1], baseDir, allowedRoots, false)) {
+				return accum
 			}
 			i += 2
 			continue
 		}
 		if strings.HasPrefix(a, "--git-dir=") || strings.HasPrefix(a, "--work-tree=") {
 			val := a[strings.IndexByte(a, '=')+1:]
-			if ev, bad := e.checkCommandPathArg(val, baseDir, allowedRoots, false); bad {
-				if merge(ev) {
-					return accum
-				}
+			if accum.merge(e.checkCommandPathArg(val, baseDir, allowedRoots, false)) {
+				return accum
 			}
 			i++
 			continue
@@ -741,27 +527,19 @@ func (e *Engine) evaluateGit(args []string, baseDir string, allowedRoots []strin
 			if a == "-c" || a == "--exec-path" || a == "--namespace" || a == "--super-prefix" || a == "--config-env" {
 				if i+1 < len(args) {
 					if a == "--exec-path" {
-						if ev, bad := e.checkCommandPathArg(args[i+1], baseDir, allowedRoots, false); bad {
-							if merge(ev) {
-								return accum
-							}
+						if accum.merge(e.checkCommandPathArg(args[i+1], baseDir, allowedRoots, false)) {
+							return accum
 						}
 					}
 					i++
 				}
 			} else if strings.HasPrefix(a, "--exec-path=") {
 				val := strings.TrimPrefix(a, "--exec-path=")
-				if ev, bad := e.checkCommandPathArg(val, baseDir, allowedRoots, false); bad {
-					if merge(ev) {
-						return accum
-					}
+				if accum.merge(e.checkCommandPathArg(val, baseDir, allowedRoots, false)) {
+					return accum
 				}
 			}
-			merge(Evaluation{
-				Verdict:     protocol.VerdictAsk,
-				MatchedRule: "baseline:git-unsafe-global-flag",
-				Reason:      fmt.Sprintf("git global flag %q requires confirmation", a),
-			})
+			accum.merge(baselineAsk("git-unsafe-global-flag", fmt.Sprintf("git global flag %q requires confirmation", a)))
 			i++
 			continue
 		}
@@ -769,11 +547,7 @@ func (e *Engine) evaluateGit(args []string, baseDir string, allowedRoots []strin
 	}
 
 	if i >= len(args) {
-		merge(Evaluation{
-			Verdict:     protocol.VerdictAllow,
-			MatchedRule: "baseline:git-readonly",
-			Reason:      "bare git invocation allowed",
-		})
+		accum.merge(baselineAllow("git-readonly", "bare git invocation allowed"))
 		return accum
 	}
 
@@ -786,100 +560,51 @@ func (e *Engine) evaluateGit(args []string, baseDir string, allowedRoots []strin
 		"merge-base", "describe", "blame", "shortlog", "cat-file", "rev-list",
 		"show-ref", "for-each-ref", "name-rev", "check-ignore", "grep",
 		"diff-index", "diff-tree", "diff-files":
-		if ev, escaped := e.checkArgsContainment(subArgs, baseDir, allowedRoots); escaped {
+		if ev := e.checkArgsContainment(subArgs, baseDir, allowedRoots); ev.Verdict != "" {
 			subEv = ev
 		} else {
-			subEv = Evaluation{
-				Verdict:     protocol.VerdictAllow,
-				MatchedRule: "baseline:git-readonly",
-				Reason:      fmt.Sprintf("read-only git %s allowed by Option A baseline", sub),
-			}
+			subEv = baselineAllow("git-readonly", fmt.Sprintf("read-only git %s allowed by Option A baseline", sub))
 		}
 
 	case "branch":
 		if isReadOnlyGitBranch(subArgs) {
-			subEv = Evaluation{
-				Verdict:     protocol.VerdictAllow,
-				MatchedRule: "baseline:git-readonly",
-				Reason:      "read-only git branch allowed",
-			}
+			subEv = baselineAllow("git-readonly", "read-only git branch allowed")
 		} else {
-			subEv = Evaluation{
-				Verdict:     protocol.VerdictAsk,
-				MatchedRule: "baseline:git-write",
-				Reason:      "mutating git branch operation requires confirmation",
-			}
+			subEv = baselineAsk("git-write", "mutating git branch operation requires confirmation")
 		}
 
 	case "remote":
 		if len(subArgs) == 0 || subArgs[0] == "-v" || subArgs[0] == "--verbose" || subArgs[0] == "show" || subArgs[0] == "get-url" {
-			subEv = Evaluation{
-				Verdict:     protocol.VerdictAllow,
-				MatchedRule: "baseline:git-readonly",
-				Reason:      "read-only git remote allowed",
-			}
+			subEv = baselineAllow("git-readonly", "read-only git remote allowed")
 		} else {
-			subEv = Evaluation{
-				Verdict:     protocol.VerdictAsk,
-				MatchedRule: "baseline:git-write",
-				Reason:      "mutating git remote requires confirmation",
-			}
+			subEv = baselineAsk("git-write", "mutating git remote requires confirmation")
 		}
 
 	case "worktree":
 		if len(subArgs) > 0 && subArgs[0] == "list" {
-			subEv = Evaluation{
-				Verdict:     protocol.VerdictAllow,
-				MatchedRule: "baseline:git-readonly",
-				Reason:      "read-only git worktree list allowed",
-			}
+			subEv = baselineAllow("git-readonly", "read-only git worktree list allowed")
 		} else {
-			subEv = Evaluation{
-				Verdict:     protocol.VerdictAsk,
-				MatchedRule: "baseline:git-write",
-				Reason:      "mutating git worktree requires confirmation",
-			}
+			subEv = baselineAsk("git-write", "mutating git worktree requires confirmation")
 		}
 
 	case "stash":
 		if len(subArgs) > 0 && (subArgs[0] == "list" || subArgs[0] == "show") {
-			subEv = Evaluation{
-				Verdict:     protocol.VerdictAllow,
-				MatchedRule: "baseline:git-readonly",
-				Reason:      "read-only git stash inspection allowed",
-			}
+			subEv = baselineAllow("git-readonly", "read-only git stash inspection allowed")
 		} else {
-			subEv = Evaluation{
-				Verdict:     protocol.VerdictAsk,
-				MatchedRule: "baseline:git-write",
-				Reason:      "mutating git stash requires confirmation",
-			}
+			subEv = baselineAsk("git-write", "mutating git stash requires confirmation")
 		}
 
 	case "push":
 		if isForcePushArgs(subArgs) {
-			return Evaluation{
-				Verdict:      protocol.VerdictDeny,
-				MatchedRule:  "baseline:git-force-push",
-				Reason:       "git force push is denied by default baseline",
-				NonDelegable: true,
-			}
+			return baselineDeny("git-force-push", "git force push is denied by default baseline")
 		}
-		subEv = Evaluation{
-			Verdict:     protocol.VerdictAsk,
-			MatchedRule: "baseline:git-push",
-			Reason:      "git push requires confirmation",
-		}
+		subEv = baselineAsk("git-push", "git push requires confirmation")
 
 	default:
-		subEv = Evaluation{
-			Verdict:     protocol.VerdictAsk,
-			MatchedRule: "baseline:git-write",
-			Reason:      fmt.Sprintf("git %s requires confirmation under Option A baseline", sub),
-		}
+		subEv = baselineAsk("git-write", fmt.Sprintf("git %s requires confirmation under Option A baseline", sub))
 	}
 
-	merge(subEv)
+	accum.merge(subEv)
 	return accum
 }
 
@@ -962,73 +687,44 @@ func isHardDeniedBinary(bin string, args []string) bool {
 	return false
 }
 
+var packageScripts = []string{"test", "build", "lint", "typecheck", "check"}
+
 func isLocalTestBuildCommand(bin string, args []string) bool {
+	first, second := "", ""
+	if len(args) > 0 {
+		first = args[0]
+	}
+	if len(args) > 1 {
+		second = args[1]
+	}
 	switch bin {
 	case "go":
-		if len(args) == 0 {
-			return false
+		if first == "mod" {
+			return slices.Contains([]string{"verify", "graph", "why"}, second)
 		}
-		switch args[0] {
-		case "test", "build", "vet", "fmt", "doc", "list", "version", "env":
-			return true
-		case "mod":
-			return len(args) > 1 && (args[1] == "verify" || args[1] == "graph" || args[1] == "why")
-		}
-		return false
+		return slices.Contains([]string{"test", "build", "vet", "fmt", "doc", "list", "version", "env"}, first)
 	case "gofmt", "goimports", "golangci-lint", "staticcheck", "pytest", "vitest", "jest", "tsc", "eslint", "prettier", "mypy", "flake8":
 		return true
 	case "ruff":
-		return len(args) > 0 && (args[0] == "check" || args[0] == "format")
+		return first == "check" || first == "format"
 	case "python", "python3":
-		return len(args) >= 2 && args[0] == "-m" && (args[1] == "pytest" || args[1] == "unittest")
+		return first == "-m" && (second == "pytest" || second == "unittest")
 	case "npm":
-		if len(args) == 0 {
-			return false
-		}
-		if args[0] == "test" {
-			return true
-		}
-		if args[0] == "run" && len(args) >= 2 {
-			switch args[1] {
-			case "test", "build", "lint", "typecheck", "check", "format", "fmt":
-				return true
-			}
-		}
-		return false
+		return first == "test" || first == "run" && (slices.Contains(packageScripts, second) || second == "format" || second == "fmt")
 	case "pnpm", "yarn", "bun":
-		if len(args) == 0 {
-			return false
-		}
-		switch args[0] {
-		case "test", "build", "lint", "typecheck", "check":
-			return true
-		}
-		return false
+		return slices.Contains(packageScripts, first)
 	case "cargo":
-		if len(args) == 0 {
-			return false
-		}
-		switch args[0] {
-		case "test", "build", "check", "clippy", "fmt":
-			return true
-		}
-		return false
+		return slices.Contains([]string{"test", "build", "check", "clippy", "fmt"}, first)
 	case "make":
-		if len(args) == 0 {
-			return false
-		}
 		for _, a := range args {
 			if strings.HasPrefix(a, "-") || strings.Contains(a, "=") {
 				continue
 			}
-			switch a {
-			case "test", "build", "check", "lint", "vet", "fmt":
-				continue
-			default:
+			if !slices.Contains([]string{"test", "build", "check", "lint", "vet", "fmt"}, a) {
 				return false
 			}
 		}
-		return true
+		return len(args) > 0
 	default:
 		return false
 	}
@@ -1065,84 +761,48 @@ func (e *Engine) checkArgForCredentialOrLoop(arg, baseDir string) (Evaluation, b
 	resolved, err := ResolvePath(candidate, baseDir, e.homeDir)
 	if err != nil {
 		if errors.Is(err, ErrSymlinkLoop) {
-			return Evaluation{
-				Verdict:      protocol.VerdictDeny,
-				MatchedRule:  "baseline:unresolvable-path",
-				Reason:       fmt.Sprintf("command argument %q triggers symlink loop: %v", arg, err),
-				NonDelegable: true,
-			}, true
+			return baselineDeny("unresolvable-path", fmt.Sprintf("command argument %q triggers symlink loop: %v", arg, err)), true
 		}
 		return Evaluation{}, false
 	}
 	if cred, label := isCredentialPath(resolved, e.homeDir); cred {
-		return Evaluation{
-			Verdict:      protocol.VerdictDeny,
-			MatchedRule:  "baseline:credential-dir",
-			Reason:       fmt.Sprintf("command argument %q targets sensitive credential path %s", arg, label),
-			NonDelegable: true,
-			ResolvedPath: resolved,
-		}, true
+		return baselineDeny("credential-dir", fmt.Sprintf("command argument %q targets sensitive credential path %s", arg, label)).withPath(resolved), true
 	}
 	return Evaluation{}, false
 }
 
-func (e *Engine) checkArgsContainment(args []string, baseDir string, allowedRoots []string) (Evaluation, bool) {
+func (e *Engine) checkArgsContainment(args []string, baseDir string, allowedRoots []string) Evaluation {
 	if len(allowedRoots) == 0 {
-		return Evaluation{}, false
+		return Evaluation{}
 	}
 	var accum Evaluation
-	hasAccum := false
 	for _, arg := range args {
 		candidate := extractPathFromFlagOrArg(arg, baseDir)
 		if candidate == "" {
 			continue
 		}
-		if ev, bad := e.checkCommandPathArg(candidate, baseDir, allowedRoots, false); bad {
-			if ev.Verdict == protocol.VerdictDeny {
-				return ev, true
-			}
-			if !hasAccum {
-				accum = ev
-				hasAccum = true
-			} else {
-				accum = strictestEvaluation(accum, ev)
-			}
+		if accum.merge(e.checkCommandPathArg(candidate, baseDir, allowedRoots, false)) {
+			return accum
 		}
 	}
-	return accum, hasAccum
+	return accum
 }
 
-func (e *Engine) checkCommandPathArg(rawPath, baseDir string, allowedRoots []string, strictMissing bool) (Evaluation, bool) {
+func (e *Engine) checkCommandPathArg(rawPath, baseDir string, allowedRoots []string, strictMissing bool) Evaluation {
 	resolved, err := ResolvePath(rawPath, baseDir, e.homeDir)
 	if err != nil {
 		if strictMissing || errors.Is(err, ErrSymlinkLoop) {
-			return Evaluation{
-				Verdict:      protocol.VerdictDeny,
-				MatchedRule:  "baseline:unresolvable-path",
-				Reason:       fmt.Sprintf("cannot resolve path %q: %v", rawPath, err),
-				NonDelegable: true,
-			}, true
+			return baselineDeny("unresolvable-path", fmt.Sprintf("cannot resolve path %q: %v", rawPath, err))
 		}
-		return Evaluation{}, false
+		return Evaluation{}
 	}
 	if cred, label := isCredentialPath(resolved, e.homeDir); cred {
-		return Evaluation{
-			Verdict:      protocol.VerdictDeny,
-			MatchedRule:  "baseline:credential-dir",
-			Reason:       fmt.Sprintf("path %q resolves into credential directory %s", rawPath, label),
-			NonDelegable: true,
-			ResolvedPath: resolved,
-		}, true
+		return baselineDeny("credential-dir", fmt.Sprintf("path %q resolves into credential directory %s", rawPath, label)).withPath(resolved)
 	}
 	if len(allowedRoots) > 0 && !isWithinAnyRoot(resolved, allowedRoots) {
-		return Evaluation{
-			Verdict:      protocol.VerdictAsk,
-			MatchedRule:  "baseline:out-of-workspace-path",
-			Reason:       fmt.Sprintf("path %q resolves to %q outside workspace/worktree", rawPath, resolved),
-			ResolvedPath: resolved,
-		}, true
+		return baselineAsk("out-of-workspace-path", fmt.Sprintf("path %q resolves to %q outside workspace/worktree", rawPath, resolved)).withPath(resolved)
 	}
-	return Evaluation{}, false
+	return Evaluation{}
 }
 
 func extractPathFromFlagOrArg(arg, baseDir string) string {
@@ -1398,6 +1058,13 @@ func parseShellSegments(input string) ([]shellSegment, bool, error) {
 	}
 	flushSegment(false)
 	return segments, hasSubshell, nil
+}
+
+// merge keeps the first equally strict verdict, including its audit reason.
+// Only a hard denial can end a scan before all remaining arguments have been checked.
+func (accum *Evaluation) merge(ev Evaluation) bool {
+	*accum = strictestEvaluation(*accum, ev)
+	return accum.Verdict == protocol.VerdictDeny
 }
 
 func strictestEvaluation(a, b Evaluation) Evaluation {

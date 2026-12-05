@@ -3,6 +3,7 @@ package swarm
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"sync"
 	"time"
@@ -278,4 +279,70 @@ func (b *EventBus) ensureWaitQueueLocked(taskID string) *taskWaitQueue {
 		b.waitQueues[taskID] = q
 	}
 	return q
+}
+
+// Board-backed wait events share their persisted identity and replay timestamp.
+func postWaitEvent(post protocol.BoardPost, kind protocol.WaitEventType, workerID, workerName, summary string) protocol.WaitEvent {
+	return protocol.WaitEvent{
+		Type: kind, TaskID: post.TaskID, Seq: post.Seq, Timestamp: post.CreatedAt,
+		Summary: summary, WorkerID: workerID, WorkerName: workerName, Post: &post,
+	}
+}
+
+func boardMessageWaitEvent(post protocol.BoardPost, workerID string) protocol.WaitEvent {
+	summary := fmt.Sprintf("%s -> @lead: %s", post.AuthorID, truncateOneLine(post.Body, 120))
+	return postWaitEvent(post, protocol.EventBoardMessage, workerID, post.AuthorID, summary)
+}
+
+func clarificationWaitEvent(post protocol.BoardPost, workerID, workerName, question string) protocol.WaitEvent {
+	summary := fmt.Sprintf("worker %s asked @lead: %s", workerName, truncateOneLine(question, 100))
+	return postWaitEvent(post, protocol.EventClarificationRequested, workerID, workerName, summary)
+}
+
+func reworkWaitEvent(post protocol.BoardPost, workerID, workerName, failure string, count, limit int) protocol.WaitEvent {
+	summary := fmt.Sprintf("worker %s hit rework limit (%d/%d); escalated to lead", nonEmpty(workerName, "worker"), count, limit)
+	ev := postWaitEvent(post, protocol.EventReworkEscalated, workerID, workerName, summary)
+	ev.Rework = &protocol.ReworkEscalationInfo{
+		WorkerID: workerID, WorkerName: workerName, ReworkCount: count, ReworkLimit: limit,
+		LastRefSHA: post.RefSHA, LastFailure: failure, VerifierName: post.AuthorID, EscalationPost: post.Seq,
+	}
+	return ev
+}
+
+func submissionWaitEvent(post protocol.BoardPost, workerID, workerName, branch, summary string, changed []string) protocol.WaitEvent {
+	message := fmt.Sprintf("worker %s submitted changes (no dedicated verifier); ready for lead review", workerName)
+	return readyWaitEvent(post, message, protocol.ReadyForLeadInfo{
+		WorkerID: workerID, WorkerName: workerName, BranchName: branch,
+		HeadSHA: post.RefSHA, Merged: branch == "", Summary: summary, Changed: changed,
+	})
+}
+
+func verifiedWaitEvent(post protocol.BoardPost, workerID, workerName, branch, summary string) protocol.WaitEvent {
+	message := fmt.Sprintf("verification passed for %s (%s); ready for lead final review", nonEmpty(workerName, "worker"), nonEmpty(post.RefSHA, "shared workspace"))
+	return readyWaitEvent(post, message, protocol.ReadyForLeadInfo{
+		WorkerID: workerID, WorkerName: workerName, BranchName: branch,
+		HeadSHA: post.RefSHA, Merged: true, Summary: summary,
+	})
+}
+
+func readyWaitEvent(post protocol.BoardPost, message string, ready protocol.ReadyForLeadInfo) protocol.WaitEvent {
+	ev := postWaitEvent(post, protocol.EventReadyForLead, ready.WorkerID, ready.WorkerName, message)
+	ev.Ready = &ready
+	return ev
+}
+
+func permissionWaitEvent(perm protocol.PermissionRequest, workerName string) protocol.WaitEvent {
+	return protocol.WaitEvent{
+		Type: protocol.EventPermissionRequested, TaskID: perm.TaskID, Timestamp: perm.CreatedAt,
+		Summary:  fmt.Sprintf("worker %s requested permission for %s (%s)", workerName, perm.ToolName, perm.CommandOrPath),
+		WorkerID: perm.WorkerID, WorkerName: workerName, Permission: &perm,
+	}
+}
+
+func mergePauseWaitEvent(taskID, workerID, workerName, branch string, conflict *protocol.MergeConflictInfo) protocol.WaitEvent {
+	return protocol.WaitEvent{
+		Type: protocol.EventMergeConflict, TaskID: taskID, Timestamp: time.Now().UTC(),
+		Summary:  fmt.Sprintf("merge paused (%s) for worker %s branch %s", conflict.Reason, workerName, branch),
+		WorkerID: workerID, WorkerName: workerName, Merge: conflict,
+	}
 }

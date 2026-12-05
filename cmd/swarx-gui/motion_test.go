@@ -9,6 +9,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestSwarxGlassModalAnimatesEnterExitAndRespectsReduceMotion(t *testing.T) {
@@ -37,9 +38,7 @@ func TestSwarxGlassModalAnimatesEnterExitAndRespectsReduceMotion(t *testing.T) {
 		t.Fatal("modal should start closed")
 	}
 
-	if err := tt.Click("打开弹窗"); err != nil {
-		t.Fatalf("click open: %v", err)
-	}
+	clickUI(t, tt, "打开弹窗")
 	if !open || !tt.HasText("测试玻璃弹窗") {
 		t.Fatal("modal should open immediately after click")
 	}
@@ -73,9 +72,7 @@ func TestSwarxGlassModalAnimatesEnterExitAndRespectsReduceMotion(t *testing.T) {
 	ttReduced := ui.NewTesterWith(view, 800, 600, ui.TesterOptions{
 		Preferences: ui.Preferences{ReduceMotion: true},
 	})
-	if err := ttReduced.Click("打开弹窗"); err != nil {
-		t.Fatalf("reduce-motion click open: %v", err)
-	}
+	testutil.NoError(t, ttReduced.Click("打开弹窗"), "reduce-motion click open")
 	if !open || !ttReduced.HasText("测试玻璃弹窗") {
 		t.Fatal("modal should open under ReduceMotion")
 	}
@@ -83,9 +80,7 @@ func TestSwarxGlassModalAnimatesEnterExitAndRespectsReduceMotion(t *testing.T) {
 	if ttReduced.FramePending() {
 		t.Fatal("expected ReduceMotion modal enter fade to settle quickly")
 	}
-	if err := ttReduced.Click("关闭"); err != nil {
-		t.Fatalf("reduce-motion click close: %v", err)
-	}
+	testutil.NoError(t, ttReduced.Click("关闭"), "reduce-motion click close")
 	if open || ttReduced.HasText("测试玻璃弹窗") {
 		t.Fatal("modal should close under ReduceMotion")
 	}
@@ -107,9 +102,7 @@ func TestSwarxGlassAlertDialogCancelConfirmAndEscape(t *testing.T) {
 	if !tt.HasText("确认删除？") {
 		t.Fatal("expected alert dialog title")
 	}
-	if err := tt.Click("取消"); err != nil {
-		t.Fatalf("click cancel: %v", err)
-	}
+	clickUI(t, tt, "取消")
 	if open || lastChosen != 0 {
 		t.Fatalf("after cancel: open=%v chosen=%d, want false, 0", open, lastChosen)
 	}
@@ -117,9 +110,7 @@ func TestSwarxGlassAlertDialogCancelConfirmAndEscape(t *testing.T) {
 	// 2. Confirm returns 1.
 	open, lastChosen = true, -99
 	tt.Frame()
-	if err := tt.Click("确认删除"); err != nil {
-		t.Fatalf("click confirm: %v", err)
-	}
+	clickUI(t, tt, "确认删除")
 	if open || lastChosen != 1 {
 		t.Fatalf("after confirm: open=%v chosen=%d, want false, 1", open, lastChosen)
 	}
@@ -145,9 +136,7 @@ func TestSwarxSegmentedGlidingIndicatorAndMidFlightReversal(t *testing.T) {
 	}
 
 	tt := ui.NewTester(view, 500, 120)
-	if err := tt.Click("持续同意"); err != nil {
-		t.Fatalf("click third segment: %v", err)
-	}
+	clickUI(t, tt, "持续同意")
 	if selected != 2 {
 		t.Fatalf("selected = %d, want 2", selected)
 	}
@@ -156,9 +145,7 @@ func TestSwarxSegmentedGlidingIndicatorAndMidFlightReversal(t *testing.T) {
 		t.Fatal("expected shared-element Match indicator to animate mid-flight at 40ms")
 	}
 	// Interrupt mid-flight and reverse back to first segment.
-	if err := tt.Click("手动把关"); err != nil {
-		t.Fatalf("click first segment mid-flight: %v", err)
-	}
+	clickUI(t, tt, "手动把关")
 	if selected != 0 {
 		t.Fatalf("selected after reversal = %d, want 0", selected)
 	}
@@ -190,9 +177,7 @@ func TestSwarxGlassPopoverAnimatesOpenAndClose(t *testing.T) {
 	}
 
 	tt := ui.NewTester(view, 600, 400)
-	if err := tt.Click("打开浮层"); err != nil {
-		t.Fatalf("click popover anchor: %v", err)
-	}
+	clickUI(t, tt, "打开浮层")
 	if !open || !tt.HasText("浮层内容") {
 		t.Fatal("popover should open on anchor click")
 	}
@@ -256,25 +241,14 @@ func TestSwarxTabLEDPulseStopsUnderReduceMotionAndIdle(t *testing.T) {
 }
 
 func TestWorkbenchMotionDirectionalTabsPaletteAndGraphZoom(t *testing.T) {
-	daemon := startTestDaemonServer(t)
-	cli := newDaemonClient(daemon.sockPath)
-	wb := NewWorkbench(cli, "", "")
-	defer wb.DetachPTY()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
+	wb := loadWorkbenchFixture(t, startTestDaemonServer(t), "", "")
 	tt := ui.NewTester(wb.View, 1380, 820)
 	waitUI(t, tt, "workbench loaded", func() bool {
 		return wb.uiTaskID == "task_csv" && tt.HasText("Graph")
 	})
 
 	// Directional inspector tab switch: Board(0) -> Graph(1) -> Diff(3) -> Board(0).
-	if err := tt.Click("Graph"); err != nil {
-		t.Fatalf("click Graph: %v", err)
-	}
+	clickUI(t, tt, "Graph")
 	if wb.sideTab != sideTabGraph || wb.sideTabDir != 1 {
 		t.Fatalf("expected sideTab=Graph, dir=+1, got tab=%d dir=%v", wb.sideTab, wb.sideTabDir)
 	}
@@ -284,9 +258,7 @@ func TestWorkbenchMotionDirectionalTabsPaletteAndGraphZoom(t *testing.T) {
 	}
 
 	// Smooth graph zoom animation.
-	if err := tt.Click("缩小拓扑"); err != nil {
-		t.Fatalf("click zoom out: %v", err)
-	}
+	clickUI(t, tt, "缩小拓扑")
 	tt.Advance(40 * time.Millisecond)
 	if !tt.FramePending() {
 		t.Fatal("expected smooth zoom spring animation in Graph canvas")
@@ -294,9 +266,7 @@ func TestWorkbenchMotionDirectionalTabsPaletteAndGraphZoom(t *testing.T) {
 	tt.Advance(900 * time.Millisecond)
 
 	// Switch backwards Graph(1) -> Board(0) updates direction to -1.
-	if err := tt.Click("Board"); err != nil {
-		t.Fatalf("click Board: %v", err)
-	}
+	clickUI(t, tt, "Board")
 	if wb.sideTab != sideTabBoard || wb.sideTabDir != -1 {
 		t.Fatalf("expected sideTab=Board, dir=-1, got tab=%d dir=%v", wb.sideTab, wb.sideTabDir)
 	}
@@ -442,16 +412,7 @@ func TestSwarxTabLEDPulseIsPaintOnlyWithoutViewRebuilds(t *testing.T) {
 }
 
 func TestSwarxInspectorTabDirectionMatchesSwitchOrder(t *testing.T) {
-	daemon := startTestDaemonServer(t)
-	cli := newDaemonClient(daemon.sockPath)
-	wb := NewWorkbench(cli, "", "")
-	defer wb.DetachPTY()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
+	wb := loadWorkbenchFixture(t, startTestDaemonServer(t), "", "")
 	tt := ui.NewTester(wb.View, 1380, 820)
 	waitUI(t, tt, "workbench loaded", func() bool {
 		return wb.uiTaskID == "task_csv" && tt.HasText("Graph")
@@ -460,9 +421,7 @@ func TestSwarxInspectorTabDirectionMatchesSwitchOrder(t *testing.T) {
 
 	// Switch forward: Board(0) -> Graph(1). On the very first animation tick after switching,
 	// Graph pane content should slide IN from the RIGHT (current X > resting X).
-	if err := tt.Click("Graph"); err != nil {
-		t.Fatalf("click Graph: %v", err)
-	}
+	clickUI(t, tt, "Graph")
 	tt.Advance(16 * time.Millisecond)
 	midFwd, ok1 := tt.Find("全部成员")
 	tt.Advance(500 * time.Millisecond)
@@ -475,9 +434,7 @@ func TestSwarxInspectorTabDirectionMatchesSwitchOrder(t *testing.T) {
 	}
 
 	// Switch backward: Graph(1) -> Board(0). Board pane content should slide IN from the LEFT (current X < resting X).
-	if err := tt.Click("Board"); err != nil {
-		t.Fatalf("click Board: %v", err)
-	}
+	clickUI(t, tt, "Board")
 	tt.Advance(16 * time.Millisecond)
 	midBack, ok3 := tt.Find("填写消息板指令")
 	tt.Advance(500 * time.Millisecond)
@@ -507,6 +464,25 @@ func TestSwarxInspectorTabDirectionMatchesSwitchOrder(t *testing.T) {
 	if brightIconPx < 10 {
 		t.Fatalf("active inspector tab icon 'Board' is occluded by pill: only %d bright pixels in %+v", brightIconPx, boardRect)
 	}
+
+	opened := false
+	menu := buildAppMenu(wb, func() { opened = true }, func() {})
+	for _, section := range menu.Items() {
+		for _, item := range section.Submenu {
+			if item.Label == "查看协作拓扑图" {
+				if item.Accelerator != "CmdOrCtrl+Shift+G" {
+					t.Fatalf("native graph menu accelerator = %q", item.Accelerator)
+				}
+				item.Click(item, nil)
+				tt.Frame()
+				if !opened || wb.sideTab != sideTabGraph || !tt.HasText("全部成员") {
+					t.Fatal("native graph menu did not open the workbench graph")
+				}
+				return
+			}
+		}
+	}
+	t.Fatal("native View menu lacks the graph action")
 }
 
 func TestSwarxGlassModalRapidReopenMidExit(t *testing.T) {
@@ -527,9 +503,7 @@ func TestSwarxGlassModalRapidReopenMidExit(t *testing.T) {
 		}
 	}
 	tt := ui.NewTester(view, 800, 600)
-	if err := tt.Click("打开弹窗"); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, tt.Click("打开弹窗"))
 	tt.Advance(600 * time.Millisecond)
 	tt.Key(0, ui.KeyEscape)
 	if open {
@@ -537,9 +511,7 @@ func TestSwarxGlassModalRapidReopenMidExit(t *testing.T) {
 	}
 	// Reopen mid-exit (40ms into the 130ms exit transition).
 	tt.Advance(40 * time.Millisecond)
-	if err := tt.Click("打开弹窗"); err != nil {
-		t.Fatalf("click reopen mid-exit: %v", err)
-	}
+	clickUI(t, tt, "打开弹窗")
 	if !open || !tt.HasText("重开内容") {
 		t.Fatal("modal should reopen cleanly mid-exit")
 	}
@@ -550,16 +522,7 @@ func TestSwarxGlassModalRapidReopenMidExit(t *testing.T) {
 }
 
 func TestSwarxCommandPaletteSelectedTextVisibleAndScrollsManyEntries(t *testing.T) {
-	daemon := startTestDaemonServer(t)
-	cli := newDaemonClient(daemon.sockPath)
-	wb := NewWorkbench(cli, "", "")
-	defer wb.DetachPTY()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
+	wb := loadWorkbenchFixture(t, startTestDaemonServer(t), "", "")
 	// Populate enough native history entries so the command palette exceeds viewport height.
 	wb.nativeHistLoaded = true
 	wb.nativeHistAt = time.Now()
@@ -621,16 +584,7 @@ func TestSwarxCommandPaletteSelectedTextVisibleAndScrollsManyEntries(t *testing.
 }
 
 func TestSwarxInspectorPanelSlidesInOnOpenAndRespectsReduceMotion(t *testing.T) {
-	daemon := startTestDaemonServer(t)
-	cli := newDaemonClient(daemon.sockPath)
-	wb := NewWorkbench(cli, "", "")
-	defer wb.DetachPTY()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
+	wb := loadWorkbenchFixture(t, startTestDaemonServer(t), "", "")
 
 	// Normal motion: collapsing then reopening the inspector must actually slide
 	// the right inspector panel in from the right (not skip Enter inside new Split).
@@ -640,17 +594,13 @@ func TestSwarxInspectorPanelSlidesInOnOpenAndRespectsReduceMotion(t *testing.T) 
 	})
 	tt.Advance(900 * time.Millisecond)
 
-	if err := tt.Click("协作"); err != nil {
-		t.Fatalf("click collapse inspector: %v", err)
-	}
+	clickUI(t, tt, "协作")
 	waitUI(t, tt, "inspector collapsed", func() bool {
 		return !wb.shouldShowInspector() && !tt.HasText("Board")
 	})
 	tt.Advance(400 * time.Millisecond)
 
-	if err := tt.Click("协作"); err != nil {
-		t.Fatalf("click expand inspector: %v", err)
-	}
+	clickUI(t, tt, "协作")
 	tt.Advance(24 * time.Millisecond)
 	midRect, ok1 := tt.Find("Board")
 	if !ok1 {
@@ -675,13 +625,9 @@ func TestSwarxInspectorPanelSlidesInOnOpenAndRespectsReduceMotion(t *testing.T) 
 	waitUI(t, ttReduced, "reduced workbench loaded", func() bool {
 		return wb.uiTaskID == "task_csv" && wb.shouldShowInspector()
 	})
-	if err := ttReduced.Click("协作"); err != nil {
-		t.Fatalf("reduced click collapse: %v", err)
-	}
+	testutil.NoError(t, ttReduced.Click("协作"), "reduced click collapse")
 	waitUI(t, ttReduced, "reduced collapsed", func() bool { return !wb.shouldShowInspector() })
-	if err := ttReduced.Click("协作"); err != nil {
-		t.Fatalf("reduced click expand: %v", err)
-	}
+	testutil.NoError(t, ttReduced.Click("协作"), "reduced click expand")
 	midReduced, ok3 := ttReduced.Find("Board")
 	ttReduced.Advance(500 * time.Millisecond)
 	restReduced, ok4 := ttReduced.Find("Board")
@@ -694,23 +640,12 @@ func TestSwarxInspectorPanelSlidesInOnOpenAndRespectsReduceMotion(t *testing.T) 
 }
 
 func TestSwarxGraphNodeHoverRespectsReduceMotion(t *testing.T) {
-	daemon := startTestDaemonServer(t)
-	cli := newDaemonClient(daemon.sockPath)
-	wb := NewWorkbench(cli, "", "")
-	defer wb.DetachPTY()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
+	wb := loadWorkbenchFixture(t, startTestDaemonServer(t), "", "")
 
 	// 1. Normal motion: hovering a graph node lifts it smoothly upward (Y decreases).
 	tt := ui.NewTester(wb.View, 1380, 820)
 	waitUI(t, tt, "loaded", func() bool { return wb.uiTaskID == "task_csv" && tt.HasText("Graph") })
-	if err := tt.Click("Graph"); err != nil {
-		t.Fatalf("click Graph: %v", err)
-	}
+	clickUI(t, tt, "Graph")
 	waitUI(t, tt, "graph visible", func() bool { return tt.HasText("全部成员") })
 	tt.Advance(900 * time.Millisecond)
 
@@ -765,9 +700,7 @@ func TestSwarxGlassAlertDialogAnimatesEnterExitWithoutShrinkingBackdrop(t *testi
 	}
 
 	tt := ui.NewTester(view, 800, 600)
-	if err := tt.Click("打开警告框"); err != nil {
-		t.Fatalf("click open alert: %v", err)
-	}
+	clickUI(t, tt, "打开警告框")
 	tt.Advance(30 * time.Millisecond)
 	if !tt.FramePending() {
 		t.Fatal("expected alert dialog enter animation frames at 30ms")
@@ -804,16 +737,7 @@ func TestSwarxGlassAlertDialogAnimatesEnterExitWithoutShrinkingBackdrop(t *testi
 }
 
 func TestSwarxRailSelectionAccentVisibleAndGlides(t *testing.T) {
-	daemon := startTestDaemonServer(t)
-	cli := newDaemonClient(daemon.sockPath)
-	wb := NewWorkbench(cli, "", "")
-	defer wb.DetachPTY()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
+	wb := loadWorkbenchFixture(t, startTestDaemonServer(t), "", "")
 
 	tt := ui.NewTester(wb.View, 1380, 820)
 	waitUI(t, tt, "workbench loaded", func() bool {
@@ -895,9 +819,7 @@ func TestSwarxStackedGlassModalsHaveDistinctScrimKeysAndIndependentExit(t *testi
 	tt.Advance(600 * time.Millisecond)
 
 	// Dismiss top modal and verify bottom modal + its dimmed scrim remain intact.
-	if err := tt.Click("关闭顶层"); err != nil {
-		t.Fatalf("click close top: %v", err)
-	}
+	clickUI(t, tt, "关闭顶层")
 	if openTop || !openBase || !tt.HasText("底层弹窗内容") {
 		t.Fatalf("expected only top modal to close: openTop=%v openBase=%v", openTop, openBase)
 	}
@@ -913,16 +835,7 @@ func TestSwarxStackedGlassModalsHaveDistinctScrimKeysAndIndependentExit(t *testi
 }
 
 func TestSwarxInspectorCloseAnimatesOutAndPreservesWorkerConsole(t *testing.T) {
-	daemon := startTestDaemonServer(t)
-	cli := newDaemonClient(daemon.sockPath)
-	wb := NewWorkbench(cli, "", "")
-	defer wb.DetachPTY()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
+	wb := loadWorkbenchFixture(t, startTestDaemonServer(t), "", "")
 
 	tt := ui.NewTester(wb.View, 1380, 820)
 	waitUI(t, tt, "workbench loaded with worker", func() bool {
@@ -941,9 +854,7 @@ func TestSwarxInspectorCloseAnimatesOutAndPreservesWorkerConsole(t *testing.T) {
 	}
 
 	// Collapse inspector: must animate out smoothly AND must NOT reparent / re-slide Worker Console.
-	if err := tt.Click("协作"); err != nil {
-		t.Fatalf("click collapse inspector: %v", err)
-	}
+	clickUI(t, tt, "协作")
 	if wb.shouldShowInspector() || tt.HasText("Board") {
 		t.Fatal("inspector should collapse immediately in state/accessibility tree")
 	}
@@ -960,9 +871,7 @@ func TestSwarxInspectorCloseAnimatesOutAndPreservesWorkerConsole(t *testing.T) {
 	}
 
 	// Mid-flight reopen while inspector is still exiting should smoothly reverse and settle.
-	if err := tt.Click("协作"); err != nil {
-		t.Fatalf("click reopen inspector mid-exit: %v", err)
-	}
+	clickUI(t, tt, "协作")
 	tt.Advance(30 * time.Millisecond)
 	if !tt.FramePending() {
 		t.Fatal("expected inspector reopen animation frames at 30ms")
@@ -1024,13 +933,9 @@ func TestSwarxAccordionAnimatesEnterExitAndKeepsControlsClickableImmediately(t *
 	}
 
 	tt := ui.NewTester(view, 400, 300)
-	if err := tt.Click("切换折叠"); err != nil {
-		t.Fatalf("click expand: %v", err)
-	}
+	clickUI(t, tt, "切换折叠")
 	// Action inside accordion must be immediately clickable on frame 0 (not clipped to height 0).
-	if err := tt.Click("立即操作"); err != nil {
-		t.Fatalf("click inner action immediately on expand: %v", err)
-	}
+	clickUI(t, tt, "立即操作")
 	if !clickedInner {
 		t.Fatal("expected inner button click to register immediately on expand")
 	}
@@ -1044,9 +949,7 @@ func TestSwarxAccordionAnimatesEnterExitAndKeepsControlsClickableImmediately(t *
 	}
 
 	// Collapsing runs the exit collapse transition and settles cleanly.
-	if err := tt.Click("切换折叠"); err != nil {
-		t.Fatalf("click collapse: %v", err)
-	}
+	clickUI(t, tt, "切换折叠")
 	tt.Advance(30 * time.Millisecond)
 	if !tt.FramePending() {
 		t.Fatal("expected accordion collapse exit animation frames at 30ms")
@@ -1059,17 +962,14 @@ func TestSwarxAccordionAnimatesEnterExitAndKeepsControlsClickableImmediately(t *
 
 func TestSwarxWorkspaceSplitDividerDragAndDoubleClickReset(t *testing.T) {
 	daemon := startTestDaemonServer(t)
-	cli := newDaemonClient(daemon.sockPath)
-	wb := NewWorkbench(cli, "", "")
+	cli := newTestDaemonClient(t, daemon.sockPath)
+	wb := newTestWorkbench(t, cli, "", "")
 	prefsPath := filepath.Join(t.TempDir(), "gui-prefs.json")
 	wb.EnablePrefs(prefsPath)
-	defer wb.DetachPTY()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
+	refreshWorkbenchUI(t, ctx, wb)
 
 	windowWidth := 1380
 	tt := ui.NewTester(wb.View, windowWidth, 820)

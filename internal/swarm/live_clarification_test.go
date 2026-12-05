@@ -62,15 +62,9 @@ func TestLiveWorkerWaitsForAllClarifications(t *testing.T) {
 			})
 			coord, repoDir, _ := newTestCoordinator(t, rt, nil, -1)
 			coordinator = coord
-			task, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: repoDir, Title: tc.name, Goal: "Wait for decisions", LeadAgent: protocol.AgentAntigravity})
-			if err != nil {
-				t.Fatal(err)
-			}
+			task := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{WorkspacePath: repoDir, Title: tc.name, Goal: "Wait for decisions", LeadAgent: protocol.AgentAntigravity})
 			taskID := task.Task.ID
-			worker, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "Ask before proceeding"})
-			if err != nil {
-				t.Fatal(err)
-			}
+			worker := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "Ask before proceeding"})
 			waitUntil(t, 2*time.Second, "worker reached clarification state", func() bool {
 				member, statusErr := coord.Store().GetWorker(ctx, worker.Worker.ID)
 				cursor, cursorErr := coord.Store().GetMemberCursor(ctx, taskID, "fixer")

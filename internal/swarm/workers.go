@@ -102,11 +102,7 @@ func (c *Coordinator) SpawnWorker(ctx context.Context, taskID string, req protoc
 	}
 
 	// Enforce 3-layer profile allowlist (never auto-invoking unauthorized CLIs).
-	opts, err := c.resolveProfileOptions(ctx, ws.RootPath, taskID, task.LeadAgent, task.AllowedProfiles)
-	if err != nil {
-		return protocol.SpawnWorkerResponse{}, err
-	}
-	resolved, err := profile.Resolve(opts)
+	resolved, _, err := c.resolveProfiles(ctx, ws.RootPath, taskID, task.LeadAgent, task.AllowedProfiles)
 	if err != nil {
 		return protocol.SpawnWorkerResponse{}, err
 	}
@@ -348,11 +344,7 @@ func (c *Coordinator) restartWorker(ctx context.Context, taskID, workerID, promp
 		worker.Round = task.Round
 	}
 
-	opts, err := c.resolveProfileOptions(ctx, ws.RootPath, taskID, task.LeadAgent, task.AllowedProfiles)
-	if err != nil {
-		return protocol.WorkerActionResponse{}, err
-	}
-	resolved, err := profile.Resolve(opts)
+	resolved, _, err := c.resolveProfiles(ctx, ws.RootPath, taskID, task.LeadAgent, task.AllowedProfiles)
 	if err != nil {
 		return protocol.WorkerActionResponse{}, err
 	}
@@ -686,25 +678,9 @@ func (c *Coordinator) SubmitVerify(ctx context.Context, taskID string, req proto
 	c.wakeAddressedWorkers(ctx, taskID, post)
 
 	if !hasVerifier {
-		c.publishWaitEvent(ctx, protocol.WaitEvent{
-			Type:       protocol.EventReadyForLead,
-			TaskID:     taskID,
-			Seq:        post.Seq,
-			Timestamp:  time.Now().UTC(),
-			Summary:    fmt.Sprintf("worker %s submitted changes (no dedicated verifier); ready for lead review", worker.Name),
-			WorkerID:   worker.ID,
-			WorkerName: worker.Name,
-			Post:       &post,
-			Ready: &protocol.ReadyForLeadInfo{
-				WorkerID:   worker.ID,
-				WorkerName: worker.Name,
-				BranchName: branchName,
-				HeadSHA:    refSHA,
-				Merged:     branchName == "",
-				Summary:    req.Summary,
-				Changed:    anchor.ChangedFiles,
-			},
-		})
+		ev := submissionWaitEvent(post, worker.ID, worker.Name, branchName, req.Summary, anchor.ChangedFiles)
+		ev.Timestamp = time.Now().UTC()
+		c.publishWaitEvent(ctx, ev)
 	}
 
 	return protocol.SubmitVerifyResponse{
@@ -918,26 +894,9 @@ func (c *Coordinator) ReportVerify(ctx context.Context, taskID string, req proto
 			}
 			_ = c.setTaskStatus(ctx, taskID, protocol.TaskWaitingConfirmation)
 			c.events.PublishStream(protocol.StreamBoardPosted, taskID, escPost)
-			c.publishWaitEvent(ctx, protocol.WaitEvent{
-				Type:       protocol.EventReworkEscalated,
-				TaskID:     taskID,
-				Seq:        escPost.Seq,
-				Timestamp:  time.Now().UTC(),
-				Summary:    fmt.Sprintf("worker %s hit rework limit (%d/%d); escalated to lead", target.Name, reworkCount, limit),
-				WorkerID:   target.ID,
-				WorkerName: target.Name,
-				Post:       &escPost,
-				Rework: &protocol.ReworkEscalationInfo{
-					WorkerID:       target.ID,
-					WorkerName:     target.Name,
-					ReworkCount:    reworkCount,
-					ReworkLimit:    limit,
-					LastRefSHA:     refSHA,
-					LastFailure:    failBody,
-					VerifierName:   verifierAuthor,
-					EscalationPost: escPost.Seq,
-				},
-			})
+			ev := reworkWaitEvent(escPost, target.ID, target.Name, failBody, reworkCount, limit)
+			ev.Timestamp = time.Now().UTC()
+			c.publishWaitEvent(ctx, ev)
 
 			return protocol.ReportVerifyResponse{
 				Post:       escPost,
@@ -1013,23 +972,9 @@ func (c *Coordinator) ReportVerify(ctx context.Context, taskID string, req proto
 	}
 
 	// Shared workspace: verification passed -> immediately ready for lead!
-	c.publishWaitEvent(ctx, protocol.WaitEvent{
-		Type:       protocol.EventReadyForLead,
-		TaskID:     taskID,
-		Seq:        passPost.Seq,
-		Timestamp:  time.Now().UTC(),
-		Summary:    fmt.Sprintf("verification passed for %s (%s); ready for lead final review", target.Name, nonEmpty(refSHA, "shared workspace")),
-		WorkerID:   target.ID,
-		WorkerName: target.Name,
-		Post:       &passPost,
-		Ready: &protocol.ReadyForLeadInfo{
-			WorkerID:   target.ID,
-			WorkerName: target.Name,
-			HeadSHA:    refSHA,
-			Merged:     true,
-			Summary:    req.Summary,
-		},
-	})
+	ev := verifiedWaitEvent(passPost, target.ID, target.Name, "", req.Summary)
+	ev.Timestamp = time.Now().UTC()
+	c.publishWaitEvent(ctx, ev)
 
 	return protocol.ReportVerifyResponse{
 		Post:       passPost,
@@ -1095,16 +1040,9 @@ func (c *Coordinator) AskLead(ctx context.Context, taskID string, req protocol.A
 
 	c.touchWorkerActivity(taskID, worker.ID, post.CreatedAt, true)
 	c.events.PublishStream(protocol.StreamBoardPosted, taskID, post)
-	c.publishWaitEvent(ctx, protocol.WaitEvent{
-		Type:       protocol.EventClarificationRequested,
-		TaskID:     taskID,
-		Seq:        post.Seq,
-		Timestamp:  time.Now().UTC(),
-		Summary:    fmt.Sprintf("worker %s asked @lead: %s", worker.Name, truncateOneLine(req.Question, 100)),
-		WorkerID:   worker.ID,
-		WorkerName: worker.Name,
-		Post:       &post,
-	})
+	ev := clarificationWaitEvent(post, worker.ID, worker.Name, req.Question)
+	ev.Timestamp = time.Now().UTC()
+	c.publishWaitEvent(ctx, ev)
 
 	return protocol.PostMessageResponse{Post: post}, nil
 }
@@ -1599,11 +1537,7 @@ func (c *Coordinator) reviveWorker(ctx context.Context, taskID, workerID, reason
 	if err != nil {
 		return err
 	}
-	opts, err := c.resolveProfileOptions(ctx, ws.RootPath, taskID, task.LeadAgent, task.AllowedProfiles)
-	if err != nil {
-		return err
-	}
-	resolved, err := profile.Resolve(opts)
+	resolved, _, err := c.resolveProfiles(ctx, ws.RootPath, taskID, task.LeadAgent, task.AllowedProfiles)
 	if err != nil {
 		return err
 	}
@@ -1618,8 +1552,8 @@ func (c *Coordinator) reviveWorker(ctx context.Context, taskID, workerID, reason
 // --- Prompt & Context Handoff Builders ---
 
 func submitPostMatchesWorker(post protocol.BoardPost, target protocol.Worker) bool {
-	authorID := metaString(post.Metadata, "author_worker_id")
-	authorName := metaString(post.Metadata, "author_worker_name")
+	authorID := post.MetaString("author_worker_id")
+	authorName := post.MetaString("author_worker_name")
 	if authorID != "" && authorID != target.ID {
 		return false
 	}
@@ -1652,7 +1586,7 @@ func buildInitialWorkerPrompt(task protocol.Task, worker protocol.Worker, brief 
 		fmt.Fprintf(&b, "Workspace: isolated git worktree %s (branch %s).\n", worker.WorktreePath, worker.BranchName)
 	} else {
 		fmt.Fprintf(&b, "Workspace: shared directory %s.\n", worker.WorktreePath)
-		if paths := metaStringSlice(brief.Metadata, "verify_paths"); len(paths) > 0 {
+		if paths := brief.MetaStrings("verify_paths"); len(paths) > 0 {
 			fmt.Fprintf(&b, "Verification inputs: %q\n", paths)
 		}
 	}
@@ -1787,65 +1721,65 @@ func formatPostsForPrompt(posts []protocol.BoardPost) string {
 		}
 		b.WriteString(":\n")
 		if p.Kind == protocol.PostAssignment {
-			fmt.Fprintf(&b, "  assignment_type: %s\n", metaString(p.Metadata, "assignment_type"))
-			if metaString(p.Metadata, "assignment_type") == string(protocol.AssignmentImplementation) {
+			fmt.Fprintf(&b, "  assignment_type: %s\n", p.MetaString("assignment_type"))
+			if p.MetaString("assignment_type") == string(protocol.AssignmentImplementation) {
 				fmt.Fprintf(&b, "  Deliver this assignment with worker_submit_verify(assignment_seq=%d, summary=...).\n", p.Seq)
 			} else {
 				fmt.Fprintf(&b, "  Report with worker_post(assignment_seq=%d, result=pass|fail, body=...).\n", p.Seq)
 			}
 		}
-		if assignmentSeq := metaInt64(p.Metadata, "assignment_seq"); assignmentSeq > 0 {
+		if assignmentSeq := p.MetaInt64("assignment_seq"); assignmentSeq > 0 {
 			fmt.Fprintf(&b, "  assignment_seq: #%d\n", assignmentSeq)
 			if p.Kind == protocol.PostMonitorPing && isBoundReviewCheckpoint(p) {
 				fmt.Fprintf(&b, "  Report with worker_post(assignment_seq=%d, review_seq=%d, result=pass|fail, body=...).\n", assignmentSeq, p.Seq)
 			}
 		}
-		if reviewSeq := metaInt64(p.Metadata, "review_seq"); reviewSeq > 0 {
+		if reviewSeq := p.MetaInt64("review_seq"); reviewSeq > 0 {
 			fmt.Fprintf(&b, "  review_seq: #%d\n", reviewSeq)
 		}
-		if authorID := metaString(p.Metadata, "author_worker_id"); authorID != "" {
+		if authorID := p.MetaString("author_worker_id"); authorID != "" {
 			fmt.Fprintf(&b, "  author_worker_id: %s\n", authorID)
 		}
-		if authorName := metaString(p.Metadata, "author_worker_name"); authorName != "" && authorName != p.AuthorID {
+		if authorName := p.MetaString("author_worker_name"); authorName != "" && authorName != p.AuthorID {
 			fmt.Fprintf(&b, "  author_worker_name: %s\n", authorName)
 		}
-		if targetID := metaString(p.Metadata, "target_worker_id"); targetID != "" {
+		if targetID := p.MetaString("target_worker_id"); targetID != "" {
 			fmt.Fprintf(&b, "  target_worker_id: %s\n", targetID)
 		}
-		if targetName := metaString(p.Metadata, "target_worker_name"); targetName != "" {
+		if targetName := p.MetaString("target_worker_name"); targetName != "" {
 			fmt.Fprintf(&b, "  target_worker_name: %s\n", targetName)
 		}
-		if branch := metaString(p.Metadata, "branch_name"); branch != "" {
+		if branch := p.MetaString("branch_name"); branch != "" {
 			fmt.Fprintf(&b, "  branch_name: %s\n", branch)
 		}
-		if wtPath := metaString(p.Metadata, "worktree_path"); wtPath != "" {
+		if wtPath := p.MetaString("worktree_path"); wtPath != "" {
 			fmt.Fprintf(&b, "  worktree_path: %s\n", wtPath)
 		}
-		if submitSeq := metaInt64(p.Metadata, "submit_post_seq"); submitSeq > 0 {
+		if submitSeq := p.MetaInt64("submit_post_seq"); submitSeq > 0 {
 			fmt.Fprintf(&b, "  submit_post_seq: #%d\n", submitSeq)
 		}
-		if assignmentSeq := metaInt64(p.Metadata, "assignment_seq"); p.Kind == protocol.PostVerifyFail && assignmentSeq > 0 {
+		if assignmentSeq := p.MetaInt64("assignment_seq"); p.Kind == protocol.PostVerifyFail && assignmentSeq > 0 {
 			fmt.Fprintf(&b, "  Resubmit this implementation with worker_submit_verify(assignment_seq=%d, summary=...).\n", assignmentSeq)
 		}
-		if replySeq := metaInt64(p.Metadata, "reply_to_seq"); replySeq > 0 {
+		if replySeq := p.MetaInt64("reply_to_seq"); replySeq > 0 {
 			fmt.Fprintf(&b, "  reply_to_seq: #%d\n", replySeq)
 		}
-		if files := metaStringSlice(p.Metadata, "changed_files"); len(files) > 0 {
+		if files := p.MetaStrings("changed_files"); len(files) > 0 {
 			fmt.Fprintf(&b, "  changed_files: %s\n", strings.Join(files, ", "))
 		}
-		if paths := metaStringSlice(p.Metadata, "verify_paths"); len(paths) > 0 {
+		if paths := p.MetaStrings("verify_paths"); len(paths) > 0 {
 			fmt.Fprintf(&b, "  verify_paths: %q\n", paths)
 		}
-		if samples := metaStringSlice(p.Metadata, "sample_paths"); len(samples) > 0 {
+		if samples := p.MetaStrings("sample_paths"); len(samples) > 0 {
 			fmt.Fprintf(&b, "  sample_paths: %s\n", strings.Join(samples, ", "))
 		}
-		if cmds := metaStringSlice(p.Metadata, "verify_commands"); len(cmds) > 0 {
+		if cmds := p.MetaStrings("verify_commands"); len(cmds) > 0 {
 			fmt.Fprintf(&b, "  verify_commands: %s\n", strings.Join(cmds, "; "))
 		}
-		if stat := strings.TrimSpace(metaString(p.Metadata, "stat")); stat != "" {
+		if stat := strings.TrimSpace(p.MetaString("stat")); stat != "" {
 			fmt.Fprintf(&b, "  stat: %s\n", truncatePromptBlock(stat, 600))
 		}
-		if patch := strings.TrimSpace(metaString(p.Metadata, "patch_summary")); patch != "" {
+		if patch := strings.TrimSpace(p.MetaString("patch_summary")); patch != "" {
 			fmt.Fprintf(&b, "  patch_summary: %s\n", truncatePromptBlock(patch, 1200))
 		}
 		fmt.Fprintf(&b, "%s\n", p.Body)

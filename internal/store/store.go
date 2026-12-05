@@ -24,9 +24,8 @@ import (
 // Store wraps the SQLite database connection pool and enforces schema
 // migrations and transactional invariants.
 type Store struct {
-	db       *sql.DB
-	path     string
-	inMemory bool
+	db   *sql.DB
+	path string
 }
 
 // Open opens (or creates) a SQLite database at path, configures WAL mode,
@@ -93,7 +92,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		}
 	}
 
-	s := &Store{db: db, path: path, inMemory: inMemory}
+	s := &Store{db: db, path: path}
 	if err := s.migrate(ctx); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate sqlite %q: %w", path, err)
@@ -150,6 +149,11 @@ type rowQuerier interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
+func scanExisting[T any](row *sql.Row, scan func(scanner) (T, error), entity, id string) (T, error) {
+	item, err := scan(row)
+	return item, mapNotFound(err, entity, id)
+}
+
 func queryRows[T any](ctx context.Context, db rowQuerier, scan func(scanner) (T, error), query string, args ...any) ([]T, error) {
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -178,6 +182,19 @@ func execExisting(ctx context.Context, conn *sql.Conn, entity, id, query string,
 		return protocol.Errorf(protocol.ErrNotFound, "%s %q not found", entity, id)
 	}
 	return nil
+}
+
+func (s *Store) execExistingWrite(ctx context.Context, entity, id, query string, args ...any) error {
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		return execExisting(ctx, conn, entity, id, query, args...)
+	})
+}
+
+func (s *Store) execWrite(ctx context.Context, query string, args ...any) error {
+	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, query, args...)
+		return err
+	})
 }
 
 // withWriteTx executes fn inside a BEGIN IMMEDIATE transaction with brief
@@ -287,6 +304,10 @@ func mapNotFound(err error, entity, id string) error {
 		return protocol.Errorf(protocol.ErrNotFound, "%s %q not found", entity, id)
 	}
 	return err
+}
+
+func nullIfEmpty(value string) sql.NullString {
+	return sql.NullString{String: value, Valid: value != ""}
 }
 
 func boolToInt(b bool) int {

@@ -11,6 +11,7 @@ import (
 
 	"github.com/a1yamino/swarx/internal/agysession"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 // Exercise the same Start entry used by POST /v1/pty/sessions. The fake CLI
@@ -22,15 +23,11 @@ func TestAGYResumeChecksHistoryBeforeAndAfterPTYStart(t *testing.T) {
 	stores := filepath.Join(data, "conversations")
 	source := filepath.Join(data, "brain", id, ".system_generated", "logs")
 	for _, dir := range []string{stores, source, filepath.Join(data, "log")} {
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, os.MkdirAll(dir, 0700))
 	}
 	database := filepath.Join(stores, id+".db")
 	db, err := sql.Open("sqlite", database)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	if _, err = db.Exec("CREATE TABLE steps(idx INTEGER PRIMARY KEY)"); err != nil {
 		t.Fatal(err)
 	}
@@ -48,9 +45,7 @@ printf 'I1125 11:26:35.186083     406 manager.go:1190] Full redraw completed (Re
 exec sleep 30
 `,
 	} {
-		if err := os.WriteFile(path, []byte(content), 0700); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, os.WriteFile(path, []byte(content), 0700))
 	}
 	events := make(chan protocol.PTYSession, 8)
 	mgr := NewManager(WithSessionCallback(func(meta protocol.PTYSession) { events <- meta }))
@@ -67,13 +62,9 @@ exec sleep 30
 	if _, err := os.Stat(filepath.Join(root, "launched")); !os.IsNotExist(err) {
 		t.Fatalf("process launched before refusal: %v", err)
 	}
-	if err := os.Rename(database, database+".saved"); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.Rename(database, database+".saved"))
 	session, err := mgr.Start(opts)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	defer session.Close()
 	if first := <-events; first.Recovery == nil || first.Recovery.State != "checking" {
 		t.Fatalf("initial metadata %+v", first)
@@ -95,9 +86,7 @@ func TestAGYLateRedrawUpdatesRunningSession(t *testing.T) {
 	const id = "fa20be41-315f-43dc-9ed7-9d16bdca53f0"
 	dir := t.TempDir()
 	obs, err := agysession.BeginResumeObservation(dir, id, filepath.Join(dir, "native.log"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	events := make(chan protocol.PTYRecovery, 4)
 	mgr := NewManager(WithSessionCallback(func(meta protocol.PTYSession) {
 		if meta.Recovery != nil {
@@ -114,9 +103,7 @@ read -r ready
 printf 'I1125 11:52:27.001 406 manager.go:1190] Full redraw completed (RerenderAll) for conversation %s (epoch 0, items 45) in 49ms\n' "$1" >> native.log
 exec /bin/cat`
 	session, err := mgr.Start(StartOptions{Command: "/bin/sh", Args: []string{"-c", script, "fixture", id}, Cwd: dir, DisableMirror: true})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	defer session.Close()
 	go session.observeAGYResume(&agyResume{observation: obs, historical: true}, 100*time.Millisecond, 20*time.Millisecond)
 	expect := func(state string, items int) {

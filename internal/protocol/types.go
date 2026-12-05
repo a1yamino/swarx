@@ -2,8 +2,17 @@ package protocol
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 )
+
+// MCPServerConfig describes a stdio MCP server injected into a worker session.
+type MCPServerConfig struct {
+	Name    string            `json:"name"`
+	Command string            `json:"command"`
+	Args    []string          `json:"args,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
+}
 
 // Workspace maps uniquely to a working directory on disk. Linked worktrees
 // can share a ProjectPath while keeping distinct workspace IDs and RootPaths.
@@ -110,6 +119,44 @@ type BoardPost struct {
 	Body       string         `json:"body"`
 	Metadata   map[string]any `json:"metadata,omitempty"`
 	CreatedAt  time.Time      `json:"created_at"`
+}
+
+// MetaInt64 reads a sequence number from an in-memory or JSON-decoded post.
+func (p *BoardPost) MetaInt64(key string) int64 {
+	switch v := p.Metadata[key].(type) {
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case float64:
+		return int64(v)
+	default:
+		return 0
+	}
+}
+
+// MetaString returns the trimmed metadata string, or an empty string if absent.
+func (p *BoardPost) MetaString(key string) string {
+	v, _ := p.Metadata[key].(string)
+	return strings.TrimSpace(v)
+}
+
+// MetaStrings reads metadata strings from an in-memory or JSON-decoded post.
+func (p *BoardPost) MetaStrings(key string) []string {
+	switch raw := p.Metadata[key].(type) {
+	case []string:
+		return raw
+	case []any:
+		out := make([]string, 0, len(raw))
+		for _, item := range raw {
+			if s, ok := item.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
 }
 
 // MemberCursor tracks per-member read and processed board sequence positions

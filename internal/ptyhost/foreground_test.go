@@ -12,17 +12,14 @@ import (
 	"time"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestShellReportsLastLocalWorkingDirectory(t *testing.T) {
 	start, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	next := filepath.Join(start, "next directory")
-	if err := os.Mkdir(next, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.Mkdir(next, 0o700))
 	updates := make(chan protocol.PTYSession, 8)
 	mgr := NewManager(WithSessionCallback(func(meta protocol.PTYSession) {
 		updates <- meta
@@ -32,9 +29,7 @@ func TestShellReportsLastLocalWorkingDirectory(t *testing.T) {
 		Command: "/bin/sh", Args: []string{"-i"}, Cwd: start,
 		Env: map[string]string{"CWD_TEST_DEST": next}, DisableMirror: true,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	if _, err := shell.WriteInput([]byte("cd \"$CWD_TEST_DEST\"\n")); err != nil {
 		t.Fatal(err)
 	}
@@ -59,18 +54,14 @@ func TestShellForegroundAGYActivity(t *testing.T) {
 	dir := t.TempDir()
 	agy := filepath.Join(dir, "agy")
 	// A quiet launcher can take the foreground before any terminal output.
-	if err := os.WriteFile(agy, []byte(`#!/bin/sh
+	testutil.NoError(t, os.WriteFile(agy, []byte(`#!/bin/sh
 while [ ! -e "$AGY_TEST_CONTROL/output" ]; do sleep 0.05; done
 printf 'AGY_OUTPUT\n'
 while [ ! -e "$AGY_TEST_CONTROL/exit" ]; do sleep 0.05; done
-`), 0o755); err != nil {
-		t.Fatal(err)
-	}
+`), 0o755))
 	unblock := func(dir, stage string) {
 		t.Helper()
-		if err := os.WriteFile(filepath.Join(dir, stage), nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, os.WriteFile(filepath.Join(dir, stage), nil, 0o600))
 	}
 
 	events := make(chan protocol.PTYActivity, 100)
@@ -83,17 +74,13 @@ while [ ! -e "$AGY_TEST_CONTROL/exit" ]; do sleep 0.05; done
 	defer mgr.Shutdown()
 	start := func(command, control string) *Session {
 		t.Helper()
-		if err := os.Mkdir(control, 0o700); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, os.Mkdir(control, 0o700))
 		session, err := mgr.Start(StartOptions{
 			Command:       command,
 			Env:           map[string]string{"AGY_TEST_CONTROL": control, "PS1": "FOREGROUND_PROMPT> "},
 			DisableMirror: true,
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		return session
 	}
 	waitActivity := func(session *Session, provider string, state protocol.AgentTabStatus, hookDriven bool) {
@@ -153,9 +140,7 @@ while [ ! -e "$AGY_TEST_CONTROL/exit" ]; do sleep 0.05; done
 	unblock(manualControl, "exit")
 	waitActivity(shell, "shell", protocol.AgentTabIdle, false)
 	act, err := mgr.ReportActivity(shell.ID(), protocol.AgentTabWaiting, "agy:PermissionRequest")
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	if act.ForegroundProvider != "shell" || act.State != protocol.AgentTabIdle || act.HookDriven {
 		t.Fatalf("late AGY hook affected the recovered shell: %+v", act)
 	}
@@ -164,8 +149,10 @@ while [ ! -e "$AGY_TEST_CONTROL/exit" ]; do sleep 0.05; done
 	}
 
 	// A separate foreground job can mention "agy" in an ordinary argument.
-	input(shell, "/bin/sh -c 'sleep 1' "+strconv.Quote(agy))
+	// Keep that job quiet and alive until the watcher reports its own provider.
+	input(shell, "/bin/sh -c 'IFS= read -r release' "+strconv.Quote(agy))
 	waitActivity(shell, "", protocol.AgentTabIdle, false)
+	input(shell, ":")
 	waitActivity(shell, "shell", protocol.AgentTabIdle, false)
 
 	if _, err := mgr.ReportActivity(shell.ID(), protocol.AgentTabWaiting, "claude:PermissionRequest"); err != nil {
@@ -173,9 +160,7 @@ while [ ! -e "$AGY_TEST_CONTROL/exit" ]; do sleep 0.05; done
 	}
 	waitActivity(shell, "shell", protocol.AgentTabWaiting, true)
 	secondControl := filepath.Join(dir, "second-manual")
-	if err := os.Mkdir(secondControl, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.Mkdir(secondControl, 0o700))
 	input(shell, "AGY_TEST_CONTROL="+strconv.Quote(secondControl)+" "+strconv.Quote(agy))
 	waitActivity(shell, protocol.AgentAntigravity, protocol.AgentTabIdle, false)
 	unblock(secondControl, "output")
@@ -213,9 +198,7 @@ func TestCodexForegroundProgram(t *testing.T) {
 
 func TestShellForegroundCodexActivity(t *testing.T) {
 	codex := filepath.Join(t.TempDir(), "codex")
-	if err := os.Symlink("/bin/sleep", codex); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.Symlink("/bin/sleep", codex))
 	// This deliberately uses the holder's callback-free configuration.
 	mgr := NewManager(WithSilenceDuration(120 * time.Millisecond))
 	defer mgr.Shutdown()
@@ -223,9 +206,7 @@ func TestShellForegroundCodexActivity(t *testing.T) {
 		Command: "/bin/sh", Args: []string{"-i"},
 		Env: map[string]string{"PS1": "FOREGROUND_PROMPT> "}, DisableMirror: true,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	t.Cleanup(func() {
 		if t.Failed() {
 			t.Logf("terminal output: %q", shell.ring.Bytes())

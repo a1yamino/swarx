@@ -108,16 +108,9 @@ func (d *ACPDriver) Open(ctx context.Context, spec SessionSpec) (Session, error)
 		}
 	}
 
-	sessionCtx, sessionCancel := context.WithCancel(context.Background())
 	s := &ACPSession{
-		driverName:    d.Name(),
-		adapter:       d.adapter,
-		transport:     transport,
-		onEvent:       spec.OnEvent,
-		onPermission:  spec.OnPermission,
-		sessionCtx:    sessionCtx,
-		sessionCancel: sessionCancel,
-		done:          make(chan struct{}),
+		sessionState: newSessionState(d.Name(), transport, spec),
+		adapter:      d.adapter,
 	}
 
 	bridge := &clientBridge{session: s}
@@ -261,49 +254,22 @@ func (d *ACPDriver) Open(ctx context.Context, spec SessionSpec) (Session, error)
 
 // ACPSession is a live Session connected to an ACP server.
 type ACPSession struct {
-	driverName   string
-	adapter      Adapter
-	transport    Transport
-	conn         *sdk.ClientSideConnection
-	sessionID    sdk.SessionId
-	caps         SessionCapabilities
-	onEvent      EventHandler
-	onPermission PermissionHandler
+	sessionState
+	adapter   Adapter
+	conn      *sdk.ClientSideConnection
+	sessionID sdk.SessionId
 
-	sessionCtx    context.Context
-	sessionCancel context.CancelFunc
-
-	mu            sync.RWMutex
-	configOptions []ConfigOption
-	warnings      []string
 	turnBuf       *strings.Builder
 	codexMCPCalls map[string]NormalizedToolCall
-
-	permMu      sync.Mutex
-	permCancels map[string]context.CancelFunc
-
-	closeOnce sync.Once
-	done      chan struct{}
 }
 
-func (s *ACPSession) DriverName() string                { return s.driverName }
-func (s *ACPSession) NativeSessionID() string           { return string(s.sessionID) }
-func (s *ACPSession) Capabilities() SessionCapabilities { return s.caps }
-func (s *ACPSession) Done() <-chan struct{}             { return s.done }
+func (s *ACPSession) NativeSessionID() string { return string(s.sessionID) }
 
 func (s *ACPSession) ConfigOptions() []ConfigOption {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]ConfigOption, len(s.configOptions))
 	copy(out, s.configOptions)
-	return out
-}
-
-func (s *ACPSession) Warnings() []string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]string, len(s.warnings))
-	copy(out, s.warnings)
 	return out
 }
 
@@ -528,37 +494,6 @@ func (s *ACPSession) recordWarning(msg string) {
 	})
 }
 
-func (s *ACPSession) emit(ev Event) {
-	if s.onEvent != nil {
-		s.onEvent(ev)
-	}
-}
-
-func (s *ACPSession) registerPermCancel(id string, cancel context.CancelFunc) {
-	s.permMu.Lock()
-	if s.permCancels == nil {
-		s.permCancels = make(map[string]context.CancelFunc)
-	}
-	s.permCancels[id] = cancel
-	s.permMu.Unlock()
-}
-
-func (s *ACPSession) unregisterPermCancel(id string) {
-	s.permMu.Lock()
-	delete(s.permCancels, id)
-	s.permMu.Unlock()
-}
-
-func (s *ACPSession) cancelAllPermissions() {
-	s.permMu.Lock()
-	cancels := s.permCancels
-	s.permCancels = nil
-	s.permMu.Unlock()
-	for _, fn := range cancels {
-		fn()
-	}
-}
-
 // clientBridge implements sdk.Client for a single ACPSession.
 type clientBridge struct {
 	session *ACPSession
@@ -610,18 +545,10 @@ func (b *clientBridge) RequestPermission(ctx context.Context, params sdk.Request
 		cancel()
 	}()
 
-	// Also abort wait if the session itself is closed.
-	doneWatch := make(chan struct{})
-	go func() {
-		select {
-		case <-s.sessionCtx.Done():
-			cancel()
-		case <-doneWatch:
-		}
-	}()
-
+	// The callback context may outlive the session.
+	stop := context.AfterFunc(s.sessionCtx, cancel)
+	defer stop()
 	res, err := s.onPermission(permCtx, prompt)
-	close(doneWatch)
 
 	if err != nil {
 		if errors.Is(err, context.Canceled) || permCtx.Err() != nil {
@@ -639,8 +566,7 @@ func (b *clientBridge) RequestPermission(ctx context.Context, params sdk.Request
 func (b *clientBridge) SessionUpdate(_ context.Context, params sdk.SessionNotification) error {
 	s := b.session
 	u := params.Update
-	now := time.Now().UTC()
-	sid := string(params.SessionId)
+	event := Event{SessionID: string(params.SessionId), Timestamp: time.Now().UTC()}
 
 	switch {
 	case u.AgentMessageChunk != nil:
@@ -652,20 +578,12 @@ func (b *clientBridge) SessionUpdate(_ context.Context, params sdk.SessionNotifi
 			}
 			s.mu.Unlock()
 		}
-		s.emit(Event{
-			Type:      EventMessageChunk,
-			SessionID: sid,
-			Timestamp: now,
-			Text:      text,
-		})
+		event.Type = EventMessageChunk
+		event.Text = text
 
 	case u.AgentThoughtChunk != nil:
-		s.emit(Event{
-			Type:      EventThoughtChunk,
-			SessionID: sid,
-			Timestamp: now,
-			Text:      contentBlockText(u.AgentThoughtChunk.Content),
-		})
+		event.Type = EventThoughtChunk
+		event.Text = contentBlockText(u.AgentThoughtChunk.Content)
 
 	case u.ToolCall != nil:
 		tcUpdate := sdk.ToolCallUpdate{
@@ -683,14 +601,10 @@ func (b *clientBridge) SessionUpdate(_ context.Context, params sdk.SessionNotifi
 				s.rememberCodexMCPCall(call)
 			}
 		}
-		s.emit(Event{
-			Type:       EventToolCall,
-			SessionID:  sid,
-			Timestamp:  now,
-			ToolCall:   &norm,
-			ToolStatus: string(u.ToolCall.Status),
-			RawOutput:  u.ToolCall.RawOutput,
-		})
+		event.Type = EventToolCall
+		event.ToolCall = &norm
+		event.ToolStatus = string(u.ToolCall.Status)
+		event.RawOutput = u.ToolCall.RawOutput
 
 	case u.ToolCallUpdate != nil:
 		tcUpdate := sdk.ToolCallUpdate{
@@ -715,33 +629,24 @@ func (b *clientBridge) SessionUpdate(_ context.Context, params sdk.SessionNotifi
 		if ro, ok := u.ToolCallUpdate.RawOutput.Value(); ok {
 			rawOut = ro
 		}
-		s.emit(Event{
-			Type:       EventToolCallUpdate,
-			SessionID:  sid,
-			Timestamp:  now,
-			ToolCall:   &norm,
-			ToolStatus: status,
-			RawOutput:  rawOut,
-		})
+		event.Type = EventToolCallUpdate
+		event.ToolCall = &norm
+		event.ToolStatus = status
+		event.RawOutput = rawOut
 
 	case u.ConfigOptionUpdate != nil:
 		opts := convertConfigOptions(u.ConfigOptionUpdate.ConfigOptions)
 		s.setConfigOptions(opts)
-		s.emit(Event{
-			Type:          EventConfigUpdate,
-			SessionID:     sid,
-			Timestamp:     now,
-			ConfigOptions: opts,
-		})
+		event.Type = EventConfigUpdate
+		event.ConfigOptions = opts
 
 	case u.CurrentModeUpdate != nil:
-		s.emit(Event{
-			Type:      EventModeUpdate,
-			SessionID: sid,
-			Timestamp: now,
-			ModeID:    string(u.CurrentModeUpdate.CurrentModeId),
-		})
+		event.Type = EventModeUpdate
+		event.ModeID = string(u.CurrentModeUpdate.CurrentModeId)
+	default:
+		return nil
 	}
+	s.emit(event)
 	return nil
 }
 

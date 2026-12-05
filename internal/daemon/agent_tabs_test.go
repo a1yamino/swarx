@@ -6,6 +6,7 @@ import (
 
 	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestAgentTabsCRUDAutoBindAndNewSessionReset(t *testing.T) {
@@ -19,9 +20,7 @@ func TestAgentTabsCRUDAutoBindAndNewSessionReset(t *testing.T) {
 		Provider:      "codex",
 		Cwd:           repoDir,
 	})
-	if err != nil {
-		t.Fatalf("CreateAgentTab: %v", err)
-	}
+	testutil.NoError(t, err, "CreateAgentTab")
 	if created.ID == "" || created.ActiveTaskID != "" {
 		t.Fatalf("unexpected initial tab: %+v", created)
 	}
@@ -33,9 +32,7 @@ func TestAgentTabsCRUDAutoBindAndNewSessionReset(t *testing.T) {
 		Title:  &newTitle,
 		Pinned: &pinned,
 	})
-	if err != nil {
-		t.Fatalf("UpdateAgentTab: %v", err)
-	}
+	testutil.NoError(t, err, "UpdateAgentTab")
 	if updated.Title != "Codex Feature" || !updated.Pinned {
 		t.Fatalf("unexpected updated tab: %+v", updated)
 	}
@@ -54,9 +51,7 @@ func TestAgentTabsCRUDAutoBindAndNewSessionReset(t *testing.T) {
 		LeadAgent:     protocol.AgentCodex,
 		LeadProfile:   "self",
 	})
-	if err != nil {
-		t.Fatalf("CreateTask with SWARX_TAB_ID: %v", err)
-	}
+	testutil.NoError(t, err, "CreateTask with SWARX_TAB_ID")
 	afterBind, err := cli.ListAgentTabs(ctx, updated.WorkspaceID, false)
 	if err != nil || len(afterBind.Tabs) != 1 || afterBind.Tabs[0].ActiveTaskID != taskResp.Task.ID {
 		t.Fatalf("expected tab ActiveTaskID bound to %s, got %+v (%v)", taskResp.Task.ID, afterBind, err)
@@ -67,9 +62,7 @@ func TestAgentTabsCRUDAutoBindAndNewSessionReset(t *testing.T) {
 		Provider:          "codex",
 		ExternalSessionID: "sess-aaa",
 	})
-	if err != nil {
-		t.Fatalf("BindAgentTabSession #1: %v", err)
-	}
+	testutil.NoError(t, err, "BindAgentTabSession #1")
 	if afterFirstSess.ActiveTaskID != taskResp.Task.ID || afterFirstSess.ExternalSessionID != "sess-aaa" {
 		t.Fatalf("expected active_task_id preserved on initial bind, got %+v", afterFirstSess)
 	}
@@ -80,9 +73,7 @@ func TestAgentTabsCRUDAutoBindAndNewSessionReset(t *testing.T) {
 		Provider:          "codex",
 		ExternalSessionID: "sess-bbb",
 	})
-	if err != nil {
-		t.Fatalf("BindAgentTabSession /new: %v", err)
-	}
+	testutil.NoError(t, err, "BindAgentTabSession /new")
 	if afterNew.ActiveTaskID != "" || afterNew.ExternalSessionID != "sess-bbb" {
 		t.Fatalf("expected /new session change to clear ActiveTaskID, got %+v", afterNew)
 	}
@@ -91,9 +82,7 @@ func TestAgentTabsCRUDAutoBindAndNewSessionReset(t *testing.T) {
 	}
 
 	// 6. Deleting the tab removes only the tab and keeps Swarm history intact.
-	if err := cli.DeleteAgentTab(ctx, created.ID); err != nil {
-		t.Fatalf("DeleteAgentTab: %v", err)
-	}
+	testutil.NoError(t, cli.DeleteAgentTab(ctx, created.ID), "DeleteAgentTab")
 	afterDelete, err := cli.ListAgentTabs(ctx, updated.WorkspaceID, true)
 	if err != nil || len(afterDelete.Tabs) != 0 {
 		t.Fatalf("expected 0 tabs after delete, got %+v (%v)", afterDelete, err)

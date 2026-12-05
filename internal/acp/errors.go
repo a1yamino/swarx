@@ -119,12 +119,6 @@ func IsQuotaExhausted(err error) bool {
 	return ClassifyError("", err, "").Code == protocol.ErrQuotaExhausted
 }
 
-// IsDriverUnavailable reports whether err indicates a driver startup, crash, or
-// transport failure.
-func IsDriverUnavailable(err error) bool {
-	return protocol.IsCode(err, protocol.ErrDriverUnavailable)
-}
-
 func matchesQuota(lower string) bool {
 	for _, needle := range quotaIndicators {
 		if strings.Contains(lower, needle) {

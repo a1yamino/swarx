@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestCheckForUpdateReleaseRedirect(t *testing.T) {
@@ -50,9 +52,7 @@ func TestCheckForUpdateReleaseRedirect(t *testing.T) {
 			}))
 			defer server.Close()
 			localURL, err := url.Parse(server.URL)
-			if err != nil {
-				t.Fatal(err)
-			}
+			testutil.NoError(t, err)
 			client := server.Client()
 			transport := client.Transport
 			requests := 0
@@ -75,9 +75,7 @@ func TestCheckForUpdateReleaseRedirect(t *testing.T) {
 				t.Errorf("result = %+v, requests = %d, want %+v and one request", result, requests, tt.want)
 			}
 			if tt.wantErr == "" {
-				if err != nil {
-					t.Fatal(err)
-				}
+				testutil.NoError(t, err)
 			} else if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("error = %v, want substring %q", err, tt.wantErr)
 			}

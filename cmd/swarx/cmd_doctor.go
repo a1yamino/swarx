@@ -5,20 +5,16 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 
 	"github.com/a1yamino/swarx/internal/buildinfo"
 	"github.com/a1yamino/swarx/internal/client"
+	"github.com/a1yamino/swarx/internal/daemon"
 	"github.com/a1yamino/swarx/internal/profile"
 	"github.com/a1yamino/swarx/internal/protocol"
 )
 
 var doctorBuildID = buildinfo.Current
-
-func defaultLookPath(file string) (string, error) {
-	return exec.LookPath(file)
-}
 
 // DoctorReport summarizes read-only local environment, CLI candidate, and
 // daemon health checks produced by `swarx doctor`.
@@ -41,25 +37,24 @@ type DoctorReport struct {
 	Validation     *protocol.ValidateProfilesResponse `json:"validation,omitempty"`
 }
 
-func (a *App) cmdDoctor(ctx context.Context, g *globalOpts, args []string) int {
+func (a *invocation) cmdDoctor(ctx context.Context, args []string) int {
 	var workspace, taskID, leadAgent string
-	fs := a.newFlagSet("doctor", g)
+	fs := a.newFlagSet("doctor")
 	fs.StringVar(&workspace, "workspace", "", "Workspace root path for profile validation when daemon is running")
 
 	fs.StringVar(&taskID, "task", "", "Task context for profile authorization (defaults to $SWARX_TASK_ID)")
 	fs.StringVar(&leadAgent, "lead-agent", "", "Foreground client identifier, as for profiles list")
-	if code, ok := a.parseFlags(fs, args, g); !ok {
+	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
 	}
 
 	// Never lazy-start the daemon during read-only diagnostics.
-	cli := a.newClient(*g, func(opts *client.Options) {
+	cli := a.openClient(a.globalOpts, func(opts *client.Options) {
 		opts.DisableAutoStart = true
 	})
-	defer cli.Close()
 
 	cfgDir := defaultConfigDir()
-	stateDir := defaultStateDir()
+	stateDir := daemon.DefaultStateDir()
 
 	report := DoctorReport{
 		Version:        Version,
@@ -108,7 +103,7 @@ func (a *App) cmdDoctor(ctx context.Context, g *globalOpts, args []string) int {
 			}
 		}
 	}
-	return a.succeed(*g, report, func(w io.Writer) {
+	return a.succeed(report, func(w io.Writer) {
 		fmt.Fprintf(w, "swarx doctor (version %s)\n", report.Version)
 		fmt.Fprintf(w, "  Socket:   %s\n", report.SocketPath)
 		if report.DaemonRunning {

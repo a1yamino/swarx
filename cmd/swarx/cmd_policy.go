@@ -8,16 +8,16 @@ import (
 	"github.com/a1yamino/swarx/internal/protocol"
 )
 
-func (a *App) cmdPolicy(ctx context.Context, g *globalOpts, args []string) int {
+func (a *invocation) cmdPolicy(ctx context.Context, args []string) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
 		a.printPolicyUsage(a.Stdout)
 		return 0
 	}
 	switch args[0] {
 	case "show":
-		return a.cmdPolicyShow(ctx, g, args[1:])
+		return a.cmdPolicyShow(ctx, args[1:])
 	default:
-		return a.fail(*g, protocol.Errorf(protocol.ErrInvalidArgument, "unknown policy subcommand %q (expected show)", args[0]))
+		return a.fail(protocol.Errorf(protocol.ErrInvalidArgument, "unknown policy subcommand %q (expected show)", args[0]))
 	}
 }
 
@@ -39,22 +39,16 @@ Keys:
 `)
 }
 
-func (a *App) cmdPolicyShow(ctx context.Context, g *globalOpts, args []string) int {
+func (a *invocation) cmdPolicyShow(ctx context.Context, args []string) int {
 	var workspace string
-	fs := a.newFlagSet("policy show", g)
+	fs := a.newFlagSet("policy show")
 	fs.StringVar(&workspace, "workspace", "", "Workspace root path (defaults to cwd)")
-	if code, ok := a.parseFlags(fs, args, g); !ok {
+	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
 	}
 
-	cli := a.newClient(*g)
-	defer cli.Close()
-
-	resp, err := cli.GetPolicyDefaults(ctx, a.defaultWorkspace(workspace))
-	if err != nil {
-		return a.fail(*g, err)
-	}
-	return a.succeed(*g, resp, func(w io.Writer) {
+	resp, err := a.client().GetPolicyDefaults(ctx, a.defaultWorkspace(workspace))
+	return a.result(resp, err, func(w io.Writer) {
 		fmt.Fprintf(w, "Workspace: %s\n", resp.WorkspacePath)
 		fmt.Fprintf(w, "Default approval mode: %s (source=%s)\n", resp.ApprovalMode, resp.ApprovalModeSource)
 		fmt.Fprintf(w, "Default allow_lead_merge: %v (source=%s)\n", resp.AllowLeadMerge, resp.AllowLeadMergeSource)

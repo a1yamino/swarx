@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func openTestStore(t *testing.T) *Store {
@@ -26,18 +27,39 @@ func openTestStore(t *testing.T) *Store {
 	return s
 }
 
+func createTestWorkspace(t *testing.T, ctx context.Context, s *Store) protocol.Workspace {
+	t.Helper()
+	ws, err := s.EnsureWorkspace(ctx, t.TempDir())
+	testutil.NoError(t, err, "EnsureWorkspace")
+	return ws
+}
+
+func createTestTask(t *testing.T, ctx context.Context, s *Store, workspaceID, title, goal string) protocol.Task {
+	t.Helper()
+	task, err := s.CreateTask(ctx, protocol.Task{
+		WorkspaceID: workspaceID, Title: title, Goal: goal, LeadAgent: protocol.AgentAntigravity,
+	})
+	testutil.NoError(t, err, "CreateTask")
+	return task
+}
+
+func createTestWorker(t *testing.T, ctx context.Context, s *Store, taskID, name string, role protocol.WorkerRole) protocol.Worker {
+	t.Helper()
+	worker, err := s.CreateWorker(ctx, protocol.Worker{
+		TaskID: taskID, Name: name, Role: role, ProfileID: "self", Driver: protocol.AgentAntigravity,
+	})
+	testutil.NoError(t, err, "CreateWorker")
+	return worker
+}
+
 func TestOpenWALForeignKeysAndIdempotentMigrations(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "nested", "state.db")
 
 	s, err := Open(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
+	testutil.NoError(t, err, "Open")
 	mode, err := s.JournalMode(ctx)
-	if err != nil {
-		t.Fatalf("JournalMode: %v", err)
-	}
+	testutil.NoError(t, err, "JournalMode")
 	if strings.ToLower(mode) != "wal" {
 		t.Fatalf("expected WAL journal_mode, got %q", mode)
 	}
@@ -84,9 +106,7 @@ func TestOpenWALForeignKeysAndIdempotentMigrations(t *testing.T) {
 
 	// Re-open the same database file to verify idempotent migrations.
 	s2, err := Open(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("re-open: %v", err)
-	}
+	testutil.NoError(t, err, "re-open")
 	defer s2.Close()
 	if v2, err := s2.SchemaVersion(ctx); err != nil || v2 != migrations[len(migrations)-1].version {
 		t.Fatalf("expected current schema version on reopen, got %d (%v)", v2, err)
@@ -97,9 +117,7 @@ func TestForegroundModelMigrationPreservesLegacyWorker(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "v1.db")
 	legacy, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatalf("open legacy fixture: %v", err)
-	}
+	testutil.NoError(t, err, "open legacy fixture")
 	defer legacy.Close()
 	if _, err := legacy.ExecContext(ctx, migrations[0].sql+`
 CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
@@ -112,14 +130,10 @@ VALUES ('worker-1', 'task-1', 'Existing worker', 'general', 'self', 'codex', 'se
 `); err != nil {
 		t.Fatalf("seed legacy fixture: %v", err)
 	}
-	if err := legacy.Close(); err != nil {
-		t.Fatalf("close legacy fixture: %v", err)
-	}
+	testutil.NoError(t, legacy.Close(), "close legacy fixture")
 
 	s, err := Open(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("migrate legacy database: %v", err)
-	}
+	testutil.NoError(t, err, "migrate legacy database")
 	defer s.Close()
 	worker, err := s.GetWorker(ctx, "worker-1")
 	if err != nil || worker.NativeSessionID != "session-1" || worker.ForegroundModel != "" || worker.VerifiedSHA != "" || worker.AssignedVerifier != "" || worker.LastActivityAt != nil {
@@ -143,34 +157,17 @@ func TestMigrationV3RecoveryStateAndWaitingMergesCRUD(t *testing.T) {
 	ctx := context.Background()
 	s := openTestStore(t)
 
-	ws, err := s.EnsureWorkspace(ctx, t.TempDir())
-	if err != nil {
-		t.Fatalf("EnsureWorkspace: %v", err)
-	}
-	task, err := s.CreateTask(ctx, protocol.Task{
-		WorkspaceID: ws.ID,
-		Title:       "Recovery state test",
-		Goal:        "Verify v3 columns and waiting_merges",
-		LeadAgent:   protocol.AgentAntigravity,
-	})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
+	ws := createTestWorkspace(t, ctx, s)
+	task := createTestTask(t, ctx, s, ws.ID, "Recovery state test", "Verify v3 columns and waiting_merges")
 
 	// UpdateTaskLeadWaitSeq must be strictly monotonic.
-	if err := s.UpdateTaskLeadWaitSeq(ctx, task.ID, 5); err != nil {
-		t.Fatalf("UpdateTaskLeadWaitSeq(5): %v", err)
-	}
-	if err := s.UpdateTaskLeadWaitSeq(ctx, task.ID, 3); err != nil {
-		t.Fatalf("UpdateTaskLeadWaitSeq(3): %v", err)
-	}
+	testutil.NoError(t, s.UpdateTaskLeadWaitSeq(ctx, task.ID, 5), "UpdateTaskLeadWaitSeq(5)")
+	testutil.NoError(t, s.UpdateTaskLeadWaitSeq(ctx, task.ID, 3), "UpdateTaskLeadWaitSeq(3)")
 	gotTask, err := s.GetTask(ctx, task.ID)
 	if err != nil || gotTask.LeadWaitSeq != 5 {
 		t.Fatalf("expected lead_wait_seq=5 (monotonic), got %+v (%v)", gotTask, err)
 	}
-	if err := s.UpdateTaskLeadWaitSeq(ctx, task.ID, 9); err != nil {
-		t.Fatalf("UpdateTaskLeadWaitSeq(9): %v", err)
-	}
+	testutil.NoError(t, s.UpdateTaskLeadWaitSeq(ctx, task.ID, 9), "UpdateTaskLeadWaitSeq(9)")
 	gotTask, err = s.GetTask(ctx, task.ID)
 	if err != nil || gotTask.LeadWaitSeq != 9 {
 		t.Fatalf("expected lead_wait_seq=9, got %+v (%v)", gotTask, err)
@@ -185,9 +182,7 @@ func TestMigrationV3RecoveryStateAndWaitingMergesCRUD(t *testing.T) {
 		AssignedVerifier: "verifier-1",
 		Status:           protocol.WorkerIdle,
 	})
-	if err != nil {
-		t.Fatalf("CreateWorker w1: %v", err)
-	}
+	testutil.NoError(t, err, "CreateWorker w1")
 	w2, err := s.CreateWorker(ctx, protocol.Worker{
 		TaskID:    task.ID,
 		Name:      "fixer-2",
@@ -196,13 +191,9 @@ func TestMigrationV3RecoveryStateAndWaitingMergesCRUD(t *testing.T) {
 		Driver:    protocol.AgentAntigravity,
 		Status:    protocol.WorkerIdle,
 	})
-	if err != nil {
-		t.Fatalf("CreateWorker w2: %v", err)
-	}
+	testutil.NoError(t, err, "CreateWorker w2")
 
-	if err := s.UpdateWorkerVerifiedSHA(ctx, w1.ID, "abc123def"); err != nil {
-		t.Fatalf("UpdateWorkerVerifiedSHA: %v", err)
-	}
+	testutil.NoError(t, s.UpdateWorkerVerifiedSHA(ctx, w1.ID, "abc123def"), "UpdateWorkerVerifiedSHA")
 	if _, c, err := s.AppendVerificationReport(ctx, w1.ID, protocol.BoardPost{
 		TaskID: task.ID, AuthorID: "verifier-1", Kind: protocol.PostVerifyFail, Body: "fail 1", RefSHA: "sha1",
 	}, nil); err != nil || c != 1 {
@@ -224,7 +215,7 @@ func TestMigrationV3RecoveryStateAndWaitingMergesCRUD(t *testing.T) {
 	}
 
 	// Waiting merges CRUD: upsert insert + upsert update + delete single + delete task.
-	if err := s.UpsertWaitingMerge(ctx, task.ID, protocol.MergeConflictInfo{
+	testutil.NoError(t, s.UpsertWaitingMerge(ctx, task.ID, protocol.MergeConflictInfo{
 		WorkerID:        w1.ID,
 		WorkerName:      w1.Name,
 		BranchName:      "swarm/t/fixer-1",
@@ -233,10 +224,8 @@ func TestMigrationV3RecoveryStateAndWaitingMergesCRUD(t *testing.T) {
 		Reason:          "unauthorized",
 		ConflictedFiles: nil,
 		Message:         "need user auth",
-	}); err != nil {
-		t.Fatalf("UpsertWaitingMerge w1: %v", err)
-	}
-	if err := s.UpsertWaitingMerge(ctx, task.ID, protocol.MergeConflictInfo{
+	}), "UpsertWaitingMerge w1")
+	testutil.NoError(t, s.UpsertWaitingMerge(ctx, task.ID, protocol.MergeConflictInfo{
 		WorkerID:        w1.ID,
 		WorkerName:      w1.Name,
 		BranchName:      "swarm/t/fixer-1",
@@ -245,18 +234,14 @@ func TestMigrationV3RecoveryStateAndWaitingMergesCRUD(t *testing.T) {
 		Reason:          "merge_conflict",
 		ConflictedFiles: []string{"a.go", "b.go"},
 		Message:         "conflict on a.go and b.go",
-	}); err != nil {
-		t.Fatalf("UpsertWaitingMerge w1 update: %v", err)
-	}
-	if err := s.UpsertWaitingMerge(ctx, task.ID, protocol.MergeConflictInfo{
+	}), "UpsertWaitingMerge w1 update")
+	testutil.NoError(t, s.UpsertWaitingMerge(ctx, task.ID, protocol.MergeConflictInfo{
 		WorkerID:   w2.ID,
 		WorkerName: w2.Name,
 		BranchName: "swarm/t/fixer-2",
 		Reason:     "dirty_worktree",
 		Message:    "dirty main tree",
-	}); err != nil {
-		t.Fatalf("UpsertWaitingMerge w2: %v", err)
-	}
+	}), "UpsertWaitingMerge w2")
 
 	list, err := s.ListWaitingMerges(ctx, task.ID)
 	if err != nil || len(list) != 2 {
@@ -273,17 +258,13 @@ func TestMigrationV3RecoveryStateAndWaitingMergesCRUD(t *testing.T) {
 		t.Fatalf("expected w2 dirty_worktree merge pause, got %+v", got)
 	}
 
-	if err := s.DeleteWaitingMerge(ctx, task.ID, w1.ID); err != nil {
-		t.Fatalf("DeleteWaitingMerge: %v", err)
-	}
+	testutil.NoError(t, s.DeleteWaitingMerge(ctx, task.ID, w1.ID), "DeleteWaitingMerge")
 	list, err = s.ListWaitingMerges(ctx, task.ID)
 	if err != nil || len(list) != 1 || list[0].WorkerID != w2.ID {
 		t.Fatalf("expected only w2 remaining after DeleteWaitingMerge, got %+v (%v)", list, err)
 	}
 
-	if err := s.DeleteTaskWaitingMerges(ctx, task.ID); err != nil {
-		t.Fatalf("DeleteTaskWaitingMerges: %v", err)
-	}
+	testutil.NoError(t, s.DeleteTaskWaitingMerges(ctx, task.ID), "DeleteTaskWaitingMerges")
 	list, err = s.ListWaitingMerges(ctx, task.ID)
 	if err != nil || len(list) != 0 {
 		t.Fatalf("expected 0 waiting_merges after DeleteTaskWaitingMerges, got %+v (%v)", list, err)
@@ -296,13 +277,9 @@ func TestWorkspacesTasksWorkersAndPTYCRUD(t *testing.T) {
 
 	repoDir := t.TempDir()
 	ws1, err := s.EnsureWorkspace(ctx, repoDir)
-	if err != nil {
-		t.Fatalf("EnsureWorkspace 1: %v", err)
-	}
+	testutil.NoError(t, err, "EnsureWorkspace 1")
 	ws2, err := s.EnsureWorkspace(ctx, repoDir)
-	if err != nil {
-		t.Fatalf("EnsureWorkspace 2: %v", err)
-	}
+	testutil.NoError(t, err, "EnsureWorkspace 2")
 	if ws1.ID != ws2.ID {
 		t.Fatalf("expected EnsureWorkspace idempotent, got %s vs %s", ws1.ID, ws2.ID)
 	}
@@ -319,26 +296,16 @@ func TestWorkspacesTasksWorkersAndPTYCRUD(t *testing.T) {
 		AllowLeadMerge:     false,
 		ActiveWorktreeMode: protocol.WorktreeOn,
 	})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
+	testutil.NoError(t, err, "CreateTask")
 	if task.ReworkLimit != protocol.DefaultReworkLimit {
 		t.Fatalf("expected default rework_limit=3, got %d", task.ReworkLimit)
 	}
 
-	if err := s.UpdateTaskApprovalMode(ctx, task.ID, protocol.ApprovalAlwaysAllow); err != nil {
-		t.Fatalf("UpdateTaskApprovalMode: %v", err)
-	}
-	if err := s.UpdateTaskAllowLeadMerge(ctx, task.ID, true); err != nil {
-		t.Fatalf("UpdateTaskAllowLeadMerge: %v", err)
-	}
-	if err := s.UpdateTaskStatus(ctx, task.ID, protocol.TaskWaitingMerge); err != nil {
-		t.Fatalf("UpdateTaskStatus: %v", err)
-	}
+	testutil.NoError(t, s.UpdateTaskApprovalMode(ctx, task.ID, protocol.ApprovalAlwaysAllow), "UpdateTaskApprovalMode")
+	testutil.NoError(t, s.UpdateTaskAllowLeadMerge(ctx, task.ID, true), "UpdateTaskAllowLeadMerge")
+	testutil.NoError(t, s.UpdateTaskStatus(ctx, task.ID, protocol.TaskWaitingMerge), "UpdateTaskStatus")
 	gotTask, err := s.GetTask(ctx, task.ID)
-	if err != nil {
-		t.Fatalf("GetTask: %v", err)
-	}
+	testutil.NoError(t, err, "GetTask")
 	if gotTask.LeadApprovalMode != protocol.ApprovalAlwaysAllow || !gotTask.AllowLeadMerge || gotTask.Status != protocol.TaskWaitingMerge {
 		t.Fatalf("unexpected task after updates: %+v", gotTask)
 	}
@@ -358,9 +325,7 @@ func TestWorkspacesTasksWorkersAndPTYCRUD(t *testing.T) {
 		HeadSHA:      "aaaa",
 		Status:       protocol.WorkerRunning,
 	})
-	if err != nil {
-		t.Fatalf("CreateWorker: %v", err)
-	}
+	testutil.NoError(t, err, "CreateWorker")
 	// Duplicate worker name in same task must fail with ErrConflict.
 	if _, err := s.CreateWorker(ctx, protocol.Worker{
 		TaskID:    task.ID,
@@ -372,12 +337,8 @@ func TestWorkspacesTasksWorkersAndPTYCRUD(t *testing.T) {
 		t.Fatalf("expected ErrConflict for duplicate worker name, got %v", err)
 	}
 
-	if err := s.UpdateWorkerGitState(ctx, w.ID, "/tmp/wt/fixer", "swarm/task/fixer", "aaaa", "bbbb"); err != nil {
-		t.Fatalf("UpdateWorkerGitState: %v", err)
-	}
-	if err := s.UpdateWorkerSession(ctx, w.ID, "sess-123", "codex", protocol.AgentCodex, ""); err != nil {
-		t.Fatalf("UpdateWorkerSession: %v", err)
-	}
+	testutil.NoError(t, s.UpdateWorkerGitState(ctx, w.ID, "/tmp/wt/fixer", "swarm/task/fixer", "aaaa", "bbbb"), "UpdateWorkerGitState")
+	testutil.NoError(t, s.UpdateWorkerSession(ctx, w.ID, "sess-123", "codex", protocol.AgentCodex, ""), "UpdateWorkerSession")
 	if _, c1, err := s.AppendVerificationReport(ctx, w.ID, protocol.BoardPost{
 		TaskID: task.ID, AuthorID: "verifier", Kind: protocol.PostVerifyFail, Body: "fail 1", RefSHA: "bbbb",
 	}, nil); err != nil || c1 != 1 {
@@ -390,9 +351,7 @@ func TestWorkspacesTasksWorkersAndPTYCRUD(t *testing.T) {
 	}
 
 	gotW, err := s.GetWorkerByName(ctx, task.ID, "fixer")
-	if err != nil {
-		t.Fatalf("GetWorkerByName: %v", err)
-	}
+	testutil.NoError(t, err, "GetWorkerByName")
 	if gotW.HeadSHA != "bbbb" || gotW.NativeSessionID != "sess-123" || gotW.ProfileID != "codex" || gotW.ReworkCount != 2 {
 		t.Fatalf("unexpected worker state: %+v", gotW)
 	}
@@ -405,34 +364,17 @@ func TestWorkspacesTasksWorkersAndPTYCRUD(t *testing.T) {
 		Cols:        120,
 		Rows:        40,
 	})
-	if err != nil {
-		t.Fatalf("CreatePTYSession: %v", err)
-	}
-	if err := s.UpdatePTYSessionSize(ctx, ptySess.ID, 140, 45); err != nil {
-		t.Fatalf("UpdatePTYSessionSize: %v", err)
-	}
-	if err := s.UpdatePTYSessionStatus(ctx, ptySess.ID, protocol.PTYExited); err != nil {
-		t.Fatalf("UpdatePTYSessionStatus: %v", err)
-	}
+	testutil.NoError(t, err, "CreatePTYSession")
+	testutil.NoError(t, s.UpdatePTYSessionSize(ctx, ptySess.ID, 140, 45), "UpdatePTYSessionSize")
+	testutil.NoError(t, s.UpdatePTYSessionStatus(ctx, ptySess.ID, protocol.PTYExited), "UpdatePTYSessionStatus")
 }
 
 func TestBoardCursorsPreventDuplicateWakeup(t *testing.T) {
 	ctx := context.Background()
 	s := openTestStore(t)
 
-	ws, err := s.EnsureWorkspace(ctx, t.TempDir())
-	if err != nil {
-		t.Fatalf("EnsureWorkspace: %v", err)
-	}
-	task, err := s.CreateTask(ctx, protocol.Task{
-		WorkspaceID: ws.ID,
-		Title:       "Cursor test",
-		Goal:        "Verify unread and unprocessed cursors",
-		LeadAgent:   protocol.AgentAntigravity,
-	})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
+	ws := createTestWorkspace(t, ctx, s)
+	task := createTestTask(t, ctx, s, ws.ID, "Cursor test", "Verify unread and unprocessed cursors")
 
 	p1, err := s.AppendBoardPost(ctx, protocol.BoardPost{
 		TaskID:     task.ID,
@@ -468,9 +410,7 @@ func TestBoardCursorsPreventDuplicateWakeup(t *testing.T) {
 
 	// Fixer should see p1 (addressed to fixer) and p3 (@all), but NOT p2 (authored by fixer for verifier).
 	addressed, err := s.ListUnprocessedAddressedPosts(ctx, task.ID, "fixer")
-	if err != nil {
-		t.Fatalf("ListUnprocessedAddressedPosts: %v", err)
-	}
+	testutil.NoError(t, err, "ListUnprocessedAddressedPosts")
 	if len(addressed) != 2 || addressed[0].Seq != 1 || addressed[1].Seq != 3 {
 		t.Fatalf("expected seqs [1, 3] for fixer, got %+v", addressed)
 	}
@@ -526,20 +466,9 @@ func TestPermissionAuditCRUDAndDoubleResolveConflict(t *testing.T) {
 	ctx := context.Background()
 	s := openTestStore(t)
 
-	ws, _ := s.EnsureWorkspace(ctx, t.TempDir())
-	task, _ := s.CreateTask(ctx, protocol.Task{
-		WorkspaceID: ws.ID,
-		Title:       "Perm audit",
-		Goal:        "Check permission audit lifecycle",
-		LeadAgent:   protocol.AgentAntigravity,
-	})
-	worker, _ := s.CreateWorker(ctx, protocol.Worker{
-		TaskID:    task.ID,
-		Name:      "fixer",
-		Role:      protocol.RoleFixer,
-		ProfileID: "self",
-		Driver:    protocol.AgentAntigravity,
-	})
+	ws := createTestWorkspace(t, ctx, s)
+	task := createTestTask(t, ctx, s, ws.ID, "Perm audit", "Check permission audit lifecycle")
+	worker := createTestWorker(t, ctx, s, task.ID, "fixer", protocol.RoleFixer)
 
 	// 0) Resolved permission without valid decided_by must be rejected.
 	if _, err := s.CreatePermissionRequest(ctx, protocol.PermissionRequest{
@@ -563,9 +492,7 @@ func TestPermissionAuditCRUDAndDoubleResolveConflict(t *testing.T) {
 		Decision:      protocol.DecisionAllow,
 		DecidedBy:     protocol.DecidedByPolicyAuto,
 	})
-	if err != nil {
-		t.Fatalf("CreatePermissionRequest auto: %v", err)
-	}
+	testutil.NoError(t, err, "CreatePermissionRequest auto")
 	if autoPerm.ResolvedAt == nil {
 		t.Fatal("expected resolved_at populated for immediately resolved audit entry")
 	}
@@ -580,9 +507,7 @@ func TestPermissionAuditCRUDAndDoubleResolveConflict(t *testing.T) {
 		MatchedRule:   "baseline:git-push",
 		Decision:      protocol.DecisionPending,
 	})
-	if err != nil {
-		t.Fatalf("CreatePermissionRequest pending: %v", err)
-	}
+	testutil.NoError(t, err, "CreatePermissionRequest pending")
 	if pendingPerm.ResolvedAt != nil {
 		t.Fatal("expected nil resolved_at for pending permission")
 	}
@@ -593,9 +518,7 @@ func TestPermissionAuditCRUDAndDoubleResolveConflict(t *testing.T) {
 	}
 
 	resolved, err := s.ResolvePermissionRequest(ctx, pendingPerm.ID, protocol.DecisionAllow, protocol.DecidedByLeadDelegated, "approved by lead")
-	if err != nil {
-		t.Fatalf("ResolvePermissionRequest: %v", err)
-	}
+	testutil.NoError(t, err, "ResolvePermissionRequest")
 	if resolved.Decision != protocol.DecisionAllow || resolved.DecidedBy != protocol.DecidedByLeadDelegated || resolved.ResolvedAt == nil {
 		t.Fatalf("unexpected resolved record: %+v", resolved)
 	}
@@ -615,38 +538,10 @@ func TestConcurrentBoardAppendsAndPermissionResolutions(t *testing.T) {
 	ctx := context.Background()
 	s := openTestStore(t)
 
-	ws, err := s.EnsureWorkspace(ctx, t.TempDir())
-	if err != nil {
-		t.Fatalf("EnsureWorkspace: %v", err)
-	}
-	taskA, err := s.CreateTask(ctx, protocol.Task{
-		WorkspaceID: ws.ID,
-		Title:       "Task A",
-		Goal:        "Concurrent writers",
-		LeadAgent:   protocol.AgentAntigravity,
-	})
-	if err != nil {
-		t.Fatalf("CreateTask A: %v", err)
-	}
-	taskB, err := s.CreateTask(ctx, protocol.Task{
-		WorkspaceID: ws.ID,
-		Title:       "Task B",
-		Goal:        "Independent seq space",
-		LeadAgent:   protocol.AgentAntigravity,
-	})
-	if err != nil {
-		t.Fatalf("CreateTask B: %v", err)
-	}
-	workerA, err := s.CreateWorker(ctx, protocol.Worker{
-		TaskID:    taskA.ID,
-		Name:      "w1",
-		Role:      protocol.RoleFixer,
-		ProfileID: "self",
-		Driver:    protocol.AgentAntigravity,
-	})
-	if err != nil {
-		t.Fatalf("CreateWorker: %v", err)
-	}
+	ws := createTestWorkspace(t, ctx, s)
+	taskA := createTestTask(t, ctx, s, ws.ID, "Task A", "Concurrent writers")
+	taskB := createTestTask(t, ctx, s, ws.ID, "Task B", "Independent seq space")
+	workerA := createTestWorker(t, ctx, s, taskA.ID, "w1", protocol.RoleFixer)
 
 	// 1) Concurrent board appends across both tasks + concurrent cursor updates.
 	const writers = 8
@@ -716,9 +611,7 @@ func TestConcurrentBoardAppendsAndPermissionResolutions(t *testing.T) {
 		CommandOrPath: "git push origin feat",
 		Decision:      protocol.DecisionPending,
 	})
-	if err != nil {
-		t.Fatalf("CreatePermissionRequest: %v", err)
-	}
+	testutil.NoError(t, err, "CreatePermissionRequest")
 
 	var winners int32
 	var conflicts int32
@@ -752,19 +645,8 @@ func TestStoreV4LastActivityMemberCursorsBySeqsAndReservedNames(t *testing.T) {
 	ctx := context.Background()
 	s := openTestStore(t)
 
-	ws, err := s.EnsureWorkspace(ctx, t.TempDir())
-	if err != nil {
-		t.Fatalf("EnsureWorkspace: %v", err)
-	}
-	task, err := s.CreateTask(ctx, protocol.Task{
-		WorkspaceID: ws.ID,
-		Title:       "Store v4 features",
-		Goal:        "Test last_activity_at, ListMemberCursors, ListBoardPostsBySeqs, reserved names",
-		LeadAgent:   protocol.AgentAntigravity,
-	})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
+	ws := createTestWorkspace(t, ctx, s)
+	task := createTestTask(t, ctx, s, ws.ID, "Store v4 features", "Test last_activity_at, ListMemberCursors, ListBoardPostsBySeqs, reserved names")
 
 	// Reserved names must be rejected at store boundary while singular role names succeed.
 	for _, reserved := range []string{"lead", "LEAD", "all", "user", "monitor", "verifiers", "fixers", "generals"} {
@@ -774,27 +656,15 @@ func TestStoreV4LastActivityMemberCursorsBySeqsAndReservedNames(t *testing.T) {
 			t.Fatalf("expected ErrInvalidArgument for reserved name %q, got %v", reserved, err)
 		}
 	}
-	wFixer, err := s.CreateWorker(ctx, protocol.Worker{
-		TaskID: task.ID, Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Driver: protocol.AgentAntigravity,
-	})
-	if err != nil {
-		t.Fatalf("CreateWorker singular fixer: %v", err)
-	}
-	wVerifier, err := s.CreateWorker(ctx, protocol.Worker{
-		TaskID: task.ID, Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Driver: protocol.AgentAntigravity,
-	})
-	if err != nil {
-		t.Fatalf("CreateWorker singular verifier: %v", err)
-	}
+	wFixer := createTestWorker(t, ctx, s, task.ID, "fixer", protocol.RoleFixer)
+	wVerifier := createTestWorker(t, ctx, s, task.ID, "verifier", protocol.RoleVerifier)
 	if wFixer.LastActivityAt != nil || wVerifier.LastActivityAt != nil {
 		t.Fatalf("expected nil initial LastActivityAt, got %+v / %+v", wFixer.LastActivityAt, wVerifier.LastActivityAt)
 	}
 
 	// UpdateWorkerLastActivity persists timestamp without clobbering status/updated_at.
 	actAt := time.Date(2026, 11, 23, 12, 30, 0, 123456000, time.UTC)
-	if err := s.UpdateWorkerLastActivity(ctx, wFixer.ID, actAt); err != nil {
-		t.Fatalf("UpdateWorkerLastActivity: %v", err)
-	}
+	testutil.NoError(t, s.UpdateWorkerLastActivity(ctx, wFixer.ID, actAt), "UpdateWorkerLastActivity")
 	if err := s.UpdateWorkerLastActivity(ctx, "wrk_missing", actAt); !protocol.IsCode(err, protocol.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for missing worker, got %v", err)
 	}
@@ -835,9 +705,7 @@ func TestStoreV4LastActivityMemberCursorsBySeqsAndReservedNames(t *testing.T) {
 		}
 	}
 	bySeqs, err := s.ListBoardPostsBySeqs(ctx, task.ID, []int64{4, 1, 4, 99, 2})
-	if err != nil {
-		t.Fatalf("ListBoardPostsBySeqs: %v", err)
-	}
+	testutil.NoError(t, err, "ListBoardPostsBySeqs")
 	if len(bySeqs) != 3 || bySeqs[0].Seq != 1 || bySeqs[1].Seq != 2 || bySeqs[2].Seq != 4 {
 		t.Fatalf("expected seqs [1, 2, 4] in ASC order, got %+v", bySeqs)
 	}
@@ -847,18 +715,13 @@ func TestTaskSessionBindingCRUDAndCascade(t *testing.T) {
 	ctx := context.Background()
 	s := openTestStore(t)
 
-	ws, err := s.EnsureWorkspace(ctx, t.TempDir())
-	if err != nil {
-		t.Fatalf("EnsureWorkspace: %v", err)
-	}
+	ws := createTestWorkspace(t, ctx, s)
 	task, err := s.CreateTask(ctx, protocol.Task{
 		WorkspaceID: ws.ID,
 		Title:       "Shell window",
 		LeadAgent:   "shell",
 	})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
+	testutil.NoError(t, err, "CreateTask")
 
 	// Initially absent.
 	got, err := s.GetTaskSessionBinding(ctx, task.ID)
@@ -883,9 +746,7 @@ func TestTaskSessionBindingCRUDAndCascade(t *testing.T) {
 		Cwd:               ws.RootPath,
 		ResumeArgv:        []string{"mycli", "continue", "sess-a"},
 	})
-	if err != nil {
-		t.Fatalf("UpsertTaskSessionBinding first: %v", err)
-	}
+	testutil.NoError(t, err, "UpsertTaskSessionBinding first")
 	if first.Provider != "mycli" || first.ExternalSessionID != "sess-a" || len(first.ResumeArgv) != 3 {
 		t.Fatalf("unexpected first binding: %+v", first)
 	}
@@ -907,9 +768,7 @@ func TestTaskSessionBindingCRUDAndCascade(t *testing.T) {
 	}
 
 	// Delete clears binding and is idempotent.
-	if err := s.DeleteTaskSessionBinding(ctx, task.ID); err != nil {
-		t.Fatalf("DeleteTaskSessionBinding: %v", err)
-	}
+	testutil.NoError(t, s.DeleteTaskSessionBinding(ctx, task.ID), "DeleteTaskSessionBinding")
 	if err := s.DeleteTaskSessionBinding(ctx, task.ID); err != nil {
 		t.Fatalf("second DeleteTaskSessionBinding should be idempotent, got %v", err)
 	}
@@ -922,14 +781,51 @@ func TestTaskSessionBindingCRUDAndCascade(t *testing.T) {
 	}
 }
 
+func TestManagedTaskSessionBindingHonorsOwnerAndManualOverride(t *testing.T) {
+	ctx := t.Context()
+	s := openTestStore(t)
+	ws := createTestWorkspace(t, ctx, s)
+	task := createTestTask(t, ctx, s, ws.ID, "Recovery owner", "Track the current PTY")
+	for _, id := range []string{"old", "current"} {
+		_, err := s.CreatePTYSession(ctx, protocol.PTYSession{ID: id, TaskID: task.ID, WorkspaceID: ws.ID, Command: "/bin/sh"})
+		testutil.NoError(t, err, "CreatePTYSession", id)
+	}
+	record := func(ptyID, sessionID string, wantChange bool) {
+		t.Helper()
+		changed, err := s.RecordManagedBinding(ctx, protocol.SessionBinding{
+			TaskID: task.ID, PTYSessionID: ptyID, Provider: "codex", ExternalSessionID: sessionID,
+			ResumeArgv: []string{"codex", "resume", sessionID},
+		})
+		if err != nil || changed != wantChange {
+			t.Fatalf("RecordManagedBinding(%q, %q) = %t, %v; want %t", ptyID, sessionID, changed, err, wantChange)
+		}
+	}
+	record("old", "session-1", true)
+	record("current", "session-2", false)
+	testutil.NoError(t, s.ChangeLeadOwner(ctx, task.ID, "", "pty:current"), "ChangeLeadOwner")
+	record("current", "session-2", true)
+	managed, err := s.GetTaskSessionBinding(ctx, task.ID)
+	if err != nil || managed == nil || managed.PTYSessionID != "current" || managed.ExternalSessionID != "session-2" {
+		t.Fatalf("managed binding = %+v, %v", managed, err)
+	}
+
+	_, err = s.UpsertTaskSessionBinding(ctx, protocol.SessionBinding{
+		TaskID: task.ID, PTYSessionID: "current", Provider: "codex", ExternalSessionID: "manual", Cwd: ws.RootPath,
+	})
+	testutil.NoError(t, err, "UpsertTaskSessionBinding")
+	record("current", "session-3", false)
+	binding, err := s.GetTaskSessionBinding(ctx, task.ID)
+	if err != nil || binding == nil || binding.ExternalSessionID != "manual" || binding.Cwd != ws.RootPath {
+		t.Fatalf("manual binding = %+v, %v", binding, err)
+	}
+}
+
 func TestMigrationV10PreservesForeignKeysAndAllowsSameNameAcrossRounds(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "legacy-v9.db")
 
 	rawDB, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)")
-	if err != nil {
-		t.Fatalf("sql.Open raw: %v", err)
-	}
+	testutil.NoError(t, err, "sql.Open raw")
 	if _, err := rawDB.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)`); err != nil {
 		t.Fatalf("create schema_migrations: %v", err)
 	}
@@ -966,9 +862,7 @@ func TestMigrationV10PreservesForeignKeysAndAllowsSameNameAcrossRounds(t *testin
 	_ = rawDB.Close()
 
 	s, err := Open(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("Open (v9->v10 migration): %v", err)
-	}
+	testutil.NoError(t, err, "Open (v9->v10 migration)")
 	defer s.Close()
 
 	if fkRows, err := s.db.QueryContext(ctx, "PRAGMA foreign_key_check;"); err != nil {
@@ -1032,9 +926,7 @@ func TestMigrationV11BackfillsAgentTabsAndPreservesFKs(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "legacy-v10.db")
 
 	rawDB, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)")
-	if err != nil {
-		t.Fatalf("sql.Open raw: %v", err)
-	}
+	testutil.NoError(t, err, "sql.Open raw")
 	if _, err := rawDB.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)`); err != nil {
 		t.Fatalf("create schema_migrations: %v", err)
 	}
@@ -1068,9 +960,7 @@ func TestMigrationV11BackfillsAgentTabsAndPreservesFKs(t *testing.T) {
 	_ = rawDB.Close()
 
 	s, err := Open(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("Open (v10->v11 migration): %v", err)
-	}
+	testutil.NoError(t, err, "Open (v10->v11 migration)")
 	defer s.Close()
 
 	if fkRows, err := s.db.QueryContext(ctx, "PRAGMA foreign_key_check;"); err != nil {
@@ -1083,9 +973,7 @@ func TestMigrationV11BackfillsAgentTabsAndPreservesFKs(t *testing.T) {
 	}
 
 	tabs, err := s.ListAgentTabs(ctx, "ws_1", false)
-	if err != nil {
-		t.Fatalf("ListAgentTabs: %v", err)
-	}
+	testutil.NoError(t, err, "ListAgentTabs")
 	if len(tabs) != 1 || tabs[0].ActiveTaskID != "task_live" || tabs[0].Provider != "codex" || tabs[0].ExternalSessionID != "ext-42" {
 		t.Fatalf("expected non-archived bound task backfilled as AgentTab, got %+v", tabs)
 	}

@@ -14,7 +14,7 @@ import (
 	"github.com/a1yamino/swarx/internal/protocol"
 )
 
-func (a *App) cmdTerm(ctx context.Context, g *globalOpts, args []string) int {
+func (a *invocation) cmdTerm(ctx context.Context, args []string) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
 		fmt.Fprint(a.Stdout, `Usage:
   swarx term run [--detach] [--] [program args...]
@@ -32,28 +32,28 @@ Use --json with run --detach, ls, retry, or end for structured output.
 	}
 	switch sub := args[0]; sub {
 	case "run":
-		return a.cmdTermRun(ctx, g, args[1:])
+		return a.cmdTermRun(ctx, args[1:])
 	case "ls":
-		return a.cmdTermList(ctx, g, args[1:])
+		return a.cmdTermList(ctx, args[1:])
 	case "attach", "retry", "end":
-		return a.cmdTermByID(ctx, g, sub, args[1:])
+		return a.cmdTermByID(ctx, sub, args[1:])
 	default:
-		return a.fail(*g, protocol.Errorf(protocol.ErrInvalidArgument, "unknown term subcommand %q (run 'swarx term --help' for usage)", sub))
+		return a.fail(protocol.Errorf(protocol.ErrInvalidArgument, "unknown term subcommand %q (run 'swarx term --help' for usage)", sub))
 	}
 }
 
-func (a *App) cmdTermRun(ctx context.Context, g *globalOpts, args []string) int {
-	fs := a.newFlagSet("term run", g)
+func (a *invocation) cmdTermRun(ctx context.Context, args []string) int {
+	fs := a.newFlagSet("term run")
 	detach := fs.Bool("detach", false, "Print the terminal ID and leave the process running")
-	if code, ok := a.parseFlags(fs, args, g); !ok {
+	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
 	}
-	if g.jsonOut && !*detach {
-		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "term run --json requires --detach"))
+	if a.jsonOut && !*detach {
+		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "term run --json requires --detach"))
 	}
 	cwd, err := a.Getwd()
 	if err != nil {
-		return a.fail(*g, protocol.WrapError(protocol.ErrInvalidArgument, "read current directory", err))
+		return a.fail(protocol.WrapError(protocol.ErrInvalidArgument, "read current directory", err))
 	}
 	argv := fs.Args()
 	title := "Terminal"
@@ -68,16 +68,15 @@ func (a *App) cmdTermRun(ctx context.Context, g *globalOpts, args []string) int 
 	}
 	executable, err := a.LookPath(argv[0])
 	if err != nil {
-		return a.fail(*g, protocol.WrapError(protocol.ErrNotFound, fmt.Sprintf("find executable %q", argv[0]), err))
+		return a.fail(protocol.WrapError(protocol.ErrNotFound, fmt.Sprintf("find executable %q", argv[0]), err))
 	}
 	if !filepath.IsAbs(executable) {
 		executable = filepath.Join(cwd, executable)
 	}
 
-	cli := a.newClient(*g)
-	defer cli.Close()
+	cli := a.client()
 	if err := requireTerminalRetention(ctx, cli); err != nil {
-		return a.fail(*g, err)
+		return a.fail(err)
 	}
 	tab, err := cli.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{
 		WorkspacePath: cwd,
@@ -86,7 +85,7 @@ func (a *App) cmdTermRun(ctx context.Context, g *globalOpts, args []string) int 
 		Provider:      "shell",
 	})
 	if err != nil {
-		return a.fail(*g, err)
+		return a.fail(err)
 	}
 	cols, rows := a.attachSize(0, 0)
 	created, err := cli.CreatePTYSession(ctx, protocol.CreatePTYRequest{
@@ -108,12 +107,12 @@ func (a *App) cmdTermRun(ctx context.Context, g *globalOpts, args []string) int 
 		// so the caller can find it when the daemon is reachable again.
 		switch protocol.CodeOf(err) {
 		case protocol.ErrTimeout, protocol.ErrDaemonUnavailable:
-			return a.fail(*g, protocol.Errorf(protocol.CodeOf(err), "start result for terminal %s is unknown: %v", tab.ID, err))
+			return a.fail(protocol.Errorf(protocol.CodeOf(err), "start result for terminal %s is unknown: %v", tab.ID, err))
 		}
 		if cleanupErr := cli.DeleteAgentTab(context.WithoutCancel(ctx), tab.ID); cleanupErr != nil {
-			return a.fail(*g, protocol.Errorf(protocol.CodeOf(err), "start terminal %s: %v. Remove its unused record: %v", tab.ID, err, cleanupErr))
+			return a.fail(protocol.Errorf(protocol.CodeOf(err), "start terminal %s: %v. Remove its unused record: %v", tab.ID, err, cleanupErr))
 		}
-		return a.fail(*g, err)
+		return a.fail(err)
 	}
 	if *detach {
 		tab.PTYSessionID = created.Session.ID
@@ -121,24 +120,23 @@ func (a *App) cmdTermRun(ctx context.Context, g *globalOpts, args []string) int 
 		if created.Session.Activity != nil {
 			tab.ExitCode = created.Session.Activity.ExitCode
 		}
-		return a.succeed(*g, tab, func(w io.Writer) { fmt.Fprintln(w, tab.ID) })
+		return a.succeed(tab, func(w io.Writer) { fmt.Fprintln(w, tab.ID) })
 	}
-	return a.attachPTY(ctx, *g, cli, created.Session.ID, cols, rows, 0x1d, true, true)
+	return a.attachPTY(ctx, cli, created.Session.ID, cols, rows, 0x1d, true, true)
 }
 
-func (a *App) cmdTermList(ctx context.Context, g *globalOpts, args []string) int {
-	fs := a.newFlagSet("term ls", g)
-	if code, ok := a.parseFlags(fs, args, g); !ok {
+func (a *invocation) cmdTermList(ctx context.Context, args []string) int {
+	fs := a.newFlagSet("term ls")
+	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	if fs.NArg() != 0 {
-		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "term ls does not take positional arguments"))
+		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "term ls does not take positional arguments"))
 	}
-	cli := a.newClient(*g)
-	defer cli.Close()
+	cli := a.client()
 	list, err := cli.ListAgentTabs(ctx, "", false)
 	if err != nil {
-		return a.fail(*g, err)
+		return a.fail(err)
 	}
 	// Older daemons report instance state only from the PTY listing.
 	if slices.ContainsFunc(list.Tabs, func(tab protocol.AgentTab) bool {
@@ -146,7 +144,7 @@ func (a *App) cmdTermList(ctx context.Context, g *globalOpts, args []string) int
 	}) {
 		sessions, err := cli.ListPTYSessions(ctx, client.ListPTYFilter{})
 		if err != nil {
-			return a.fail(*g, err)
+			return a.fail(err)
 		}
 		byID := make(map[string]protocol.PTYSession, len(sessions.Sessions))
 		for _, session := range sessions.Sessions {
@@ -162,7 +160,7 @@ func (a *App) cmdTermList(ctx context.Context, g *globalOpts, args []string) int
 			}
 		}
 	}
-	return a.succeed(*g, list, func(w io.Writer) {
+	return a.succeed(list, func(w io.Writer) {
 		table := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
 		fmt.Fprintln(table, "ID\tSTATUS\tDIRECTORY\tTITLE")
 		for _, tab := range list.Tabs {
@@ -182,27 +180,26 @@ func (a *App) cmdTermList(ctx context.Context, g *globalOpts, args []string) int
 	})
 }
 
-func (a *App) cmdTermByID(ctx context.Context, g *globalOpts, sub string, args []string) int {
-	fs := a.newFlagSet("term "+sub, g)
+func (a *invocation) cmdTermByID(ctx context.Context, sub string, args []string) int {
+	fs := a.newFlagSet("term " + sub)
 	// Global flags can follow the ID on these commands.
 	if len(args) > 1 && !strings.HasPrefix(args[0], "-") {
 		args = append(append([]string(nil), args[1:]...), args[0])
 	}
-	if code, ok := a.parseFlags(fs, args, g); !ok {
+	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	if fs.NArg() != 1 {
-		return a.fail(*g, protocol.Errorf(protocol.ErrInvalidArgument, "term %s requires a terminal ID", sub))
+		return a.fail(protocol.Errorf(protocol.ErrInvalidArgument, "term %s requires a terminal ID", sub))
 	}
-	if sub == "attach" && g.jsonOut {
-		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "term attach streams terminal bytes and does not accept --json"))
+	if sub == "attach" && a.jsonOut {
+		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "term attach streams terminal bytes and does not accept --json"))
 	}
-	cli := a.newClient(*g)
-	defer cli.Close()
+	cli := a.client()
 	terminalID := fs.Arg(0)
 	if sub != "attach" {
 		if err := requireTerminalRetention(ctx, cli); err != nil {
-			return a.fail(*g, err)
+			return a.fail(err)
 		}
 	}
 	var tab *protocol.AgentTab
@@ -211,21 +208,18 @@ func (a *App) cmdTermByID(ctx context.Context, g *globalOpts, sub string, args [
 	case "attach":
 		tab, err = cli.GetAgentTab(ctx, terminalID)
 		if err != nil {
-			return a.fail(*g, err)
+			return a.fail(err)
 		}
 		if tab.PTYSessionID == "" || tab.TerminalStatus == protocol.PTYExited || tab.TerminalStatus == protocol.PTYLost {
-			return a.fail(*g, protocol.Errorf(protocol.ErrConflict, "terminal %s has no running process", terminalID))
+			return a.fail(protocol.Errorf(protocol.ErrConflict, "terminal %s has no running process", terminalID))
 		}
-		return a.attachPTY(ctx, *g, cli, tab.PTYSessionID, 0, 0, 0x1d, true, true)
+		return a.attachPTY(ctx, cli, tab.PTYSessionID, 0, 0, 0x1d, true, true)
 	case "retry":
 		tab, err = cli.RetryAgentTabTerminal(ctx, terminalID)
 	case "end":
 		tab, err = cli.EndAgentTab(ctx, terminalID)
 	}
-	if err != nil {
-		return a.fail(*g, err)
-	}
-	return a.succeed(*g, tab, func(w io.Writer) {
+	return a.result(tab, err, func(w io.Writer) {
 		if sub == "retry" {
 			fmt.Fprintf(w, "%s\trecovery requested\n", tab.ID)
 			return

@@ -62,8 +62,7 @@ func WithStateDir(dir string) Option {
 	}
 }
 
-// WithAuthor overrides the fallback git commit author used when the repository
-// has no local/global user.name or user.email configured.
+// WithAuthor sets the identity passed to Git for commits made by the manager.
 func WithAuthor(name, email string) Option {
 	return func(m *Manager) {
 		if strings.TrimSpace(name) != "" {

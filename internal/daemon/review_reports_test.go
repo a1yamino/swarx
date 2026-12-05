@@ -11,30 +11,25 @@ import (
 	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/mcp"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestReviewAssignmentVerdictFromGeneralWorker(t *testing.T) {
 	ctx := context.Background()
 	srv, lead, repo := startTestDaemon(t, nil)
 	root, err := filepath.EvalSymlinks(repo)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	task, err := lead.CreateTask(ctx, protocol.CreateTaskRequest{
 		WorkspacePath: repo, Title: "Review foreground changes", LeadAgent: protocol.AgentAntigravity, WorktreeMode: protocol.WorktreeOff,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	taskID := task.Task.ID
 	spawn := func(name string) (protocol.SpawnWorkerResponse, *client.Client) {
 		t.Helper()
 		created, err := lead.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
 			Name: name, Role: protocol.RoleGeneral, ProfileID: "self", Worktree: protocol.WorktreeOff,
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		token, ok := srv.Coordinator().WorkerToken(created.Worker.ID)
 		if !ok {
 			t.Fatalf("no token for %s", name)
@@ -48,9 +43,7 @@ func TestReviewAssignmentVerdictFromGeneralWorker(t *testing.T) {
 		post, err := lead.PostMessage(ctx, taskID, protocol.PostMessageRequest{
 			Kind: protocol.PostAssignment, AssignmentType: protocol.AssignmentReview, Recipients: []string{name}, Body: "Review lead's parser change",
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		if post.Post.Metadata["worktree_path"] != root || post.Post.Metadata["review_bound"] != true || !strings.HasPrefix(post.Post.RefSHA, "scope:") {
 			t.Fatalf("review was not anchored before delivery: %+v", post.Post)
 		}
@@ -97,9 +90,7 @@ func TestReviewAssignmentVerdictFromGeneralWorker(t *testing.T) {
 		})
 	}
 	workerMCP, err := mcp.NewServer(worker, mcp.Config{Mode: mcp.ModeWorker, TaskID: taskID, WorkerID: reviewer.Worker.ID})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	postViaMCP := func(args map[string]any) protocol.BoardPost {
 		t.Helper()
 		call, err := json.Marshal(map[string]any{
@@ -107,9 +98,7 @@ func TestReviewAssignmentVerdictFromGeneralWorker(t *testing.T) {
 				"name": "worker_post", "arguments": args,
 			},
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		raw, _ := workerMCP.HandleMessage(ctx, call)
 		var toolReply struct {
 			Result mcp.CallToolResult `json:"result"`
@@ -118,9 +107,7 @@ func TestReviewAssignmentVerdictFromGeneralWorker(t *testing.T) {
 			t.Fatalf("worker_post failed: %s (%v)", raw, err)
 		}
 		var result protocol.PostMessageResponse
-		if err := json.Unmarshal([]byte(toolReply.Result.Content[0].Text), &result); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, json.Unmarshal([]byte(toolReply.Result.Content[0].Text), &result))
 		return result.Post
 	}
 	failure := postViaMCP(map[string]any{"assignment_seq": seq, "result": "fail", "body": "Parser accepted malformed input."})
@@ -159,9 +146,7 @@ func TestReviewAssignmentVerdictFromGeneralWorker(t *testing.T) {
 	if _, err := worker.PostMessage(ctx, taskID, pass); !protocol.IsCode(err, protocol.ErrConflict) {
 		t.Fatalf("a late failure changed a completed review for the same version: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(repo, "parser.txt"), []byte("changed after review"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(filepath.Join(repo, "parser.txt"), []byte("changed after review"), 0o644))
 	if _, err := worker.PostMessage(ctx, taskID, pass); !protocol.IsCode(err, protocol.ErrSHADrift) {
 		t.Fatalf("stale verdict after a workspace edit should request a recheck, got %v", err)
 	}
@@ -195,9 +180,7 @@ func TestReviewAssignmentVerdictFromGeneralWorker(t *testing.T) {
 		t.Fatalf("a failed review could not pass on recheck: %+v (%v)", newPass, err)
 	}
 	pending := assign(reviewer.Worker.ID)
-	if err := os.WriteFile(filepath.Join(repo, "parser.txt"), []byte("changed before the first verdict"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(filepath.Join(repo, "parser.txt"), []byte("changed before the first verdict"), 0o644))
 	pass.AssignmentSeq, pass.ReviewSeq = pending.Seq, 0
 	if _, err := worker.PostMessage(ctx, taskID, pass); !protocol.IsCode(err, protocol.ErrSHADrift) {
 		t.Fatalf("initial verdict falsely signed newer content: %v", err)
@@ -206,9 +189,7 @@ func TestReviewAssignmentVerdictFromGeneralWorker(t *testing.T) {
 	if newNotice.RefSHA == pending.RefSHA {
 		t.Fatalf("recheck reused the old version: %+v", newNotice)
 	}
-	if err := os.WriteFile(filepath.Join(repo, "parser.txt"), []byte("changed after review"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(filepath.Join(repo, "parser.txt"), []byte("changed after review"), 0o644))
 	if _, err := worker.PostMessage(ctx, taskID, pass); !protocol.IsCode(err, protocol.ErrConflict) {
 		t.Fatalf("reverting content unexpectedly accepted the superseded review: %v", err)
 	}
@@ -246,18 +227,14 @@ func TestReviewAssignmentVerdictFromGeneralWorker(t *testing.T) {
 		t.Fatalf("old worker token reported on the new round's assignment: %v", err)
 	}
 	lastVerdict, err := newWorker.PostMessage(ctx, taskID, pass)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	// Older daemons allowed workspace references and arbitrary metadata on
 	// assignments, but did not bind the version before delivering the work.
 	legacy, err := srv.store.AppendBoardPost(ctx, protocol.BoardPost{
 		TaskID: taskID, AuthorID: protocol.MemberLead, Kind: protocol.PostAssignment, Recipients: []string{"qa"},
 		Body: "Review the previous parser change", RefSHA: current.RefSHA, Metadata: current.Metadata,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	// This pass was written by an old daemon after it observed the workspace at
 	// report time. Even a matching hash must not close the task after upgrade.
 	legacyPass, err := srv.store.AppendBoardPost(ctx, protocol.BoardPost{
@@ -266,20 +243,12 @@ func TestReviewAssignmentVerdictFromGeneralWorker(t *testing.T) {
 			"assignment_seq": legacy.Seq, "review_seq": legacy.Seq, "review_bound": true, "author_worker_id": newReviewer.Worker.ID, "worktree_path": root,
 		},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	cfg := srv.cfg
-	if err := srv.Shutdown(ctx); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, srv.Shutdown(ctx))
 	restored, err := NewServer(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := restored.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
+	testutil.NoError(t, restored.Start(ctx))
 	t.Cleanup(func() { _ = restored.Shutdown(ctx) })
 	assertWait(failure.Seq, passed, reviewer.Worker.ID)
 	assertWait(pass.AssignmentSeq, lastVerdict.Post, newReviewer.Worker.ID)

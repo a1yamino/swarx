@@ -28,14 +28,14 @@ func writeHandoffBoard(b *strings.Builder, posts []protocol.BoardPost, worker pr
 	formalEvidence := make(map[int64]bool)
 	var brief protocol.BoardPost
 	for _, p := range posts {
-		a := byAssignment[metaInt64(p.Metadata, "assignment_seq")]
+		a := byAssignment[p.MetaInt64("assignment_seq")]
 		switch p.Kind {
 		case protocol.PostBrief:
 			if p.ID == store.WorkerAssignmentID(worker.ID) {
 				brief = p
 			}
 		case protocol.PostAssignment:
-			if metaString(p.Metadata, "target_worker_id") == worker.ID {
+			if p.MetaString("target_worker_id") == worker.ID {
 				a = &handoffAssignment{assignment: p}
 				if isBoundReviewCheckpoint(p) {
 					a.checkpoint = p
@@ -44,22 +44,22 @@ func writeHandoffBoard(b *strings.Builder, posts []protocol.BoardPost, worker pr
 				byAssignment[p.Seq] = a
 			}
 		case protocol.PostSubmitVerify:
-			if a != nil && metaString(p.Metadata, "author_worker_id") == worker.ID {
+			if a != nil && p.MetaString("author_worker_id") == worker.ID {
 				a.submission, a.verdict = p, protocol.BoardPost{}
 				bySubmission[p.Seq] = a
 				formalEvidence[p.Seq] = true
 			}
 		case protocol.PostVerifyPass, protocol.PostVerifyFail:
-			submitSeq := metaInt64(p.Metadata, "submit_post_seq")
+			submitSeq := p.MetaInt64("submit_post_seq")
 			a = bySubmission[submitSeq]
-			if a != nil && metaString(p.Metadata, "target_worker_id") == worker.ID {
+			if a != nil && p.MetaString("target_worker_id") == worker.ID {
 				formalEvidence[p.Seq] = true
 				if a.submission.Seq == submitSeq && p.RefSHA == a.submission.RefSHA {
 					a.verdict = p
 				}
 			}
 		case protocol.PostReviewPass, protocol.PostReviewFail:
-			if a != nil && metaString(p.Metadata, "author_worker_id") == worker.ID {
+			if a != nil && p.MetaString("author_worker_id") == worker.ID {
 				a.verdict = p
 			}
 		case protocol.PostMonitorPing:
@@ -128,7 +128,7 @@ func (a handoffAssignment) complete() bool {
 
 func (a handoffAssignment) writePrompt(b *strings.Builder) {
 	seq := a.assignment.Seq
-	fmt.Fprintf(b, "\nAssignment #%d (assignment_seq=%d, type=%s):\n", seq, seq, metaString(a.assignment.Metadata, "assignment_type"))
+	fmt.Fprintf(b, "\nAssignment #%d (assignment_seq=%d, type=%s):\n", seq, seq, a.assignment.MetaString("assignment_type"))
 	writeHandoffPost(b, a.assignment, 1200)
 	if a.submission.Seq > 0 {
 		writeHandoffPost(b, a.submission, 900)
@@ -165,7 +165,7 @@ func (a handoffAssignment) writePrompt(b *strings.Builder) {
 func handoffPostRelevant(p protocol.BoardPost, worker protocol.Worker) bool {
 	switch p.Kind {
 	case protocol.PostBrief, protocol.PostClarification, protocol.PostReply, protocol.PostVerifyFail, protocol.PostSubmitVerify, protocol.PostEscalation, protocol.PostIntegrationSnapshot, protocol.PostMonitorPing:
-		return p.AuthorID == worker.Name || metaString(p.Metadata, "target_worker_id") == worker.ID ||
+		return p.AuthorID == worker.Name || p.MetaString("target_worker_id") == worker.ID ||
 			hasDirectRecipient(p.Recipients, worker.Name) || hasDirectRecipient(p.Recipients, protocol.MemberAll)
 	default:
 		return false
@@ -180,13 +180,13 @@ func writeHandoffPost(b *strings.Builder, p protocol.BoardPost, bodyLimit int) {
 	if p.RefSHA != "" {
 		fmt.Fprintf(b, " (ref_sha=%s)", truncatePromptBlock(p.RefSHA, 128))
 	}
-	if path := metaString(p.Metadata, "worktree_path"); path != "" {
+	if path := p.MetaString("worktree_path"); path != "" {
 		fmt.Fprintf(b, " (worktree_path=%s)", truncatePromptBlock(path, 280))
 	}
-	if seq := metaInt64(p.Metadata, "assignment_seq"); seq > 0 {
+	if seq := p.MetaInt64("assignment_seq"); seq > 0 {
 		fmt.Fprintf(b, " (assignment_seq=%d)", seq)
 	}
-	if seq := metaInt64(p.Metadata, "review_seq"); seq > 0 {
+	if seq := p.MetaInt64("review_seq"); seq > 0 {
 		fmt.Fprintf(b, " (review_seq=%d)", seq)
 	}
 	fmt.Fprintf(b, ": %s\n", truncatePromptBlock(p.Body, bodyLimit))

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestResumeObservationRequiresNewProcessAndConversation(t *testing.T) {
@@ -40,24 +42,16 @@ func TestResumeObservationRequiresNewProcessAndConversation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			logDir := filepath.Join(dir, "log")
-			if err := os.Mkdir(logDir, 0700); err != nil {
-				t.Fatal(err)
-			}
+			testutil.NoError(t, os.Mkdir(logDir, 0700))
 			path := filepath.Join(logDir, "cli-20261125_111653.log")
 			if tc.prior != "" {
-				if err := os.WriteFile(path, []byte(tc.prior), 0600); err != nil {
-					t.Fatal(err)
-				}
+				testutil.NoError(t, os.WriteFile(path, []byte(tc.prior), 0600))
 			}
 			o, err := BeginResumeObservation(dir, id, "")
-			if err != nil {
-				t.Fatal(err)
-			}
+			testutil.NoError(t, err)
 			if tc.added != "" {
 				f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
-				if err != nil {
-					t.Fatal(err)
-				}
+				testutil.NoError(t, err)
 				if _, err = f.WriteString(tc.added); err != nil {
 					t.Fatal(err)
 				}
@@ -78,13 +72,9 @@ func TestResumeObservationRequiresNewProcessAndConversation(t *testing.T) {
 func TestResumeObservationWaitsForLaterRedrawOnExplicitLog(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "requested-native.log")
 	o, err := BeginResumeObservation("", "target-id", path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	f, err := os.Create(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	defer f.Close()
 	const header = "I1125 11:16:53.531505     395 manager.go:1190] "
 	const msg = header + "Full redraw completed (RerenderAll) for conversation target-id (epoch 0, items "
@@ -128,13 +118,9 @@ func TestResumeObservationFollowsLateNamedRedraw(t *testing.T) {
 	const pid = 97140
 	file := filepath.Join(t.TempDir(), "cli.log")
 	o, err := BeginResumeObservation("", id, file)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	f, err := os.Create(file)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	defer f.Close()
 	appendRecords := func(records string) {
 		t.Helper()

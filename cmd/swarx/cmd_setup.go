@@ -28,7 +28,7 @@ var swarxContextEnvKeys = map[string]bool{
 	"SWARX_TASK_ID":    true,
 }
 
-func (a *App) cmdSetup(ctx context.Context, g *globalOpts, args []string) int {
+func (a *invocation) cmdSetup(ctx context.Context, args []string) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
 		a.printSetupUsage(a.Stdout)
 		return 0
@@ -37,15 +37,15 @@ func (a *App) cmdSetup(ctx context.Context, g *globalOpts, args []string) int {
 	rest := args[1:]
 	switch target {
 	case "codex":
-		return a.cmdSetupCodex(ctx, g, rest)
+		return a.cmdSetupCodex(ctx, rest)
 	case "agy", "antigravity":
-		return a.cmdSetupAgy(g, rest)
+		return a.cmdSetupAgy(rest)
 	case "claude", "claude-code":
-		return a.cmdSetupClaude(g, rest)
+		return a.cmdSetupClaude(rest)
 	case "tray":
-		return a.cmdSetupTray(g, rest)
+		return a.cmdSetupTray(rest)
 	default:
-		return a.fail(*g, protocol.Errorf(protocol.ErrInvalidArgument, "unknown setup target %q (supported: codex, agy, claude, tray)", target))
+		return a.fail(protocol.Errorf(protocol.ErrInvalidArgument, "unknown setup target %q (supported: codex, agy, claude, tray)", target))
 	}
 }
 
@@ -69,25 +69,24 @@ Flags:
 
 const trayLaunchAgentLabel = "io.swarx.tray"
 
-func (a *App) cmdSetupTray(g *globalOpts, args []string) int {
+func (a *invocation) cmdSetupTray(args []string) int {
 	var (
 		enable   bool
 		disable  bool
-		status   bool
 		plistDir string
 		guiBin   string
 	)
-	fs := a.newFlagSet("setup tray", g)
+	fs := a.newFlagSet("setup tray")
 	fs.BoolVar(&enable, "enable", false, "Install and enable the user-level LaunchAgent for swarx tray")
 	fs.BoolVar(&disable, "disable", false, "Remove the user-level LaunchAgent for swarx tray")
-	fs.BoolVar(&status, "status", false, "Inspect LaunchAgent installation status")
+	fs.Bool("status", false, "Inspect LaunchAgent installation status")
 	fs.StringVar(&plistDir, "plist-dir", "", "Override LaunchAgents directory (defaults to ~/Library/LaunchAgents)")
 	fs.StringVar(&guiBin, "gui-bin", "", "Override swarx-gui executable path written into the LaunchAgent plist")
-	if code, ok := a.parseFlags(fs, args, g); !ok {
+	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	if enable && disable {
-		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--enable and --disable cannot be used together"))
+		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--enable and --disable cannot be used together"))
 	}
 
 	customDir := false
@@ -100,15 +99,11 @@ func (a *App) cmdSetupTray(g *globalOpts, args []string) int {
 	} else {
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return a.fail(*g, err)
+			return a.fail(err)
 		}
 		dir = filepath.Join(home, "Library", "LaunchAgents")
 	}
 	plistPath := filepath.Join(dir, trayLaunchAgentLabel+".plist")
-
-	if !enable && !disable {
-		status = true
-	}
 
 	if enable {
 		targetBin := strings.TrimSpace(guiBin)
@@ -117,7 +112,7 @@ func (a *App) cmdSetupTray(g *globalOpts, args []string) int {
 			targetBin = resolveTrayBinaryForPlist(runtime.GOOS, exe, a.LookPath)
 		}
 		if targetBin == "" {
-			return a.fail(*g, protocol.NewError(protocol.ErrNotFound, "could not locate swarx-gui binary or /Applications/Swarx.app"))
+			return a.fail(protocol.NewError(protocol.ErrNotFound, "could not locate swarx-gui binary or /Applications/Swarx.app"))
 		}
 		var escaped bytes.Buffer
 		_ = xml.EscapeText(&escaped, []byte(targetBin))
@@ -140,17 +135,17 @@ func (a *App) cmdSetupTray(g *globalOpts, args []string) int {
 </plist>
 `, trayLaunchAgentLabel, escaped.String())
 		if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
-			return a.fail(*g, err)
+			return a.fail(err)
 		}
 		if err := os.WriteFile(plistPath, []byte(plistBody), 0o644); err != nil {
-			return a.fail(*g, err)
+			return a.fail(err)
 		}
 		if runtime.GOOS == "darwin" && !customDir {
 			domain := fmt.Sprintf("gui/%d", os.Getuid())
 			_ = exec.Command("launchctl", "bootout", domain, plistPath).Run()
 			_ = exec.Command("launchctl", "bootstrap", domain, plistPath).Run()
 		}
-		return a.succeed(*g, map[string]any{
+		return a.succeed(map[string]any{
 			"target":     "tray",
 			"enabled":    true,
 			"plist_path": plistPath,
@@ -169,9 +164,9 @@ func (a *App) cmdSetupTray(g *globalOpts, args []string) int {
 		if err := os.Remove(plistPath); err == nil {
 			existed = true
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return a.fail(*g, err)
+			return a.fail(err)
 		}
-		return a.succeed(*g, map[string]any{
+		return a.succeed(map[string]any{
 			"target":     "tray",
 			"enabled":    false,
 			"removed":    existed,
@@ -185,10 +180,9 @@ func (a *App) cmdSetupTray(g *globalOpts, args []string) int {
 		})
 	}
 
-	_ = status
 	_, err := os.Stat(plistPath)
 	enabled := err == nil
-	return a.succeed(*g, map[string]any{
+	return a.succeed(map[string]any{
 		"target":     "tray",
 		"enabled":    enabled,
 		"plist_path": plistPath,
@@ -278,27 +272,27 @@ func ensureSkillSymlink(linkPath, skillDir string) (string, error) {
 	return "linked", nil
 }
 
-func (a *App) cmdSetupAgy(g *globalOpts, args []string) int {
+func (a *invocation) cmdSetupAgy(args []string) int {
 	var skillDirFlag string
-	fs := a.newFlagSet("setup agy", g)
+	fs := a.newFlagSet("setup agy")
 	fs.StringVar(&skillDirFlag, "skill-dir", "", "Override Swarx skill source directory")
-	if code, ok := a.parseFlags(fs, args, g); !ok {
+	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	skillDir, err := a.resolveSkillSourceDir(skillDirFlag)
 	if err != nil {
-		return a.fail(*g, err)
+		return a.fail(err)
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return a.fail(*g, err)
+		return a.fail(err)
 	}
 	linkPath := filepath.Join(home, ".gemini", "config", "skills", "swarx")
 	action, err := ensureSkillSymlink(linkPath, skillDir)
 	if err != nil {
-		return a.fail(*g, err)
+		return a.fail(err)
 	}
-	return a.succeed(*g, map[string]any{
+	return a.succeed(map[string]any{
 		"target":     "agy",
 		"skill_link": linkPath,
 		"action":     action,
@@ -307,23 +301,23 @@ func (a *App) cmdSetupAgy(g *globalOpts, args []string) int {
 	})
 }
 
-func (a *App) cmdSetupClaude(g *globalOpts, args []string) int {
+func (a *invocation) cmdSetupClaude(args []string) int {
 	var (
 		skillDirFlag string
 		noHook       bool
 		noSkill      bool
 		binaryPath   string
 	)
-	fs := a.newFlagSet("setup claude", g)
+	fs := a.newFlagSet("setup claude")
 	fs.StringVar(&skillDirFlag, "skill-dir", "", "Override Swarx skill source directory")
 	fs.BoolVar(&noHook, "no-hook", false, "Skip installing the SessionStart hook")
 	fs.BoolVar(&noSkill, "no-skill", false, "Skip linking the Swarx skill into ~/.claude/skills/swarx")
 	fs.StringVar(&binaryPath, "binary", "", "Override swarx binary path written into hook config")
-	if code, ok := a.parseFlags(fs, args, g); !ok {
+	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	if noHook && noSkill {
-		return a.succeed(*g, map[string]any{"target": "claude", "hook": "skipped", "skill_action": "skipped"}, func(w io.Writer) {
+		return a.succeed(map[string]any{"target": "claude", "hook": "skipped", "skill_action": "skipped"}, func(w io.Writer) {
 			fmt.Fprintln(w, "Claude Code setup skipped (--no-hook --no-skill).")
 		})
 	}
@@ -336,19 +330,19 @@ func (a *App) cmdSetupClaude(g *globalOpts, args []string) int {
 	if !noSkill {
 		skillDir, err = a.resolveSkillSourceDir(skillDirFlag)
 		if err != nil {
-			return a.fail(*g, err)
+			return a.fail(err)
 		}
 		home, herr := os.UserHomeDir()
 		if herr != nil {
-			return a.fail(*g, herr)
+			return a.fail(herr)
 		}
 		skillLink = filepath.Join(home, ".claude", "skills", "swarx")
 		if _, statErr := os.Lstat(skillLink); statErr == nil {
 			if resolved, rerr := filepath.EvalSymlinks(skillLink); rerr != nil || resolved != skillDir {
-				return a.fail(*g, protocol.Errorf(protocol.ErrConflict, "existing skill at %s points elsewhere; preserved", skillLink))
+				return a.fail(protocol.Errorf(protocol.ErrConflict, "existing skill at %s points elsewhere; preserved", skillLink))
 			}
 		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return a.fail(*g, statErr)
+			return a.fail(statErr)
 		}
 	}
 
@@ -359,7 +353,7 @@ func (a *App) cmdSetupClaude(g *globalOpts, args []string) int {
 			LookPath:   a.LookPath,
 		}, "claude")
 		if err != nil {
-			return a.fail(*g, err)
+			return a.fail(err)
 		}
 	}
 
@@ -367,7 +361,7 @@ func (a *App) cmdSetupClaude(g *globalOpts, args []string) int {
 	if !noSkill {
 		skillAction, err = ensureSkillSymlink(skillLink, skillDir)
 		if err != nil {
-			return a.fail(*g, err)
+			return a.fail(err)
 		}
 	}
 
@@ -383,7 +377,7 @@ func (a *App) cmdSetupClaude(g *globalOpts, args []string) int {
 	} else {
 		payload["hook"] = "skipped"
 	}
-	return a.succeed(*g, payload, func(w io.Writer) {
+	return a.succeed(payload, func(w io.Writer) {
 		if skillLink != "" {
 			fmt.Fprintf(w, "Claude Code skill %s: %s\n", skillAction, skillLink)
 		}
@@ -393,39 +387,39 @@ func (a *App) cmdSetupClaude(g *globalOpts, args []string) int {
 	})
 }
 
-func (a *App) cmdSetupCodex(ctx context.Context, g *globalOpts, args []string) int {
+func (a *invocation) cmdSetupCodex(ctx context.Context, args []string) int {
 	var (
 		skillDirFlag string
 		noHook       bool
 		binaryPath   string
 	)
-	fs := a.newFlagSet("setup codex", g)
+	fs := a.newFlagSet("setup codex")
 	fs.StringVar(&skillDirFlag, "skill-dir", "", "Override Swarx skill source directory")
 	fs.BoolVar(&noHook, "no-hook", false, "Skip installing the SessionStart hook")
 	fs.StringVar(&binaryPath, "binary", "", "Override swarx binary path")
-	if code, ok := a.parseFlags(fs, args, g); !ok {
+	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
 	}
 
 	codexBin, err := a.LookPath("codex")
 	if err != nil {
-		return a.fail(*g, protocol.NewError(protocol.ErrDriverUnavailable, "codex CLI not found in PATH"))
+		return a.fail(protocol.NewError(protocol.ErrDriverUnavailable, "codex CLI not found in PATH"))
 	}
 	skillDir, err := a.resolveSkillSourceDir(skillDirFlag)
 	if err != nil {
-		return a.fail(*g, err)
+		return a.fail(err)
 	}
 
 	exePath := strings.TrimSpace(binaryPath)
 	if exePath == "" {
 		exePath, err = os.Executable()
 		if err != nil {
-			return a.fail(*g, err)
+			return a.fail(err)
 		}
 	}
 	exePath, err = filepath.Abs(exePath)
 	if err != nil {
-		return a.fail(*g, err)
+		return a.fail(err)
 	}
 	if resolved, rerr := filepath.EvalSymlinks(exePath); rerr == nil {
 		exePath = resolved
@@ -433,38 +427,36 @@ func (a *App) cmdSetupCodex(ctx context.Context, g *globalOpts, args []string) i
 
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return a.fail(*g, err)
+		return a.fail(err)
 	}
 	skillLink := filepath.Join(home, ".agents", "skills", "swarx")
 	if _, err := os.Lstat(skillLink); err == nil {
 		if resolved, rerr := filepath.EvalSymlinks(skillLink); rerr != nil || resolved != skillDir {
-			return a.fail(*g, protocol.Errorf(protocol.ErrConflict, "existing skill at %s points elsewhere; preserved", skillLink))
+			return a.fail(protocol.Errorf(protocol.ErrConflict, "existing skill at %s points elsewhere; preserved", skillLink))
 		}
 	}
 
 	// Check running daemon compatibility before registering MCP (C06).
-	cli := a.newClient(*g)
-	defer cli.Close()
-	if health, herr := cli.Health(ctx); herr == nil && health != nil && !health.WorkerMCPOverridesGlobal {
-		return a.fail(*g, protocol.NewError(protocol.ErrConflict, "running swarxd is outdated; restart swarxd after active tasks finish before running swarx setup codex"))
+	if health, herr := a.client().Health(ctx); herr == nil && health != nil && !health.WorkerMCPOverridesGlobal {
+		return a.fail(protocol.NewError(protocol.ErrConflict, "running swarxd is outdated; restart swarxd after active tasks finish before running swarx setup codex"))
 	}
 
 	// Always query/register global Codex MCP from a temp dir outside any project (L4/C06).
 	tmpDir, err := os.MkdirTemp("", "swarx-setup-codex-")
 	if err != nil {
-		return a.fail(*g, err)
+		return a.fail(err)
 	}
 	defer os.RemoveAll(tmpDir)
 
 	listOut, err := runCommandInDir(ctx, tmpDir, codexBin, "mcp", "list", "--json")
 	if err != nil {
-		return a.fail(*g, protocol.WrapError(protocol.ErrInternal, "list Codex MCP servers", err))
+		return a.fail(protocol.WrapError(protocol.ErrInternal, "list Codex MCP servers", err))
 	}
 	var servers []struct {
 		Name string `json:"name"`
 	}
 	if err := json.Unmarshal(listOut, &servers); err != nil {
-		return a.fail(*g, protocol.WrapError(protocol.ErrInternal, "parse Codex MCP list", err))
+		return a.fail(protocol.WrapError(protocol.ErrInternal, "parse Codex MCP list", err))
 	}
 	registered := false
 	for _, s := range servers {
@@ -475,31 +467,25 @@ func (a *App) cmdSetupCodex(ctx context.Context, g *globalOpts, args []string) i
 	}
 
 	mcpAction := "reused"
-	if registered {
-		getOut, err := runCommandInDir(ctx, tmpDir, codexBin, "mcp", "get", "swarx", "--json")
-		if err != nil {
-			return a.fail(*g, protocol.WrapError(protocol.ErrInternal, "inspect existing Codex MCP server swarx", err))
-		}
-		if err := verifyCodexMCPServer(getOut, exePath, a.LookPath); err != nil {
-			return a.fail(*g, err)
-		}
-	} else {
+	inspect := "inspect existing Codex MCP server swarx"
+	if !registered {
 		if _, err := runCommandInDir(ctx, tmpDir, codexBin, "mcp", "add", "swarx", "--", exePath, "mcp", "--mode=lead", "--lead-agent", "codex"); err != nil {
-			return a.fail(*g, protocol.WrapError(protocol.ErrInternal, "register Codex MCP server swarx", err))
-		}
-		getOut, err := runCommandInDir(ctx, tmpDir, codexBin, "mcp", "get", "swarx", "--json")
-		if err != nil {
-			return a.fail(*g, protocol.WrapError(protocol.ErrInternal, "verify Codex MCP server swarx", err))
-		}
-		if err := verifyCodexMCPServer(getOut, exePath, a.LookPath); err != nil {
-			return a.fail(*g, err)
+			return a.fail(protocol.WrapError(protocol.ErrInternal, "register Codex MCP server swarx", err))
 		}
 		mcpAction = "registered"
+		inspect = "verify Codex MCP server swarx"
+	}
+	getOut, err := runCommandInDir(ctx, tmpDir, codexBin, "mcp", "get", "swarx", "--json")
+	if err != nil {
+		return a.fail(protocol.WrapError(protocol.ErrInternal, inspect, err))
+	}
+	if err := verifyCodexMCPServer(getOut, exePath, a.LookPath); err != nil {
+		return a.fail(err)
 	}
 
 	skillAction, err := ensureSkillSymlink(skillLink, skillDir)
 	if err != nil {
-		return a.fail(*g, err)
+		return a.fail(err)
 	}
 
 	var hookResults []sessionhook.Result
@@ -509,11 +495,11 @@ func (a *App) cmdSetupCodex(ctx context.Context, g *globalOpts, args []string) i
 			LookPath:   a.LookPath,
 		}, "codex")
 		if err != nil {
-			return a.fail(*g, err)
+			return a.fail(err)
 		}
 	}
 
-	return a.succeed(*g, map[string]any{
+	return a.succeed(map[string]any{
 		"target":       "codex",
 		"mcp_action":   mcpAction,
 		"skill_link":   skillLink,
@@ -624,11 +610,7 @@ func hasSwarxContextEnv(env map[string]string) bool {
 func missingLeadTools(enabledTools, disabledTools []string) []string {
 	var missing []string
 	for _, tool := range mcp.LeadToolNames() {
-		if slices.Contains(disabledTools, tool) {
-			missing = append(missing, tool)
-			continue
-		}
-		if enabledTools != nil && !slices.Contains(enabledTools, tool) {
+		if slices.Contains(disabledTools, tool) || (enabledTools != nil && !slices.Contains(enabledTools, tool)) {
 			missing = append(missing, tool)
 		}
 	}

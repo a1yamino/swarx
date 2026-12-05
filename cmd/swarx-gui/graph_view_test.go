@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"math"
 	"slices"
@@ -11,6 +10,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestSwarmGraphLatestPairAndStepReplay(t *testing.T) {
@@ -78,37 +78,22 @@ func TestSwarmGraphLatestPairAndStepReplay(t *testing.T) {
 	}
 
 	// 2. Interactive UI test: switch to Graph tab, replay steps, verify cursor unchanged, jump to Board, click node to console.
-	cli := newDaemonClient(daemon.sockPath)
-	wb := NewWorkbench(cli, "", "")
-	defer wb.DetachPTY()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
+	wb := loadWorkbenchFixture(t, daemon, "", "")
 	tt := ui.NewTester(wb.View, 1380, 820)
 	waitUI(t, tt, "workbench ready", func() bool { return wb.uiTaskID == "task_csv" })
 
-	if err := tt.Click("Graph"); err != nil {
-		t.Fatalf("click Graph tab: %v", err)
-	}
+	clickUI(t, tt, "Graph")
 	waitUI(t, tt, "graph replay bar at 6 / 6", func() bool {
 		return wb.sideTab == sideTabGraph && tt.HasText("6 / 6") && tt.HasText("@fixer") && tt.HasText("@verifier")
 	})
 
 	// Step backward twice (6 -> 5 -> 4), then forward once (4 -> 5).
-	if err := tt.Click("拓扑上一步"); err != nil {
-		t.Fatalf("click prev step: %v", err)
-	}
-	if err := tt.Click("拓扑上一步"); err != nil {
-		t.Fatalf("click prev step 2: %v", err)
-	}
+	clickUI(t, tt, "拓扑上一步")
+	clickUI(t, tt, "拓扑上一步")
 	waitUI(t, tt, "graph stepped back to 4 / 6", func() bool {
 		return tt.HasText("4 / 6") && wb.graphStep == 4
 	})
-	if err := tt.Click("拓扑下一步"); err != nil {
-		t.Fatalf("click next step: %v", err)
-	}
+	clickUI(t, tt, "拓扑下一步")
 	waitUI(t, tt, "graph stepped forward to 5 / 6", func() bool {
 		return tt.HasText("5 / 6") && wb.graphStep == 5
 	})
@@ -122,9 +107,7 @@ func TestSwarmGraphLatestPairAndStepReplay(t *testing.T) {
 	}
 
 	// Click node @fixer -> opens worker console -> Escape returns to lead terminal.
-	if err := tt.Click("拓扑节点 @fixer"); err != nil {
-		t.Fatalf("click graph node @fixer: %v", err)
-	}
+	clickUI(t, tt, "拓扑节点 @fixer")
 	waitUI(t, tt, "clicking graph node opens @fixer console", func() bool {
 		return wb.focusedWorkerID == "w_fixer" && tt.HasText("回到主终端")
 	})
@@ -134,9 +117,7 @@ func TestSwarmGraphLatestPairAndStepReplay(t *testing.T) {
 	})
 
 	// Click replay summary -> jumps to Board post #5.
-	if err := tt.Click("跳转拓扑对应消息 #5"); err != nil {
-		t.Fatalf("click replay summary jump: %v", err)
-	}
+	clickUI(t, tt, "跳转拓扑对应消息 #5")
 	waitUI(t, tt, "replay summary jumped to Board post #5", func() bool {
 		return wb.sideTab == sideTabBoard && wb.highlightedBoardSeq == 5
 	})
@@ -341,20 +322,11 @@ func TestSwarmGraphLargeWorkerCountNoOverlapAndControls(t *testing.T) {
 	}
 
 	// 2. UI-level E2E checks in Workbench.
-	cli := newDaemonClient(daemon.sockPath)
-	wb := NewWorkbench(cli, "", "")
-	defer wb.DetachPTY()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
+	wb := loadWorkbenchFixture(t, daemon, "", "")
 	tt := ui.NewTester(wb.View, 1380, 820)
 	waitUI(t, tt, "workbench ready", func() bool { return wb.uiTaskID == "task_csv" })
 
-	if err := tt.Click("Graph"); err != nil {
-		t.Fatalf("click Graph tab: %v", err)
-	}
+	clickUI(t, tt, "Graph")
 	waitUI(t, tt, "20-worker graph tab rendered", func() bool {
 		return wb.sideTab == sideTabGraph && tt.HasText("12 / 12") && tt.HasText("@verifier-4")
 	})
@@ -381,17 +353,13 @@ func TestSwarmGraphLargeWorkerCountNoOverlapAndControls(t *testing.T) {
 	assertNodeRectsDisjoint(t, "sidebar 100% across scroll positions", topRects)
 
 	// Fit brings every node into one viewport for comparison across replay steps.
-	if err := tt.Click("适应画布"); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, tt.Click("适应画布"))
 	tt.Advance(time.Second)
 	sidebarRects := collectRenderedNodeRects(t, tt, allNodeIDs)
 	assertNodeRectsDisjoint(t, "sidebar 20-worker", sidebarRects)
 
 	// Step replay zero-jump check through UI controls.
-	if err := tt.Click("拓扑上一步"); err != nil {
-		t.Fatalf("click prev step: %v", err)
-	}
+	clickUI(t, tt, "拓扑上一步")
 	waitUI(t, tt, "stepped back to 11 / 12", func() bool {
 		return tt.HasText("11 / 12") && wb.graphStep == 11
 	})
@@ -401,25 +369,19 @@ func TestSwarmGraphLargeWorkerCountNoOverlapAndControls(t *testing.T) {
 			t.Fatalf("UI node %q moved on replay: %+v -> %+v", id, sidebarRects[id], step11Rects[id])
 		}
 	}
-	if err := tt.Click("拓扑下一步"); err != nil {
-		t.Fatalf("click next step: %v", err)
-	}
+	clickUI(t, tt, "拓扑下一步")
 	waitUI(t, tt, "stepped forward to 12 / 12", func() bool {
 		return tt.HasText("12 / 12") && wb.graphStep == 12
 	})
 
 	// Filter round-trip: 仅看活跃 hides stopped non-endpoint worker-16, 全部成员 restores all 20.
-	if err := tt.Click("仅看活跃"); err != nil {
-		t.Fatalf("click 仅看活跃: %v", err)
-	}
+	clickUI(t, tt, "仅看活跃")
 	waitUI(t, tt, "active filter hides stopped worker-16", func() bool {
 		_, has16 := tt.Find("拓扑节点 @worker-16")
 		_, hasBlocked := tt.Find("拓扑节点 @api-rate-limit-guard-fixer-2")
 		return wb.graphFilterActive && !has16 && hasBlocked
 	})
-	if err := tt.Click("全部成员"); err != nil {
-		t.Fatalf("click 全部成员: %v", err)
-	}
+	clickUI(t, tt, "全部成员")
 	waitUI(t, tt, "all filter restores worker-16", func() bool {
 		_, has16 := tt.Find("拓扑节点 @worker-16")
 		return !wb.graphFilterActive && has16
@@ -429,40 +391,26 @@ func TestSwarmGraphLargeWorkerCountNoOverlapAndControls(t *testing.T) {
 	fitRects := collectRenderedNodeRects(t, tt, allNodeIDs)
 	assertNodeRectsDisjoint(t, "sidebar fit 20-worker", fitRects)
 
-	if err := tt.Click("缩小拓扑"); err != nil {
-		t.Fatalf("click 缩小拓扑: %v", err)
-	}
+	clickUI(t, tt, "缩小拓扑")
 	waitUI(t, tt, "zoom out exits fit mode", func() bool { return !wb.graphFitMode && wb.graphZoom > 0 && wb.graphZoom < 1.0 })
 	zoomedOut := wb.graphZoom
-	if err := tt.Click("放大拓扑"); err != nil {
-		t.Fatalf("click 放大拓扑: %v", err)
-	}
+	clickUI(t, tt, "放大拓扑")
 	waitUI(t, tt, "zoom in increases zoom", func() bool { return wb.graphZoom > zoomedOut })
-	if err := tt.Click("重置缩放"); err != nil {
-		t.Fatalf("click 重置缩放: %v", err)
-	}
+	clickUI(t, tt, "重置缩放")
 	waitUI(t, tt, "reset zoom restores default", func() bool { return !wb.graphFitMode && wb.graphZoom == 0 })
 
 	// Right-click focus & clear round-trip.
-	if err := tt.RightClick("拓扑节点 @api-rate-limit-guard-fixer-2"); err != nil {
-		t.Fatalf("right click node: %v", err)
-	}
-	if err := tt.ChooseMenuItem("聚焦关联边"); err != nil {
-		t.Fatalf("choose 聚焦关联边: %v", err)
-	}
+	rightClickUI(t, tt, "拓扑节点 @api-rate-limit-guard-fixer-2")
+	chooseMenuItemUI(t, tt, "聚焦关联边")
 	waitUI(t, tt, "node focus active with clear chip", func() bool {
 		_, hasClear := tt.Find("取消节点聚焦")
 		return wb.graphFocusNode == "api-rate-limit-guard-fixer-2" && hasClear
 	})
-	if err := tt.Click("取消节点聚焦"); err != nil {
-		t.Fatalf("click 取消节点聚焦: %v", err)
-	}
+	clickUI(t, tt, "取消节点聚焦")
 	waitUI(t, tt, "node focus cleared", func() bool { return wb.graphFocusNode == "" })
 
 	// Fullscreen modal zero-overlap & Escape close.
-	if err := tt.Click("全屏查看拓扑图"); err != nil {
-		t.Fatalf("open fullscreen modal: %v", err)
-	}
+	clickUI(t, tt, "全屏查看拓扑图")
 	waitUI(t, tt, "fullscreen modal opened", func() bool {
 		return wb.graphFullscreen && tt.HasText(fmt.Sprintf("协作拓扑 · %s", snap.Task.Title))
 	})

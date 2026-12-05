@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/egoist/mygo/ui"
+
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func updateRedirect(location string) *http.Response {
@@ -98,9 +100,7 @@ func TestWorkbenchManualUpdateDuringStartupAndRetry(t *testing.T) {
 	if requests.Load() != 1 || view.HasText("已是最新版本") {
 		t.Fatalf("manual check failed to share the startup request (requests=%d)", requests.Load())
 	}
-	if err := view.Click("重试"); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, view.Click("重试"))
 	waitUI(t, view, "new version visible after retry", func() bool { return view.HasText("发现新版本 1.10.0") })
 	if view.HasText("查看新版") || !view.HasText("当前版本 1.9.0。可前往发布页查看更新内容并下载桌面版。") {
 		t.Fatalf("manual check displayed the wrong result: %q", view.Texts())

@@ -35,21 +35,16 @@ func currentLeadSource() string {
 	return terminalLeadSource()
 }
 
-func (a *App) cmdTakeover(ctx context.Context, g *globalOpts, args []string) int {
-	fs := a.newFlagSet("takeover", g)
+func (a *invocation) cmdTakeover(ctx context.Context, args []string) int {
+	fs := a.newFlagSet("takeover")
 	task := fs.String("task", "", "Task ID (default $SWARX_TASK_ID)")
 	from := fs.String("from", "", "Current lead_owner shown by status (required)")
-	if code, ok := a.parseFlags(fs, args, g); !ok {
+	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	if strings.TrimSpace(*from) == "" {
-		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--from requires the current lead_owner shown by status"))
+		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--from requires the current lead_owner shown by status"))
 	}
-	cli := a.newClient(*g)
-	defer cli.Close()
-	result, err := cli.Takeover(ctx, resolveTaskIDFlag(*task), *from)
-	if err != nil {
-		return a.fail(*g, err)
-	}
-	return a.succeed(*g, result, func(w io.Writer) { fmt.Fprintf(w, "Task %s lead owner: %s\n", result.ID, result.LeadOwner) })
+	result, err := a.client().Takeover(ctx, resolveTaskIDFlag(*task), *from)
+	return a.result(result, err, func(w io.Writer) { fmt.Fprintf(w, "Task %s lead owner: %s\n", result.ID, result.LeadOwner) })
 }

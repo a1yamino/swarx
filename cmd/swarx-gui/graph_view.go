@@ -100,7 +100,7 @@ func graphDirectRecipients(author string, post protocol.BoardPost) []string {
 		}
 	}
 	if len(targets) == 0 && !hasAll && (post.Kind == protocol.PostVerifyPass || post.Kind == protocol.PostVerifyFail) {
-		if targetName := normActorID(boardMetaString(post.Metadata, "target_worker_name")); targetName != "" && targetName != author {
+		if targetName := normActorID(post.MetaString("target_worker_name")); targetName != "" && targetName != author {
 			targets = []string{targetName}
 		}
 	}
@@ -236,7 +236,7 @@ func buildSwarmGraphWithOptions(snap *protocol.TaskSnapshot, board []protocol.Bo
 			role = string(protocol.RoleGeneral)
 		}
 		if norm := normActorID(wk.Name); norm != "" {
-			ensureNode(norm, wk.ID, drv, role, wk.Status, workerLEDState(wk.Status))
+			ensureNode(norm, wk.ID, drv, role, wk.Status, workerPresentation[wk.Status].led)
 		}
 	}
 
@@ -398,13 +398,7 @@ func (w *Workbench) graphRoundScope() (*protocol.TaskSnapshot, []protocol.BoardP
 		return w.uiSnap, w.uiBoard
 	}
 	scopedSnap := *w.uiSnap
-	filteredWorkers := make([]protocol.Worker, 0, len(w.uiSnap.Workers))
-	for _, wk := range w.uiSnap.Workers {
-		if wk.Round <= 0 || wk.Round == w.uiSnap.Task.Round {
-			filteredWorkers = append(filteredWorkers, wk)
-		}
-	}
-	scopedSnap.Workers = filteredWorkers
+	scopedSnap.Workers = activeRoundWorkers(w.uiSnap)
 	lastReopenIdx := -1
 	for i := len(w.uiBoard) - 1; i >= 0; i-- {
 		if w.uiBoard[i].Kind == protocol.PostTaskReopened {
@@ -554,7 +548,6 @@ func (w *Workbench) renderGraphToolbar(c *ui.Context, p swarxPalette, model swar
 			}
 			w.requestRedraw()
 		}
-		_ = t
 	})
 }
 
@@ -647,11 +640,7 @@ const (
 )
 
 type portAssign struct {
-	edgeIdx  int
-	fromSide nodeSide
-	toSide   nodeSide
-	start    ui.Point
-	end      ui.Point
+	start, end ui.Point
 }
 
 func pickPortSides(fromRect, toRect ui.Rect) (nodeSide, nodeSide) {
@@ -692,7 +681,6 @@ func distributeEdgePorts(edges []graphEdgeVM, nodeRects map[string]ui.Rect, zoom
 			continue
 		}
 		fs, ts := pickPortSides(fr, tr)
-		assigns[i] = portAssign{edgeIdx: i, fromSide: fs, toSide: ts}
 
 		fc := ui.Point{X: fr.X + fr.W/2, Y: fr.Y + fr.H/2}
 		tc := ui.Point{X: tr.X + tr.W/2, Y: tr.Y + tr.H/2}
@@ -738,17 +726,11 @@ func distributeEdgePorts(edges []graphEdgeVM, nodeRects map[string]ui.Rect, zoom
 			if n > 1 {
 				frac = -0.36 + 0.72*float32(idx)/float32(n-1)
 			}
-			var pt ui.Point
-			switch key.side {
-			case sideTop:
-				pt = ui.Point{X: rect.X + rect.W/2 + frac*rect.W, Y: rect.Y - pad}
-			case sideBottom:
-				pt = ui.Point{X: rect.X + rect.W/2 + frac*rect.W, Y: rect.Y + rect.H + pad}
-			case sideLeft:
-				pt = ui.Point{X: rect.X - pad, Y: rect.Y + rect.H/2 + frac*rect.H}
-			case sideRight:
-				pt = ui.Point{X: rect.X + rect.W + pad, Y: rect.Y + rect.H/2 + frac*rect.H}
+			extent := rect.W
+			if key.side == sideLeft || key.side == sideRight {
+				extent = rect.H
 			}
+			pt := sidePortPoint(rect, key.side, pad, frac*extent)
 			if slot.isFrom {
 				assigns[slot.edgeIdx].start = pt
 			} else {

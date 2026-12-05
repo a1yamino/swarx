@@ -80,7 +80,7 @@ func (c *Coordinator) postReviewReport(ctx context.Context, taskID string, req p
 		if err := checkReviewAssignment(assignment, workerID, req.AssignmentSeq); err != nil {
 			return err
 		}
-		checkpoint := latestReviewCheckpoint(posts, assignment.Seq)
+		checkpoint := reviewCheckpoints(posts)[assignment.Seq]
 		observedSeq = checkpoint.Seq
 		requestedSeq := req.ReviewSeq
 		if requestedSeq == 0 {
@@ -90,7 +90,7 @@ func (c *Coordinator) postReviewReport(ctx context.Context, taskID string, req p
 			return protocol.Errorf(protocol.ErrConflict, "review assignment #%d now uses review_seq=%d. Review the version in that board post before reporting", assignment.Seq, checkpoint.Seq).
 				WithDetails(map[string]any{"assignment_seq": assignment.Seq, "review_seq": checkpoint.Seq})
 		}
-		if checkpoint.Seq == 0 || checkpoint.RefSHA != ref || metaString(checkpoint.Metadata, "worktree_path") != root {
+		if checkpoint.Seq == 0 || checkpoint.RefSHA != ref || checkpoint.MetaString("worktree_path") != root {
 			return needsRecheck
 		}
 		for _, p := range slices.Backward(posts) {
@@ -157,14 +157,14 @@ func checkReviewAssignment(assignment protocol.BoardPost, workerID string, seq i
 	if !isReviewAssignment(assignment) {
 		return protocol.Errorf(protocol.ErrInvalidArgument, "board post #%d is not a review assignment in the current task round", seq)
 	}
-	if metaString(assignment.Metadata, "target_worker_id") != workerID {
+	if assignment.MetaString("target_worker_id") != workerID {
 		return protocol.Errorf(protocol.ErrForbidden, "review assignment #%d is assigned to another worker", seq)
 	}
 	return nil
 }
 
 func isReviewAssignment(post protocol.BoardPost) bool {
-	return post.Kind == protocol.PostAssignment && metaString(post.Metadata, "assignment_type") == string(protocol.AssignmentReview)
+	return post.Kind == protocol.PostAssignment && post.MetaString("assignment_type") == string(protocol.AssignmentReview)
 }
 
 const reviewPostIDPrefix = "review_"
@@ -180,44 +180,45 @@ func bindReviewVersion(post *protocol.BoardPost, root, ref string) {
 
 func hasBoundReviewVersion(post protocol.BoardPost) bool {
 	bound, _ := post.Metadata["review_bound"].(bool)
-	return bound && strings.HasPrefix(post.ID, reviewPostIDPrefix) && post.RefSHA != "" && metaString(post.Metadata, "worktree_path") != ""
+	return bound && strings.HasPrefix(post.ID, reviewPostIDPrefix) && post.RefSHA != "" && post.MetaString("worktree_path") != ""
 }
 
 func isBoundReviewCheckpoint(post protocol.BoardPost) bool {
 	return hasBoundReviewVersion(post) && (isReviewAssignment(post) ||
-		post.Kind == protocol.PostMonitorPing && post.AuthorID == protocol.MemberMonitor && metaInt64(post.Metadata, "assignment_seq") > 0)
+		post.Kind == protocol.PostMonitorPing && post.AuthorID == protocol.MemberMonitor && post.MetaInt64("assignment_seq") > 0)
 }
 
 // A recheck replaces the original bound version even if the workspace later
 // returns to the original content. It must belong to the current round.
-func latestReviewCheckpoint(posts []protocol.BoardPost, assignmentSeq int64) protocol.BoardPost {
-	var latest protocol.BoardPost
+func reviewCheckpoints(posts []protocol.BoardPost) map[int64]protocol.BoardPost {
+	checkpoints := make(map[int64]protocol.BoardPost)
 	for _, p := range currentRoundPosts(posts) {
-		if p.Seq == assignmentSeq {
-			if !isReviewAssignment(p) {
-				break
+		if isReviewAssignment(p) {
+			// Legacy unbound assignments may acquire a bound checkpoint later.
+			checkpoints[p.Seq] = protocol.BoardPost{}
+			if isBoundReviewCheckpoint(p) {
+				checkpoints[p.Seq] = p
 			}
-			latest = p
-		} else if latest.Seq != 0 && p.Kind == protocol.PostMonitorPing && isBoundReviewCheckpoint(p) && metaInt64(p.Metadata, "assignment_seq") == assignmentSeq {
-			latest = p
+		} else if p.Kind == protocol.PostMonitorPing && isBoundReviewCheckpoint(p) {
+			seq := p.MetaInt64("assignment_seq")
+			if _, exists := checkpoints[seq]; exists {
+				checkpoints[seq] = p
+			}
 		}
 	}
-	if isBoundReviewCheckpoint(latest) {
-		return latest
-	}
-	return protocol.BoardPost{}
+	return checkpoints
 }
 
 func reviewVerdictBound(post protocol.BoardPost) bool {
 	return (post.Kind == protocol.PostReviewPass || post.Kind == protocol.PostReviewFail) &&
-		hasBoundReviewVersion(post) && metaInt64(post.Metadata, "review_seq") > 0
+		hasBoundReviewVersion(post) && post.MetaInt64("review_seq") > 0
 }
 
 func isReviewVerdictForCheckpoint(verdict, assignment, checkpoint protocol.BoardPost) bool {
 	return isBoundReviewCheckpoint(checkpoint) && reviewVerdictBound(verdict) && verdict.Seq > checkpoint.Seq &&
-		metaInt64(verdict.Metadata, "assignment_seq") == assignment.Seq && metaInt64(verdict.Metadata, "review_seq") == checkpoint.Seq &&
-		metaString(verdict.Metadata, "author_worker_id") == metaString(assignment.Metadata, "target_worker_id") &&
-		verdict.RefSHA == checkpoint.RefSHA && metaString(verdict.Metadata, "worktree_path") == metaString(checkpoint.Metadata, "worktree_path")
+		verdict.MetaInt64("assignment_seq") == assignment.Seq && verdict.MetaInt64("review_seq") == checkpoint.Seq &&
+		verdict.MetaString("author_worker_id") == assignment.MetaString("target_worker_id") &&
+		verdict.RefSHA == checkpoint.RefSHA && verdict.MetaString("worktree_path") == checkpoint.MetaString("worktree_path")
 }
 
 func reviewWorkspaceAnchor(ctx context.Context, workspacePath string) (root, ref string, err error) {
@@ -232,7 +233,7 @@ func reviewWorkspaceAnchor(ctx context.Context, workspacePath string) (root, ref
 func reviewReportEvent(post protocol.BoardPost) protocol.WaitEvent {
 	return protocol.WaitEvent{
 		Type: protocol.EventBoardMessage, TaskID: post.TaskID, Seq: post.Seq, Timestamp: post.CreatedAt,
-		Summary:  fmt.Sprintf("@%s reported %s for review assignment #%d: %s", post.AuthorID, post.Kind, metaInt64(post.Metadata, "assignment_seq"), truncateOneLine(post.Body, 120)),
-		WorkerID: metaString(post.Metadata, "author_worker_id"), WorkerName: post.AuthorID, Post: &post,
+		Summary:  fmt.Sprintf("@%s reported %s for review assignment #%d: %s", post.AuthorID, post.Kind, post.MetaInt64("assignment_seq"), truncateOneLine(post.Body, 120)),
+		WorkerID: post.MetaString("author_worker_id"), WorkerName: post.AuthorID, Post: &post,
 	}
 }

@@ -262,53 +262,122 @@ func (w *Workbench) registerWindowEscape(c *ui.Context) {
 	c.OnWindowShortcut(0, ui.KeyEscape, func() { dismiss(); w.requestRedraw() })
 }
 
-// handleAppShortcut dispatches Cmd+* shortcuts identically whether triggered by
-// c.OnWindowShortcut, Ghostty terminal.Options.OnKey, or native menu items.
-func (w *Workbench) handleAppShortcut(mods ui.Modifiers, key ui.Key) bool {
-	if mods&ui.Cmd == 0 {
-		return false
-	}
-	hasShift := mods&ui.Shift != 0
-	hasAlt := mods&ui.Alt != 0
-	if hasAlt {
-		return false
-	}
+// appCommand holds the shared action and key for native menus, in-window
+// shortcuts, Ghostty and the command palette. The palette uses this order.
+type appCommand struct {
+	key      ui.Key
+	stroke   string
+	shift    bool
+	id       string
+	title    string
+	subtitle string
+	menu     string
+	icon     *ui.SVG
+	run      func(*Workbench)
+}
 
-	switch {
-	case key == ui.KeyK && !hasShift:
-		w.toggleCommandPalette()
-		return true
-	case key == ui.KeyJ && !hasShift:
-		w.jumpToNextAttention()
-		return true
-	case (key == ui.KeyBackslash || key == ui.KeyPeriod) && !hasShift:
-		w.toggleInspector()
-		return true
-	case key == ui.KeyN && !hasShift:
-		w.openPlainTerminal("")
-		return true
-	case key == ui.KeyD && hasShift:
-		w.toggleToolbarPanel(sideTabDiff)
-		return true
-	case key == ui.KeyG && hasShift:
-		w.toggleGraphTab()
-		return true
-	case key == ui.KeyEnter && !hasShift:
-		return w.quickConfirmOnActiveTab()
-	case key == ui.KeyF && !hasShift:
-		w.toggleTerminalFind()
-		return true
-	case key == ui.KeyComma && !hasShift:
-		w.openWorkspaceProfiles()
-		return true
-	case key == ui.KeyR && !hasShift:
-		w.runAction(func(ctx context.Context) {
-			_ = w.RefreshAll(ctx)
-		})
-		return true
-	case !hasShift && key >= ui.Key1 && key <= ui.Key9:
-		w.selectRailTaskByIndex(int(key - ui.Key1))
-		return true
+var appCommands []appCommand
+
+func init() {
+	// Command handlers may attach a terminal that dispatches back into this table.
+	appCommands = []appCommand{
+		{
+			key: ui.KeyN, stroke: "N", id: "cmd-new-terminal", title: "新建终端",
+			icon: iconTerminal, run: func(w *Workbench) { w.openPlainTerminal("") },
+		},
+		{
+			id: "cmd-new-conversation", title: "新建对话…", subtitle: "选择目录和启动命令",
+			run: func(w *Workbench) { w.openConversationComposer("") },
+		},
+		{
+			key: ui.KeyComma, stroke: ",", id: "cmd-profiles", title: "设置", menu: "设置…",
+			subtitle: "管理 Agent 预设及授权", run: (*Workbench).openWorkspaceProfiles,
+		},
+		{
+			key: ui.KeyJ, stroke: "J", id: "cmd-jump-attn", title: "跳至下一个阻塞项",
+			subtitle: "定位最高优先级的待批权限 / 待澄清 / 待合入", run: (*Workbench).jumpToNextAttention,
+		},
+		{
+			key: ui.KeyBackslash, stroke: "\\", id: "cmd-toggle-inspector", title: "展开 / 收起侧栏",
+			subtitle: "在专注终端与协作审阅视图间切换（也支持 ⌘.）", run: (*Workbench).toggleInspector,
+		},
+		{
+			key: ui.KeyG, stroke: "G", shift: true, id: "cmd-toggle-graph",
+			title: "查看协作拓扑图", run: (*Workbench).toggleGraphTab,
+		},
+		{
+			id: "cmd-project-files", title: "浏览项目文件", icon: iconFolder,
+			run: func(w *Workbench) {
+				w.inspectorOverride[w.inspectorKey()] = true
+				w.sideTab = sideTabFiles
+				w.requestRedraw()
+			},
+		},
+		{
+			key: ui.KeyD, stroke: "D", shift: true, id: "cmd-toggle-diff",
+			title: "查看代码差异", run: func(w *Workbench) { w.toggleToolbarPanel(sideTabDiff) },
+		},
+		{
+			key: ui.KeyF, stroke: "F", id: "cmd-term-find", title: "在当前终端内搜索",
+			menu: "终端内搜索", subtitle: "查找终端滚动输出", run: (*Workbench).toggleTerminalFind,
+		},
+		{key: ui.KeyK, stroke: "K", title: "命令面板", run: (*Workbench).toggleCommandPalette},
+		{
+			key: ui.KeyR, stroke: "R", title: "刷新全部状态",
+			run: func(w *Workbench) {
+				w.runAction(func(ctx context.Context) { _ = w.RefreshAll(ctx) })
+			},
+		},
+	}
+}
+
+func appCommandByKey(key ui.Key) *appCommand {
+	for i := range appCommands {
+		if appCommands[i].key == key {
+			return &appCommands[i]
+		}
+	}
+	return nil
+}
+
+func (command appCommand) paletteEntry(w *Workbench) paletteEntry {
+	shortcut := ""
+	if command.key != ui.KeyUnknown {
+		shortcut = "⌘"
+		if command.shift {
+			shortcut += "⇧"
+		}
+		shortcut += command.stroke
+	}
+	return paletteEntry{
+		id: command.id, group: "命令", badge: "命令", shortcut: shortcut,
+		title: command.title, subtitle: command.subtitle, icon: command.icon,
+		run: func() { command.run(w) },
+	}
+}
+
+// A terminal must be allowed to handle Cmd+Enter when no action can confirm.
+func (w *Workbench) handleAppShortcut(mods ui.Modifiers, key ui.Key) bool {
+	if mods&ui.Cmd == 0 || mods&ui.Alt != 0 {
+		return false
+	}
+	shift := mods&ui.Shift != 0
+	if !shift {
+		switch {
+		case key == ui.KeyEnter:
+			return w.quickConfirmOnActiveTab()
+		case key >= ui.Key1 && key <= ui.Key9:
+			w.selectRailTaskByIndex(int(key - ui.Key1))
+			return true
+		case key == ui.KeyPeriod:
+			key = ui.KeyBackslash
+		}
+	}
+	if key != ui.KeyUnknown {
+		if command := appCommandByKey(key); command != nil && command.shift == shift {
+			command.run(w)
+			return true
+		}
 	}
 	return false
 }
@@ -317,11 +386,18 @@ func (w *Workbench) registerWindowShortcuts(c *ui.Context) {
 	register := func(mods ui.Modifiers, key ui.Key) {
 		c.OnWindowShortcut(mods, key, func() { w.handleAppShortcut(mods, key) })
 	}
-	for _, key := range []ui.Key{ui.KeyK, ui.KeyJ, ui.KeyBackslash, ui.KeyPeriod, ui.KeyN, ui.KeyEnter, ui.KeyF, ui.KeyComma, ui.KeyR} {
-		register(ui.Cmd, key)
+	for _, command := range appCommands {
+		if command.key == ui.KeyUnknown {
+			continue
+		}
+		mods := ui.Cmd
+		if command.shift {
+			mods |= ui.Shift
+		}
+		register(mods, command.key)
 	}
-	register(ui.Cmd|ui.Shift, ui.KeyD)
-	register(ui.Cmd|ui.Shift, ui.KeyG)
+	register(ui.Cmd, ui.KeyPeriod)
+	register(ui.Cmd, ui.KeyEnter)
 	for key := ui.Key1; key <= ui.Key9; key++ {
 		register(ui.Cmd, key)
 	}
@@ -388,7 +464,7 @@ func (w *Workbench) buildCommandPaletteEntries(query string) []paletteEntry {
 				sub += " · " + v.Branch
 			}
 			agentIcon := w.railEntryIcon(v)
-			vis := w.railEntryVisual(v)
+			vis := v.Visual
 			led := ledHollow
 			switch vis.Status {
 			case protocol.AgentTabError:
@@ -438,80 +514,12 @@ func (w *Workbench) buildCommandPaletteEntries(query string) []paletteEntry {
 		}
 	}
 
-	// 4. Built-in workbench commands.
-	cmds := []paletteEntry{
-		{
-			id:       "cmd-new-terminal",
-			group:    "命令",
-			badge:    "命令",
-			shortcut: "⌘N",
-			title:    "新建终端",
-			icon:     iconTerminal,
-			run:      func() { w.openPlainTerminal("") },
-		},
-		{
-			id:       "cmd-new-conversation",
-			group:    "命令",
-			badge:    "命令",
-			title:    "新建对话…",
-			subtitle: "选择目录和启动命令",
-			run:      func() { w.openConversationComposer("") },
-		},
-		{
-			id:       "cmd-profiles",
-			group:    "命令",
-			badge:    "命令",
-			shortcut: "⌘,",
-			title:    "设置",
-			subtitle: "管理 Agent 预设及授权",
-			run:      func() { w.openWorkspaceProfiles() },
-		},
-		{
-			id:       "cmd-jump-attn",
-			group:    "命令",
-			badge:    "命令",
-			shortcut: "⌘J",
-			title:    "跳至下一个阻塞项",
-			subtitle: "定位最高优先级的待批权限 / 待澄清 / 待合入",
-			run:      func() { w.jumpToNextAttention() },
-		},
-		{
-			id:       "cmd-toggle-inspector",
-			group:    "命令",
-			badge:    "命令",
-			shortcut: `⌘\`,
-			title:    "展开 / 收起侧栏",
-			subtitle: "在专注终端与协作审阅视图间切换（也支持 ⌘.）",
-			run:      func() { w.toggleInspector() },
-		},
-		{
-			id:       "cmd-toggle-graph",
-			group:    "命令",
-			badge:    "命令",
-			shortcut: "⌘⇧G",
-			title:    "查看协作拓扑图",
-			run:      func() { w.toggleGraphTab() },
-		},
-		{
-			id:    "cmd-project-files",
-			group: "命令",
-			badge: "命令",
-			title: "浏览项目文件",
-			icon:  iconFolder,
-			run: func() {
-				w.inspectorOverride[w.inspectorKey()] = true
-				w.sideTab = sideTabFiles
-				w.requestRedraw()
-			},
-		},
-		{
-			id:       "cmd-toggle-diff",
-			group:    "命令",
-			badge:    "命令",
-			shortcut: "⌘⇧D",
-			title:    "查看代码差异",
-			run:      func() { w.toggleToolbarPanel(sideTabDiff) },
-		},
+	// 4. Built-in workbench commands, then commands for the current view.
+	var cmds []paletteEntry
+	for _, command := range appCommands {
+		if command.id != "" && command.key != ui.KeyF {
+			cmds = append(cmds, command.paletteEntry(w))
+		}
 	}
 	if w.uiSnap != nil && !w.uiSnap.Task.Status.Terminal() {
 		snap := w.uiSnap
@@ -534,15 +542,7 @@ func (w *Workbench) buildCommandPaletteEntries(query string) []paletteEntry {
 		)
 	}
 	if w.uiTerm != nil && w.focusedWorkerID == "" {
-		cmds = append(cmds, paletteEntry{
-			id:       "cmd-term-find",
-			group:    "命令",
-			badge:    "命令",
-			shortcut: "⌘F",
-			title:    "在当前终端内搜索",
-			subtitle: "查找终端滚动输出",
-			run:      func() { w.toggleTerminalFind() },
-		})
+		cmds = append(cmds, appCommandByKey(ui.KeyF).paletteEntry(w))
 	}
 	for _, cmd := range cmds {
 		if matches(cmd.title, cmd.subtitle, cmd.badge, cmd.shortcut) {
@@ -746,12 +746,21 @@ func (w *Workbench) renderCommandPalette(c *ui.Context) {
 }
 
 func buildAppMenu(wb *Workbench, onOpenWindow func(), onQuit func()) *mygo.Menu {
-	shortcutItem := func(label, accelerator string, mods ui.Modifiers, key ui.Key) *mygo.MenuItem {
+	shortcutItem := func(key ui.Key) *mygo.MenuItem {
+		command := appCommandByKey(key)
+		label := command.menu
+		if label == "" {
+			label = command.title
+		}
+		accelerator := "CmdOrCtrl+"
+		if command.shift {
+			accelerator += "Shift+"
+		}
 		return &mygo.MenuItem{
-			Label: label, Accelerator: accelerator,
+			Label: label, Accelerator: accelerator + command.stroke,
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				onOpenWindow()
-				wb.handleAppShortcut(mods, key)
+				command.run(wb)
 			},
 		}
 	}
@@ -770,7 +779,7 @@ func buildAppMenu(wb *Workbench, onOpenWindow func(), onQuit func()) *mygo.Menu 
 					},
 				},
 				mygo.Separator(),
-				shortcutItem("设置…", "CmdOrCtrl+,", ui.Cmd, ui.KeyComma),
+				shortcutItem(ui.KeyComma),
 				mygo.Separator(),
 				{Role: mygo.RoleServices},
 				mygo.Separator(),
@@ -788,22 +797,22 @@ func buildAppMenu(wb *Workbench, onOpenWindow func(), onQuit func()) *mygo.Menu 
 		{
 			Label: "终端",
 			Submenu: []*mygo.MenuItem{
-				shortcutItem("新建终端", "CmdOrCtrl+N", ui.Cmd, ui.KeyN),
+				shortcutItem(ui.KeyN),
 				mygo.Separator(),
-				shortcutItem("命令面板", "CmdOrCtrl+K", ui.Cmd, ui.KeyK),
-				shortcutItem("跳至下一个阻塞项", "CmdOrCtrl+J", ui.Cmd, ui.KeyJ),
+				shortcutItem(ui.KeyK),
+				shortcutItem(ui.KeyJ),
 				mygo.Separator(),
-				shortcutItem("刷新全部状态", "CmdOrCtrl+R", ui.Cmd, ui.KeyR),
+				shortcutItem(ui.KeyR),
 			},
 		},
 		{Role: mygo.RoleEditMenu},
 		{
 			Label: "视图",
 			Submenu: []*mygo.MenuItem{
-				shortcutItem("展开 / 收起侧栏", "CmdOrCtrl+\\", ui.Cmd, ui.KeyBackslash),
-				shortcutItem("查看协作拓扑图", "CmdOrCtrl+Shift+G", ui.Cmd|ui.Shift, ui.KeyG),
-				shortcutItem("查看代码差异", "CmdOrCtrl+Shift+D", ui.Cmd|ui.Shift, ui.KeyD),
-				shortcutItem("终端内搜索", "CmdOrCtrl+F", ui.Cmd, ui.KeyF),
+				shortcutItem(ui.KeyBackslash),
+				shortcutItem(ui.KeyG),
+				shortcutItem(ui.KeyD),
+				shortcutItem(ui.KeyF),
 				mygo.Separator(),
 				{Role: mygo.RoleToggleFullScreen},
 			},

@@ -1,31 +1,18 @@
 package daemon
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
-	"io"
 	"os"
 	"path/filepath"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/a1yamino/swarx/internal/acp"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
+	"github.com/a1yamino/swarx/tests/fakepi"
 )
-
-type daemonPipeTransport struct {
-	stdin   io.WriteCloser
-	stdout  io.ReadCloser
-	closeFn func() error
-}
-
-func (p *daemonPipeTransport) Stdin() io.WriteCloser { return p.stdin }
-func (p *daemonPipeTransport) Stdout() io.ReadCloser { return p.stdout }
-func (p *daemonPipeTransport) Stderr() string        { return "" }
-func (p *daemonPipeTransport) Close() error          { return p.closeFn() }
 
 type piTurnObserved struct {
 	Model          string
@@ -42,177 +29,41 @@ func TestPiNativeDriverAuthorizationCatalogPolicyAndSwitch(t *testing.T) {
 	turnsCh := make(chan piTurnObserved, 8)
 	fakeHome := t.TempDir()
 	sshKey := filepath.Join(fakeHome, ".ssh", "id_rsa")
-	if err := os.MkdirAll(filepath.Dir(sshKey), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(sshKey, []byte("PRIVATE"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.MkdirAll(filepath.Dir(sshKey), 0o700))
+	testutil.NoError(t, os.WriteFile(sshKey, []byte("PRIVATE"), 0o600))
 
-	piDrv := acp.NewPiDriver(acp.WithPiTransportFactory(func(_ context.Context, spec acp.SessionSpec) (acp.Transport, error) {
-		n := opens.Add(1)
-		clientRead, serverWrite := io.Pipe()
-		serverRead, clientWrite := io.Pipe()
-
-		var bridgeNonce string
-		if cfgPath := spec.Env["SWARX_PI_BRIDGE_CONFIG"]; cfgPath != "" {
-			if raw, err := os.ReadFile(cfgPath); err == nil {
-				var cfg struct {
-					Nonce string `json:"nonce"`
-				}
-				_ = json.Unmarshal(raw, &cfg)
-				bridgeNonce = cfg.Nonce
-			}
-		}
-
-		var writeMu sync.Mutex
-		send := func(v any) {
-			data, _ := json.Marshal(v)
-			writeMu.Lock()
-			defer writeMu.Unlock()
-			_, _ = serverWrite.Write(append(data, '\n'))
-		}
-		uiRespCh := make(chan map[string]any, 4)
-
-		curProvider := "ollama"
-		curModel := "default-a"
-		curThinking := "medium"
-		sessID := "pi-sess-" + string(rune('0'+n))
-		sessFile := filepath.Join(spec.Env["SWARX_PI_SESSION_DIR"], sessID+".jsonl")
-
-		go func() {
-			defer serverWrite.Close()
-			if bridgeNonce != "" {
-				readyMsg, _ := json.Marshal(map[string]any{"kind": "swarx_pi_bridge_ready", "nonce": bridgeNonce})
-				send(map[string]any{
-					"type":       "extension_ui_request",
-					"id":         "ready-1",
-					"method":     "notify",
-					"message":    string(readyMsg),
-					"notifyType": "info",
-				})
-			}
-			r := bufio.NewReader(serverRead)
-			for {
-				line, err := r.ReadBytes('\n')
-				if len(line) > 0 {
-					var req map[string]any
-					if json.Unmarshal(line, &req) != nil {
-						continue
-					}
-					typ, _ := req["type"].(string)
-					id, _ := req["id"].(string)
-					if typ == "extension_ui_response" {
-						uiRespCh <- req
-						continue
-					}
-					switch typ {
-					case "get_state":
-						send(map[string]any{
-							"id":      id,
-							"type":    "response",
-							"command": "get_state",
-							"success": true,
-							"data": map[string]any{
-								"model":         map[string]any{"provider": curProvider, "id": curModel, "name": curProvider + "/" + curModel, "reasoning": true},
-								"thinkingLevel": curThinking,
-								"sessionId":     sessID,
-								"sessionFile":   sessFile,
-							},
-						})
-					case "get_available_models":
-						send(map[string]any{
-							"id":      id,
-							"type":    "response",
-							"command": "get_available_models",
-							"success": true,
-							"data": map[string]any{
-								"models": []map[string]any{
-									{"provider": "ollama", "id": "default-a", "name": "Default A", "reasoning": true},
-									{"provider": "dspool", "id": "deepseek-flash", "name": "DeepSeek Flash", "reasoning": true},
-								},
-							},
-						})
-					case "get_available_thinking_levels":
-						send(map[string]any{
-							"id":      id,
-							"type":    "response",
-							"command": "get_available_thinking_levels",
-							"success": true,
-							"data":    map[string]any{"levels": []string{"off", "minimal", "low", "medium", "high"}},
-						})
-					case "set_model":
-						curProvider, _ = req["provider"].(string)
-						curModel, _ = req["modelId"].(string)
-						send(map[string]any{"id": id, "type": "response", "command": "set_model", "success": true, "data": map[string]any{"provider": curProvider, "id": curModel}})
-					case "set_thinking_level":
-						curThinking, _ = req["level"].(string)
-						send(map[string]any{"id": id, "type": "response", "command": "set_thinking_level", "success": true})
-					case "prompt":
-						send(map[string]any{"id": id, "type": "response", "command": "prompt", "success": true, "data": map[string]any{"disposition": "started"}})
-						pModel := curProvider + "/" + curModel
-						pThink := curThinking
-						pProv := curProvider
-						go func() {
-							obs := piTurnObserved{
-								Model:    pModel,
-								Thinking: pThink,
-								ResumeID: spec.ResumeSessionID,
-							}
-							if bridgeNonce != "" && pProv == "dspool" {
-								// Trigger a hard-deny read of ~/.ssh/id_rsa through the permission bridge.
-								permPayload, _ := json.Marshal(map[string]any{
-									"nonce":      bridgeNonce,
-									"toolCallId": "tc-ssh",
-									"toolName":   "read",
-									"input":      map[string]any{"path": sshKey},
-									"cwd":        spec.Cwd,
-								})
-								send(map[string]any{
-									"type":    "extension_ui_request",
-									"id":      "perm-ssh",
-									"method":  "confirm",
-									"title":   "swarx_pi_perm",
-									"message": string(permPayload),
-								})
-								resp := <-uiRespCh
-								allowed, _ := resp["confirmed"].(bool)
-								obs.SSHReadAllowed = &allowed
-							}
-							turnsCh <- obs
-							send(map[string]any{
-								"type": "message_end",
-								"message": map[string]any{
-									"role":       "assistant",
-									"stopReason": "stop",
-									"content":    []map[string]any{{"type": "text", "text": "done"}},
-								},
-							})
-							send(map[string]any{"type": "agent_settled", "aborted": false})
-						}()
-					}
-				}
-				if err != nil {
-					return
-				}
-			}
-		}()
-
-		return &daemonPipeTransport{
-			stdin:  clientWrite,
-			stdout: clientRead,
-			closeFn: func() error {
-				_ = clientWrite.Close()
-				_ = serverWrite.Close()
-				return nil
+	piDrv := acp.NewPiDriver(acp.WithPiTransportFactory(func(ctx context.Context, spec acp.SessionSpec) (acp.Transport, error) {
+		sessID := "pi-sess-" + string(rune('0'+opens.Add(1)))
+		return (fakepi.Config{
+			InitialState: fakepi.State{
+				Model:    fakepi.Model{Provider: "ollama", ID: "default-a", Name: "ollama/default-a", Reasoning: true},
+				Thinking: "medium", SessionID: sessID,
+				SessionFile: filepath.Join(spec.Env["SWARX_PI_SESSION_DIR"], sessID+".jsonl"),
 			},
-		}, nil
+			Models: []fakepi.Model{
+				{Provider: "ollama", ID: "default-a", Name: "Default A", Reasoning: true},
+				{Provider: "dspool", ID: "deepseek-flash", Name: "DeepSeek Flash", Reasoning: true},
+			},
+			IgnoreCommands: []string{"abort"},
+			OnPrompt: func(turn fakepi.Turn) {
+				obs := piTurnObserved{
+					Model: turn.Model.Provider + "/" + turn.Model.ID, Thinking: turn.Thinking,
+					ResumeID: spec.ResumeSessionID,
+				}
+				if turn.Nonce != "" && turn.Model.Provider == "dspool" {
+					// Trigger a hard-deny read of ~/.ssh/id_rsa through the permission bridge.
+					turn.BridgePermission("perm-ssh", "tc-ssh", "read", spec.Cwd, map[string]any{"path": sshKey})
+					allowed, _ := turn.ReceiveUI()["confirmed"].(bool)
+					obs.SSHReadAllowed = &allowed
+				}
+				turnsCh <- obs
+				turn.Complete("done")
+			},
+		}).Open(ctx, spec)
 	}))
 
 	reg := acp.NewRegistry()
-	if err := reg.Register(piDrv); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, reg.Register(piDrv))
 
 	_, cli, repo := startTestDaemon(t, func(cfg *Config) {
 		cfg.Runtime = nil
@@ -228,9 +79,7 @@ func TestPiNativeDriverAuthorizationCatalogPolicyAndSwitch(t *testing.T) {
 		IncludeDetect: true,
 		IncludeModels: true,
 	})
-	if err != nil {
-		t.Fatalf("ListProfiles unauthorized: %v", err)
-	}
+	testutil.NoError(t, err, "ListProfiles unauthorized")
 	if opens.Load() != 0 {
 		t.Fatalf("unauthorized pi was executed %d times during ListProfiles", opens.Load())
 	}
@@ -251,9 +100,7 @@ func TestPiNativeDriverAuthorizationCatalogPolicyAndSwitch(t *testing.T) {
 		Goal:          "Verify native pi driver lifecycle",
 		LeadAgent:     "pi",
 	})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
+	testutil.NoError(t, err, "CreateTask")
 	if _, err := cli.SetApprovalMode(ctx, task.Task.ID, protocol.SetApprovalModeRequest{
 		Mode:      protocol.ApprovalAlwaysAllow,
 		UpdatedBy: protocol.MemberUser,
@@ -294,9 +141,7 @@ func TestPiNativeDriverAuthorizationCatalogPolicyAndSwitch(t *testing.T) {
 		IncludeDetect: true,
 		IncludeModels: true,
 	})
-	if err != nil {
-		t.Fatalf("ListProfiles authorized: %v", err)
-	}
+	testutil.NoError(t, err, "ListProfiles authorized")
 	var piCat *protocol.ModelCatalog
 	for i := range authList.Catalogs {
 		if authList.Catalogs[i].Agent == protocol.AgentPi {
@@ -326,9 +171,7 @@ func TestPiNativeDriverAuthorizationCatalogPolicyAndSwitch(t *testing.T) {
 		Thinking: "high",
 		Brief:    "do work",
 	})
-	if err != nil {
-		t.Fatalf("SpawnWorker pi-bee: %v", err)
-	}
+	testutil.NoError(t, err, "SpawnWorker pi-bee")
 	obs1 := <-turnsCh
 	if obs1.Model != "dspool/deepseek-flash" || obs1.Thinking != "high" {
 		t.Fatalf("expected dspool/deepseek-flash high, got %+v", obs1)
@@ -338,9 +181,7 @@ func TestPiNativeDriverAuthorizationCatalogPolicyAndSwitch(t *testing.T) {
 	}
 	// Verify permission audit recorded policy_auto deny.
 	permsResp, err := cli.ListPermissions(ctx, task.Task.ID, false)
-	if err != nil {
-		t.Fatalf("ListPermissions: %v", err)
-	}
+	testutil.NoError(t, err, "ListPermissions")
 	foundDenyAudit := false
 	for _, perm := range permsResp.Permissions {
 		if perm.WorkerID == spawned.Worker.ID && perm.Decision == protocol.DecisionDeny && perm.DecidedBy == protocol.DecidedByPolicyAuto {
@@ -357,9 +198,7 @@ func TestPiNativeDriverAuthorizationCatalogPolicyAndSwitch(t *testing.T) {
 		ProfileID: "pi-default",
 		Reason:    "revert to pi default",
 	})
-	if err != nil {
-		t.Fatalf("SwitchWorkerProfile pi-default: %v", err)
-	}
+	testutil.NoError(t, err, "SwitchWorkerProfile pi-default")
 	if switched.Handoff != "context_injection" {
 		t.Fatalf("expected fresh context_injection handoff when reverting to default, got %q", switched.Handoff)
 	}

@@ -37,17 +37,17 @@ func (c *Coordinator) IntegrationSnapshot(ctx context.Context, taskID, verifierI
 		if sub.Kind != protocol.PostSubmitVerify {
 			return protocol.PostMessageResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "covered post #%d is not a submit_verify", sub.Seq)
 		}
-		if metaString(sub.Metadata, "branch_name") != "" {
+		if sub.MetaString("branch_name") != "" {
 			return protocol.PostMessageResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "isolated submission #%d requires individual verification", sub.Seq)
 		}
-		worker, err := c.resolveTargetWorker(ctx, taskID, nonEmpty(metaString(sub.Metadata, "author_worker_id"), sub.AuthorID), "")
+		worker, err := c.resolveTargetWorker(ctx, taskID, nonEmpty(sub.MetaString("author_worker_id"), sub.AuthorID), "")
 		if err != nil {
 			return protocol.PostMessageResponse{}, err
 		}
 		if worker.ID == verifier.ID || worker.Role == protocol.RoleVerifier || !integrationWorkerUsesWorkspace(worker, root) {
 			return protocol.PostMessageResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "post #%d must be a submission from a writer in the shared workspace", sub.Seq)
 		}
-		inputs := metaStringSlice(sub.Metadata, "verify_paths")
+		inputs := sub.MetaStrings("verify_paths")
 		// "." is produced by the server for a whole-directory non-Git submission.
 		// Keep external inputs on the normal project-relative validation path.
 		if !isGit && slices.Equal(inputs, []string{"."}) {
@@ -175,7 +175,7 @@ func (c *Coordinator) reportIntegrationVerify(ctx context.Context, taskID string
 	if snapshot.Kind != protocol.PostIntegrationSnapshot {
 		return protocol.ReportVerifyResponse{}, protocol.Errorf(protocol.ErrInvalidArgument, "post #%d is not an integration snapshot", snapshot.Seq)
 	}
-	if metaString(snapshot.Metadata, "verifier_worker_id") != verifier.ID {
+	if snapshot.MetaString("verifier_worker_id") != verifier.ID {
 		return protocol.ReportVerifyResponse{}, protocol.Errorf(protocol.ErrForbidden, "integration snapshot #%d belongs to another verifier", snapshot.Seq)
 	}
 	if err := verifyIntegrationAnchor(ctx, root, isGit, snapshot); err != nil {
@@ -217,10 +217,10 @@ func integrationVerdictEvent(post protocol.BoardPost) protocol.WaitEvent {
 }
 
 func verifyIntegrationAnchor(ctx context.Context, root string, isGit bool, snapshot protocol.BoardPost) error {
-	if snapshot.RefSHA == "" || canonicalWorkspacePath(metaString(snapshot.Metadata, "worktree_path")) != canonicalWorkspacePath(root) {
+	if snapshot.RefSHA == "" || canonicalWorkspacePath(snapshot.MetaString("worktree_path")) != canonicalWorkspacePath(root) {
 		return protocol.NewError(protocol.ErrConflict, "integration verdict has no snapshot for the current workspace; run integration verification again")
 	}
-	actual, err := workspaceContentAnchor(ctx, root, isGit, metaStringSlice(snapshot.Metadata, "verify_paths"))
+	actual, err := workspaceContentAnchor(ctx, root, isGit, snapshot.MetaStrings("verify_paths"))
 	if err != nil {
 		return err
 	}
@@ -240,7 +240,7 @@ func (r integrationReview) resolves(sub unverifiedSubmit) bool {
 	if sub.Failed && keyForSubmission(sub.Post).assignment > 0 {
 		return false
 	}
-	return r.Verdict.Kind == protocol.PostVerifyPass && r.Snapshot.Seq > sub.VerdictSeq && metaString(sub.Post.Metadata, "branch_name") == "" &&
+	return r.Verdict.Kind == protocol.PostVerifyPass && r.Snapshot.Seq > sub.VerdictSeq && sub.Post.MetaString("branch_name") == "" &&
 		slices.Contains(metaSeqs(r.Snapshot.Metadata, "covered_submit_seqs"), sub.Post.Seq)
 }
 
@@ -274,7 +274,7 @@ func latestIntegrationReview(posts []protocol.BoardPost) integrationReview {
 		if p.Kind != protocol.PostVerifyPass && p.Kind != protocol.PostVerifyFail {
 			continue
 		}
-		if seq := metaInt64(p.Metadata, "integration_snapshot_seq"); seq > snapshotSeq {
+		if seq := p.MetaInt64("integration_snapshot_seq"); seq > snapshotSeq {
 			snapshotSeq = seq
 			review.Verdict = p
 		}

@@ -6,7 +6,9 @@ package profile
 
 import (
 	"fmt"
+	"maps"
 	"os/exec"
+	"slices"
 	"sort"
 	"strings"
 
@@ -100,12 +102,6 @@ var candidateOrder = []string{
 	protocol.AgentClaude,
 }
 
-// DriverFor returns the capability metadata for a known agent identifier.
-func DriverFor(agent string) (DriverCapability, bool) {
-	cap, ok := knownDrivers[normalizeAgent(agent)]
-	return cap, ok
-}
-
 func normalizeAgent(agent string) string {
 	a := strings.ToLower(strings.TrimSpace(agent))
 	switch a {
@@ -164,6 +160,17 @@ func Resolve(opts ResolveOptions) (*ResolvedSet, error) {
 	}
 
 	defined := make(map[string]Profile)
+	load := func(path, source string) (FileConfig, error) {
+		cfg, err := LoadFile(path)
+		if err != nil {
+			return FileConfig{}, fmt.Errorf("load %s profiles %q: %w", source, path, err)
+		}
+		for id, p := range cfg.Profiles {
+			p.ID, p.Agent, p.Source = id, normalizeAgent(p.Agent), source
+			defined[id] = p
+		}
+		return cfg, nil
+	}
 
 	// 1) Load Layer 1: Global ~/.config/swarx/profiles.yaml
 	if !opts.DisableGlobal {
@@ -175,15 +182,8 @@ func Resolve(opts ResolveOptions) (*ResolvedSet, error) {
 				return nil, err
 			}
 		}
-		gCfg, err := LoadFile(globalPath)
-		if err != nil {
-			return nil, fmt.Errorf("load global profiles %q: %w", globalPath, err)
-		}
-		for id, p := range gCfg.Profiles {
-			p.ID = id
-			p.Agent = normalizeAgent(p.Agent)
-			p.Source = "global"
-			defined[id] = p
+		if _, err := load(globalPath, "global"); err != nil {
+			return nil, err
 		}
 	}
 
@@ -194,15 +194,9 @@ func Resolve(opts ResolveOptions) (*ResolvedSet, error) {
 		repoPath = RepoConfigPath(opts.RepoRoot)
 	}
 	if repoPath != "" {
-		rCfg, err := LoadFile(repoPath)
+		rCfg, err := load(repoPath, "repo")
 		if err != nil {
-			return nil, fmt.Errorf("load repo profiles %q: %w", repoPath, err)
-		}
-		for id, p := range rCfg.Profiles {
-			p.ID = id
-			p.Agent = normalizeAgent(p.Agent)
-			p.Source = "repo"
-			defined[id] = p
+			return nil, err
 		}
 		repoAllow = normalizeIDList(rCfg.AllowProfiles)
 	}
@@ -216,16 +210,7 @@ func Resolve(opts ResolveOptions) (*ResolvedSet, error) {
 	if lead := normalizeAgent(opts.LeadAgent); lead != "" && lead != "shell" && lead != "终端" && !strings.ContainsAny(lead, " \t") {
 		if _, explicitSelf := defined["self"]; !explicitSelf {
 			spec, known := knownDrivers[lead]
-			allowSelf := !known || spec.DefaultCatalog
-			if !allowSelf {
-				for _, p := range defined {
-					if p.Agent == lead && p.Source != "synthesized" {
-						allowSelf = true
-						break
-					}
-				}
-			}
-			if allowSelf {
+			if !known || spec.DefaultCatalog || hasAgent(defined, lead, true) {
 				defined["self"] = Profile{
 					ID:      "self",
 					Agent:   lead,
@@ -236,120 +221,57 @@ func Resolve(opts ResolveOptions) (*ResolvedSet, error) {
 		}
 	}
 
-	// Narrow Layer 1+2 by repo allow_profiles (if specified).
-	effective := make(map[string]Profile, len(defined))
-	if len(repoAllow) > 0 {
-		allowSet := toSet(repoAllow)
-		for id, p := range defined {
-			if allowSet[id] {
-				effective[id] = p
-			}
-		}
-	} else {
-		for id, p := range defined {
-			effective[id] = p
-		}
-	}
-
-	// 4) Layer 3: Task allowlist narrowing (can only narrow, never widen).
 	taskAllow := normalizeIDList(opts.TaskAllowlist)
-	if len(taskAllow) > 0 {
-		taskSet := toSet(taskAllow)
-		narrowed := make(map[string]Profile, len(effective))
-		for id, p := range effective {
-			if taskSet[id] {
-				narrowed[id] = p
-			}
-		}
-		effective = narrowed
-	}
-
-	// If narrowing excluded every explicit profile for an opt-in driver
-	// (DefaultCatalog=false), remove any synthesized `self` for that driver so
-	// Profiles and AgentAuthorized stay strictly aligned.
-	if selfProf, ok := effective["self"]; ok && selfProf.Source == "synthesized" {
-		if spec, known := knownDrivers[selfProf.Agent]; known && !spec.DefaultCatalog {
-			hasExplicit := false
-			for _, p := range effective {
-				if p.Agent == selfProf.Agent && p.Source != "synthesized" {
-					hasExplicit = true
-					break
-				}
-			}
-			if !hasExplicit {
-				delete(effective, "self")
-			}
+	effective := maps.Clone(defined)
+	for _, allow := range [][]string{repoAllow, taskAllow} {
+		if len(allow) > 0 {
+			allowed := toSet(allow)
+			maps.DeleteFunc(effective, func(id string, _ Profile) bool { return !allowed[id] })
 		}
 	}
 
-	// Compute authorized agents so candidate discovery accurately flags which
-	// installed CLIs are authorized vs unauthorized. A synthesized `self`
-	// profile does not authorize non-default drivers such as `pi` or `claude`.
-	authAgents := make(map[string]bool)
-	for _, p := range effective {
-		if p.Agent == "" {
-			continue
-		}
-		if p.Source == "synthesized" && !knownDrivers[p.Agent].DefaultCatalog {
-			continue
-		}
-		authAgents[p.Agent] = true
-	}
-
-	if len(repoAllow) == 0 && len(taskAllow) == 0 {
-		for agent, spec := range knownDrivers {
-			if spec.DefaultCatalog {
-				authAgents[agent] = true
-			}
+	// A synthesized profile for an opt-in driver needs an explicit profile
+	// that survived both allowlists.
+	if p := effective["self"]; p.Source == "synthesized" {
+		if spec, known := knownDrivers[p.Agent]; known && !spec.DefaultCatalog && !hasAgent(effective, p.Agent, true) {
+			delete(effective, "self")
 		}
 	}
-	candidates := DetectCandidates(lookPath, authAgents)
-	views := buildProfileViews(effective, lookPath)
 
-	return &ResolvedSet{
-		Profiles:      views,
+	resolved := &ResolvedSet{
 		ByID:          effective,
 		AllDefined:    defined,
-		Candidates:    candidates,
 		RepoAllowlist: repoAllow,
 		TaskAllowlist: taskAllow,
 		lookPath:      lookPath,
-	}, nil
+	}
+	authorized := make(map[string]bool, len(knownDrivers))
+	for agent := range knownDrivers {
+		authorized[agent] = resolved.AgentAuthorized(agent)
+	}
+	resolved.Candidates = DetectCandidates(lookPath, authorized)
+	resolved.Profiles = buildProfileViews(effective, lookPath)
+	return resolved, nil
 }
 
-// AgentAuthorized reports whether the resolved profile set authorizes running
-// the given agent driver. DefaultCatalog drivers (`agy`, `codex`) are authorized
-// unless narrowed out of ByID; opt-in drivers (`pi`, `claude`) require an
-// explicit non-synthesized profile in ByID.
-func (r *ResolvedSet) AgentAuthorized(agent string) bool {
-	norm := normalizeAgent(agent)
-	spec, known := knownDrivers[norm]
-	if !known {
-		for _, p := range r.ByID {
-			if p.Agent == norm {
-				return true
-			}
-		}
-		return false
-	}
-	if spec.DefaultCatalog {
-		restricted := len(r.RepoAllowlist) > 0 || len(r.TaskAllowlist) > 0
-		if !restricted {
-			return true
-		}
-		for _, p := range r.ByID {
-			if p.Agent == norm {
-				return true
-			}
-		}
-		return false
-	}
-	for _, p := range r.ByID {
-		if p.Agent == norm && p.Source != "synthesized" {
+func hasAgent(profiles map[string]Profile, agent string, explicit bool) bool {
+	for _, p := range profiles {
+		if p.Agent == agent && (!explicit || p.Source != "synthesized") {
 			return true
 		}
 	}
 	return false
+}
+
+// AgentAuthorized reports whether the resolved profile set authorizes running
+// the driver. Opt-in drivers require an explicit profile within the allowlists.
+func (r *ResolvedSet) AgentAuthorized(agent string) bool {
+	norm := normalizeAgent(agent)
+	spec, known := knownDrivers[norm]
+	if spec.DefaultCatalog && len(r.RepoAllowlist) == 0 && len(r.TaskAllowlist) == 0 {
+		return true
+	}
+	return hasAgent(r.ByID, norm, known && !spec.DefaultCatalog)
 }
 
 // CatalogDriverAllowed enforces runtime driver authorization and both allowlists
@@ -418,139 +340,73 @@ func (r *ResolvedSet) Validate() protocol.ValidateProfilesResponse {
 	}
 
 	var issues []protocol.ProfileIssue
-	hasError := false
-
-	// Check repo/task allowlist references to undefined profiles.
+	report := func(id, severity, code, message string) {
+		issues = append(issues, protocol.ProfileIssue{ProfileID: id, Severity: severity, Code: code, Message: message})
+	}
 	for _, id := range r.RepoAllowlist {
 		if _, ok := r.AllDefined[id]; !ok {
-			issues = append(issues, protocol.ProfileIssue{
-				ProfileID: id,
-				Severity:  "warning",
-				Code:      "allowlist_unknown_profile",
-				Message:   fmt.Sprintf("repo allow_profiles references undefined profile %q", id),
-			})
+			report(id, "warning", "allowlist_unknown_profile", fmt.Sprintf("repo allow_profiles references undefined profile %q", id))
 		}
 	}
 	for _, id := range r.TaskAllowlist {
 		if _, ok := r.AllDefined[id]; !ok {
-			issues = append(issues, protocol.ProfileIssue{
-				ProfileID: id,
-				Severity:  "warning",
-				Code:      "task_allowlist_unknown_profile",
-				Message:   fmt.Sprintf("task allowlist references undefined profile %q", id),
-			})
+			report(id, "warning", "task_allowlist_unknown_profile", fmt.Sprintf("task allowlist references undefined profile %q", id))
 		}
 	}
 
-	ids := sortedProfileIDs(r.ByID)
-	for _, id := range ids {
+	for _, id := range sortedProfileIDs(r.ByID) {
 		p := r.ByID[id]
 		if strings.TrimSpace(p.Agent) == "" {
-			hasError = true
-			issues = append(issues, protocol.ProfileIssue{
-				ProfileID: id,
-				Severity:  "error",
-				Code:      "missing_agent",
-				Message:   fmt.Sprintf("profile %q must specify a non-empty agent", id),
-			})
+			report(id, "error", "missing_agent", fmt.Sprintf("profile %q must specify a non-empty agent", id))
 			continue
 		}
 
-		// Validate fallback target and cycle detection.
 		if p.Fallback != "" {
-			if p.Fallback == id {
-				hasError = true
-				issues = append(issues, protocol.ProfileIssue{
-					ProfileID: id,
-					Severity:  "error",
-					Code:      "fallback_self_loop",
-					Message:   fmt.Sprintf("profile %q cannot reference itself as fallback", id),
-				})
-			} else if _, ok := r.ByID[p.Fallback]; !ok {
-				hasError = true
-				issues = append(issues, protocol.ProfileIssue{
-					ProfileID: id,
-					Severity:  "error",
-					Code:      "invalid_fallback",
-					Message:   fmt.Sprintf("profile %q fallback %q is not an authorized profile", id, p.Fallback),
-				})
-			} else if hasFallbackCycle(r.ByID, id) {
-				hasError = true
-				issues = append(issues, protocol.ProfileIssue{
-					ProfileID: id,
-					Severity:  "error",
-					Code:      "fallback_cycle",
-					Message:   fmt.Sprintf("profile %q fallback chain contains a cycle", id),
-				})
+			_, allowed := r.ByID[p.Fallback]
+			switch {
+			case p.Fallback == id:
+				report(id, "error", "fallback_self_loop", fmt.Sprintf("profile %q cannot reference itself as fallback", id))
+			case !allowed:
+				report(id, "error", "invalid_fallback", fmt.Sprintf("profile %q fallback %q is not an authorized profile", id, p.Fallback))
+			case hasFallbackCycle(r.ByID, id):
+				report(id, "error", "fallback_cycle", fmt.Sprintf("profile %q fallback chain contains a cycle", id))
 			}
 		}
 
 		spec, known := knownDrivers[p.Agent]
+		thinking := strings.ToLower(strings.TrimSpace(p.Thinking))
 		if !known {
-			// Custom / unknown agent: check binary directly via LookPath and warn on thinking.
 			if _, err := lookPath(p.Agent); err != nil {
-				hasError = true
-				issues = append(issues, protocol.ProfileIssue{
-					ProfileID: id,
-					Severity:  "error",
-					Code:      "driver_unavailable",
-					Message:   fmt.Sprintf("profile %q references unknown agent %q not found in PATH", id, p.Agent),
-				})
+				report(id, "error", "driver_unavailable", fmt.Sprintf("profile %q references unknown agent %q not found in PATH", id, p.Agent))
 			}
-			if strings.TrimSpace(p.Thinking) != "" {
-				issues = append(issues, protocol.ProfileIssue{
-					ProfileID: id,
-					Severity:  "warning",
-					Code:      "thinking_unsupported",
-					Message:   fmt.Sprintf("profile %q sets thinking=%q, but driver %q does not declare thinking support", id, p.Thinking, p.Agent),
-				})
+			if thinking != "" {
+				report(id, "warning", "thinking_unsupported", fmt.Sprintf("profile %q sets thinking=%q, but driver %q does not declare thinking support", id, p.Thinking, p.Agent))
 			}
 			continue
 		}
 
 		avail, _, viaFallback, _ := probeDriver(spec, lookPath)
 		if !avail {
-			hasError = true
 			msg := fmt.Sprintf("driver %q (%s) not found in PATH", p.Agent, spec.ACPBinary)
 			if spec.FallbackBinary != "" {
 				msg = fmt.Sprintf("driver %q (%s) and fallback (%s) not found in PATH", p.Agent, spec.ACPBinary, spec.FallbackBinary)
 			}
-			issues = append(issues, protocol.ProfileIssue{
-				ProfileID: id,
-				Severity:  "error",
-				Code:      "driver_unavailable",
-				Message:   msg,
-			})
+			report(id, "error", "driver_unavailable", msg)
 		} else if viaFallback {
-			issues = append(issues, protocol.ProfileIssue{
-				ProfileID: id,
-				Severity:  "warning",
-				Code:      "driver_npx_fallback",
-				Message:   fmt.Sprintf("%s not found in PATH; will fall back to `%s %s` (slower cold start)", spec.ACPBinary, spec.FallbackBinary, strings.Join(spec.FallbackArgs, " ")),
-			})
+			report(id, "warning", "driver_npx_fallback", fmt.Sprintf("%s not found in PATH; will fall back to `%s %s` (slower cold start)", spec.ACPBinary, spec.FallbackBinary, strings.Join(spec.FallbackArgs, " ")))
 		}
 
-		if thinking := strings.ToLower(strings.TrimSpace(p.Thinking)); thinking != "" {
+		if thinking != "" {
 			if !spec.SupportsThinking {
-				issues = append(issues, protocol.ProfileIssue{
-					ProfileID: id,
-					Severity:  "warning",
-					Code:      "thinking_unsupported",
-					Message:   fmt.Sprintf("profile %q sets thinking=%q, which is not supported by driver %q and will be ignored", id, p.Thinking, p.Agent),
-				})
+				report(id, "warning", "thinking_unsupported", fmt.Sprintf("profile %q sets thinking=%q, which is not supported by driver %q and will be ignored", id, p.Thinking, p.Agent))
 			} else if len(spec.ThinkingLevels) > 0 && !spec.ThinkingLevels[thinking] {
-				issues = append(issues, protocol.ProfileIssue{
-					ProfileID: id,
-					Severity:  "warning",
-					Code:      "thinking_unknown_level",
-					Message:   fmt.Sprintf("profile %q sets unrecognized thinking level %q for driver %q", id, p.Thinking, p.Agent),
-				})
+				report(id, "warning", "thinking_unknown_level", fmt.Sprintf("profile %q sets unrecognized thinking level %q for driver %q", id, p.Thinking, p.Agent))
 			}
 		}
 	}
 
 	return protocol.ValidateProfilesResponse{
-		Valid:    !hasError,
+		Valid:    !slices.ContainsFunc(issues, func(issue protocol.ProfileIssue) bool { return issue.Severity == "error" }),
 		Profiles: buildProfileViews(r.ByID, lookPath),
 		Issues:   issues,
 	}

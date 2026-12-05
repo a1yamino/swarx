@@ -13,6 +13,7 @@ import (
 
 	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 	"github.com/a1yamino/swarx/tests/fakeacp"
 )
 
@@ -35,9 +36,7 @@ func TestE2EAssignmentRouting(t *testing.T) {
 		},
 	})
 	reviewRoot, err := filepath.EvalSymlinks(rig.repoDir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	lead := rig.newLeadMCP()
 	defer lead.close()
 
@@ -49,11 +48,7 @@ func TestE2EAssignmentRouting(t *testing.T) {
 	id := created.Task.ID
 	spawn := func(name string, role protocol.WorkerRole, mode protocol.WorktreeMode) protocol.Worker {
 		t.Helper()
-		var resp protocol.SpawnWorkerResponse
-		lead.callTool("swarm_spawn", map[string]any{
-			"task_id": id, "name": name, "role": role, "profile_id": "self", "brief": "Initial context", "worktree": mode,
-		}, &resp)
-		return resp.Worker
+		return lead.spawn(id, e2eAssignment{name: name, role: role, brief: "Initial context", worktree: mode}).Worker
 	}
 	alice := spawn("alice", protocol.RoleFixer, protocol.WorktreeOff)
 	bob := spawn("bob", protocol.RoleVerifier, protocol.WorktreeOff)
@@ -61,11 +56,7 @@ func TestE2EAssignmentRouting(t *testing.T) {
 	if alice.WorktreePath != bob.WorktreePath || isolated.WorktreePath == alice.WorktreePath {
 		t.Fatalf("expected one shared worktree and one independent worktree: alice=%q bob=%q isolated=%q", alice.WorktreePath, bob.WorktreePath, isolated.WorktreePath)
 	}
-	waitUntilE2E(t, 5*time.Second, "all workers are idle", func() bool {
-		snap, err := rig.cli.GetTask(ctx, id)
-		return err == nil && workerStatusByID(snap.Workers, alice.ID) == protocol.WorkerIdle &&
-			workerStatusByID(snap.Workers, bob.ID) == protocol.WorkerIdle && workerStatusByID(snap.Workers, isolated.ID) == protocol.WorkerIdle
-	})
+	rig.waitForIdle(ctx, id, "all workers are idle", alice.ID, bob.ID, isolated.ID)
 
 	token, ok := rig.srv.Coordinator().WorkerToken(alice.ID)
 	if !ok {
@@ -73,8 +64,7 @@ func TestE2EAssignmentRouting(t *testing.T) {
 	}
 	worker := client.New(client.Options{SocketPath: rig.sockPath, DisableAutoStart: true, WorkerID: alice.ID, WorkerToken: token})
 	defer worker.Close()
-	var note protocol.PostMessageResponse
-	lead.callTool("swarm_post", map[string]any{"task_id": id, "body": "For the board @alice and @bob"}, &note)
+	note := lead.postToBoard(id, "For the board @alice and @bob")
 	if note.Post.Kind != protocol.PostProgress || len(note.Post.Recipients) != 0 {
 		t.Fatalf("ordinary note changed behavior: %+v", note.Post)
 	}

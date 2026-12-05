@@ -236,7 +236,6 @@ type Workbench struct {
 	sideTab              int
 	prevSideTab          int
 	sideTabDir           float32
-	alwaysAllow          bool
 	focusedWorkerID      string
 
 	graphLayout       graphLayoutCache
@@ -309,7 +308,6 @@ type Workbench struct {
 
 	uiRailCacheVer               uint64
 	uiRailCacheReady             bool
-	uiSyncedVer                  uint64
 	railBuildCount               uint64
 	uiConnected                  bool
 	uiTerminalRetentionSupported bool
@@ -923,11 +921,7 @@ func (w *Workbench) HandleStreamEvent(ctx context.Context, ev protocol.StreamEve
 			w.store.bump()
 			w.mu.Unlock()
 			if tab.ActiveTaskID != "" {
-				go func(taskID string) {
-					rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-					defer cancel()
-					_ = w.RefreshTask(rctx, taskID)
-				}(tab.ActiveTaskID)
+				w.refreshStreamTask(ctx, tab.ActiveTaskID)
 			}
 			if needsAttach {
 				w.runAction(func(ctx context.Context) {
@@ -1012,11 +1006,7 @@ func (w *Workbench) HandleStreamEvent(ctx context.Context, ev protocol.StreamEve
 			w.requestRedraw()
 		}
 		if ev.TaskID != "" {
-			go func() {
-				rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				defer cancel()
-				_ = w.RefreshTask(rctx, ev.TaskID)
-			}()
+			w.refreshStreamTask(ctx, ev.TaskID)
 		}
 	case protocol.StreamWaitEvent:
 		var we protocol.WaitEvent
@@ -1067,11 +1057,7 @@ func (w *Workbench) HandleStreamEvent(ctx context.Context, ev protocol.StreamEve
 			)
 		}
 		if ev.TaskID != "" {
-			go func() {
-				rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				defer cancel()
-				_ = w.RefreshTask(rctx, ev.TaskID)
-			}()
+			w.refreshStreamTask(ctx, ev.TaskID)
 		}
 	default:
 		go func() {
@@ -1084,6 +1070,14 @@ func (w *Workbench) HandleStreamEvent(ctx context.Context, ev protocol.StreamEve
 			}
 		}()
 	}
+}
+
+func (w *Workbench) refreshStreamTask(ctx context.Context, taskID string) {
+	go func() {
+		rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		_ = w.RefreshTask(rctx, taskID)
+	}()
 }
 
 func (w *Workbench) notifyWaitEvent(we protocol.WaitEvent) {
@@ -1214,30 +1208,22 @@ func (w *Workbench) syncUIState() {
 		var attnQueue []AttentionItem
 		seenTaskAttn := make(map[string]bool, len(w.uiTasks))
 		recentDirs := make([]string, 0, 3)
-		seenDirs := make(map[string]struct{})
 		recordRecentDir := func(dir string) {
 			root := strings.TrimSpace(dir)
-			if root == "" || len(recentDirs) >= 3 {
-				return
-			}
-			if _, ok := seenDirs[root]; !ok {
-				seenDirs[root] = struct{}{}
+			if root != "" && len(recentDirs) < 3 && !slices.Contains(recentDirs, root) {
 				recentDirs = append(recentDirs, root)
 			}
 		}
 
 		buildTaskMeta := func(task protocol.Task) (snapPtr *protocol.TaskSnapshot, inbox protocol.InboxResponse, branch string, attn *AttentionItem, ws protocol.Workspace) {
 			if s, ok := w.store.snapshots[task.ID]; ok {
-				sCopy := s
-				sCopy.Workers = slices.Clone(s.Workers)
-				sCopy.PendingPermissions = slices.Clone(s.PendingPermissions)
-				snapPtr = &sCopy
+				snapPtr = &s
 				recordRecentDir(s.Workspace.RootPath)
 			}
 			inbox = w.store.inboxes[task.ID]
 			board := w.store.boards[task.ID]
 			diffs := w.store.diffs[task.ID]
-			_, branch = TaskWorkspaceEnv(task, snapPtr, diffs)
+			branch = taskBranch(snapPtr, diffs)
 			escSeq, escFlagged := w.store.escalations[task.ID]
 			attn = EvaluateTaskAttention(task, snapPtr, inbox, board, escFlagged, escSeq)
 			if attn != nil && !seenTaskAttn[task.ID] {
@@ -1254,99 +1240,78 @@ func (w *Workbench) syncUIState() {
 		resolvePTYAndActivity := func(tab *protocol.AgentTab, taskID string) (*protocol.PTYSession, *protocol.PTYActivity) {
 			var ptyPtr *protocol.PTYSession
 			if tab != nil {
+				session, ok := ptyByTabID[tab.ID]
 				if tab.PTYSessionID != "" {
-					if s, ok := ptyBySessionID[tab.PTYSessionID]; ok {
-						sCopy := s
-						ptyPtr = &sCopy
-					}
-				} else {
-					if s, ok := ptyByTabID[tab.ID]; ok {
-						sCopy := s
-						ptyPtr = &sCopy
-					}
+					session, ok = ptyBySessionID[tab.PTYSessionID]
+				}
+				if ok {
+					ptyPtr = &session
 				}
 			}
 			if ptyPtr == nil && taskID != "" {
-				if s, ok := ptyByTaskID[taskID]; ok && (tab == nil || legacyTaskTerminalForTab(tab, s)) {
-					sCopy := s
-					ptyPtr = &sCopy
+				if session, ok := ptyByTaskID[taskID]; ok && (tab == nil || legacyTaskTerminalForTab(tab, session)) {
+					ptyPtr = &session
 				}
 			}
 			if ptyPtr == nil {
 				return nil, nil
 			}
-			var actPtr *protocol.PTYActivity
 			if act, ok := w.store.ptyActivities[ptyPtr.ID]; ok {
-				actCopy := act
-				actPtr = &actCopy
-			} else if ptyPtr.Activity != nil {
-				actCopy := *ptyPtr.Activity
-				actPtr = &actCopy
+				return ptyPtr, &act
 			}
-			return ptyPtr, actPtr
+			return ptyPtr, ptyPtr.Activity
+		}
+
+		buildRailRow := func(tab *protocol.AgentTab, task protocol.Task) railTaskVM {
+			var ws protocol.Workspace
+			var wsPath, branch string
+			var snap *protocol.TaskSnapshot
+			var inbox *protocol.InboxResponse
+			var attention *AttentionItem
+			if tab != nil {
+				ws = workspacesByID[tab.WorkspaceID]
+				wsPath = ws.RootPath
+				if wsPath == "" {
+					wsPath = strings.TrimSpace(tab.Cwd)
+				}
+				recordRecentDir(wsPath)
+			}
+			if task.ID != "" {
+				taskSnap, taskInbox, taskBranch, taskAttention, taskWS := buildTaskMeta(task)
+				snap, inbox, branch, attention = taskSnap, &taskInbox, taskBranch, taskAttention
+				if tab == nil || (ws.RootPath == "" && (tab.WorkspaceID == "" || tab.WorkspaceID == task.WorkspaceID)) {
+					ws.ProjectPath = taskWS.ProjectPath
+				}
+				if wsPath == "" {
+					wsPath = taskWS.RootPath
+				}
+			}
+			pty, activity := resolvePTYAndActivity(tab, task.ID)
+			return railTaskVM{
+				Tab:                tab,
+				Task:               task,
+				WorkspacePath:      wsPath,
+				ProjectPath:        ws.ProjectPath,
+				Branch:             branch,
+				Attention:          attention,
+				Visual:             EvaluateAgentTabStatus(pty, activity, snap, inbox),
+				ForegroundProvider: liveForegroundProvider(pty, activity),
+			}
 		}
 
 		rail := make([]railTaskVM, 0, len(w.uiAgentTabs)+len(w.uiTasks))
 		tabRepresentedTasks := make(map[string]bool, len(w.uiAgentTabs))
 		for _, tab := range w.uiAgentTabs {
-			tabCopy := tab
-			var task protocol.Task
-			var snapPtr *protocol.TaskSnapshot
-			var inbox protocol.InboxResponse
-			var inboxPtr *protocol.InboxResponse
-			var branch string
-			var taskAttn *AttentionItem
-			ws := workspacesByID[tab.WorkspaceID]
-			wsPath := ws.RootPath
-			if wsPath == "" {
-				wsPath = strings.TrimSpace(tab.Cwd)
+			task := tasksByID[tab.ActiveTaskID]
+			if task.ID != "" {
+				tabRepresentedTasks[task.ID] = true
 			}
-			recordRecentDir(wsPath)
-			if tab.ActiveTaskID != "" {
-				if t, ok := tasksByID[tab.ActiveTaskID]; ok {
-					task = t
-					tabRepresentedTasks[t.ID] = true
-					var taskWS protocol.Workspace
-					snapPtr, inbox, branch, taskAttn, taskWS = buildTaskMeta(t)
-					inboxPtr = &inbox
-					if ws.RootPath == "" && (tab.WorkspaceID == "" || tab.WorkspaceID == task.WorkspaceID) {
-						ws.ProjectPath = taskWS.ProjectPath
-					}
-					if wsPath == "" {
-						wsPath = taskWS.RootPath
-					}
-				}
-			}
-			ptyPtr, actPtr := resolvePTYAndActivity(&tabCopy, task.ID)
-			vis := EvaluateAgentTabStatus(&tabCopy, ptyPtr, actPtr, snapPtr, inboxPtr)
-			rail = append(rail, railTaskVM{
-				Tab:                &tabCopy,
-				Task:               task,
-				WorkspacePath:      wsPath,
-				ProjectPath:        ws.ProjectPath,
-				Branch:             branch,
-				Attention:          taskAttn,
-				Visual:             vis,
-				ForegroundProvider: liveForegroundProvider(ptyPtr, actPtr),
-			})
+			rail = append(rail, buildRailRow(&tab, task))
 		}
-
 		for _, task := range w.uiTasks {
-			if tabRepresentedTasks[task.ID] {
-				continue
+			if !tabRepresentedTasks[task.ID] {
+				rail = append(rail, buildRailRow(nil, task))
 			}
-			snapPtr, inbox, branch, taskAttn, ws := buildTaskMeta(task)
-			ptyPtr, actPtr := resolvePTYAndActivity(nil, task.ID)
-			vis := EvaluateAgentTabStatus(nil, ptyPtr, actPtr, snapPtr, &inbox)
-			rail = append(rail, railTaskVM{
-				Task:               task,
-				WorkspacePath:      ws.RootPath,
-				ProjectPath:        ws.ProjectPath,
-				Branch:             branch,
-				Attention:          taskAttn,
-				Visual:             vis,
-				ForegroundProvider: liveForegroundProvider(ptyPtr, actPtr),
-			})
 		}
 
 		slices.SortStableFunc(attnQueue, compareAttentionItems)
@@ -1358,7 +1323,8 @@ func (w *Workbench) syncUIState() {
 		w.railBuildCount++
 	}
 
-	if w.uiTaskID != activeID || w.uiActiveTabID != activeTabID {
+	selectionChanged := w.uiTaskID != activeID || w.uiActiveTabID != activeTabID
+	if selectionChanged {
 		if w.uiTaskID != "" && w.uiTaskID != activeID &&
 			!slices.ContainsFunc(w.uiTasks, func(t protocol.Task) bool { return t.ID == w.uiTaskID && !t.Archived }) {
 			w.resetTaskView()
@@ -1371,7 +1337,7 @@ func (w *Workbench) syncUIState() {
 			}
 		}
 	}
-	if railDirty || w.uiSyncedVer != ver || w.uiTaskID != activeID || w.uiActiveTabID != activeTabID {
+	if railDirty || selectionChanged {
 		w.uiActiveTabID = activeTabID
 		w.uiTaskID = activeID
 		profiles, loaded := w.store.profiles[w.uiTaskID]
@@ -1382,36 +1348,27 @@ func (w *Workbench) syncUIState() {
 		}
 		w.uiProfilesLoaded, w.uiProfilesError = loaded, profiles.err
 
-		if w.uiTaskID != "" {
-			if snap, ok := w.store.snapshots[w.uiTaskID]; ok {
-				snapCopy := snap
-				snapCopy.Workers = slices.Clone(snap.Workers)
-				snapCopy.MemberCursors = slices.Clone(snap.MemberCursors)
-				snapCopy.WorkerStates = slices.Clone(snap.WorkerStates)
-				snapCopy.PendingPermissions = slices.Clone(snap.PendingPermissions)
-				w.uiSnap = &snapCopy
-				w.alwaysAllow = snapCopy.Task.LeadApprovalMode == protocol.ApprovalAlwaysAllow
-			} else {
-				w.uiSnap = nil
-				w.alwaysAllow = false
-			}
-			w.uiBoard = slices.Clone(w.store.boards[w.uiTaskID])
-			inbox := w.store.inboxes[w.uiTaskID]
-			inbox.UnreadPosts = slices.Clone(inbox.UnreadPosts)
-			inbox.PendingPermissions = slices.Clone(inbox.PendingPermissions)
-			inbox.WaitingMerge = slices.Clone(inbox.WaitingMerge)
-			w.uiInbox = inbox
-			w.uiDiffs = slices.Clone(w.store.diffs[w.uiTaskID])
-			w.uiActivities = slices.Clone(w.store.activities[w.uiTaskID])
-		} else {
-			w.uiSnap = nil
-			w.alwaysAllow = false
-			w.uiBoard = nil
+		w.uiSnap = nil
+		if activeID == "" {
+			w.uiBoard, w.uiDiffs, w.uiActivities = nil, nil, nil
 			w.uiInbox = protocol.InboxResponse{}
-			w.uiDiffs = nil
-			w.uiActivities = nil
+			return
 		}
-		w.uiSyncedVer = ver
+		if snap, ok := w.store.snapshots[activeID]; ok {
+			snap.Workers = slices.Clone(snap.Workers)
+			snap.MemberCursors = slices.Clone(snap.MemberCursors)
+			snap.WorkerStates = slices.Clone(snap.WorkerStates)
+			snap.PendingPermissions = slices.Clone(snap.PendingPermissions)
+			w.uiSnap = &snap
+		}
+		w.uiBoard = slices.Clone(w.store.boards[activeID])
+		inbox := w.store.inboxes[activeID]
+		inbox.UnreadPosts = slices.Clone(inbox.UnreadPosts)
+		inbox.PendingPermissions = slices.Clone(inbox.PendingPermissions)
+		inbox.WaitingMerge = slices.Clone(inbox.WaitingMerge)
+		w.uiInbox = inbox
+		w.uiDiffs = slices.Clone(w.store.diffs[activeID])
+		w.uiActivities = slices.Clone(w.store.activities[activeID])
 	}
 }
 
@@ -2076,51 +2033,6 @@ func (w *Workbench) railEntryIcon(vm railTaskVM) *ui.SVG {
 	return agentIconFor(agent)
 }
 
-func (w *Workbench) railEntryVisual(vm railTaskVM) AgentTabVisualState {
-	if vm.Visual.Status != "" {
-		return vm.Visual
-	}
-	var ptyPtr *protocol.PTYSession
-	var actPtr *protocol.PTYActivity
-	for i := range w.uiSessions {
-		s := w.uiSessions[i]
-		match := vm.Task.ID != "" && s.TaskID == vm.Task.ID
-		if vm.Tab != nil {
-			match = s.ID == vm.Tab.PTYSessionID || s.TabID == vm.Tab.ID || legacyTaskTerminalForTab(vm.Tab, s)
-		}
-		if match {
-			if ptyPtr == nil || (ptyPtr.Status != protocol.PTYRunning && s.Status == protocol.PTYRunning) {
-				sCopy := s
-				ptyPtr = &sCopy
-			}
-		}
-	}
-	var snapPtr *protocol.TaskSnapshot
-	var inboxPtr *protocol.InboxResponse
-	if vm.Task.ID != "" {
-		w.mu.Lock()
-		if s, ok := w.store.snapshots[vm.Task.ID]; ok {
-			sCopy := s
-			snapPtr = &sCopy
-		}
-		if inb, ok := w.store.inboxes[vm.Task.ID]; ok {
-			inbCopy := inb
-			inboxPtr = &inbCopy
-		}
-		if ptyPtr != nil {
-			if act, ok := w.store.ptyActivities[ptyPtr.ID]; ok {
-				actCopy := act
-				actPtr = &actCopy
-			} else if ptyPtr.Activity != nil {
-				actCopy := *ptyPtr.Activity
-				actPtr = &actCopy
-			}
-		}
-		w.mu.Unlock()
-	}
-	return EvaluateAgentTabStatus(vm.Tab, ptyPtr, actPtr, snapPtr, inboxPtr)
-}
-
 func (w *Workbench) renderLeftRail(c *ui.Context) {
 	t := c.Theme()
 	p := swarxPaletteOf(c)
@@ -2355,7 +2267,7 @@ func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm rail
 	}
 	selected := vm.isSelected(w)
 	agentIcon := w.railEntryIcon(vm)
-	vis := w.railEntryVisual(vm)
+	vis := vm.Visual
 	offlineIdle := vis.Status == protocol.AgentTabIdle && vis.Offline
 
 	ui.Row(c.Key("conversation-" + rowKey)).FillWidth().Gap(4).AlignItems(ui.Center).
@@ -2873,19 +2785,6 @@ func (w *Workbench) attachResolvedSessionLockedForTab(ctx context.Context, tab p
 	return w.attachResolvedSessionLocked(ctx, tab.ID, tab.ActiveTaskID, sessionID, true)
 }
 
-func workerLEDState(status protocol.WorkerStatus) swarxLEDState {
-	switch status {
-	case protocol.WorkerRunning, protocol.WorkerStarting:
-		return ledRunning
-	case protocol.WorkerWaitingPermission, protocol.WorkerWaitingClarification:
-		return ledAttention
-	case protocol.WorkerFailed, protocol.WorkerQuotaExhausted:
-		return ledRedline
-	default:
-		return ledHollow
-	}
-}
-
 func (w *Workbench) renderWorkerConsolePane(c *ui.Context, wk protocol.Worker) {
 	t := c.Theme()
 	p := swarxPaletteOf(c)
@@ -2926,7 +2825,7 @@ func (w *Workbench) renderWorkerConsolePane(c *ui.Context, wk protocol.Worker) {
 			ui.Row(c.Key("console-title-wrap")).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
 				ui.Icon(c, driverIcon).FontSize(13).TextColor(t.Text).Shrink(0)
 				ui.Text(c.Key("console-title"), "@"+wk.Name).FontSize(11.5).FontWeight(600).TextColor(t.Text).SingleLine()
-				swarxLED(c, p, workerLEDState(wk.Status))
+				swarxLED(c, p, workerPresentation[wk.Status].led)
 				swarxPill(c.Key("console-role"), workerRoleLabel(wk.Role), t.TextMuted, p.SurfaceSubtle)
 				if selection := wk.SelectionLabel(); selection != "" {
 					ui.Text(c.Key("console-profile"), selection).FontSize(10.5).TextColor(t.TextMuted).SingleLine()
@@ -2960,7 +2859,7 @@ func (w *Workbench) renderWorkerConsolePane(c *ui.Context, wk protocol.Worker) {
 					Background(p.SurfaceSubtle).Border(1, p.Hairline).Children(func() {
 					ui.Row(c.Key("console-meta-summary")).Gap(8).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
 						ui.Row(c.Key("console-state-dot")).Gap(5).AlignItems(ui.Center).Children(func() {
-							swarxLED(c, p, workerLEDState(wk.Status))
+							swarxLED(c, p, workerPresentation[wk.Status].led)
 							ui.Text(c, workerStatusLabel(wk.Status)).FontSize(11).FontWeight(500).TextColor(t.Text).SingleLine()
 						})
 						if scope := workerWorkspaceLabel(wk); scope != "" {
@@ -3193,10 +3092,6 @@ func (w *Workbench) removePendingPermissionLocal(taskID, permID string) {
 
 func (w *Workbench) pendingPermissions() []protocol.PermissionRequest {
 	return collectPendingPerms(w.uiSnap, w.uiInbox)
-}
-
-func (w *Workbench) clarificationPosts() []protocol.BoardPost {
-	return inboxClarificationPosts(w.uiInbox)
 }
 
 func shortSHA(sha string) string {

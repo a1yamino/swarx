@@ -596,73 +596,57 @@ func swarxSegmented(c *ui.Context, p swarxPalette, selected *int, matchKey any, 
 }
 
 func swarxSegmentedDisabled(c *ui.Context, p swarxPalette, selected *int, matchKey any, disabled bool, labels ...string) ui.Element {
-	t := c.Theme()
 	seg := ui.SegmentedBase(c, selected, len(labels))
-	if disabled {
-		seg.Track.Disabled(true)
-	}
-	seg.Track.AlignItems(ui.Stretch).
-		Padding(2).
-		Gap(2).
-		Radius(8).
-		Background(p.SurfaceSubtle).
-		Border(1, p.Hairline).
-		Shrink(0)
+	swarxSegmentTrack(seg.Track, p, 8).Disabled(disabled).AlignItems(ui.Stretch)
 	seg.Track.Children(func() {
 		for i, label := range labels {
 			s := seg.Segment(i)
 			active := *selected == i
-			hoverBg := ui.Transparent
-			fg := t.TextMuted
-			switch {
-			case active:
-				fg = p.ActiveSegmentFg
-			case s.Pressed():
-				hoverBg = t.SurfacePressed
-				fg = t.Text
-			case s.Hovered():
-				hoverBg = t.SurfaceHover
-				fg = t.Text
-			}
-			hoverBg = swarxAnimateColor(c, s, "sseg-bg", hoverBg)
-			fg = swarxAnimateColor(c, s, "sseg-fg", fg)
-			s.Padding(4, 10).
-				Radius(6).
-				Justify(ui.Center).
-				AlignItems(ui.Center).
-				Background(hoverBg).
-				Label(label)
-			if active {
-				s.ZIndex(-1)
-			}
-			swarxApplyPressScale(c, s)
+			s.Padding(4, 10).Justify(ui.Center).AlignItems(ui.Center).Label(label)
+			fg := swarxSegmentColors(c, s, p, active, "sseg", 6)
 			s.Children(func() {
+				weight := 500
 				if active {
-					shadowAlpha := float32(0.14)
-					if p.Dark {
-						shadowAlpha = 0.28
-					}
-					ui.Box(c.Key(fmt.Sprintf("seg-pill-%d", i))).
-						Absolute().Left(0).Top(0).Right(0).Bottom(0).
-						ZIndex(-1).
-						Radius(6).
-						Background(p.ActiveSegmentBg).
-						Shadow(0, 1, 4, 0, ui.RGBA(0, 0, 0, shadowAlpha)).
-						PassThrough().
-						Transition(ui.ElementTransition{
-							Animation: &swarxSpringSnap,
-							Match:     matchKey,
-						})
+					swarxSegmentIndicator(c.Key(fmt.Sprintf("seg-pill-%d", i)), p, 6, matchKey)
+					weight = 600
 				}
-				fw := 500
-				if active {
-					fw = 600
-				}
-				ui.Text(c, label).FontSize(11).FontWeight(fw).SingleLine().TextColor(fg)
+				ui.Text(c, label).FontSize(11).FontWeight(weight).SingleLine().TextColor(fg)
 			})
 		}
 	})
 	return seg.Track
+}
+
+func swarxSegmentTrack(track ui.Element, p swarxPalette, radius float32) ui.Element {
+	return track.Padding(2).Gap(2).Radius(radius).Background(p.SurfaceSubtle).Border(1, p.Hairline).Shrink(0)
+}
+
+func swarxSegmentColors(c *ui.Context, segment ui.Element, p swarxPalette, active bool, animKey string, radius float32) ui.Color {
+	t := c.Theme()
+	bg, fg := ui.Transparent, t.TextMuted
+	switch {
+	case active:
+		fg = p.ActiveSegmentFg
+		segment.ZIndex(-1)
+	case segment.Pressed():
+		bg, fg = t.SurfacePressed, t.Text
+	case segment.Hovered():
+		bg, fg = t.SurfaceHover, t.Text
+	}
+	segment.Radius(radius).Background(swarxAnimateColor(c, segment, animKey+"-bg", bg))
+	swarxApplyPressScale(c, segment)
+	return swarxAnimateColor(c, segment, animKey+"-fg", fg)
+}
+
+func swarxSegmentIndicator(c *ui.Context, p swarxPalette, radius float32, matchKey any) {
+	shadowAlpha := float32(0.14)
+	if p.Dark {
+		shadowAlpha = 0.28
+	}
+	ui.Box(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).ZIndex(-1).
+		Radius(radius).Background(p.ActiveSegmentBg).
+		Shadow(0, 1, 4, 0, ui.RGBA(0, 0, 0, shadowAlpha)).PassThrough().
+		Transition(ui.ElementTransition{Animation: &swarxSpringSnap, Match: matchKey})
 }
 
 func swarxKeycap(c *ui.Context, p swarxPalette, text string) ui.Element {

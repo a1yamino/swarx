@@ -13,8 +13,7 @@ import (
 )
 
 func (s *Server) handleConversationArchive(w http.ResponseWriter, r *http.Request, taskID string) {
-	if r.Method != http.MethodPut {
-		writeMethodNotAllowed(w, http.MethodPut)
+	if !requireMethod(w, r, http.MethodPut) {
 		return
 	}
 	if err := s.requireConversationUser(r); err != nil {
@@ -38,8 +37,7 @@ func (s *Server) handleConversationArchive(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleEnsureWorkspace(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeMethodNotAllowed(w, http.MethodPost)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	if err := s.requireConversationUser(r); err != nil {
@@ -70,8 +68,7 @@ func (s *Server) handleEnsureWorkspace(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWorkspaceDeletion(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodDelete {
-		writeMethodNotAllowed(w, http.MethodDelete)
+	if !requireMethod(w, r, http.MethodDelete) {
 		return
 	}
 	if err := s.requireConversationUser(r); err != nil {
@@ -81,9 +78,10 @@ func (s *Server) handleWorkspaceDeletion(w http.ResponseWriter, r *http.Request)
 	path := r.URL.EscapedPath()
 	base := protocol.PathWorkspaces + "/"
 	projectPath := protocol.PathProjects + "/"
-	wholeProject := strings.HasPrefix(path, projectPath)
-	if wholeProject {
+	scope := deleteWorkspaceScope
+	if strings.HasPrefix(path, projectPath) {
 		base = projectPath
+		scope = deleteProjectScope
 	}
 	segment := strings.TrimSuffix(strings.TrimPrefix(path, base), "/")
 	id, err := url.PathUnescape(segment)
@@ -91,11 +89,7 @@ func (s *Server) handleWorkspaceDeletion(w http.ResponseWriter, r *http.Request)
 		writeError(w, protocol.NewError(protocol.ErrInvalidArgument, "请指定要删除的项目 ID"))
 		return
 	}
-	if err := s.deleteWorkspaces(r.Context(), id, wholeProject); err != nil {
-		writeError(w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+	s.handleSidebarDeletion(w, r, id, scope)
 }
 
 func (s *Server) handleConversationDeletion(w http.ResponseWriter, r *http.Request, taskID string) {
@@ -103,7 +97,11 @@ func (s *Server) handleConversationDeletion(w http.ResponseWriter, r *http.Reque
 		writeError(w, err)
 		return
 	}
-	if err := s.deleteConversation(r.Context(), taskID); err != nil {
+	s.handleSidebarDeletion(w, r, taskID, deleteConversationScope)
+}
+
+func (s *Server) handleSidebarDeletion(w http.ResponseWriter, r *http.Request, id string, scope sidebarDeletionScope) {
+	if err := s.deleteSidebarItem(r.Context(), id, scope); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -120,7 +118,17 @@ func (s *Server) requireConversationUser(r *http.Request) error {
 	return nil
 }
 
-func (s *Server) deleteConversation(ctx context.Context, taskID string) error {
+type sidebarDeletionScope int
+
+const (
+	deleteConversationScope sidebarDeletionScope = iota
+	deleteWorkspaceScope
+	deleteProjectScope
+)
+
+// The host inventory and the subsequent cleanup share the lifecycle lock for
+// all sidebar deletions. Busy checks run inside the coordinator's transaction.
+func (s *Server) deleteSidebarItem(ctx context.Context, id string, scope sidebarDeletionScope) error {
 	s.ptyLifecycle.Lock()
 	defer s.ptyLifecycle.Unlock()
 
@@ -128,48 +136,39 @@ func (s *Server) deleteConversation(ctx context.Context, taskID string) error {
 	if err != nil {
 		return err
 	}
-	if err := s.coord.DeleteTask(ctx, taskID, func(id string) bool {
-		return s.taskTerminalBusy(ctx, host, sessions, id)
-	}); err != nil {
-		return err
+	taskSessions := sessions
+	taskBusy := func(taskID string) bool {
+		return s.taskTerminalBusy(ctx, host, taskSessions, taskID)
 	}
-	s.closeDeletedTerminals(ctx, host, sessions, map[string]bool{taskID: true}, nil)
-	s.coord.Events().PublishStream(protocol.StreamTaskListUpdated, "", nil)
-	return nil
-}
-
-func (s *Server) deleteWorkspaces(ctx context.Context, id string, wholeProject bool) error {
-	s.ptyLifecycle.Lock()
-	defer s.ptyLifecycle.Unlock()
-
-	host, sessions, err := s.liveTerminals(ctx)
-	if err != nil {
-		return err
-	}
+	var deletedTasks []string
 	var targets []protocol.Workspace
-	var outside []protocol.PTYSession
-	checkWorkspaces := func(workspaces []protocol.Workspace) error {
-		targets = workspaces
-		outside = outside[:0]
-		for _, sess := range sessions {
-			if !terminalInWorkspaces(sess, workspaces) {
-				outside = append(outside, sess)
-			} else if s.terminalBlocksDeletion(ctx, host, sess) {
-				return protocol.NewError(protocol.ErrConflict, "项目有正在使用的终端，请先结束命令或退出终端")
+	if scope == deleteConversationScope {
+		err = s.coord.DeleteTask(ctx, id, taskBusy)
+		deletedTasks = []string{id}
+	} else {
+		var outside []protocol.PTYSession
+		checkWorkspaces := func(workspaces []protocol.Workspace) error {
+			targets = workspaces
+			outside = outside[:0]
+			for _, sess := range sessions {
+				if !terminalInWorkspaces(sess, workspaces) {
+					outside = append(outside, sess)
+				} else if s.terminalBlocksDeletion(ctx, host, sess) {
+					return protocol.NewError(protocol.ErrConflict, "项目有正在使用的终端，请先结束命令或退出终端")
+				}
 			}
+			// A terminal in another workspace can still belong to a target task.
+			taskSessions = outside
+			return nil
 		}
-		return nil
+		deletedTasks, err = s.coord.DeleteWorkspaces(ctx, id, scope == deleteProjectScope, checkWorkspaces, taskBusy)
 	}
-	// A terminal in another workspace can still belong to a target task.
-	ids, err := s.coord.DeleteWorkspaces(ctx, id, wholeProject, checkWorkspaces, func(taskID string) bool {
-		return s.taskTerminalBusy(ctx, host, outside, taskID)
-	})
 	if err != nil {
 		return err
 	}
-	tasks := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		tasks[id] = true
+	tasks := make(map[string]bool, len(deletedTasks))
+	for _, taskID := range deletedTasks {
+		tasks[taskID] = true
 	}
 	s.closeDeletedTerminals(ctx, host, sessions, tasks, targets)
 	s.coord.Events().PublishStream(protocol.StreamTaskListUpdated, "", nil)

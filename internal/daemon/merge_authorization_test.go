@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestTaskMergeAuthorizationCanBeChangedWithoutAMerge(t *testing.T) {
@@ -17,9 +18,7 @@ func TestTaskMergeAuthorizationCanBeChangedWithoutAMerge(t *testing.T) {
 	created, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir, LeadAgent: protocol.AgentAntigravity, Title: "Review", Goal: "Check the review workflow",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	taskID := created.Task.ID
 	update := func(body string, worker bool) *httptest.ResponseRecorder {
 		t.Helper()

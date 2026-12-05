@@ -274,16 +274,8 @@ func (h *holder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, result)
 }
 
-func (h *holder) session(id string) (*Session, error) {
-	s, ok := h.manager.Get(id)
-	if !ok {
-		return nil, protocol.Errorf(protocol.ErrNotFound, "PTY session %q not found", id)
-	}
-	return s, nil
-}
-
 func (h *holder) end(id string) error {
-	s, err := h.session(id)
+	s, err := h.manager.lookup(id)
 	if err != nil {
 		return err
 	}
@@ -321,7 +313,7 @@ func (h *holder) command(ctx context.Context, action string, req holderCommand) 
 		}
 		return nil, nil
 	}
-	s, err := h.session(req.ID)
+	s, err := h.manager.lookup(req.ID)
 	if err != nil {
 		return nil, err
 	}

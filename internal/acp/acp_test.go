@@ -17,6 +17,7 @@ import (
 
 	"github.com/a1yamino/swarx/internal/acp"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 	"github.com/a1yamino/swarx/tests/fakeacp"
 )
 
@@ -32,9 +33,7 @@ func TestAdaptersCommandResolution(t *testing.T) {
 			}
 			return "", exec.ErrNotFound
 		})
-		if err != nil {
-			t.Fatalf("ResolveCommand: %v", err)
-		}
+		testutil.NoError(t, err, "ResolveCommand")
 		if cmd.Binary != "/opt/homebrew/bin/agy" {
 			t.Fatalf("unexpected binary: %q", cmd.Binary)
 		}
@@ -55,9 +54,7 @@ func TestAdaptersCommandResolution(t *testing.T) {
 			}
 			return "", exec.ErrNotFound
 		})
-		if err != nil {
-			t.Fatalf("ResolveCommand: %v", err)
-		}
+		testutil.NoError(t, err, "ResolveCommand")
 		if cmd.Binary != "/opt/homebrew/bin/codex-acp" || cmd.ViaFallback {
 			t.Fatalf("expected direct PATH codex-acp, got: %+v", cmd)
 		}
@@ -74,9 +71,7 @@ func TestAdaptersCommandResolution(t *testing.T) {
 			}
 			return "", exec.ErrNotFound
 		})
-		if err != nil {
-			t.Fatalf("ResolveCommand fallback: %v", err)
-		}
+		testutil.NoError(t, err, "ResolveCommand fallback")
 		if !cmd.ViaFallback || cmd.Binary != "/usr/local/bin/npx" {
 			t.Fatalf("expected npx fallback, got: %+v", cmd)
 		}
@@ -109,9 +104,7 @@ func TestAdaptersCommandResolution(t *testing.T) {
 			t.Fatalf("resolve codex-acp: %v", err)
 		}
 		piDrv, err := reg.Resolve("pi")
-		if err != nil {
-			t.Fatalf("resolve pi: %v", err)
-		}
+		testutil.NoError(t, err, "resolve pi")
 		if piDrv.Kind() != acp.DriverKindPiRPC {
 			t.Fatalf("expected pi driver kind %q, got %q", acp.DriverKindPiRPC, piDrv.Kind())
 		}
@@ -208,9 +201,7 @@ func TestNormalizeToolCallTrustedParams(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				raw, err := json.Marshal(map[string]any{"command": tc.argv})
-				if err != nil {
-					t.Fatalf("marshal argv: %v", err)
-				}
+				testutil.NoError(t, err, "marshal argv")
 				got := adapter.NormalizeToolCall(sdk.ToolCallUpdate{
 					ToolCallId: "tc-quote",
 					Name:       sdk.PatchSet("shell"),
@@ -285,9 +276,7 @@ func TestStreamingConfigOptionsAndThinkingWarning(t *testing.T) {
 				mu.Unlock()
 			},
 		})
-		if err != nil {
-			t.Fatalf("Open: %v", err)
-		}
+		testutil.NoError(t, err, "Open")
 		defer sess.Close()
 
 		if len(sess.Warnings()) != 0 {
@@ -295,9 +284,7 @@ func TestStreamingConfigOptionsAndThinkingWarning(t *testing.T) {
 		}
 
 		res, err := sess.Prompt(ctx, "fix csv export")
-		if err != nil {
-			t.Fatalf("Prompt: %v", err)
-		}
+		testutil.NoError(t, err, "Prompt")
 		if res.StopReason != "end_turn" || !strings.Contains(res.Text, "FIX_APPLIED") || !strings.Contains(res.Text, "[model=gemini-flash]") {
 			t.Fatalf("unexpected prompt result: %+v", res)
 		}
@@ -346,9 +333,7 @@ func TestStreamingConfigOptionsAndThinkingWarning(t *testing.T) {
 			Cwd:      cwd,
 			Thinking: "xhigh",
 		})
-		if err != nil {
-			t.Fatalf("Open codex: %v", err)
-		}
+		testutil.NoError(t, err, "Open codex")
 		defer sess.Close()
 
 		rec := srv.Snapshot()[sess.NativeSessionID()]
@@ -383,9 +368,7 @@ func TestStreamingConfigOptionsAndThinkingWarning(t *testing.T) {
 				}
 			},
 		})
-		if err != nil {
-			t.Fatalf("Open basic-acp: %v", err)
-		}
+		testutil.NoError(t, err, "Open basic-acp")
 		defer sess.Close()
 
 		if len(sess.Warnings()) == 0 || !strings.Contains(sess.Warnings()[0], "does not advertise a thinking config option") {
@@ -492,9 +475,7 @@ func TestForegroundModelReadbackBeforePrompt(t *testing.T) {
 				}
 				return
 			}
-			if err != nil {
-				t.Fatalf("open verified session: %v", err)
-			}
+			testutil.NoError(t, err, "open verified session")
 			defer session.Close()
 			if _, err := session.Prompt(ctx, "verified model"); err != nil || len(turns) != 1 {
 				t.Fatalf("expected verified session to accept its first prompt: %v", err)
@@ -549,17 +530,13 @@ func TestRequestPermissionBlockingAllowsConcurrentWorkers(t *testing.T) {
 			}
 		},
 	})
-	if err != nil {
-		t.Fatalf("Open worker-a: %v", err)
-	}
+	testutil.NoError(t, err, "Open worker-a")
 
 	sessB, err := pool.Open(ctx, "codex", acp.SessionSpec{
 		WorkerID: "worker-b",
 		Cwd:      cwd,
 	})
-	if err != nil {
-		t.Fatalf("Open worker-b: %v", err)
-	}
+	testutil.NoError(t, err, "Open worker-b")
 
 	// Launch Worker A which will block on RequestPermission.
 	type promptOut struct {
@@ -585,9 +562,7 @@ func TestRequestPermissionBlockingAllowsConcurrentWorkers(t *testing.T) {
 
 	// While Worker A is blocked, Worker B must execute and finish completely unobstructed.
 	resB, err := sessB.Prompt(ctx, "verify unrelated package")
-	if err != nil {
-		t.Fatalf("Worker B Prompt failed while Worker A blocked: %v", err)
-	}
+	testutil.NoError(t, err, "Worker B Prompt failed while Worker A blocked")
 	if !strings.Contains(resB.Text, "FIX_APPLIED") {
 		t.Fatalf("unexpected Worker B result: %+v", resB)
 	}
@@ -641,15 +616,11 @@ func TestRequestPermissionRejectAndCancel(t *testing.T) {
 				return acp.PermissionResolution{Outcome: acp.PermissionRejectOnce}, nil
 			},
 		})
-		if err != nil {
-			t.Fatalf("Open: %v", err)
-		}
+		testutil.NoError(t, err, "Open")
 		defer sess.Close()
 
 		res, err := sess.Prompt(ctx, "dangerous command")
-		if err != nil {
-			t.Fatalf("Prompt: %v", err)
-		}
+		testutil.NoError(t, err, "Prompt")
 		if captured.Command != "rm -rf /etc/hosts" || !slices.Equal(captured.CommandArgs, []string{"rm", "-rf", "/etc/hosts"}) {
 			t.Fatalf("unexpected codex normalized params: %+v", captured)
 		}
@@ -681,9 +652,7 @@ func TestRequestPermissionRejectAndCancel(t *testing.T) {
 				return acp.PermissionResolution{Outcome: acp.PermissionCancelled}, pctx.Err()
 			},
 		})
-		if err != nil {
-			t.Fatalf("Open: %v", err)
-		}
+		testutil.NoError(t, err, "Open")
 		defer sess.Close()
 
 		done := make(chan acp.PromptResult, 1)
@@ -693,9 +662,7 @@ func TestRequestPermissionRejectAndCancel(t *testing.T) {
 		}()
 
 		<-permStarted
-		if err := sess.Cancel(ctx); err != nil {
-			t.Fatalf("Cancel: %v", err)
-		}
+		testutil.NoError(t, sess.Cancel(ctx), "Cancel")
 
 		select {
 		case r := <-done:
@@ -732,9 +699,7 @@ func TestSessionLoadResumptionAndFallbackSignal(t *testing.T) {
 			Model:    "claude-sonnet",
 			Thinking: "high",
 		})
-		if err != nil {
-			t.Fatalf("Open s1: %v", err)
-		}
+		testutil.NoError(t, err, "Open s1")
 		sid := s1.NativeSessionID()
 		if _, err := s1.Prompt(ctx, "Remember MEMORY_TOKEN=csv-77"); err != nil {
 			t.Fatalf("s1 Prompt: %v", err)
@@ -747,15 +712,11 @@ func TestSessionLoadResumptionAndFallbackSignal(t *testing.T) {
 			Cwd:             cwd,
 			ResumeSessionID: sid,
 		})
-		if err != nil {
-			t.Fatalf("Open s2 (session/load): %v", err)
-		}
+		testutil.NoError(t, err, "Open s2 (session/load)")
 		defer s2.Close()
 
 		res, err := s2.Prompt(ctx, "please recall previous instructions")
-		if err != nil {
-			t.Fatalf("s2 Prompt: %v", err)
-		}
+		testutil.NoError(t, err, "s2 Prompt")
 		if !strings.Contains(res.Text, "MEMORY_TOKEN=csv-77") {
 			t.Fatalf("expected resumed session to recall token, got %q", res.Text)
 		}
@@ -805,9 +766,7 @@ func TestQuotaExhaustedAndErrorClassification(t *testing.T) {
 	)
 
 	sess, err := driver.Open(ctx, acp.SessionSpec{WorkerID: "w-quota", Cwd: cwd})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
+	testutil.NoError(t, err, "Open")
 	defer sess.Close()
 
 	_, err = sess.Prompt(ctx, "do work")
@@ -873,9 +832,7 @@ func TestPromptConcurrentStreamingCancellationRaceFree(t *testing.T) {
 		WorkerID: "w-race",
 		Cwd:      cwd,
 	})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
+	testutil.NoError(t, err, "Open")
 	defer func() {
 		close(stopStream)
 		_ = sess.Close()
@@ -930,9 +887,7 @@ func TestCustomAdapterNormalizeFuncUsedInStreamingSessionUpdates(t *testing.T) {
 			}
 		},
 	})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
+	testutil.NoError(t, err, "Open")
 	defer sess.Close()
 
 	if _, err := sess.Prompt(ctx, "run"); err != nil {

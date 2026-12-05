@@ -74,22 +74,14 @@ func workspaceGit(ctx context.Context, path string, args ...string) ([]byte, err
 }
 
 func backfillWorkspaceProjectPaths(ctx context.Context, conn *sql.Conn) error {
-	rows, err := conn.QueryContext(ctx, "SELECT id, root_path FROM workspaces")
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-
 	type workspace struct{ id, rootPath string }
-	var workspaces []workspace
-	for rows.Next() {
+	scanPath := func(row scanner) (workspace, error) {
 		var ws workspace
-		if err := rows.Scan(&ws.id, &ws.rootPath); err != nil {
-			return err
-		}
-		workspaces = append(workspaces, ws)
+		err := row.Scan(&ws.id, &ws.rootPath)
+		return ws, err
 	}
-	if err := rows.Err(); err != nil {
+	workspaces, err := queryRows(ctx, conn, scanPath, "SELECT id, root_path FROM workspaces")
+	if err != nil {
 		return err
 	}
 	for _, ws := range workspaces {

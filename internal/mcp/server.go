@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 
@@ -73,11 +74,9 @@ type Config struct {
 	Stderr               io.Writer
 }
 
-type toolHandler func(ctx context.Context, args json.RawMessage) (any, error)
-
 type registeredTool struct {
-	spec    Tool
-	handler toolHandler
+	Tool
+	call func(ctx context.Context, args json.RawMessage) (any, error)
 }
 
 // Server is a pure Go JSON-RPC 2.0 stdio MCP server.
@@ -86,8 +85,7 @@ type Server struct {
 	cfg     Config
 
 	// Only tools permitted for cfg.Mode are registered here.
-	toolList []Tool
-	tools    map[string]registeredTool
+	tools []registeredTool
 
 	inflightMu sync.Mutex
 	inflight   map[string]context.CancelFunc
@@ -126,7 +124,6 @@ func NewServer(backend Backend, cfg Config) (*Server, error) {
 	s := &Server{
 		backend:  backend,
 		cfg:      cfg,
-		tools:    make(map[string]registeredTool),
 		inflight: make(map[string]context.CancelFunc),
 	}
 
@@ -147,14 +144,11 @@ func (s *Server) Mode() Mode {
 
 // Tools returns a copy of the tools exposed in the server's active mode.
 func (s *Server) Tools() []Tool {
-	out := make([]Tool, len(s.toolList))
-	copy(out, s.toolList)
+	out := make([]Tool, len(s.tools))
+	for i, tool := range s.tools {
+		out[i] = tool.Tool
+	}
 	return out
-}
-
-func (s *Server) registerTool(spec Tool, handler toolHandler) {
-	s.toolList = append(s.toolList, spec)
-	s.tools[spec.Name] = registeredTool{spec: spec, handler: handler}
 }
 
 // Serve runs the newline-delimited JSON-RPC 2.0 loop over in/out until EOF or
@@ -367,24 +361,14 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, rawPara
 	// or backend invocation. Likewise, lead mode rejects worker_* calls.
 	lowerName := strings.ToLower(name)
 	if s.cfg.Mode == ModeWorker && strings.HasPrefix(lowerName, "swarm_") {
-		return errorResponse(
-			id,
-			CodeForbidden,
-			fmt.Sprintf("forbidden: privileged tool %q is not permitted in worker mode", name),
-			map[string]any{"code": protocol.ErrForbidden, "mode": ModeWorker, "tool": name},
-		)
+		return s.forbiddenTool(id, name, fmt.Sprintf("forbidden: privileged tool %q is not permitted in worker mode", name))
 	}
 	if s.cfg.Mode == ModeLead && strings.HasPrefix(lowerName, "worker_") {
-		return errorResponse(
-			id,
-			CodeForbidden,
-			fmt.Sprintf("forbidden: worker tool %q is not permitted in lead mode", name),
-			map[string]any{"code": protocol.ErrForbidden, "mode": ModeLead, "tool": name},
-		)
+		return s.forbiddenTool(id, name, fmt.Sprintf("forbidden: worker tool %q is not permitted in lead mode", name))
 	}
 
-	tool, ok := s.tools[name]
-	if !ok {
+	index := slices.IndexFunc(s.tools, func(tool registeredTool) bool { return tool.Name == name })
+	if index < 0 {
 		return errorResponse(id, CodeMethodNotFound, fmt.Sprintf("unknown tool %q in %s mode", name, s.cfg.Mode), nil)
 	}
 
@@ -401,20 +385,22 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, rawPara
 		}
 	}
 
-	result, err := tool.handler(ctx, args)
+	result, err := s.tools[index].call(ctx, args)
 	if err != nil {
 		var forb *forbiddenError
 		if errors.As(err, &forb) {
-			return errorResponse(id, CodeForbidden, forb.Error(), map[string]any{
-				"code": protocol.ErrForbidden,
-				"mode": s.cfg.Mode,
-				"tool": name,
-			})
+			return s.forbiddenTool(id, name, forb.Error())
 		}
 		return okResponse(id, toolErrorResult(err))
 	}
 
 	return okResponse(id, toolJSONResult(result))
+}
+
+func (s *Server) forbiddenTool(id json.RawMessage, name, message string) Response {
+	return errorResponse(id, CodeForbidden, message, map[string]any{
+		"code": protocol.ErrForbidden, "mode": s.cfg.Mode, "tool": name,
+	})
 }
 
 type forbiddenError struct {
@@ -434,12 +420,7 @@ func (s *Server) checkWorkerIdentitySpoof(id json.RawMessage, toolName string, a
 		return Response{}, false // let tool handler return validation error
 	}
 	if probe.TaskID != "" && probe.TaskID != s.cfg.TaskID {
-		return errorResponse(
-			id,
-			CodeForbidden,
-			fmt.Sprintf("forbidden: worker is bound to task %q, cannot access task %q", s.cfg.TaskID, probe.TaskID),
-			map[string]any{"code": protocol.ErrForbidden, "mode": ModeWorker, "tool": toolName},
-		), true
+		return s.forbiddenTool(id, toolName, fmt.Sprintf("forbidden: worker is bound to task %q, cannot access task %q", s.cfg.TaskID, probe.TaskID)), true
 	}
 	for field, val := range map[string]string{
 		"worker_id":   probe.WorkerID,
@@ -447,12 +428,7 @@ func (s *Server) checkWorkerIdentitySpoof(id json.RawMessage, toolName string, a
 		"verifier_id": probe.VerifierID,
 	} {
 		if val != "" && val != s.cfg.WorkerID {
-			return errorResponse(
-				id,
-				CodeForbidden,
-				fmt.Sprintf("forbidden: worker is bound to %q, cannot spoof %s=%q", s.cfg.WorkerID, field, val),
-				map[string]any{"code": protocol.ErrForbidden, "mode": ModeWorker, "tool": toolName},
-			), true
+			return s.forbiddenTool(id, toolName, fmt.Sprintf("forbidden: worker is bound to %q, cannot spoof %s=%q", s.cfg.WorkerID, field, val)), true
 		}
 	}
 	return Response{}, false

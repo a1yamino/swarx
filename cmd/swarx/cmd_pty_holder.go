@@ -8,12 +8,12 @@ import (
 )
 
 // cmdPTYHolder is the detached child entry point used by the daemon.
-func (a *App) cmdPTYHolder(ctx context.Context, globals *globalOpts, args []string) int {
+func (a *invocation) cmdPTYHolder(ctx context.Context, args []string) int {
 	if len(args) != 1 || args[0] == "" {
-		return a.fail(*globals, protocol.NewError(protocol.ErrInvalidArgument, "PTY holder requires its socket path"))
+		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "PTY holder requires its socket path"))
 	}
 	if err := ptyhost.ServeHolder(ctx, args[0]); err != nil {
-		return a.fail(*globals, err)
+		return a.fail(err)
 	}
 	return 0
 }

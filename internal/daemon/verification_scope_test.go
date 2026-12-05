@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestSharedVerificationUsesSpawnInputs(t *testing.T) {
@@ -17,27 +18,19 @@ func TestSharedVerificationUsesSpawnInputs(t *testing.T) {
 	write := func(name, data string) {
 		t.Helper()
 		file := filepath.Join(repo, name)
-		if err := os.MkdirAll(filepath.Dir(file), 0755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(file, []byte(data), 0644); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, os.MkdirAll(filepath.Dir(file), 0755))
+		testutil.NoError(t, os.WriteFile(file, []byte(data), 0644))
 	}
 	write("src/logic.go", "first version")
 	write("deps/[lib]:1", "input")
 	write(".gitignore", "deps/\n")
 	task, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: repo, Title: "shared verification", LeadAgent: "agy", WorktreeMode: protocol.WorktreeOff})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	id := task.Task.ID
 	spawn := func(name string, role protocol.WorkerRole, paths []string) protocol.Worker {
 		t.Helper()
 		resp, err := cli.SpawnWorker(ctx, id, protocol.SpawnWorkerRequest{Name: name, Role: role, ProfileID: "self", VerifyPaths: paths})
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		return resp.Worker
 	}
 	if _, err := cli.SpawnWorker(ctx, id, protocol.SpawnWorkerRequest{Name: "outside", ProfileID: "self", VerifyPaths: []string{"../other"}}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
@@ -48,9 +41,7 @@ func TestSharedVerificationUsesSpawnInputs(t *testing.T) {
 	submit := func() *protocol.SubmitVerifyResponse {
 		t.Helper()
 		r, err := cli.SubmitVerify(ctx, id, protocol.SubmitVerifyRequest{WorkerID: fixer.ID, Summary: "check", SamplePaths: []string{"qa/screen.png"}})
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		if !strings.HasPrefix(r.RefSHA, "scope:") {
 			t.Fatalf("unexpected scoped anchor %q", r.RefSHA)
 		}

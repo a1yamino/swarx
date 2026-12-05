@@ -44,9 +44,9 @@ func (c *Coordinator) submissionVerificationHandle(ctx context.Context, w protoc
 		if err != nil {
 			return WorktreeHandle{}, err
 		}
-		if post.Kind == protocol.PostSubmitVerify && metaInt64(post.Metadata, "assignment_seq") > 0 {
+		if post.Kind == protocol.PostSubmitVerify && post.MetaInt64("assignment_seq") > 0 {
 			handle := worktreeHandleFromWorker(w, root)
-			handle.VerifyPaths = metaStringSlice(post.Metadata, "verify_paths")
+			handle.VerifyPaths = post.MetaStrings("verify_paths")
 			return handle, nil
 		}
 	}

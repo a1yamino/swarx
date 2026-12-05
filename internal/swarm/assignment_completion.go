@@ -18,7 +18,7 @@ func pendingAssignments(posts []protocol.BoardPost) []protocol.BoardPost {
 	for _, p := range posts {
 		switch p.Kind {
 		case protocol.PostSubmitVerify, protocol.PostReviewPass, protocol.PostReviewFail:
-			resolved[metaInt64(p.Metadata, "assignment_seq")] = p
+			resolved[p.MetaInt64("assignment_seq")] = p
 		}
 	}
 	for _, sub := range findReviewSubmits(posts, nil, true) {
@@ -26,19 +26,20 @@ func pendingAssignments(posts []protocol.BoardPost) []protocol.BoardPost {
 			delete(resolved, seq)
 		}
 	}
+	checkpoints := reviewCheckpoints(posts)
 	var pending []protocol.BoardPost
 	for _, p := range posts {
 		if p.Kind != protocol.PostAssignment {
 			continue
 		}
 		outcome := resolved[p.Seq]
-		switch protocol.AssignmentType(metaString(p.Metadata, "assignment_type")) {
+		switch protocol.AssignmentType(p.MetaString("assignment_type")) {
 		case protocol.AssignmentImplementation:
 			if outcome.Kind == protocol.PostSubmitVerify {
 				continue
 			}
 		case protocol.AssignmentReview:
-			if outcome.Kind == protocol.PostReviewPass && isReviewVerdictForCheckpoint(outcome, p, latestReviewCheckpoint(posts, p.Seq)) {
+			if outcome.Kind == protocol.PostReviewPass && isReviewVerdictForCheckpoint(outcome, p, checkpoints[p.Seq]) {
 				continue
 			}
 		}
@@ -55,7 +56,7 @@ func sameWorkerAnchor(a, b protocol.Worker) bool {
 func assignmentLabels(posts []protocol.BoardPost) string {
 	labels := make([]string, 0, len(posts))
 	for _, p := range posts {
-		labels = append(labels, fmt.Sprintf("#%d @%s (%s)", p.Seq, metaString(p.Metadata, "target_worker_name"), metaString(p.Metadata, "assignment_type")))
+		labels = append(labels, fmt.Sprintf("#%d @%s (%s)", p.Seq, p.MetaString("target_worker_name"), p.MetaString("assignment_type")))
 	}
 	return strings.Join(labels, ", ")
 }
@@ -68,10 +69,10 @@ func checkSubmissionAssignment(posts []protocol.BoardPost, workerID string, seq 
 	}
 	var pendingReview, pendingImplementation int64
 	for _, p := range slices.Backward(pendingAssignments(posts)) {
-		if metaString(p.Metadata, "target_worker_id") != workerID {
+		if p.MetaString("target_worker_id") != workerID {
 			continue
 		}
-		if metaString(p.Metadata, "assignment_type") == string(protocol.AssignmentReview) {
+		if p.MetaString("assignment_type") == string(protocol.AssignmentReview) {
 			pendingReview = p.Seq
 			continue
 		}
@@ -84,8 +85,8 @@ func checkSubmissionAssignment(posts []protocol.BoardPost, workerID string, seq 
 	}
 	var latestImplementation int64
 	for _, p := range slices.Backward(currentRoundPosts(posts)) {
-		if p.Kind == protocol.PostAssignment && metaString(p.Metadata, "target_worker_id") == workerID &&
-			metaString(p.Metadata, "assignment_type") == string(protocol.AssignmentImplementation) {
+		if p.Kind == protocol.PostAssignment && p.MetaString("target_worker_id") == workerID &&
+			p.MetaString("assignment_type") == string(protocol.AssignmentImplementation) {
 			latestImplementation = p.Seq
 			break
 		}
@@ -122,10 +123,10 @@ type submissionKey struct {
 }
 
 func keyForSubmission(p protocol.BoardPost) submissionKey {
-	seq := metaInt64(p.Metadata, "assignment_seq")
-	author := nonEmpty(metaString(p.Metadata, "author_worker_name"), p.AuthorID)
+	seq := p.MetaInt64("assignment_seq")
+	author := nonEmpty(p.MetaString("author_worker_name"), p.AuthorID)
 	if seq > 0 {
-		author = nonEmpty(metaString(p.Metadata, "author_worker_id"), author)
+		author = nonEmpty(p.MetaString("author_worker_id"), author)
 	}
 	return submissionKey{author: author, assignment: seq}
 }
@@ -134,7 +135,7 @@ func keyForSubmission(p protocol.BoardPost) submissionKey {
 func latestReviewPasses(posts []protocol.BoardPost) map[int64]int64 {
 	passes := make(map[int64]int64)
 	for _, p := range currentRoundPosts(posts) {
-		seq := metaInt64(p.Metadata, "assignment_seq")
+		seq := p.MetaInt64("assignment_seq")
 		switch p.Kind {
 		case protocol.PostReviewPass:
 			passes[seq] = p.Seq
@@ -171,14 +172,14 @@ func (c *Coordinator) enqueueReviewRecheck(ctx context.Context, taskID string, a
 		}
 		assignment := posts[i]
 		roster := currentRoundWorkers(round, workers)
-		member := slices.IndexFunc(roster, func(w protocol.Worker) bool { return w.ID == metaString(assignment.Metadata, "target_worker_id") })
+		member := slices.IndexFunc(roster, func(w protocol.Worker) bool { return w.ID == assignment.MetaString("target_worker_id") })
 		if member < 0 {
 			return protocol.NewError(protocol.ErrConflict, "reviewer no longer belongs to the open round")
 		}
 		w := roster[member]
 		reviewer = w.Name
-		checkpoint := latestReviewCheckpoint(posts, assignmentSeq)
-		if checkpoint.Kind == protocol.PostMonitorPing && checkpoint.RefSHA == currentRef && metaString(checkpoint.Metadata, "worktree_path") == root {
+		checkpoint := reviewCheckpoints(posts)[assignmentSeq]
+		if checkpoint.Kind == protocol.PostMonitorPing && checkpoint.RefSHA == currentRef && checkpoint.MetaString("worktree_path") == root {
 			queuedSeq = checkpoint.Seq
 			return alreadyQueued
 		}

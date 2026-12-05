@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"strings"
 
 	"github.com/a1yamino/swarx/internal/protocol"
@@ -70,30 +71,24 @@ func workerTaskRootLabel(worker protocol.Worker) string {
 	return "派工时的任务根目录 · " + kind + " · " + branch
 }
 
+type statusPresentation struct {
+	label string
+	led   swarxLEDState
+}
+
+var workerPresentation = map[protocol.WorkerStatus]statusPresentation{
+	protocol.WorkerStarting:             {"启动中", ledRunning},
+	protocol.WorkerRunning:              {"执行中", ledRunning},
+	protocol.WorkerIdle:                 {"待命", ledHollow},
+	protocol.WorkerWaitingPermission:    {"待批权限", ledAttention},
+	protocol.WorkerWaitingClarification: {"待澄清", ledAttention},
+	protocol.WorkerQuotaExhausted:       {"配额耗尽", ledRedline},
+	protocol.WorkerFailed:               {"执行失败", ledRedline},
+	protocol.WorkerStopped:              {"已停止", ledHollow},
+}
+
 func workerStatusLabel(s protocol.WorkerStatus) string {
-	switch s {
-	case protocol.WorkerStarting:
-		return "启动中"
-	case protocol.WorkerRunning:
-		return "执行中"
-	case protocol.WorkerIdle:
-		return "待命"
-	case protocol.WorkerWaitingPermission:
-		return "待批权限"
-	case protocol.WorkerWaitingClarification:
-		return "待澄清"
-	case protocol.WorkerQuotaExhausted:
-		return "配额耗尽"
-	case protocol.WorkerFailed:
-		return "执行失败"
-	case protocol.WorkerStopped:
-		return "已停止"
-	default:
-		if s == "" {
-			return "未知"
-		}
-		return string(s)
-	}
+	return cmp.Or(workerPresentation[s].label, string(s), "未知")
 }
 
 func workerRoleLabel(r protocol.WorkerRole) string {
@@ -128,39 +123,25 @@ func approvalModeLabel(m protocol.ApprovalMode) string {
 	}
 }
 
+var boardPresentation = map[protocol.PostKind]statusPresentation{
+	protocol.PostBrief:         {"派工", ledHollow},
+	protocol.PostAssignment:    {"重新派工", ledHollow},
+	protocol.PostProgress:      {"进展", ledHollow},
+	protocol.PostSubmitVerify:  {"提交送验", ledAttention},
+	protocol.PostVerifyPass:    {"验证通过", ledRunning},
+	protocol.PostVerifyFail:    {"验证失败", ledRedline},
+	protocol.PostReviewPass:    {"复核通过", ledRunning},
+	protocol.PostReviewFail:    {"复核失败", ledRedline},
+	protocol.PostTaskCompleted: {"完工", ledRunning},
+	protocol.PostTaskReopened:  {"重开协作", ledAttention},
+	protocol.PostClarification: {"待澄清", ledAttention},
+	protocol.PostReply:         {"答复", ledHollow},
+	protocol.PostEscalation:    {"熔断升级", ledRedline},
+	protocol.PostMonitorPing:   {"巡检提醒", ledAttention},
+}
+
 func boardPostKindLabel(k protocol.PostKind) string {
-	switch k {
-	case protocol.PostBrief:
-		return "派工"
-	case protocol.PostAssignment:
-		return "重新派工"
-	case protocol.PostProgress:
-		return "进展"
-	case protocol.PostSubmitVerify:
-		return "提交送验"
-	case protocol.PostVerifyPass:
-		return "验证通过"
-	case protocol.PostVerifyFail:
-		return "验证失败"
-	case protocol.PostReviewPass:
-		return "复核通过"
-	case protocol.PostReviewFail:
-		return "复核失败"
-	case protocol.PostTaskCompleted:
-		return "完工"
-	case protocol.PostTaskReopened:
-		return "重开协作"
-	case protocol.PostClarification:
-		return "待澄清"
-	case protocol.PostReply:
-		return "答复"
-	case protocol.PostEscalation:
-		return "熔断升级"
-	case protocol.PostMonitorPing:
-		return "巡检提醒"
-	default:
-		return string(k)
-	}
+	return cmp.Or(boardPresentation[k].label, string(k))
 }
 
 func mergeReasonLabel(reason string) string {

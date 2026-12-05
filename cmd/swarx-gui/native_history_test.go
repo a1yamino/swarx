@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"database/sql"
 	"net/url"
 	"os"
@@ -13,6 +12,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestConversationComposerQuickLaunchTilesDefaultShellAndExplicitSelect(t *testing.T) {
@@ -21,12 +21,8 @@ func TestConversationComposerQuickLaunchTilesDefaultShellAndExplicitSelect(t *te
 	daemon.tasks = nil
 	daemon.mu.Unlock()
 
-	cli := newDaemonClient(daemon.sockPath)
-	wb := NewWorkbench(cli, "", "")
-	defer wb.DetachPTY()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	_ = wb.RefreshAll(ctx)
+	ctx := t.Context()
+	wb := loadTestWorkbench(t, ctx, newTestDaemonClient(t, daemon.sockPath), "", "")
 
 	tt := ui.NewTester(wb.View, 1280, 800)
 	wb.openConversationComposer("")
@@ -43,17 +39,13 @@ func TestConversationComposerQuickLaunchTilesDefaultShellAndExplicitSelect(t *te
 	}
 
 	// Explicitly clicking Codex sets startupCommand = "codex".
-	if err := tt.Click("启动 Codex"); err != nil {
-		t.Fatalf("click 启动 Codex: %v", err)
-	}
+	clickUI(t, tt, "启动 Codex")
 	waitUI(t, tt, "codex tile selected", func() bool {
 		return wb.taskComposer.startupCommand == "codex"
 	})
 
 	// Switching back to Shell clears startupCommand cleanly.
-	if err := tt.Click("启动 Shell"); err != nil {
-		t.Fatalf("click 启动 Shell: %v", err)
-	}
+	clickUI(t, tt, "启动 Shell")
 	waitUI(t, tt, "shell tile restored", func() bool {
 		return wb.taskComposer.startupCommand == ""
 	})
@@ -64,15 +56,11 @@ func TestCmdPaletteCrossAgentNativeHistoryReadOnly(t *testing.T) {
 
 	// 1. Codex SQLite fixture.
 	codexDir := filepath.Join(home, ".codex")
-	if err := os.MkdirAll(codexDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.MkdirAll(codexDir, 0o755))
 	codexDB := filepath.Join(codexDir, "state_5.sqlite")
 	uri := url.URL{Scheme: "file", Path: filepath.ToSlash(codexDB)}
 	db, err := sql.Open("sqlite", uri.String())
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	if _, err := db.Exec(`CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, title TEXT, updated_at INTEGER);`); err != nil {
 		t.Fatal(err)
 	}
@@ -81,29 +69,19 @@ func TestCmdPaletteCrossAgentNativeHistoryReadOnly(t *testing.T) {
 		"codex-thread-42", home, "Fix OAuth token rotation", nowUnix); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, db.Close())
 
 	// 2. AGY brain fixture.
 	agyConvDir := filepath.Join(home, ".gemini", "antigravity", "brain", "conv-agy-99")
-	if err := os.MkdirAll(agyConvDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.MkdirAll(agyConvDir, 0o755))
 	agyTaskFile := filepath.Join(agyConvDir, "task.md")
-	if err := os.WriteFile(agyTaskFile, []byte("# Design Graph Topology Canvas\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(agyTaskFile, []byte("# Design Graph Topology Canvas\n"), 0o644))
 
 	// 3. Claude JSONL fixture.
 	claudeProjDir := filepath.Join(home, ".claude", "projects", "-tmp-repo")
-	if err := os.MkdirAll(claudeProjDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.MkdirAll(claudeProjDir, 0o755))
 	claudeFile := filepath.Join(claudeProjDir, "claude-sess-7.jsonl")
-	if err := os.WriteFile(claudeFile, []byte(`{"sessionId":"claude-sess-7","cwd":"`+filepath.ToSlash(home)+`","summary":"Audit billing webhook"}`+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(claudeFile, []byte(`{"sessionId":"claude-sess-7","cwd":"`+filepath.ToSlash(home)+`","summary":"Audit billing webhook"}`+"\n"), 0o644))
 
 	// Record initial mtimes and bytes to prove read-only behavior (L2).
 	tracked := []string{codexDB, agyTaskFile, claudeFile}
@@ -111,14 +89,10 @@ func TestCmdPaletteCrossAgentNativeHistoryReadOnly(t *testing.T) {
 	origBytes := make(map[string][]byte, len(tracked))
 	for _, p := range tracked {
 		st, err := os.Stat(p)
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		origMod[p] = st.ModTime()
 		b, err := os.ReadFile(p)
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		origBytes[p] = b
 	}
 
@@ -128,15 +102,10 @@ func TestCmdPaletteCrossAgentNativeHistoryReadOnly(t *testing.T) {
 	}
 
 	daemon := startTestDaemonServer(t)
-	cli := newDaemonClient(daemon.sockPath)
-	wb := NewWorkbench(cli, "", "")
+	wb := newTestWorkbench(t, newTestDaemonClient(t, daemon.sockPath), "", "")
 	wb.nativeHistHome = home
-	defer wb.DetachPTY()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
+	ctx := t.Context()
+	refreshWorkbenchUI(t, ctx, wb)
 
 	tt := ui.NewTester(wb.View, 1380, 820)
 	waitUI(t, tt, "workbench ready", func() bool { return wb.uiTaskID == "task_csv" })
@@ -152,16 +121,12 @@ func TestCmdPaletteCrossAgentNativeHistoryReadOnly(t *testing.T) {
 
 	for _, p := range tracked {
 		st, err := os.Stat(p)
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		if !st.ModTime().Equal(origMod[p]) {
 			t.Fatalf("read-only violation: mtime changed for %s (%v -> %v)", p, origMod[p], st.ModTime())
 		}
 		after, err := os.ReadFile(p)
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		if string(after) != string(origBytes[p]) {
 			t.Fatalf("read-only violation: bytes changed for %s", p)
 		}
@@ -190,9 +155,7 @@ func TestCmdPaletteCrossAgentNativeHistoryReadOnly(t *testing.T) {
 	daemon.tasks = nil
 	daemon.snapshots = make(map[string]protocol.TaskSnapshot)
 	daemon.mu.Unlock()
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
+	refreshWorkbenchUI(t, ctx, wb)
 	histDir := t.TempDir()
 	wb.launchNativeHistoryEntry(nativeSessionEntry{
 		Source:        "codex",
@@ -218,14 +181,10 @@ func TestNativeHistoryScanWindowCapAndCredentialExclusions(t *testing.T) {
 
 	// Seed Codex SQLite with 55 recent valid sessions, 1 stale (>30d), and 3 excluded paths.
 	codexDir := filepath.Join(home, ".codex")
-	if err := os.MkdirAll(codexDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.MkdirAll(codexDir, 0o755))
 	uri := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(codexDir, "state_5.sqlite"))}
 	db, err := sql.Open("sqlite", uri.String())
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	if _, err := db.Exec(`CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, title TEXT, updated_at INTEGER);`); err != nil {
 		t.Fatal(err)
 	}

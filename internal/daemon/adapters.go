@@ -47,14 +47,10 @@ func (a *acpRuntimeAdapter) OpenSession(ctx context.Context, cfg swarm.SessionCo
 	if err != nil {
 		return nil, err
 	}
-	mcpServers := make([]acp.MCPServerConfig, 0, len(cfg.MCPServers))
-	for _, m := range cfg.MCPServers {
-		mcpServers = append(mcpServers, acp.MCPServerConfig{
-			Name:    m.Name,
-			Command: m.Command,
-			Args:    append([]string(nil), m.Args...),
-			Env:     m.Env,
-		})
+	mcpServers := make([]acp.MCPServerConfig, len(cfg.MCPServers))
+	for i, server := range cfg.MCPServers {
+		server.Args = append([]string(nil), server.Args...)
+		mcpServers[i] = server
 	}
 
 	scopedWorkerMCP := hasScopedWorkerMCP(cfg, mcpServers)

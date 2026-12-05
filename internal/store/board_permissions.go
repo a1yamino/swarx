@@ -36,11 +36,7 @@ func (s *Store) AppendWorkflowPost(ctx context.Context, post protocol.BoardPost,
 		if err != nil {
 			return err
 		}
-		workers, err := listWorkers(ctx, conn, post.TaskID)
-		if err != nil {
-			return err
-		}
-		posts, err := listBoardPosts(ctx, conn, post.TaskID, 0, 0)
+		workers, posts, err := loadTaskBoard(ctx, conn, post.TaskID)
 		if err != nil {
 			return err
 		}
@@ -59,11 +55,7 @@ func (s *Store) AppendSubmission(ctx context.Context, post protocol.BoardPost, w
 		if worker.Round != round {
 			return protocol.NewError(protocol.ErrConflict, "submission belongs to a previous collaboration round")
 		}
-		workers, err := listWorkers(ctx, conn, post.TaskID)
-		if err != nil {
-			return err
-		}
-		posts, err := listBoardPosts(ctx, conn, post.TaskID, 0, 0)
+		workers, posts, err := loadTaskBoard(ctx, conn, post.TaskID)
 		if err != nil {
 			return err
 		}
@@ -88,11 +80,7 @@ func (s *Store) AppendVerificationReport(ctx context.Context, workerID string, p
 			return err
 		}
 		if check != nil {
-			workers, err := listWorkers(ctx, conn, post.TaskID)
-			if err != nil {
-				return err
-			}
-			posts, err := listBoardPosts(ctx, conn, post.TaskID, 0, 0)
+			workers, posts, err := loadTaskBoard(ctx, conn, post.TaskID)
 			if err != nil {
 				return err
 			}
@@ -131,12 +119,9 @@ func (s *Store) CompleteTask(ctx context.Context, post protocol.BoardPost, revie
 		if err := requireTaskOpen(ctx, conn, post.TaskID); err != nil {
 			return err
 		}
+		var posts []protocol.BoardPost
 		var err error
-		workers, err = listWorkers(ctx, conn, post.TaskID)
-		if err != nil {
-			return err
-		}
-		posts, err := listBoardPosts(ctx, conn, post.TaskID, 0, 0)
+		workers, posts, err = loadTaskBoard(ctx, conn, post.TaskID)
 		if err != nil {
 			return err
 		}
@@ -156,6 +141,15 @@ AND status IN (?, ?, ?, ?, ?)`, protocol.WorkerStopped, at, post.TaskID,
 		return err
 	})
 	return completed, workers, err
+}
+
+func loadTaskBoard(ctx context.Context, db rowQuerier, taskID string) ([]protocol.Worker, []protocol.BoardPost, error) {
+	workers, err := listWorkers(ctx, db, taskID)
+	if err != nil {
+		return workers, nil, err
+	}
+	posts, err := listBoardPosts(ctx, db, taskID, 0, 0)
+	return workers, posts, err
 }
 
 func (s *Store) appendBoardPost(ctx context.Context, post protocol.BoardPost, beforeInsert func(*sql.Conn, *protocol.BoardPost) error) (protocol.BoardPost, error) {
@@ -181,10 +175,6 @@ func (s *Store) appendBoardPost(ctx context.Context, post protocol.BoardPost, be
 				return err
 			}
 		}
-		recipJSON, err := marshalStringSlice(post.Recipients)
-		if err != nil {
-			return err
-		}
 		metaJSON := "{}"
 		if len(post.Metadata) > 0 {
 			data, err := json.Marshal(post.Metadata)
@@ -201,12 +191,9 @@ func (s *Store) appendBoardPost(ctx context.Context, post protocol.BoardPost, be
 			return err
 		}
 		post.Seq = nextSeq
-		_, err = conn.ExecContext(ctx, `
-INSERT INTO board_posts(
-	id, task_id, seq, author_id, kind, recipients_json, ref_sha, body, metadata_json, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		_, err := conn.ExecContext(ctx, "INSERT INTO board_posts("+boardPostColumns+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			post.ID, post.TaskID, post.Seq, post.AuthorID, string(post.Kind),
-			recipJSON, post.RefSHA, post.Body, metaJSON, formatTime(post.CreatedAt),
+			encodeStringSlice(post.Recipients), post.RefSHA, post.Body, metaJSON, formatTime(post.CreatedAt),
 		)
 		return err
 	})
@@ -242,8 +229,8 @@ func (s *Store) RevokeWorkerVerification(ctx context.Context, taskID, workerID s
 	})
 }
 
-const boardPostSelect = `SELECT id, task_id, seq, author_id, kind, recipients_json, ref_sha, body, metadata_json, created_at
-FROM board_posts`
+const boardPostColumns = "id, task_id, seq, author_id, kind, recipients_json, ref_sha, body, metadata_json, created_at"
+const boardPostSelect = "SELECT " + boardPostColumns + " FROM board_posts"
 
 func (s *Store) GetBoardPost(ctx context.Context, taskID string, seq int64) (protocol.BoardPost, error) {
 	row := s.db.QueryRowContext(ctx, boardPostSelect+" WHERE task_id = ? AND seq = ?", taskID, seq)
@@ -500,18 +487,10 @@ func (s *Store) CreatePermissionRequest(ctx context.Context, req protocol.Permis
 		resolvedRaw = sql.NullString{String: formatTime(*req.ResolvedAt), Valid: true}
 	}
 
-	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		_, err := conn.ExecContext(ctx, `
-INSERT INTO permission_requests(
-	id, task_id, worker_id, tool_name, command_or_path, raw_params_json,
-	matched_rule, decision, decided_by, non_delegable, reason, created_at, resolved_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			req.ID, req.TaskID, req.WorkerID, req.ToolName, req.CommandOrPath, rawParams,
-			req.MatchedRule, string(req.Decision), string(req.DecidedBy),
-			boolToInt(req.NonDelegable), req.Reason, formatTime(req.CreatedAt), resolvedRaw,
-		)
-		return err
-	})
+	err := s.execWrite(ctx, "INSERT INTO permission_requests("+permissionRequestColumns+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		req.ID, req.TaskID, req.WorkerID, req.ToolName, req.CommandOrPath, rawParams,
+		req.MatchedRule, string(req.Decision), string(req.DecidedBy),
+		boolToInt(req.NonDelegable), req.Reason, formatTime(req.CreatedAt), resolvedRaw)
 	if err != nil {
 		return protocol.PermissionRequest{}, err
 	}
@@ -521,25 +500,21 @@ INSERT INTO permission_requests(
 	return req, nil
 }
 
+const permissionRequestColumns = `id, task_id, worker_id, tool_name, command_or_path, raw_params_json,
+       matched_rule, decision, decided_by, non_delegable, reason, created_at, resolved_at`
+const permissionRequestSelect = "SELECT " + permissionRequestColumns + " FROM permission_requests"
+
+const permissionRequestByID = permissionRequestSelect + " WHERE id = ?"
+
 func (s *Store) GetPermissionRequest(ctx context.Context, id string) (protocol.PermissionRequest, error) {
-	row := s.db.QueryRowContext(ctx, `
-SELECT id, task_id, worker_id, tool_name, command_or_path, raw_params_json,
-       matched_rule, decision, decided_by, non_delegable, reason, created_at, resolved_at
-FROM permission_requests WHERE id = ?`, id)
-	req, err := scanPermissionRequest(row)
-	if err != nil {
-		return protocol.PermissionRequest{}, mapNotFound(err, "permission_request", id)
-	}
-	return req, nil
+	row := s.db.QueryRowContext(ctx, permissionRequestByID, id)
+	return scanExisting(row, scanPermissionRequest, "permission_request", id)
 }
 
 // ListPermissionRequests returns permission audit rows for taskID ordered by
 // creation time. If decisionFilter is empty, all rows are returned.
 func (s *Store) ListPermissionRequests(ctx context.Context, taskID string, decisionFilter protocol.Decision) ([]protocol.PermissionRequest, error) {
-	q := `
-SELECT id, task_id, worker_id, tool_name, command_or_path, raw_params_json,
-       matched_rule, decision, decided_by, non_delegable, reason, created_at, resolved_at
-FROM permission_requests WHERE task_id = ?`
+	q := permissionRequestSelect + " WHERE task_id = ?"
 	args := []any{taskID}
 	if decisionFilter != "" {
 		q += " AND decision = ?"
@@ -569,13 +544,10 @@ func (s *Store) ResolvePermissionRequest(
 
 	var updated protocol.PermissionRequest
 	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		row := conn.QueryRowContext(ctx, `
-SELECT id, task_id, worker_id, tool_name, command_or_path, raw_params_json,
-       matched_rule, decision, decided_by, non_delegable, reason, created_at, resolved_at
-FROM permission_requests WHERE id = ?`, id)
-		existing, err := scanPermissionRequest(row)
+		row := conn.QueryRowContext(ctx, permissionRequestByID, id)
+		existing, err := scanExisting(row, scanPermissionRequest, "permission_request", id)
 		if err != nil {
-			return mapNotFound(err, "permission_request", id)
+			return err
 		}
 		if existing.Decision != protocol.DecisionPending {
 			return protocol.Errorf(protocol.ErrConflict, "permission_request %q is already resolved (%s by %s)", id, existing.Decision, existing.DecidedBy)
@@ -643,10 +615,7 @@ func (s *Store) UpsertWaitingMerge(ctx context.Context, taskID string, info prot
 	if strings.TrimSpace(taskID) == "" || strings.TrimSpace(info.WorkerID) == "" {
 		return protocol.NewError(protocol.ErrInvalidArgument, "waiting_merge requires task_id and worker_id")
 	}
-	conflictedJSON, err := marshalStringSlice(info.ConflictedFiles)
-	if err != nil {
-		return err
-	}
+	conflictedJSON := encodeStringSlice(info.ConflictedFiles)
 	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
 		_, err := conn.ExecContext(ctx, `
 INSERT INTO waiting_merges(
@@ -683,10 +652,7 @@ func deleteWaitingMerge(ctx context.Context, conn *sql.Conn, taskID, workerID st
 
 // DeleteTaskWaitingMerges removes all merge pause records for a task.
 func (s *Store) DeleteTaskWaitingMerges(ctx context.Context, taskID string) error {
-	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		_, err := conn.ExecContext(ctx, "DELETE FROM waiting_merges WHERE task_id = ?", taskID)
-		return err
-	})
+	return s.execWrite(ctx, "DELETE FROM waiting_merges WHERE task_id = ?", taskID)
 }
 
 // ListWaitingMerges returns all persisted merge pause records for taskID.

@@ -100,29 +100,27 @@ func (s *Server) handleTakeover(w http.ResponseWriter, r *http.Request, id strin
 }
 
 func (s *Server) createHostedPTY(w http.ResponseWriter, r *http.Request) {
-	var req protocol.CreatePTYRequest
-	if err := decodeJSONBody(r, &req, false); err != nil {
-		writeError(w, err)
-		return
-	}
+	serveJSON(w, r, http.StatusCreated, false, s.startHostedPTY)
+}
+
+// The route holds the terminal lifecycle lock before this may acquire the lead lock.
+func (s *Server) startHostedPTY(ctx context.Context, req protocol.CreatePTYRequest) (*protocol.CreatePTYResponse, error) {
 	req.TaskID = strings.TrimSpace(req.TaskID)
 	req.TabID = strings.TrimSpace(req.TabID)
 	var workspaceID, title string
 	if req.TaskID != "" && s.store != nil {
-		task, err := s.store.GetTask(r.Context(), req.TaskID)
+		task, err := s.store.GetTask(ctx, req.TaskID)
 		if err != nil {
-			writeError(w, err)
-			return
+			return nil, err
 		}
 		workspaceID = task.WorkspaceID
 		title = task.Title
 	}
 	var tab *protocol.AgentTab
 	if req.TabID != "" && s.store != nil {
-		t, err := s.store.GetAgentTab(r.Context(), req.TabID)
+		t, err := s.store.GetAgentTab(ctx, req.TabID)
 		if err != nil {
-			writeError(w, err)
-			return
+			return nil, err
 		}
 		tab = &t
 		if workspaceID == "" {
@@ -138,41 +136,33 @@ func (s *Server) createHostedPTY(w http.ResponseWriter, r *http.Request) {
 			var err error
 			root, err = os.Getwd()
 			if err != nil {
-				writeError(w, err)
-				return
+				return nil, err
 			}
 		}
 		if root != "" {
-			ws, err := s.store.GetWorkspaceByPath(r.Context(), root)
-			if protocol.IsCode(err, protocol.ErrNotFound) {
-				ws, err = s.store.EnsureWorkspace(r.Context(), root)
-			}
+			ws, err := s.store.EnsureWorkspace(ctx, root)
 			if err != nil {
-				writeError(w, err)
-				return
+				return nil, err
 			}
 			workspaceID = ws.ID
 		}
 	}
-	host, err := s.terminalHost(r.Context(), true)
+	host, err := s.terminalHost(ctx, true)
 	if err != nil || host == nil {
 		if err == nil {
 			err = protocol.NewError(protocol.ErrDriverUnavailable, "terminal host unavailable")
 		}
-		writeError(w, err)
-		return
+		return nil, err
 	}
 	if tab != nil && req.ExpectedLeadOwner == nil {
-		sessions, err := host.Sessions(r.Context())
+		sessions, err := host.Sessions(ctx)
 		if err != nil {
-			writeError(w, err)
-			return
+			return nil, err
 		}
 		for _, meta := range sessions {
-			if meta.Status == protocol.PTYRunning && (meta.TabID == tab.ID || meta.ID == tab.PTYSessionID) {
-				writeError(w, protocol.Errorf(protocol.ErrConflict, "tab %q already has a running PTY session %q", tab.ID, meta.ID).
-					WithDetails(map[string]any{"existing_pty_id": meta.ID}))
-				return
+			if meta.Status == protocol.PTYRunning && terminalBelongsToTab(meta, *tab) {
+				return nil, protocol.Errorf(protocol.ErrConflict, "tab %q already has a running PTY session %q", tab.ID, meta.ID).
+					WithDetails(map[string]any{"existing_pty_id": meta.ID})
 			}
 		}
 	}
@@ -184,10 +174,9 @@ func (s *Server) createHostedPTY(w http.ResponseWriter, r *http.Request) {
 	if tab == nil {
 		// Task-only GUI clients and direct PTY API callers get the same stable
 		// address as "term run". Reserve it before the program reads its env.
-		ws, err := s.store.GetWorkspace(r.Context(), workspaceID)
+		ws, err := s.store.GetWorkspace(ctx, workspaceID)
 		if err != nil {
-			writeError(w, err)
-			return
+			return nil, err
 		}
 		if req.Cwd == "" {
 			req.Cwd = ws.RootPath
@@ -202,12 +191,11 @@ func (s *Server) createHostedPTY(w http.ResponseWriter, r *http.Request) {
 				title = filepath.Base(command)
 			}
 		}
-		created, err := s.store.CreateAgentTab(r.Context(), protocol.AgentTab{
+		created, err := s.store.CreateAgentTab(ctx, protocol.AgentTab{
 			WorkspaceID: workspaceID, Title: title, Provider: "shell", Cwd: req.Cwd, ActiveTaskID: req.TaskID,
 		})
 		if err != nil {
-			writeError(w, err)
-			return
+			return nil, err
 		}
 		tab = &created
 		req.TabID = created.ID
@@ -219,7 +207,7 @@ func (s *Server) createHostedPTY(w http.ResponseWriter, r *http.Request) {
 	req.Env["SWARX_TASK_ID"] = req.TaskID
 	defer func() {
 		if provisionalTab {
-			_ = s.store.DeleteAgentTab(context.WithoutCancel(r.Context()), tab.ID)
+			_ = s.store.DeleteAgentTab(context.WithoutCancel(ctx), tab.ID)
 		}
 	}()
 	id := ptyhost.NewSessionID()
@@ -227,43 +215,38 @@ func (s *Server) createHostedPTY(w http.ResponseWriter, r *http.Request) {
 	if req.ExpectedLeadOwner != nil {
 		unlock := s.lockLead(req.TaskID)
 		defer unlock()
-		if err := s.store.ChangeLeadOwner(r.Context(), req.TaskID, *req.ExpectedLeadOwner, owner); err != nil {
-			writeError(w, err)
-			return
+		if err := s.store.ChangeLeadOwner(ctx, req.TaskID, *req.ExpectedLeadOwner, owner); err != nil {
+			return nil, err
 		}
 	}
-	meta, err := host.StartSession(r.Context(), req, id, workspaceID)
+	meta, err := host.StartSession(ctx, req, id, workspaceID)
 	if err != nil {
 		if req.ExpectedLeadOwner != nil {
-			if rollbackErr := s.store.ChangeLeadOwner(context.WithoutCancel(r.Context()), req.TaskID, owner, *req.ExpectedLeadOwner); rollbackErr != nil {
+			if rollbackErr := s.store.ChangeLeadOwner(context.WithoutCancel(ctx), req.TaskID, owner, *req.ExpectedLeadOwner); rollbackErr != nil {
 				err = errors.Join(err, rollbackErr)
 			}
 		}
 		if protocol.IsCode(err, protocol.ErrTimeout) || protocol.IsCode(err, protocol.ErrDaemonUnavailable) ||
 			errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			provisionalTab = false
-			writeError(w, uncertainTerminalStart(tab.ID, id, err))
-			return
+			return nil, uncertainTerminalStart(tab.ID, id, err)
 		}
-		writeError(w, err)
-		return
+		return nil, err
 	}
 	provisionalTab = false
 	// Finish registration even if the client detaches just after launch.
-	ctx := context.WithoutCancel(r.Context())
-	if err := s.registerPTYSession(ctx, meta, workspaceID); err != nil {
-		writeError(w, uncertainTerminalStart(tab.ID, id, err))
-		return
+	finishCtx := context.WithoutCancel(ctx)
+	if err := s.registerPTYSession(finishCtx, meta, workspaceID); err != nil {
+		return nil, uncertainTerminalStart(tab.ID, id, err)
 	}
-	updated, err := s.store.SetStartedTabPTY(ctx, tab.ID, meta)
+	updated, err := s.store.SetStartedTabPTY(finishCtx, tab.ID, meta)
 	if err != nil {
-		writeError(w, uncertainTerminalStart(tab.ID, id, err))
-		return
+		return nil, uncertainTerminalStart(tab.ID, id, err)
 	}
 	s.recoveryErrors.Delete(tab.ID)
 	s.coord.Events().PublishStream(protocol.StreamTabUpdated, updated.ActiveTaskID, updated)
 	s.wakeTerminals()
-	writeJSON(w, http.StatusCreated, protocol.CreatePTYResponse{Session: meta})
+	return &protocol.CreatePTYResponse{Session: meta}, nil
 }
 
 func uncertainTerminalStart(tabID, id string, err error) error {

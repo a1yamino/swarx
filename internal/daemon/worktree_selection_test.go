@@ -9,6 +9,7 @@ import (
 
 	"github.com/a1yamino/swarx/internal/protocol"
 	"github.com/a1yamino/swarx/internal/swarm"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestWorkerWorktreeSelectionUsesLinkedTaskRoot(t *testing.T) {
@@ -26,15 +27,11 @@ func TestWorkerWorktreeSelectionUsesLinkedTaskRoot(t *testing.T) {
 		t.Fatalf("create linked task worktree: %v\n%s", err, out)
 	}
 	linked, err := filepath.EvalSymlinks(linked)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	task, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
 		WorkspacePath: linked, Title: "Linked task", LeadAgent: protocol.AgentAntigravity,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 
 	for _, tc := range []struct {
 		name      string
@@ -55,9 +52,7 @@ func TestWorkerWorktreeSelectionUsesLinkedTaskRoot(t *testing.T) {
 			resp, err := cli.SpawnWorker(ctx, task.Task.ID, protocol.SpawnWorkerRequest{
 				Name: tc.name, Role: tc.role, Worktree: tc.requested, ProfileID: "self",
 			})
-			if err != nil {
-				t.Fatal(err)
-			}
+			testutil.NoError(t, err)
 			check := func(w protocol.Worker) {
 				t.Helper()
 				if w.WorktreeRequested != tc.requested || w.WorktreeMode != tc.mode || w.WorktreeScope != tc.scope || w.WorktreeReason != tc.reason {
@@ -93,9 +88,7 @@ func TestWorkerWorktreeSelectionUsesLinkedTaskRoot(t *testing.T) {
 			}
 
 			snap, err := cli.GetTask(ctx, task.Task.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
+			testutil.NoError(t, err)
 			for _, worker := range snap.Workers {
 				if worker.ID == resp.Worker.ID {
 					check(worker)
@@ -112,9 +105,7 @@ func TestWorkerWorktreeSelectionUsesLinkedTaskRoot(t *testing.T) {
 	detached, err := cli.SpawnWorker(ctx, task.Task.ID, protocol.SpawnWorkerRequest{
 		Name: "detached", Worktree: protocol.WorktreeOff, ProfileID: "self",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	if detached.Worker.TaskRootGitKind != protocol.TaskRootGitLinkedWorktree || detached.Worker.TaskRootBranch != "" {
 		t.Fatalf("expected detached HEAD to retain the linked worktree type: %+v", detached.Worker)
 	}
@@ -125,9 +116,7 @@ func TestWorkerWorktreeSelectionUsesLinkedTaskRoot(t *testing.T) {
 		t.Fatalf("linked worktree should be absent before querying history: %v", err)
 	}
 	snap, err := cli.GetTask(ctx, task.Task.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	if len(snap.Workers) != 7 {
 		t.Fatalf("history should include all members: %+v", snap.Workers)
 	}
@@ -148,9 +137,7 @@ func TestWorkerWorktreeSelectionRecordsNonGitFallback(t *testing.T) {
 	task, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
 		WorkspacePath: dir, Title: "Plain directory", LeadAgent: protocol.AgentAntigravity,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	for _, name := range []string{"first", "second"} {
 		if _, err := cli.SpawnWorker(ctx, task.Task.ID, protocol.SpawnWorkerRequest{Name: name, ProfileID: "self"}); err != nil {
 			t.Fatal(err)
@@ -162,9 +149,7 @@ func TestWorkerWorktreeSelectionRecordsNonGitFallback(t *testing.T) {
 		t.Fatalf("forcing isolation outside Git should fail: %v", err)
 	}
 	snap, err := cli.GetTask(ctx, task.Task.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	if len(snap.Workers) != 3 {
 		t.Fatalf("expected three worker records, got %+v", snap.Workers)
 	}

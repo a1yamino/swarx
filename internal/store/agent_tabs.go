@@ -17,6 +17,9 @@ SELECT tab.id, tab.workspace_id, tab.title, tab.provider, tab.cwd, tab.pty_sessi
 	tab.recovery_pty_id, COALESCE(pty.status, ''), pty.exit_code, tab.created_at, tab.updated_at
 FROM agent_tabs AS tab LEFT JOIN pty_sessions AS pty ON pty.id = tab.pty_session_id`
 
+const agentTabByID = agentTabSelect + " WHERE tab.id = ?"
+const latestAgentTabOrder = " ORDER BY tab.updated_at DESC, tab.id LIMIT 1"
+
 func (s *Store) CreateAgentTab(ctx context.Context, tab protocol.AgentTab) (protocol.AgentTab, error) {
 	if strings.TrimSpace(tab.WorkspaceID) == "" {
 		return protocol.AgentTab{}, protocol.NewError(protocol.ErrInvalidArgument, "tab workspace_id is required")
@@ -41,27 +44,14 @@ func (s *Store) CreateAgentTab(ctx context.Context, tab protocol.AgentTab) (prot
 	if tab.UpdatedAt.IsZero() {
 		tab.UpdatedAt = tab.CreatedAt
 	}
-	argvJSON, err := marshalStringSlice(tab.ResumeArgv)
-	if err != nil {
-		return protocol.AgentTab{}, err
-	}
-	var activeTaskID sql.NullString
-	if strings.TrimSpace(tab.ActiveTaskID) != "" {
-		activeTaskID = sql.NullString{String: strings.TrimSpace(tab.ActiveTaskID), Valid: true}
-	}
-
-	err = s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		_, err := conn.ExecContext(ctx, `
+	err := s.execWrite(ctx, `
 INSERT INTO agent_tabs(
 	id, workspace_id, title, provider, cwd, pty_session_id,
 	external_session_id, resume_argv_json, active_task_id, pinned, archived, created_at, updated_at
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			tab.ID, tab.WorkspaceID, tab.Title, tab.Provider, tab.Cwd, tab.PTYSessionID,
-			tab.ExternalSessionID, argvJSON, activeTaskID, boolToInt(tab.Pinned), boolToInt(tab.Archived),
-			formatTime(tab.CreatedAt), formatTime(tab.UpdatedAt),
-		)
-		return err
-	})
+		tab.ID, tab.WorkspaceID, tab.Title, tab.Provider, tab.Cwd, tab.PTYSessionID,
+		tab.ExternalSessionID, encodeStringSlice(tab.ResumeArgv), nullIfEmpty(strings.TrimSpace(tab.ActiveTaskID)),
+		boolToInt(tab.Pinned), boolToInt(tab.Archived), formatTime(tab.CreatedAt), formatTime(tab.UpdatedAt))
 	if err != nil {
 		if isSQLiteConstraint(err) {
 			return protocol.AgentTab{}, protocol.WrapError(protocol.ErrInvalidArgument, "create agent tab constraint failed", err)
@@ -72,21 +62,13 @@ INSERT INTO agent_tabs(
 }
 
 func (s *Store) GetAgentTab(ctx context.Context, id string) (protocol.AgentTab, error) {
-	row := s.db.QueryRowContext(ctx, agentTabSelect+` WHERE tab.id = ?`, id)
-	tab, err := scanAgentTab(row)
-	if err != nil {
-		return protocol.AgentTab{}, mapNotFound(err, "agent_tab", id)
-	}
-	return tab, nil
+	row := s.db.QueryRowContext(ctx, agentTabByID, id)
+	return scanExisting(row, scanAgentTab, "agent_tab", id)
 }
 
 func (s *Store) GetAgentTabByPTYSession(ctx context.Context, ptySessionID string) (protocol.AgentTab, error) {
-	row := s.db.QueryRowContext(ctx, agentTabSelect+` WHERE tab.pty_session_id = ? ORDER BY tab.updated_at DESC, tab.id LIMIT 1`, ptySessionID)
-	tab, err := scanAgentTab(row)
-	if err != nil {
-		return protocol.AgentTab{}, mapNotFound(err, "agent_tab", ptySessionID)
-	}
-	return tab, nil
+	row := s.db.QueryRowContext(ctx, agentTabSelect+" WHERE tab.pty_session_id = ?"+latestAgentTabOrder, ptySessionID)
+	return scanExisting(row, scanAgentTab, "agent_tab", ptySessionID)
 }
 
 func (s *Store) ListAgentTabs(ctx context.Context, workspaceID string, includeArchived bool) ([]protocol.AgentTab, error) {
@@ -125,13 +107,8 @@ func (s *Store) UpdateAgentTab(ctx context.Context, id string, req protocol.Upda
 			args = append(args, id, id, id)
 		}
 		if req.ActiveTaskID != nil {
-			tid := strings.TrimSpace(*req.ActiveTaskID)
-			if tid == "" {
-				sets = append(sets, "active_task_id = NULL")
-			} else {
-				sets = append(sets, "active_task_id = ?")
-				args = append(args, tid)
-			}
+			sets = append(sets, "active_task_id = ?")
+			args = append(args, nullIfEmpty(strings.TrimSpace(*req.ActiveTaskID)))
 		}
 		if req.Pinned != nil {
 			sets = append(sets, "pinned = ?")
@@ -157,9 +134,10 @@ func (s *Store) SetStartedTabPTY(ctx context.Context, tabID string, meta protoco
 		return protocol.AgentTab{}, protocol.NewError(protocol.ErrInvalidArgument, "PTY does not belong to this tab")
 	}
 	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		tab, err := scanAgentTab(conn.QueryRowContext(ctx, agentTabSelect+" WHERE tab.id = ?", tabID))
+		row := conn.QueryRowContext(ctx, agentTabByID, tabID)
+		tab, err := scanExisting(row, scanAgentTab, "agent_tab", tabID)
 		if err != nil {
-			return mapNotFound(err, "agent_tab", tabID)
+			return err
 		}
 		if meta.ID == tab.PTYSessionID {
 			return nil
@@ -254,10 +232,7 @@ func (s *Store) UpdateAgentTabSession(ctx context.Context, tabID string, req pro
 		}
 		nextArgvJSON := existingArgv
 		if len(req.ResumeArgv) > 0 {
-			nextArgvJSON, err = marshalStringSlice(req.ResumeArgv)
-			if err != nil {
-				return err
-			}
+			nextArgvJSON = encodeStringSlice(req.ResumeArgv)
 		}
 
 		sameInstance := req.PTYSessionID == "" || (proof != "" && proof == existingPTY)
@@ -307,15 +282,11 @@ WHERE id = ?`,
 
 // syncTaskBindingTab applies only to the current instance that supplied this
 // task binding. A late report never moves the tab's PTY pointer.
-func syncTaskBindingTab(ctx context.Context, conn *sql.Conn, tabID string, b protocol.SessionBinding) error {
+func syncTaskBindingTab(ctx context.Context, conn *sql.Conn, tabID string, b protocol.SessionBinding, argv string) error {
 	if b.PTYSessionID == "" || b.ExternalSessionID == "" || len(b.ResumeArgv) == 0 {
 		return nil
 	}
-	argv, err := marshalStringSlice(b.ResumeArgv)
-	if err != nil {
-		return err
-	}
-	_, err = conn.ExecContext(ctx, `UPDATE agent_tabs SET external_session_id=?, resume_argv_json=?,
+	_, err := conn.ExecContext(ctx, `UPDATE agent_tabs SET external_session_id=?, resume_argv_json=?,
 		provider=?, cwd=CASE WHEN ?='' THEN cwd ELSE ? END, recovery_pty_id=pty_session_id, recovery_task_id=?, updated_at=?
 		WHERE (?='' OR id=?) AND pty_session_id=? AND (active_task_id IS NULL OR active_task_id=?)
 		AND (external_session_id='' OR external_session_id=? OR recovery_pty_id='')
@@ -328,7 +299,10 @@ func syncTaskBindingTab(ctx context.Context, conn *sql.Conn, tabID string, b pro
 }
 
 func (s *Store) SyncManagedTab(ctx context.Context, tabID string, b protocol.SessionBinding) (protocol.AgentTab, error) {
-	err := s.withWriteTx(ctx, func(conn *sql.Conn) error { return syncTaskBindingTab(ctx, conn, tabID, b) })
+	argv := encodeStringSlice(b.ResumeArgv)
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		return syncTaskBindingTab(ctx, conn, tabID, b, argv)
+	})
 	if err != nil {
 		return protocol.AgentTab{}, err
 	}
@@ -339,9 +313,7 @@ func (s *Store) SyncManagedTab(ctx context.Context, tabID string, b protocol.Ses
 }
 
 func (s *Store) DeleteAgentTab(ctx context.Context, id string) error {
-	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		return execExisting(ctx, conn, "agent_tab", id, "DELETE FROM agent_tabs WHERE id = ?", id)
-	})
+	return s.execExistingWrite(ctx, "agent_tab", id, "DELETE FROM agent_tabs WHERE id = ?", id)
 }
 
 func scanAgentTab(sc scanner) (protocol.AgentTab, error) {
@@ -356,9 +328,7 @@ func scanAgentTab(sc scanner) (protocol.AgentTab, error) {
 	); err != nil {
 		return protocol.AgentTab{}, err
 	}
-	if activeTask.Valid {
-		tab.ActiveTaskID = activeTask.String
-	}
+	tab.ActiveTaskID = activeTask.String
 	tab.Pinned = pinned != 0
 	tab.Archived = archived != 0
 	tab.KeepAfterLoss = true

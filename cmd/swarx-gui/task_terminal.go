@@ -150,44 +150,25 @@ func (w *Workbench) EnsureTabPTYAttached(ctx context.Context, tabID string) erro
 	w.mu.Lock()
 	active := w.store.activeTabID == tabID && !w.store.windowClosed
 	var tab protocol.AgentTab
-	var hasTab bool
-	for _, t := range w.store.agentTabs {
-		if t.ID == tabID {
-			tab = t
-			hasTab = true
-			break
-		}
+	index := slices.IndexFunc(w.store.agentTabs, func(t protocol.AgentTab) bool { return t.ID == tabID })
+	if index >= 0 {
+		tab = w.store.agentTabs[index]
 	}
 	w.mu.Unlock()
-	if !active || !hasTab {
+	if !active || index < 0 {
 		return nil
 	}
 	sessions, err := w.refreshPTYSessionsLocked(ctx)
 	if err != nil {
 		return err
 	}
-	target := ""
-	byTab, byTask := "", ""
-	for _, s := range sessions {
-		if s.Status != protocol.PTYRunning {
-			continue
-		}
-		if tab.PTYSessionID != "" && s.ID == tab.PTYSessionID {
-			target = s.ID
-			break
-		}
-		if byTab == "" && s.TabID == tabID {
-			byTab = s.ID
-		}
-		if byTask == "" && legacyTaskTerminalForTab(&tab, s) {
-			byTask = s.ID
-		}
-	}
+	target := runningTabSession(tab, sessions)
 	if target == "" {
-		if byTab != "" {
-			target = byTab
-		} else {
-			target = byTask
+		for _, session := range sessions {
+			if session.Status == protocol.PTYRunning && legacyTaskTerminalForTab(&tab, session) {
+				target = session.ID
+				break
+			}
 		}
 	}
 	if target == "" {
@@ -195,6 +176,22 @@ func (w *Workbench) EnsureTabPTYAttached(ctx context.Context, tabID string) erro
 		return nil
 	}
 	return w.attachResolvedSessionLocked(ctx, tabID, tab.ActiveTaskID, target, false)
+}
+
+func runningTabSession(tab protocol.AgentTab, sessions []protocol.PTYSession) string {
+	var byTab string
+	for _, session := range sessions {
+		if session.Status != protocol.PTYRunning {
+			continue
+		}
+		if tab.PTYSessionID != "" && session.ID == tab.PTYSessionID {
+			return session.ID
+		}
+		if byTab == "" && session.TabID == tab.ID {
+			byTab = session.ID
+		}
+	}
+	return byTab
 }
 
 func (w *Workbench) startTabPTY(ctx context.Context, tab protocol.AgentTab, customArgv []string) (started bool, err error) {
@@ -206,20 +203,7 @@ func (w *Workbench) startTabPTY(ctx context.Context, tab protocol.AgentTab, cust
 		if err != nil {
 			return false, err
 		}
-		existing := ""
-		for _, s := range sessions {
-			if s.Status != protocol.PTYRunning {
-				continue
-			}
-			if tab.PTYSessionID != "" && s.ID == tab.PTYSessionID {
-				existing = s.ID
-				break
-			}
-			if existing == "" && s.TabID == tab.ID {
-				existing = s.ID
-			}
-		}
-		if existing != "" {
+		if existing := runningTabSession(tab, sessions); existing != "" {
 			return true, w.attachResolvedSessionLocked(ctx, tab.ID, tab.ActiveTaskID, existing, false)
 		}
 	}

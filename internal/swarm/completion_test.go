@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestCompleteTaskWaitsForInFlightVerification(t *testing.T) {
@@ -43,19 +44,13 @@ func TestCompleteTaskWaitsForInFlightVerification(t *testing.T) {
 		return session, nil
 	})
 	coord, repoDir, _ := newTestCoordinator(t, runtime, nil, -1)
-	created, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	created := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir, Title: "Preserve final report", Goal: "Close after verification", LeadAgent: protocol.AgentAntigravity,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	taskID := created.Task.ID
 	spawn := func(name string, role protocol.WorkerRole) protocol.Worker {
 		t.Helper()
-		result, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{Name: name, Role: role, ProfileID: "self", Brief: "initial turn"})
-		if err != nil {
-			t.Fatal(err)
-		}
+		result := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{Name: name, Role: role, ProfileID: "self", Brief: "initial turn"})
 		return result.Worker
 	}
 	fixer := spawn("fixer", protocol.RoleFixer)
@@ -67,17 +62,14 @@ func TestCompleteTaskWaitsForInFlightVerification(t *testing.T) {
 	}
 	waitUntil(t, 2*time.Second, "initial turns returned to idle", workersIdle)
 
-	submission, err = coord.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{WorkerID: fixer.ID, Summary: "send for review after initial turn"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	submission = mustSubmitVerify(t, ctx, coord, taskID, protocol.SubmitVerifyRequest{WorkerID: fixer.ID, Summary: "send for review after initial turn"})
 	select {
 	case <-promptStarted:
 	case <-time.After(2 * time.Second):
 		t.Fatal("QA did not start reviewing the submission")
 	}
 
-	_, err = coord.CompleteTask(ctx, taskID, protocol.CompleteTaskRequest{CleanupForced: true})
+	_, err := coord.CompleteTask(ctx, taskID, protocol.CompleteTaskRequest{CleanupForced: true})
 	var blocked *protocol.Error
 	if !errors.As(err, &blocked) || blocked.Code != protocol.ErrConflict ||
 		!reflect.DeepEqual(blocked.Details["active_workers"], []string{"@qa (running)"}) {
@@ -90,9 +82,7 @@ func TestCompleteTaskWaitsForInFlightVerification(t *testing.T) {
 	close(releaseReport)
 	select {
 	case err := <-reportResult:
-		if err != nil {
-			t.Fatalf("in-flight report could not finish: %v", err)
-		}
+		testutil.NoError(t, err, "in-flight report could not finish")
 	case <-time.After(2 * time.Second):
 		t.Fatal("completion interrupted the in-flight verification")
 	}
@@ -119,32 +109,20 @@ func TestCompleteTaskWaitsForInFlightVerification(t *testing.T) {
 func TestCompleteTaskRecordsLeadAcceptanceOfActualSubmission(t *testing.T) {
 	ctx := context.Background()
 	coord, repoDir, _ := newTestCoordinator(t, nil, nil, -1)
-	created, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	created := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir, Title: "Lead review", Goal: "Record explicit acceptance", LeadAgent: protocol.AgentAntigravity,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	taskID := created.Task.ID
-	fixer, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{Name: "fixer", ProfileID: "self", Brief: "deliver changes"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sub, err := coord.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{WorkerID: fixer.Worker.ID, Summary: "proposed changes"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	fixer := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{Name: "fixer", ProfileID: "self", Brief: "deliver changes"})
+	sub := mustSubmitVerify(t, ctx, coord, taskID, protocol.SubmitVerifyRequest{WorkerID: fixer.Worker.ID, Summary: "proposed changes"})
 	if _, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
 		AuthorID: "lead", Kind: protocol.PostVerifyPass, Body: "invented verdict",
 	}); !protocol.IsCode(err, protocol.ErrForbidden) {
 		t.Fatalf("ordinary board message bypassed verdict provenance: %v", err)
 	}
-	misleading, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
+	misleading := mustPostMessage(t, ctx, coord, taskID, protocol.PostMessageRequest{
 		AuthorID: "lead", Body: "claimed a verification result in progress text",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	if _, err := coord.CompleteTask(ctx, taskID, protocol.CompleteTaskRequest{}); !protocol.IsCode(err, protocol.ErrConflict) {
 		t.Fatalf("normal completion accepted a text claim: %v", err)
 	}
@@ -185,33 +163,17 @@ func TestReopenCompletedTaskIsolatesRoundsAndSameNameMembersAcrossRestart(t *tes
 	})
 	wt := newStubWorktree()
 	coord, repoDir, homeDir := newTestCoordinator(t, runtime, wt, -1)
-	created, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	created := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir, Title: "Multi-round work", Goal: "Round 1 goal", LeadAgent: protocol.AgentAntigravity,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	taskID := created.Task.ID
 
 	// Round 1: fixer + verifier complete and close the task.
-	f1, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "round 1 fix", Verifier: "verifier"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	v1, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "round 1 verify"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitUntil(t, 2*time.Second, "round 1 workers idle", func() bool {
-		a, _ := coord.Store().GetWorker(ctx, f1.Worker.ID)
-		b, _ := coord.Store().GetWorker(ctx, v1.Worker.ID)
-		return a.Status == protocol.WorkerIdle && b.Status == protocol.WorkerIdle
-	})
+	f1 := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "round 1 fix", Verifier: "verifier"})
+	v1 := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "round 1 verify"})
+	waitWorkersStatus(t, ctx, coord, protocol.WorkerIdle, f1.Worker.ID, v1.Worker.ID)
 
-	sub1, err := coord.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{WorkerID: f1.Worker.ID, Summary: "round 1 submit"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	sub1 := mustSubmitVerify(t, ctx, coord, taskID, protocol.SubmitVerifyRequest{WorkerID: f1.Worker.ID, Summary: "round 1 submit"})
 	// Wait for the async @verifier wake triggered by SubmitVerify (with Verifier:"verifier")
 	// to complete so @verifier does not enter a turn concurrently with CompleteTask.
 	select {
@@ -233,18 +195,12 @@ func TestReopenCompletedTaskIsolatesRoundsAndSameNameMembersAcrossRestart(t *tes
 	}); err != nil {
 		t.Fatal(err)
 	}
-	waitUntil(t, 2*time.Second, "round 1 verifier idle before completion", func() bool {
-		b, _ := coord.Store().GetWorker(ctx, v1.Worker.ID)
-		return b.Status == protocol.WorkerIdle
-	})
+	waitWorkersStatus(t, ctx, coord, protocol.WorkerIdle, v1.Worker.ID)
 	if _, err := coord.CompleteTask(ctx, taskID, protocol.CompleteTaskRequest{Summary: "round 1 done"}); err != nil {
 		t.Fatalf("complete round 1: %v", err)
 	}
 
-	before, err := coord.GetTaskSnapshot(ctx, taskID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	before := mustGetTaskSnapshot(t, ctx, coord, taskID)
 	if _, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{Body: "follow up", Recipients: []string{"fixer"}}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
 		t.Fatalf("automatic reopen addressed to prior-round worker: %v", err)
 	}
@@ -255,9 +211,7 @@ func TestReopenCompletedTaskIsolatesRoundsAndSameNameMembersAcrossRestart(t *tes
 
 	// Reopen in-place for Round 2 with a new goal.
 	snap2, err := coord.ReopenTask(ctx, taskID, protocol.ReopenTaskRequest{Reason: "follow-up polish", Goal: "Round 2 goal"})
-	if err != nil {
-		t.Fatalf("ReopenTask: %v", err)
-	}
+	testutil.NoError(t, err, "ReopenTask")
 	if snap2.Task.Status != protocol.TaskActive || snap2.Task.Round != 2 || snap2.Task.Goal != "Round 2 goal" {
 		t.Fatalf("unexpected reopened snapshot: %+v", snap2.Task)
 	}
@@ -268,22 +222,12 @@ func TestReopenCompletedTaskIsolatesRoundsAndSameNameMembersAcrossRestart(t *tes
 	}
 
 	// Spawn fresh @fixer and @verifier with the exact same names in Round 2.
-	f2, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "round 2 fix", Verifier: "verifier"})
-	if err != nil {
-		t.Fatalf("spawn round 2 fixer: %v", err)
-	}
-	v2, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "round 2 verify"})
-	if err != nil {
-		t.Fatalf("spawn round 2 verifier: %v", err)
-	}
+	f2 := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "round 2 fix", Verifier: "verifier"})
+	v2 := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "round 2 verify"})
 	if f2.Worker.Round != 2 || v2.Worker.Round != 2 || f2.Worker.ID == f1.Worker.ID {
 		t.Fatalf("expected distinct round 2 workers, f1=%+v f2=%+v", f1.Worker, f2.Worker)
 	}
-	waitUntil(t, 2*time.Second, "round 2 workers idle", func() bool {
-		a, _ := coord.Store().GetWorker(ctx, f2.Worker.ID)
-		b, _ := coord.Store().GetWorker(ctx, v2.Worker.ID)
-		return a.Status == protocol.WorkerIdle && b.Status == protocol.WorkerIdle
-	})
+	waitWorkersStatus(t, ctx, coord, protocol.WorkerIdle, f2.Worker.ID, v2.Worker.ID)
 
 	if _, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{Recipients: []string{f1.Worker.ID}, Body: "stale ID"}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
 		t.Fatalf("stale worker ID routed to same-name worker: %v", err)
@@ -303,10 +247,7 @@ func TestReopenCompletedTaskIsolatesRoundsAndSameNameMembersAcrossRestart(t *tes
 	}
 
 	// Round 2 submission cannot be satisfied by Round 1 pass, and must verify cleanly in Round 2.
-	sub2, err := coord.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{WorkerID: f2.Worker.ID, Summary: "round 2 submit"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	sub2 := mustSubmitVerify(t, ctx, coord, taskID, protocol.SubmitVerifyRequest{WorkerID: f2.Worker.ID, Summary: "round 2 submit"})
 	if _, err := coord.CompleteTask(ctx, taskID, protocol.CompleteTaskRequest{}); !protocol.IsCode(err, protocol.ErrConflict) {
 		t.Fatalf("expected unverified Round 2 submit to block CompleteTask, got %v", err)
 	}
@@ -316,10 +257,7 @@ func TestReopenCompletedTaskIsolatesRoundsAndSameNameMembersAcrossRestart(t *tes
 	}); err != nil {
 		t.Fatal(err)
 	}
-	waitUntil(t, 2*time.Second, "round 2 verifier idle", func() bool {
-		b, _ := coord.Store().GetWorker(ctx, v2.Worker.ID)
-		return b.Status == protocol.WorkerIdle
-	})
+	waitWorkersStatus(t, ctx, coord, protocol.WorkerIdle, v2.Worker.ID)
 
 	// Cold daemon restart before final CompleteTask: prior-round workers must remain stopped, round=2 preserved.
 	coord.Close()
@@ -337,9 +275,7 @@ func TestReopenCompletedTaskIsolatesRoundsAndSameNameMembersAcrossRestart(t *tes
 		}),
 		MonitorInterval: -1,
 	})
-	if err != nil {
-		t.Fatalf("rehydrate coordinator: %v", err)
-	}
+	testutil.NoError(t, err, "rehydrate coordinator")
 	defer coord2.Close()
 	rehydratedSnap, err := coord2.GetTaskSnapshot(ctx, taskID)
 	if err != nil || rehydratedSnap.Task.Round != 2 || rehydratedSnap.Task.Status != protocol.TaskActive {
@@ -354,12 +290,9 @@ func TestReopenCompletedTaskIsolatesRoundsAndSameNameMembersAcrossRestart(t *tes
 	}
 
 	// Terminal tasks (cancelled/failed) must still reject ReopenTask with ErrConflict.
-	cancelled, err := coord2.CreateTask(ctx, protocol.CreateTaskRequest{
+	cancelled := mustCreateTask(t, ctx, coord2, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir, Title: "Cancelled work", Goal: "cancel me", LeadAgent: protocol.AgentAntigravity,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	if _, err := coord2.CancelTask(ctx, cancelled.Task.ID, protocol.CancelTaskRequest{Reason: "abort"}); err != nil {
 		t.Fatal(err)
 	}
@@ -386,7 +319,5 @@ func TestNewAssignmentCannotSupersedeAnotherAssignmentsSubmission(t *testing.T) 
 		t.Fatalf("the first assignment should still need acceptance: %v", err)
 	}
 	req.AcceptSubmits = []int64{2, 5}
-	if err := reviewTaskCompletion(req, &protocol.BoardPost{}, []protocol.Worker{worker}, history, integrationReview{}, nil); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, reviewTaskCompletion(req, &protocol.BoardPost{}, []protocol.Worker{worker}, history, integrationReview{}, nil))
 }

@@ -60,6 +60,23 @@ type Evaluation struct {
 	ResolvedPath string
 }
 
+func baselineAllow(rule, reason string) Evaluation {
+	return Evaluation{Verdict: protocol.VerdictAllow, MatchedRule: "baseline:" + rule, Reason: reason}
+}
+
+func baselineAsk(rule, reason string) Evaluation {
+	return Evaluation{Verdict: protocol.VerdictAsk, MatchedRule: "baseline:" + rule, Reason: reason}
+}
+
+func baselineDeny(rule, reason string) Evaluation {
+	return Evaluation{Verdict: protocol.VerdictDeny, MatchedRule: "baseline:" + rule, Reason: reason, NonDelegable: true}
+}
+
+func (e Evaluation) withPath(resolved string) Evaluation {
+	e.ResolvedPath = resolved
+	return e
+}
+
 // Rule defines a single policy entry in policy.yaml.
 type Rule struct {
 	ID             string           `yaml:"id" json:"id"`
@@ -495,58 +512,30 @@ func (e *Engine) evaluateBaseline(req Request, baseDir string, allowedRoots []st
 		if len(collectRequestPaths(req)) > 0 {
 			return e.evaluateBaselineFile(req, baseDir, allowedRoots)
 		}
-		return Evaluation{
-			Verdict:     protocol.VerdictAsk,
-			MatchedRule: "baseline:unknown-action",
-			Reason:      fmt.Sprintf("unknown tool action %q requires confirmation", req.ToolName),
-		}
+		return baselineAsk("unknown-action", fmt.Sprintf("unknown tool action %q requires confirmation", req.ToolName))
 	}
 }
 
 func (e *Engine) evaluateBaselineFile(req Request, baseDir string, allowedRoots []string) Evaluation {
 	paths := collectRequestPaths(req)
 	if len(paths) == 0 {
-		return Evaluation{
-			Verdict:     protocol.VerdictAsk,
-			MatchedRule: "baseline:missing-path",
-			Reason:      "file operation without target path requires confirmation",
-		}
+		return baselineAsk("missing-path", "file operation without target path requires confirmation")
 	}
 
-	combined := Evaluation{
-		Verdict:     protocol.VerdictAllow,
-		MatchedRule: "baseline:workspace-file-rw",
-		Reason:      "file operation confined to workspace/worktree",
-	}
+	combined := baselineAllow("workspace-file-rw", "file operation confined to workspace/worktree")
 
 	for _, p := range paths {
 		resolved, err := ResolvePath(p, baseDir, e.homeDir)
 		if err != nil {
-			return Evaluation{
-				Verdict:      protocol.VerdictDeny,
-				MatchedRule:  "baseline:unresolvable-path",
-				Reason:       fmt.Sprintf("cannot safely resolve path %q: %v", p, err),
-				NonDelegable: true,
-			}
+			return baselineDeny("unresolvable-path", fmt.Sprintf("cannot safely resolve path %q: %v", p, err))
 		}
 
 		if cred, label := isCredentialPath(resolved, e.homeDir); cred {
-			return Evaluation{
-				Verdict:      protocol.VerdictDeny,
-				MatchedRule:  "baseline:credential-dir",
-				Reason:       fmt.Sprintf("path %q resolves into sensitive credential directory %s", p, label),
-				NonDelegable: true,
-				ResolvedPath: resolved,
-			}
+			return baselineDeny("credential-dir", fmt.Sprintf("path %q resolves into sensitive credential directory %s", p, label)).withPath(resolved)
 		}
 
 		if len(allowedRoots) == 0 || !isWithinAnyRoot(resolved, allowedRoots) {
-			ev := Evaluation{
-				Verdict:      protocol.VerdictAsk,
-				MatchedRule:  "baseline:out-of-workspace-path",
-				Reason:       fmt.Sprintf("path %q resolves to %q outside workspace/worktree", p, resolved),
-				ResolvedPath: resolved,
-			}
+			ev := baselineAsk("out-of-workspace-path", fmt.Sprintf("path %q resolves to %q outside workspace/worktree", p, resolved)).withPath(resolved)
 			combined = strictestEvaluation(combined, ev)
 			continue
 		}
@@ -571,12 +560,7 @@ var allowedWorkerMCPTools = map[string]bool{
 func checkForbiddenWorkerMCPTool(toolName string) (Evaluation, bool) {
 	name := strings.ToLower(strings.TrimSpace(toolName))
 	if strings.HasPrefix(name, "swarm_") || strings.Contains(name, "_swarm_") || strings.Contains(name, ".swarm_") {
-		return Evaluation{
-			Verdict:      protocol.VerdictDeny,
-			MatchedRule:  "baseline:forbidden-worker-tool",
-			Reason:       fmt.Sprintf("background workers are not allowed to invoke %q", toolName),
-			NonDelegable: true,
-		}, true
+		return baselineDeny("forbidden-worker-tool", fmt.Sprintf("background workers are not allowed to invoke %q", toolName)), true
 	}
 	return Evaluation{}, false
 }
@@ -593,17 +577,9 @@ func evaluateBaselineMCPTool(toolName string) Evaluation {
 		}
 	}
 	if allowedWorkerMCPTools[name] {
-		return Evaluation{
-			Verdict:     protocol.VerdictAllow,
-			MatchedRule: "baseline:worker-mcp-tool",
-			Reason:      fmt.Sprintf("worker coordination tool %q allowed", toolName),
-		}
+		return baselineAllow("worker-mcp-tool", fmt.Sprintf("worker coordination tool %q allowed", toolName))
 	}
-	return Evaluation{
-		Verdict:     protocol.VerdictAsk,
-		MatchedRule: "baseline:unknown-mcp-tool",
-		Reason:      fmt.Sprintf("MCP tool %q requires confirmation", toolName),
-	}
+	return baselineAsk("unknown-mcp-tool", fmt.Sprintf("MCP tool %q requires confirmation", toolName))
 }
 
 func (e *Engine) resolveAllowedRoots(workspaceRoot, worktreePath string) []string {

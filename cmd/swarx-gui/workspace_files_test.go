@@ -9,30 +9,26 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func writeWorkspaceTestFile(t *testing.T, root, relativePath, content string) {
 	t.Helper()
-	if err := os.WriteFile(filepath.Join(root, relativePath), []byte(content), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(filepath.Join(root, relativePath), []byte(content), 0o600))
 }
 
 func TestWorkspaceFilesListsOneLevelWithDotfiles(t *testing.T) {
 	root := t.TempDir()
 	for _, dir := range []string{"pkg", "assets"} {
-		if err := os.Mkdir(filepath.Join(root, dir), 0o700); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, os.Mkdir(filepath.Join(root, dir), 0o700))
 	}
 	writeWorkspaceTestFile(t, root, "z.txt", "z")
 	writeWorkspaceTestFile(t, root, ".env.example", "KEY=example")
 	writeWorkspaceTestFile(t, root, "pkg/readme.md", "# 子目录")
 
 	listing, err := listWorkspaceFiles(root, "", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	want := []workspaceFileEntry{
 		{Name: "assets", Path: "assets", IsDir: true},
 		{Name: "pkg", Path: "pkg", IsDir: true},
@@ -44,9 +40,7 @@ func TestWorkspaceFilesListsOneLevelWithDotfiles(t *testing.T) {
 	}
 
 	listing, err = listWorkspaceFiles(root, listing.Entries[1].Path, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	want = []workspaceFileEntry{{Name: "readme.md", Path: filepath.Join("pkg", "readme.md"), IsRegular: true}}
 	if listing.Truncated || !slices.Equal(listing.Entries, want) {
 		t.Fatalf("nested listing = %+v, want %+v", listing, want)
@@ -61,9 +55,7 @@ func TestWorkspaceFilesConfinesLinksAndSkipsSpecialFiles(t *testing.T) {
 	parent := t.TempDir()
 	root := filepath.Join(parent, "project")
 	for _, dir := range []string{filepath.Join(root, "pkg"), filepath.Join(parent, "outside")} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, os.MkdirAll(dir, 0o700))
 	}
 	writeWorkspaceTestFile(t, root, "pkg/local.txt", "local")
 	writeWorkspaceTestFile(t, parent, "outside/private.txt", "outside")
@@ -75,18 +67,12 @@ func TestWorkspaceFilesConfinesLinksAndSkipsSpecialFiles(t *testing.T) {
 		"outside-dir":   "../outside",
 		"outside-file":  "../outside/private.txt",
 	} {
-		if err := os.Symlink(target, filepath.Join(root, name)); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, os.Symlink(target, filepath.Join(root, name)))
 	}
-	if err := syscall.Mkfifo(filepath.Join(root, "pipe"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, syscall.Mkfifo(filepath.Join(root, "pipe"), 0o600))
 
 	listing, err := listWorkspaceFiles(root, ".", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	want := []workspaceFileEntry{
 		{Name: "dir-link", Path: "dir-link", IsDir: true},
 		{Name: "pkg", Path: "pkg", IsDir: true},
@@ -141,17 +127,13 @@ func TestWorkspaceFilesCanReadBeyondFirstDirectoryPage(t *testing.T) {
 		writeWorkspaceTestFile(t, root, fmt.Sprintf("%04d.txt", i), "")
 	}
 	listing, err := listWorkspaceFiles(root, ".", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	if !listing.Truncated || len(listing.Entries) != workspaceDirectoryPageSize {
 		t.Fatalf("first page entries=%d, truncated=%v", len(listing.Entries), listing.Truncated)
 	}
 
 	full, err := listWorkspaceFiles(root, ".", workspaceDirectoryPageSize+1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	if full.Truncated || len(full.Entries) != workspaceDirectoryPageSize+1 {
 		t.Fatalf("expanded page entries=%d, truncated=%v", len(full.Entries), full.Truncated)
 	}

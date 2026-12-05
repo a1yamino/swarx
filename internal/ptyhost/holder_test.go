@@ -12,36 +12,25 @@ import (
 	"time"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestHolderDoesNotReplaceUnreachableOrIncompatibleOwner(t *testing.T) {
-	dir, err := os.MkdirTemp("/tmp", "swarx-holder-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
-	path := filepath.Join(dir, "host.sock")
+	path := filepath.Join(testutil.ShortTempDir(t, "swarx-holder-"), "host.sock")
 	if _, err := ConnectRemote(t.Context(), path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("empty directory: got %v, want confirmed absence", err)
 	}
 	lock, err := holderLock(path+".lock", true)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	_, err = OpenRemote(t.Context(), "/no-such-executable", path)
 	lock.Close()
 	if !errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("held lifetime lock: got %v, want busy", err)
 	}
 
-	ln, err := net.Listen("unix", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := testutil.StartUnixHTTP(t, path, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, holderIdentity{Version: holderVersion + 1, ID: "other", PID: os.Getpid()})
-	})}
-	go server.Serve(ln)
+	}))
 	t.Cleanup(func() { server.Close() })
 	if _, err := OpenRemote(t.Context(), "/no-such-executable", path); err == nil || errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("wrong-version live socket: got %v", err)
@@ -49,9 +38,7 @@ func TestHolderDoesNotReplaceUnreachableOrIncompatibleOwner(t *testing.T) {
 	// A second contact must reach the same incompatible service, even after
 	// a client attempted to launch another executable at its address.
 	conn, err := net.Dial("unix", path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	conn.Close()
 }
 
@@ -59,9 +46,7 @@ func TestHolderRetiresOnlyAfterExitIsAcknowledged(t *testing.T) {
 	h := &holder{manager: NewManager(), acked: map[string]time.Time{}, idleSince: time.Now()}
 	defer h.manager.Shutdown()
 	s, err := h.manager.Start(StartOptions{Command: "/bin/sh", Args: []string{"-c", "read reply; exit 7"}, DisableMirror: true})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	future := time.Now().Add(2 * holderGrace)
 	ack := func() {
 		t.Helper()

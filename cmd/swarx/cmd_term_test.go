@@ -7,12 +7,13 @@ import (
 	"testing"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestTerminalMutationsRequireRetentionCapability(t *testing.T) {
 	old := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
 		if r.Method == http.MethodGet && r.URL.Path == protocol.PathHealth {
-			writeJSONResp(w, http.StatusOK, protocol.HealthResponse{})
+			testutil.WriteJSON(w, http.StatusOK, protocol.HealthResponse{})
 			return
 		}
 		t.Errorf("old daemon received a request other than health: %s %s", r.Method, r.URL.Path)
@@ -51,21 +52,21 @@ func TestTerminalRetryLegacyDaemonFallback(t *testing.T) {
 			daemon := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
 				switch {
 				case r.Method == http.MethodGet && r.URL.Path == protocol.PathHealth:
-					writeJSONResp(w, http.StatusOK, protocol.HealthResponse{TerminalRetentionSupported: true})
+					testutil.WriteJSON(w, http.StatusOK, protocol.HealthResponse{TerminalRetentionSupported: true})
 				case r.Method == http.MethodPost && r.URL.Path == tabPath+"/retry":
 					if tc.missingTab {
-						writeJSONResp(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, "agent_tab not found")})
+						testutil.WriteJSON(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, "agent_tab not found")})
 						return
 					}
 					http.NotFound(w, r)
 				case !tc.missingTab && r.Method == http.MethodGet && r.URL.Path == tabPath:
-					writeJSONResp(w, http.StatusOK, protocol.AgentTab{ID: id, TerminalStatus: tc.status})
+					testutil.WriteJSON(w, http.StatusOK, protocol.AgentTab{ID: id, TerminalStatus: tc.status})
 				case tc.wantError == "" && r.Method == http.MethodPatch && r.URL.Path == tabPath:
 					var req protocol.UpdateAgentTabRequest
 					if err := json.Unmarshal(body, &req); err != nil || req.KeepAfterLoss == nil || !*req.KeepAfterLoss {
 						t.Errorf("legacy retry did not explicitly request recovery: %s (%v)", body, err)
 					}
-					writeJSONResp(w, http.StatusOK, protocol.AgentTab{ID: id, TerminalStatus: tc.status, KeepAfterLoss: true})
+					testutil.WriteJSON(w, http.StatusOK, protocol.AgentTab{ID: id, TerminalStatus: tc.status, KeepAfterLoss: true})
 				default:
 					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 					http.NotFound(w, r)

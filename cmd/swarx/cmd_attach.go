@@ -14,7 +14,7 @@ import (
 	"github.com/a1yamino/swarx/internal/protocol"
 )
 
-func (a *App) cmdAttach(ctx context.Context, g *globalOpts, args []string) int {
+func (a *invocation) cmdAttach(ctx context.Context, args []string) int {
 	var (
 		sessionID string
 		taskID    string
@@ -22,14 +22,14 @@ func (a *App) cmdAttach(ctx context.Context, g *globalOpts, args []string) int {
 		cols      int
 		rows      int
 	)
-	fs := a.newFlagSet("attach", g)
+	fs := a.newFlagSet("attach")
 	fs.StringVar(&sessionID, "session", "", "PTY session ID to attach (defaults to active session for --task)")
 	fs.StringVar(&taskID, "task", "", "Task ID to resolve an active PTY session when --session is omitted")
 	fs.StringVar(&detachKey, "detach-key", detachKey, "Detach key sequence (default ctrl-]; use 'none' to disable)")
 	fs.IntVar(&cols, "cols", 0, "Initial columns override (auto-detected from TTY when 0)")
 	fs.IntVar(&rows, "rows", 0, "Initial rows override (auto-detected from TTY when 0)")
 
-	if code, ok := a.parseFlags(fs, args, g); !ok {
+	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	if sessionID == "" && fs.NArg() > 0 {
@@ -38,16 +38,15 @@ func (a *App) cmdAttach(ctx context.Context, g *globalOpts, args []string) int {
 
 	detachByte, hasDetach, err := parseDetachKey(detachKey)
 	if err != nil {
-		return a.fail(*g, err)
+		return a.fail(err)
 	}
 
-	cli := a.newClient(*g)
-	defer cli.Close()
+	cli := a.client()
 
 	if sessionID == "" {
 		list, err := cli.ListPTYSessions(ctx, client.ListPTYFilter{TaskID: taskID})
 		if err != nil {
-			return a.fail(*g, err)
+			return a.fail(err)
 		}
 		for _, s := range list.Sessions {
 			if s.Status == protocol.PTYRunning {
@@ -56,14 +55,14 @@ func (a *App) cmdAttach(ctx context.Context, g *globalOpts, args []string) int {
 			}
 		}
 		if sessionID == "" {
-			return a.fail(*g, protocol.NewError(protocol.ErrNotFound, "no running PTY session found to attach"))
+			return a.fail(protocol.NewError(protocol.ErrNotFound, "no running PTY session found to attach"))
 		}
 	}
 
-	return a.attachPTY(ctx, *g, cli, sessionID, cols, rows, detachByte, hasDetach, false)
+	return a.attachPTY(ctx, cli, sessionID, cols, rows, detachByte, hasDetach, false)
 }
 
-func (a *App) attachPTY(ctx context.Context, g globalOpts, cli *client.Client, sessionID string, cols, rows int, detachByte byte, hasDetach, redraw bool) int {
+func (a *invocation) attachPTY(ctx context.Context, cli *client.Client, sessionID string, cols, rows int, detachByte byte, hasDetach, redraw bool) int {
 	var ttyFD uintptr
 	var isTTY bool
 	if f, ok := a.Stdin.(*os.File); ok && isTerminal(f.Fd()) {
@@ -82,14 +81,14 @@ func (a *App) attachPTY(ctx context.Context, g globalOpts, cli *client.Client, s
 		Rows: rows,
 	})
 	if err != nil {
-		return a.fail(g, err)
+		return a.fail(err)
 	}
 	defer ptyConn.Close()
 
 	if isTTY {
 		st, rawErr := makeRaw(ttyFD)
 		if rawErr != nil {
-			return a.fail(g, protocol.WrapError(protocol.ErrInternal, "enter raw terminal mode", rawErr))
+			return a.fail(protocol.WrapError(protocol.ErrInternal, "enter raw terminal mode", rawErr))
 		}
 		defer func() {
 			_ = restoreTerm(ttyFD, st)
@@ -220,7 +219,7 @@ func (a *App) attachPTY(ctx context.Context, g globalOpts, cli *client.Client, s
 	case out := <-readDone:
 		cancelAttach()
 		if out.err != nil {
-			return a.fail(g, out.err)
+			return a.fail(out.err)
 		}
 		return out.exitCode
 	case <-ctx.Done():

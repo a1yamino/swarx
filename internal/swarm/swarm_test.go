@@ -17,6 +17,7 @@ import (
 	"github.com/a1yamino/swarx/internal/profile"
 	"github.com/a1yamino/swarx/internal/protocol"
 	"github.com/a1yamino/swarx/internal/store"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 // --- Controllable Test Runtime & Worktree Stubs ---
@@ -114,6 +115,7 @@ func (r *scriptedRuntime) OpenSession(ctx context.Context, cfg SessionConfig) (W
 type stubWorktree struct {
 	mu           sync.Mutex
 	headByWorker map[string]string
+	anchorSeq    int
 	mergeErr     string // "", "merge_conflict", "dirty_worktree"
 	cleaned      map[string]bool
 	diffPatch    string
@@ -161,7 +163,8 @@ func (w *stubWorktree) Prepare(_ context.Context, repoRoot string, opts Worktree
 func (w *stubWorktree) CommitAndAnchor(_ context.Context, _ string, handle WorktreeHandle, _ string) (WorktreeAnchor, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	sha := fmt.Sprintf("sha_%s_%d", handle.WorkerName, time.Now().UnixNano()%100000)
+	w.anchorSeq++
+	sha := fmt.Sprintf("sha_%s_%d", handle.WorkerName, w.anchorSeq)
 	w.headByWorker[handle.WorkerID] = sha
 	return WorktreeAnchor{
 		BranchName:   handle.BranchName,
@@ -268,21 +271,12 @@ func newTestCoordinator(t *testing.T, rt Runtime, wt WorktreeManager, monitorInt
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "state.db")
 	repoDir := filepath.Join(tmp, "repo")
-	if err := os.Mkdir(repoDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.Mkdir(repoDir, 0o755))
 	homeDir := filepath.Join(tmp, "home")
 	globalProfiles := filepath.Join(tmp, "config", "profiles.yaml")
 	globalPolicy := filepath.Join(tmp, "config", "policy.yaml")
 
-	st, err := store.Open(context.Background(), dbPath)
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-
-	coord, err := New(Config{
-		Store:               st,
+	coord := openStoredTestCoordinator(t, context.Background(), dbPath, Config{
 		Runtime:             rt,
 		Worktree:            wt,
 		GlobalProfilesPath:  globalProfiles,
@@ -300,11 +294,85 @@ func newTestCoordinator(t *testing.T, rt Runtime, wt WorktreeManager, monitorInt
 		MonitorPollInterval: 15 * time.Millisecond,
 		DefaultWaitTimeout:  2 * time.Second,
 	})
-	if err != nil {
-		t.Fatalf("swarm.New: %v", err)
-	}
-	t.Cleanup(func() { _ = coord.Close() })
 	return coord, repoDir, homeDir
+}
+
+func newRestartTestConfig(t *testing.T) (Config, string, string) {
+	t.Helper()
+	tmp := t.TempDir()
+	cfg := Config{
+		GlobalProfilesPath: filepath.Join(tmp, "config", "profiles.yaml"),
+		LookPath:           fakeLookPath(map[string]string{"agy": "/opt/homebrew/bin/agy"}),
+		MonitorInterval:    -1,
+	}
+	return cfg, filepath.Join(tmp, "state.db"), filepath.Join(tmp, "repo")
+}
+
+func openStoredTestCoordinator(t *testing.T, ctx context.Context, dbPath string, cfg Config) *Coordinator {
+	t.Helper()
+	st, err := store.Open(ctx, dbPath)
+	testutil.NoError(t, err, "store.Open")
+	t.Cleanup(func() { _ = st.Close() })
+	cfg.Store = st
+	coord, err := New(cfg)
+	testutil.NoError(t, err, "swarm.New")
+	t.Cleanup(func() { _ = coord.Close() })
+	return coord
+}
+
+func mustCreateTask(t *testing.T, ctx context.Context, coord *Coordinator, req protocol.CreateTaskRequest) protocol.CreateTaskResponse {
+	t.Helper()
+	result, err := coord.CreateTask(ctx, req)
+	testutil.NoError(t, err, "CreateTask")
+	return result
+}
+
+func mustSpawnWorker(t *testing.T, ctx context.Context, coord *Coordinator, taskID string, req protocol.SpawnWorkerRequest) protocol.SpawnWorkerResponse {
+	t.Helper()
+	result, err := coord.SpawnWorker(ctx, taskID, req)
+	testutil.NoError(t, err, "SpawnWorker")
+	return result
+}
+
+func mustSubmitVerify(t *testing.T, ctx context.Context, coord *Coordinator, taskID string, req protocol.SubmitVerifyRequest) protocol.SubmitVerifyResponse {
+	t.Helper()
+	result, err := coord.SubmitVerify(ctx, taskID, req)
+	testutil.NoError(t, err, "SubmitVerify")
+	return result
+}
+
+func mustPostMessage(t *testing.T, ctx context.Context, coord *Coordinator, taskID string, req protocol.PostMessageRequest) protocol.PostMessageResponse {
+	t.Helper()
+	result, err := coord.PostMessage(ctx, taskID, req)
+	testutil.NoError(t, err, "PostMessage")
+	return result
+}
+
+func mustGetTaskSnapshot(t *testing.T, ctx context.Context, coord *Coordinator, taskID string) protocol.TaskSnapshot {
+	t.Helper()
+	snapshot, err := coord.GetTaskSnapshot(ctx, taskID)
+	testutil.NoError(t, err, "GetTaskSnapshot", taskID)
+	return snapshot
+}
+
+func readTestBoard(t *testing.T, ctx context.Context, coord *Coordinator, taskID string) []protocol.BoardPost {
+	t.Helper()
+	board, err := coord.ListBoard(ctx, taskID, 0, 0, "")
+	testutil.NoError(t, err, "ListBoard", taskID)
+	return board.Posts
+}
+
+func waitWorkersStatus(t *testing.T, ctx context.Context, coord *Coordinator, status protocol.WorkerStatus, ids ...string) {
+	t.Helper()
+	waitUntil(t, 2*time.Second, fmt.Sprintf("workers %v reach %s", ids, status), func() bool {
+		for _, id := range ids {
+			worker, err := coord.Store().GetWorker(ctx, id)
+			if err != nil || worker.Status != status {
+				return false
+			}
+		}
+		return true
+	})
 }
 
 func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
@@ -331,9 +399,7 @@ func TestWorkspaceTaskAndAllowlistedProfiles(t *testing.T) {
 		LeadAgent:     protocol.AgentAntigravity,
 		IncludeDetect: true,
 	})
-	if err != nil {
-		t.Fatalf("ListProfiles: %v", err)
-	}
+	testutil.NoError(t, err, "ListProfiles")
 	if len(profs.Profiles) != 1 || profs.Profiles[0].ID != "self" {
 		t.Fatalf("expected only self profile, got %+v", profs.Profiles)
 	}
@@ -356,16 +422,13 @@ func TestWorkspaceTaskAndAllowlistedProfiles(t *testing.T) {
 		t.Fatalf("ValidateProfiles: valid=%v issues=%+v err=%v", valResp.Valid, valResp.Issues, err)
 	}
 
-	taskResp, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	taskResp := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath:   repoDir,
 		Title:           "Fix CSV export",
 		Goal:            "Fix empty order blank line and RFC 4180 escaping",
 		AllowedProfiles: []string{"self"}, // narrow task to only self
 		LeadAgent:       protocol.AgentAntigravity,
 	})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
 	taskID := taskResp.Task.ID
 
 	// Spawning `codex` fails with ErrProfileNotAllowed because task narrowed allowlist to [self].
@@ -431,7 +494,7 @@ func TestReworkWakeupAndThreeRoundCircuitBreaker(t *testing.T) {
 	wt := newStubWorktree()
 	coord, repoDir, _ := newTestCoordinator(t, rt, wt, -1)
 
-	taskResp, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	taskResp := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir,
 		Title:         "Rework test",
 		Goal:          "Verify rework wakeup and 3-round escalation",
@@ -439,23 +502,14 @@ func TestReworkWakeupAndThreeRoundCircuitBreaker(t *testing.T) {
 		ReworkLimit:   3,
 		WorktreeMode:  protocol.WorktreeOn,
 	})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
 	taskID := taskResp.Task.ID
 
-	fixerResp, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	fixerResp := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "Fix bug",
 	})
-	if err != nil {
-		t.Fatalf("SpawnWorker fixer: %v", err)
-	}
-	verifierResp, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	verifierResp := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "Verify fixer",
 	})
-	if err != nil {
-		t.Fatalf("SpawnWorker verifier: %v", err)
-	}
 
 	waitUntil(t, 2*time.Second, "initial turns", func() bool {
 		return fixerTurns.Load() == 1 && verifierTurns.Load() == 1
@@ -501,7 +555,7 @@ func TestReworkWakeupAndThreeRoundCircuitBreaker(t *testing.T) {
 	})
 
 	// Round 2: fail again -> fixer woken (turn 3), still not escalated.
-	sub2, _ := coord.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{WorkerID: fixerResp.Worker.ID, Summary: "attempt 2"})
+	sub2 := mustSubmitVerify(t, ctx, coord, taskID, protocol.SubmitVerifyRequest{WorkerID: fixerResp.Worker.ID, Summary: "attempt 2"})
 	rep2, err := coord.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
 		VerifierID: verifierResp.Worker.ID, TargetID: fixerResp.Worker.ID, RefSHA: sub2.RefSHA,
 		Result: protocol.VerifyFail, Summary: "still broken round 2",
@@ -514,7 +568,7 @@ func TestReworkWakeupAndThreeRoundCircuitBreaker(t *testing.T) {
 	})
 
 	// Round 3: hits rework_limit=3 -> circuit breaker trips, emits EventReworkEscalated, does NOT wake fixer!
-	sub3, _ := coord.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{WorkerID: fixerResp.Worker.ID, Summary: "attempt 3"})
+	sub3 := mustSubmitVerify(t, ctx, coord, taskID, protocol.SubmitVerifyRequest{WorkerID: fixerResp.Worker.ID, Summary: "attempt 3"})
 	rep3, err := coord.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
 		VerifierID: verifierResp.Worker.ID, TargetID: fixerResp.Worker.ID, RefSHA: sub3.RefSHA,
 		Result: protocol.VerifyFail, Summary: "still broken round 3",
@@ -576,24 +630,18 @@ func TestPermissionBlockingConcurrentWorkersAndAlwaysAllowToggle(t *testing.T) {
 	})
 	coord, repoDir, _ := newTestCoordinator(t, rt, nil, -1)
 
-	taskResp, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	taskResp := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath:    repoDir,
 		Title:            "Perm concurrency",
 		Goal:             "Test permission blocking & always_allow",
 		LeadAgent:        protocol.AgentAntigravity,
 		LeadApprovalMode: protocol.ApprovalManual,
 	})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
 	taskID := taskResp.Task.ID
 
-	w1, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	w1 := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "worker-blocked", Role: protocol.RoleFixer, ProfileID: "self", Brief: "push",
 	})
-	if err != nil {
-		t.Fatalf("spawn w1: %v", err)
-	}
 	if _, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
 		Name: "worker-free", Role: protocol.RoleFixer, ProfileID: "self", Brief: "test",
 	}); err != nil {
@@ -733,26 +781,21 @@ func TestClarificationFlowAskLeadAndReply(t *testing.T) {
 	})
 	coord, repoDir, _ := newTestCoordinator(t, rt, nil, -1)
 
-	taskResp, _ := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	taskResp := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir, Title: "Clarify", Goal: "Clarification flow", LeadAgent: protocol.AgentAntigravity,
 	})
 	taskID := taskResp.Task.ID
-	w, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	w := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "Implement CSV export",
 	})
-	waitUntil(t, 2*time.Second, "fixer initial turn idle", func() bool {
-		gw, _ := coord.Store().GetWorker(ctx, w.Worker.ID)
-		return gw.Status == protocol.WorkerIdle
-	})
+	waitWorkersStatus(t, ctx, coord, protocol.WorkerIdle, w.Worker.ID)
 
 	askResp, err := coord.AskLead(ctx, taskID, protocol.AskLeadRequest{
 		WorkerID: w.Worker.ID,
 		Question: "Should empty orders emit CRLF or LF?",
 		Options:  []string{"LF", "CRLF"},
 	})
-	if err != nil {
-		t.Fatalf("AskLead: %v", err)
-	}
+	testutil.NoError(t, err, "AskLead")
 
 	ev, err := coord.Wait(ctx, taskID, 0, 2*time.Second)
 	if err != nil || ev.Type != protocol.EventClarificationRequested || ev.Post == nil || ev.Post.Seq != askResp.Post.Seq {
@@ -811,7 +854,7 @@ func TestQuotaExhaustedSwitchProfileSameDriverAndCrossDriver(t *testing.T) {
 	_, _ = coord.SetProfile(ctx, protocol.SetProfileRequest{ID: "agy-alt", Agent: "agy", Model: "alt"})
 	_, _ = coord.SetProfile(ctx, protocol.SetProfileRequest{ID: "codex", Agent: "codex", BestFor: "fallback"})
 
-	taskResp, _ := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	taskResp := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir,
 		Title:         "Switch profile",
 		Goal:          "Fix CSV quoting",
@@ -821,15 +864,12 @@ func TestQuotaExhaustedSwitchProfileSameDriverAndCrossDriver(t *testing.T) {
 	})
 	taskID := taskResp.Task.ID
 
-	w, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	w := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "Fix quoting in exporter.go",
 	})
 
 	// Wait for worker to hit quota_exhausted.
-	waitUntil(t, 2*time.Second, "worker quota_exhausted", func() bool {
-		gw, _ := coord.Store().GetWorker(ctx, w.Worker.ID)
-		return gw.Status == protocol.WorkerQuotaExhausted
-	})
+	waitWorkersStatus(t, ctx, coord, protocol.WorkerQuotaExhausted, w.Worker.ID)
 
 	// 1) Same-driver switch (`self` agy -> `agy-alt` agy) prefers session_load!
 	sw1, err := coord.SwitchWorkerProfile(ctx, taskID, w.Worker.ID, protocol.SwitchProfileRequest{
@@ -840,10 +880,7 @@ func TestQuotaExhaustedSwitchProfileSameDriverAndCrossDriver(t *testing.T) {
 		t.Fatalf("expected same-driver session_load handoff, got %+v (%v)", sw1, err)
 	}
 	<-handoffPrompts
-	waitUntil(t, 2*time.Second, "worker idle after session_load", func() bool {
-		gw, _ := coord.Store().GetWorker(ctx, w.Worker.ID)
-		return gw.Status == protocol.WorkerIdle
-	})
+	waitWorkersStatus(t, ctx, coord, protocol.WorkerIdle, w.Worker.ID)
 
 	// 2) Cross-driver switch (`agy-alt` -> `codex`) uses context_injection with goal, conventions, board history, and diff!
 	sw2, err := coord.SwitchWorkerProfile(ctx, taskID, w.Worker.ID, protocol.SwitchProfileRequest{
@@ -881,11 +918,11 @@ func TestMonitorStallAndCursorAntiDuplication(t *testing.T) {
 	})
 	coord, repoDir, _ := newTestCoordinator(t, rt, nil, 70*time.Millisecond)
 
-	taskResp, _ := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	taskResp := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir, Title: "Monitor test", Goal: "Detect silent stalls", LeadAgent: protocol.AgentAntigravity,
 	})
 	taskID := taskResp.Task.ID
-	w, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	w := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "Initial brief",
 	})
 
@@ -926,7 +963,7 @@ func TestAuthorizedMergeAndWaitingMergePause(t *testing.T) {
 	wt := newStubWorktree()
 	coord, repoDir, _ := newTestCoordinator(t, nil, wt, -1)
 
-	taskResp, _ := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	taskResp := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath:  repoDir,
 		Title:          "Merge auth",
 		Goal:           "Test waiting_merge and authorized merge",
@@ -936,19 +973,16 @@ func TestAuthorizedMergeAndWaitingMergePause(t *testing.T) {
 	})
 	taskID := taskResp.Task.ID
 
-	fixer, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	fixer := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "fix", Worktree: protocol.WorktreeOn,
 	})
-	verifier, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	verifier := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "verify", Worktree: protocol.WorktreeOff,
 	})
 
-	sub, err := coord.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{
+	sub := mustSubmitVerify(t, ctx, coord, taskID, protocol.SubmitVerifyRequest{
 		WorkerID: fixer.Worker.ID, Summary: "ready",
 	})
-	if err != nil {
-		t.Fatalf("SubmitVerify: %v", err)
-	}
 
 	// Verification passes, but AllowLeadMerge=false -> pauses cleanly in waiting_merge!
 	rep, err := coord.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
@@ -995,9 +1029,7 @@ func TestAuthorizedMergeAndWaitingMergePause(t *testing.T) {
 	}
 
 	evReady, err := coord.Wait(ctx, taskID, ev.Seq, time.Second)
-	if err != nil {
-		t.Fatalf("Wait after merge: %v", err)
-	}
+	testutil.NoError(t, err, "Wait after merge")
 	// Might see conflict event before ready; step forward if needed.
 	if evReady.Type == protocol.EventMergeConflict {
 		evReady, err = coord.Wait(ctx, taskID, evReady.Seq, time.Second)
@@ -1027,16 +1059,13 @@ func TestVerifierWorktreeAutoAndSecurityInvariants(t *testing.T) {
 	wt := newStubWorktree()
 	coord, repoDir, _ := newTestCoordinator(t, rt, wt, -1)
 
-	taskResp, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	taskResp := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir,
 		Title:         "Auto worktree & invariants",
 		Goal:          "Verify verifier stays shared and self-verify/empty-sha blocked",
 		LeadAgent:     protocol.AgentAntigravity,
 		WorktreeMode:  protocol.WorktreeAuto,
 	})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
 	taskID := taskResp.Task.ID
 
 	// 1) Under WorktreeAuto: fixer-1 stays shared, verifier stays shared, fixer-2 isolates!
@@ -1059,10 +1088,7 @@ func TestVerifierWorktreeAutoAndSecurityInvariants(t *testing.T) {
 		t.Fatalf("expected second writer fixer-2 isolated under WorktreeAuto, got %+v (%v)", f2.Worker, err)
 	}
 
-	waitUntil(t, 2*time.Second, "workers idle", func() bool {
-		gw, _ := coord.Store().GetWorker(ctx, v1.Worker.ID)
-		return gw.Status == protocol.WorkerIdle
-	})
+	waitWorkersStatus(t, ctx, coord, protocol.WorkerIdle, v1.Worker.ID)
 
 	// 2) PostMessage addressing worker by worker.ID normalizes to worker.Name and wakes it!
 	postResp, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
@@ -1084,12 +1110,9 @@ func TestVerifierWorktreeAutoAndSecurityInvariants(t *testing.T) {
 	}
 
 	// 3) ReportVerify rejects self-verification AND empty ref_sha on anchored worker!
-	sub, err := coord.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{
+	sub := mustSubmitVerify(t, ctx, coord, taskID, protocol.SubmitVerifyRequest{
 		WorkerID: f2.Worker.ID, Summary: "anchored changes",
 	})
-	if err != nil {
-		t.Fatalf("SubmitVerify: %v", err)
-	}
 	if _, err := coord.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
 		VerifierID: f2.Worker.ID, TargetID: f2.Worker.ID, RefSHA: sub.RefSHA,
 		Result: protocol.VerifyPass, Summary: "self pass attempt",
@@ -1131,7 +1154,7 @@ func TestFirstTurnStartsAtBoardHeadAndResumeDeliversUnprocessedVerifyFail(t *tes
 	coord, repoDir, _ := newTestCoordinator(t, rt, wt, -1)
 	_, _ = coord.SetProfile(ctx, protocol.SetProfileRequest{ID: "agy-alt", Agent: "agy", Model: "alt"})
 
-	taskResp, _ := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	taskResp := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir, Title: "Resume delivery", Goal: "Start new workers at board head and never drop unprocessed posts", LeadAgent: protocol.AgentAntigravity,
 	})
 	taskID := taskResp.Task.ID
@@ -1147,12 +1170,9 @@ func TestFirstTurnStartsAtBoardHeadAndResumeDeliversUnprocessedVerifyFail(t *tes
 		t.Fatalf("PostMessage @all: %v", err)
 	}
 
-	fixer, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	fixer := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "FIXER_BRIEF_UNIQUE",
 	})
-	if err != nil {
-		t.Fatalf("SpawnWorker fixer: %v", err)
-	}
 	firstPrompt := <-promptsCh
 	if strings.Contains(firstPrompt, "GLOBAL_RULE_NO_BLANK_LINES") {
 		t.Fatalf("expected pre-spawn @all post #1 NOT delivered on first turn, got:\n%s", firstPrompt)
@@ -1160,10 +1180,7 @@ func TestFirstTurnStartsAtBoardHeadAndResumeDeliversUnprocessedVerifyFail(t *tes
 	if strings.Count(firstPrompt, "FIXER_BRIEF_UNIQUE") != 1 {
 		t.Fatalf("expected brief #2 included exactly once, got:\n%s", firstPrompt)
 	}
-	waitUntil(t, 2*time.Second, "fixer idle after first turn", func() bool {
-		gw, _ := coord.Store().GetWorker(ctx, fixer.Worker.ID)
-		return gw.Status == protocol.WorkerIdle
-	})
+	waitWorkersStatus(t, ctx, coord, protocol.WorkerIdle, fixer.Worker.ID)
 
 	// Post-@all AFTER spawn IS delivered normally.
 	if _, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
@@ -1182,14 +1199,11 @@ func TestFirstTurnStartsAtBoardHeadAndResumeDeliversUnprocessedVerifyFail(t *tes
 	case <-time.After(2 * time.Second):
 		t.Fatal("fixer did not receive post-spawn @all broadcast")
 	}
-	waitUntil(t, 2*time.Second, "fixer idle after post-spawn @all", func() bool {
-		gw, _ := coord.Store().GetWorker(ctx, fixer.Worker.ID)
-		return gw.Status == protocol.WorkerIdle
-	})
+	waitWorkersStatus(t, ctx, coord, protocol.WorkerIdle, fixer.Worker.ID)
 
 	// Part B: Fixer receives a single verify_fail post and hits ErrQuotaExhausted mid-turn,
 	// then resumes via same-driver SwitchWorkerProfile (session_load).
-	sub, _ := coord.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{WorkerID: fixer.Worker.ID, Summary: "try 1"})
+	sub := mustSubmitVerify(t, ctx, coord, taskID, protocol.SubmitVerifyRequest{WorkerID: fixer.Worker.ID, Summary: "try 1"})
 	quotaOnce.Store(true)
 	if _, err := coord.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
 		VerifierID: "verifier", TargetID: fixer.Worker.ID, RefSHA: sub.RefSHA,
@@ -1199,10 +1213,7 @@ func TestFirstTurnStartsAtBoardHeadAndResumeDeliversUnprocessedVerifyFail(t *tes
 	}
 	// Drain the failed turn prompt and wait for worker to hit quota_exhausted.
 	<-promptsCh
-	waitUntil(t, 2*time.Second, "fixer quota_exhausted", func() bool {
-		gw, _ := coord.Store().GetWorker(ctx, fixer.Worker.ID)
-		return gw.Status == protocol.WorkerQuotaExhausted
-	})
+	waitWorkersStatus(t, ctx, coord, protocol.WorkerQuotaExhausted, fixer.Worker.ID)
 
 	// Resume via same-driver session_load -> must deliver UNPROCESSED_FAILURE_MARKER_42!
 	sw, err := coord.SwitchWorkerProfile(ctx, taskID, fixer.Worker.ID, protocol.SwitchProfileRequest{
@@ -1226,7 +1237,7 @@ func TestNonBoardWaitEventsExceedLatestBoardSeq(t *testing.T) {
 	wt := newStubWorktree()
 	coord, repoDir, _ := newTestCoordinator(t, nil, wt, -1)
 
-	taskResp, _ := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	taskResp := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath:    repoDir,
 		Title:            "Wait seq floor",
 		Goal:             "Non-board WaitEvents must wake Wait(since_seq=LatestBoardSeq)",
@@ -1238,10 +1249,10 @@ func TestNonBoardWaitEventsExceedLatestBoardSeq(t *testing.T) {
 	taskID := taskResp.Task.ID
 
 	// Spawn 2 workers + 1 progress post -> LatestBoardSeq == 3.
-	w1, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	w1 := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "b1", Worktree: protocol.WorktreeOn,
 	})
-	v1, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	v1 := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "b2", Worktree: protocol.WorktreeOff,
 	})
 	_, _ = coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
@@ -1270,12 +1281,9 @@ func TestNonBoardWaitEventsExceedLatestBoardSeq(t *testing.T) {
 	permCancel()
 
 	// Submit + pass verification, then ReportVerify triggers unauthorized merge pause (non-board WaitEvent).
-	sub, err := coord.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{
+	sub := mustSubmitVerify(t, ctx, coord, taskID, protocol.SubmitVerifyRequest{
 		WorkerID: w1.Worker.ID, Summary: "ready for verify",
 	})
-	if err != nil {
-		t.Fatalf("SubmitVerify: %v", err)
-	}
 	rep, err := coord.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
 		VerifierID: v1.Worker.ID, TargetID: w1.Worker.ID, RefSHA: sub.RefSHA,
 		Result: protocol.VerifyPass, Summary: "verified",
@@ -1295,7 +1303,7 @@ func TestCreateTaskReuseUpgradesEmptySessionInPlace(t *testing.T) {
 	coord, repoDir, _ := newTestCoordinator(t, nil, wt, -1)
 
 	// 1. Simulate opening a clean interactive Codex terminal session (Goal == "", 0 workers).
-	placeholder, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	placeholder := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath:    repoDir,
 		Title:            "Codex · repo",
 		Goal:             "",
@@ -1303,22 +1311,16 @@ func TestCreateTaskReuseUpgradesEmptySessionInPlace(t *testing.T) {
 		LeadApprovalMode: protocol.ApprovalLeadDelegated,
 		AllowLeadMerge:   true,
 	})
-	if err != nil {
-		t.Fatalf("create placeholder: %v", err)
-	}
 
 	// 2. From inside that terminal ($SWARX_TASK_ID), upgrading via ReuseTaskID updates
 	// the existing task in-place while preserving ID, LeadAgent, LeadApprovalMode, AllowLeadMerge.
 	altRepo := t.TempDir()
-	upgraded, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	upgraded := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: altRepo,
 		Title:         "三人试麦协作",
 		Goal:          "组织三人试麦对话并记录结果",
 		ReuseTaskID:   placeholder.Task.ID,
 	})
-	if err != nil {
-		t.Fatalf("upgrade task in-place: %v", err)
-	}
 	if upgraded.Task.ID != placeholder.Task.ID {
 		t.Fatalf("expected reused task ID %q, got %q", placeholder.Task.ID, upgraded.Task.ID)
 	}
@@ -1368,15 +1370,12 @@ func TestCoordinatorRenameAndRecentActivitiesCap(t *testing.T) {
 	wt := newStubWorktree()
 	coord, repoDir, _ := newTestCoordinator(t, nil, wt, -1)
 
-	created, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	created := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir,
 		Title:         "初始名称",
 		Goal:          "验证重命名与活动缓存上限",
 		LeadAgent:     protocol.AgentAntigravity,
 	})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
 	taskID := created.Task.ID
 
 	renamed, err := coord.RenameTask(ctx, taskID, "已重命名任务")
@@ -1397,10 +1396,7 @@ func TestCoordinatorRenameAndRecentActivitiesCap(t *testing.T) {
 			Timestamp:  base.Add(time.Duration(i) * time.Second),
 		})
 	}
-	snap, err := coord.GetTaskSnapshot(ctx, taskID)
-	if err != nil {
-		t.Fatalf("GetTaskSnapshot: %v", err)
-	}
+	snap := mustGetTaskSnapshot(t, ctx, coord, taskID)
 	if len(snap.RecentActivities) != maxWorkerRecentActivities {
 		t.Fatalf("expected %d recent activities, got %d", maxWorkerRecentActivities, len(snap.RecentActivities))
 	}
@@ -1413,26 +1409,18 @@ func TestWaitDefaultCursorNoDuplicateAndPreservesUnreadInbox(t *testing.T) {
 	ctx := context.Background()
 	coord, repoDir, _ := newTestCoordinator(t, nil, nil, -1)
 
-	created, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	created := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir, Title: "Wait cursor", Goal: "Server-side lead_wait_seq", LeadAgent: protocol.AgentAntigravity,
 	})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
 	taskID := created.Task.ID
-	w, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	w := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "work",
 	})
-	if err != nil {
-		t.Fatalf("SpawnWorker: %v", err)
-	}
 
 	askResp, err := coord.AskLead(ctx, taskID, protocol.AskLeadRequest{
 		WorkerID: w.Worker.ID, Question: "Use LF or CRLF?",
 	})
-	if err != nil {
-		t.Fatalf("AskLead: %v", err)
-	}
+	testutil.NoError(t, err, "AskLead")
 
 	// First Wait(0) delivers clarification and persists lead_wait_seq without touching member_cursors.last_read_seq.
 	ev1, err := coord.Wait(ctx, taskID, 0, time.Second)
@@ -1465,12 +1453,9 @@ func TestWaitDefaultCursorNoDuplicateAndPreservesUnreadInbox(t *testing.T) {
 	}
 
 	// A new worker post explicitly addressing lead wakes Wait(0) immediately with EventBoardMessage.
-	msgResp, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
+	msgResp := mustPostMessage(t, ctx, coord, taskID, protocol.PostMessageRequest{
 		AuthorID: w.Worker.ID, Kind: protocol.PostProgress, Recipients: []string{"lead"}, Body: "Ready for review @lead",
 	})
-	if err != nil {
-		t.Fatalf("PostMessage: %v", err)
-	}
 	ev3, err := coord.Wait(ctx, taskID, 0, time.Second)
 	if err != nil || ev3.Type != protocol.EventBoardMessage || ev3.Post == nil || ev3.Post.Seq != msgResp.Post.Seq {
 		t.Fatalf("expected EventBoardMessage on Wait(0), got %+v (%v)", ev3, err)
@@ -1486,9 +1471,7 @@ func TestRestartRehydrationRecoveryAndRevival(t *testing.T) {
 	tmp := t.TempDir()
 	dbPath := filepath.Join(tmp, "state.db")
 	repoDir := filepath.Join(tmp, "repo")
-	if err := os.Mkdir(repoDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.Mkdir(repoDir, 0o755))
 	homeDir := filepath.Join(tmp, "home")
 	globalProfiles := filepath.Join(tmp, "config", "profiles.yaml")
 	globalPolicy := filepath.Join(tmp, "config", "policy.yaml")
@@ -1498,34 +1481,19 @@ func TestRestartRehydrationRecoveryAndRevival(t *testing.T) {
 		"agy": "/opt/homebrew/bin/agy",
 	})
 
-	openCoord := func(rt Runtime) (*store.Store, *Coordinator) {
-		st, err := store.Open(ctx, dbPath)
-		if err != nil {
-			t.Fatalf("store.Open: %v", err)
-		}
-		coord, err := New(Config{
-			Store:              st,
-			Runtime:            rt,
-			Worktree:           wt,
-			GlobalProfilesPath: globalProfiles,
-			GlobalPolicyPath:   globalPolicy,
-			HomeDir:            homeDir,
-			LookPath:           lookPath,
-			MonitorInterval:    -1,
-			DefaultWaitTimeout: 2 * time.Second,
+	openCoord := func(rt Runtime) *Coordinator {
+		return openStoredTestCoordinator(t, ctx, dbPath, Config{
+			Runtime: rt, Worktree: wt, GlobalProfilesPath: globalProfiles, GlobalPolicyPath: globalPolicy,
+			HomeDir: homeDir, LookPath: lookPath, MonitorInterval: -1, DefaultWaitTimeout: 2 * time.Second,
 		})
-		if err != nil {
-			_ = st.Close()
-			t.Fatalf("swarm.New: %v", err)
-		}
-		return st, coord
 	}
 
 	// --- First daemon lifetime ---
 	rt1 := newScriptedRuntime(nil)
-	st1, coord1 := openCoord(rt1)
+	coord1 := openCoord(rt1)
+	st1 := coord1.Store()
 
-	taskResp, err := coord1.CreateTask(ctx, protocol.CreateTaskRequest{
+	taskResp := mustCreateTask(t, ctx, coord1, protocol.CreateTaskRequest{
 		WorkspacePath:    repoDir,
 		Title:            "Restart recovery",
 		Goal:             "Survive daemon restart cleanly",
@@ -1534,23 +1502,14 @@ func TestRestartRehydrationRecoveryAndRevival(t *testing.T) {
 		AllowLeadMerge:   false,
 		WorktreeMode:     protocol.WorktreeOn,
 	})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
 	taskID := taskResp.Task.ID
 
-	fixerResp, err := coord1.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	fixerResp := mustSpawnWorker(t, ctx, coord1, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "implement feature", Worktree: protocol.WorktreeOn,
 	})
-	if err != nil {
-		t.Fatalf("SpawnWorker fixer: %v", err)
-	}
-	verifierResp, err := coord1.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	verifierResp := mustSpawnWorker(t, ctx, coord1, taskID, protocol.SpawnWorkerRequest{
 		Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "verify fixer", Worktree: protocol.WorktreeOff,
 	})
-	if err != nil {
-		t.Fatalf("SpawnWorker verifier: %v", err)
-	}
 	waitUntil(t, 2*time.Second, "workers idle before restart", func() bool {
 		f, _ := st1.GetWorker(ctx, fixerResp.Worker.ID)
 		v, _ := st1.GetWorker(ctx, verifierResp.Worker.ID)
@@ -1569,20 +1528,14 @@ func TestRestartRehydrationRecoveryAndRevival(t *testing.T) {
 	}
 
 	// 2) Unconsumed board event before restart: SHOULD be replayed after restart.
-	unconsumedPost, err := coord1.PostMessage(ctx, taskID, protocol.PostMessageRequest{
+	unconsumedPost := mustPostMessage(t, ctx, coord1, taskID, protocol.PostMessageRequest{
 		AuthorID: fixerResp.Worker.Name, Kind: protocol.PostProgress, Recipients: []string{"lead"}, Body: "unconsumed before restart @lead",
 	})
-	if err != nil {
-		t.Fatalf("PostMessage unconsumed: %v", err)
-	}
 
 	// 3) Verified SHA + unauthorized waiting_merge persisted in SQLite.
-	sub, err := coord1.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{
+	sub := mustSubmitVerify(t, ctx, coord1, taskID, protocol.SubmitVerifyRequest{
 		WorkerID: fixerResp.Worker.ID, Summary: "done",
 	})
-	if err != nil {
-		t.Fatalf("SubmitVerify: %v", err)
-	}
 	rep, err := coord1.ReportVerify(ctx, taskID, protocol.ReportVerifyRequest{
 		VerifierID: verifierResp.Worker.ID, TargetID: fixerResp.Worker.ID, RefSHA: sub.RefSHA,
 		Result: protocol.VerifyPass, Summary: "verified cleanly",
@@ -1593,19 +1546,14 @@ func TestRestartRehydrationRecoveryAndRevival(t *testing.T) {
 
 	// 4) Durable pending permission in SQLite before restart with a worker in waiting_permission
 	// (tests WorkerWaitingPermission -> stopped normalization and SetApprovalMode(always_allow) revival).
-	permWorker, err := coord1.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	permWorker := mustSpawnWorker(t, ctx, coord1, taskID, protocol.SpawnWorkerRequest{
 		Name: "perm-worker", Role: protocol.RoleGeneral, ProfileID: "self", Brief: "request permission", Worktree: protocol.WorktreeOff,
 	})
-	if err != nil {
-		t.Fatalf("SpawnWorker perm-worker: %v", err)
-	}
 	waitUntil(t, 2*time.Second, "perm-worker idle before simulating waiting_permission", func() bool {
 		pw, _ := st1.GetWorker(ctx, permWorker.Worker.ID)
 		return pw.Status == protocol.WorkerIdle && pw.NativeSessionID != ""
 	})
-	if err := st1.UpdateWorkerStatus(ctx, permWorker.Worker.ID, protocol.WorkerWaitingPermission, ""); err != nil {
-		t.Fatalf("set perm-worker waiting_permission: %v", err)
-	}
+	testutil.NoError(t, st1.UpdateWorkerStatus(ctx, permWorker.Worker.ID, protocol.WorkerWaitingPermission, ""), "set perm-worker waiting_permission")
 	pendingPerm, err := st1.CreatePermissionRequest(ctx, protocol.PermissionRequest{
 		TaskID:        taskID,
 		WorkerID:      verifierResp.Worker.ID,
@@ -1614,9 +1562,7 @@ func TestRestartRehydrationRecoveryAndRevival(t *testing.T) {
 		Decision:      protocol.DecisionPending,
 		NonDelegable:  true,
 	})
-	if err != nil {
-		t.Fatalf("CreatePermissionRequest non-delegable: %v", err)
-	}
+	testutil.NoError(t, err, "CreatePermissionRequest non-delegable")
 	delegablePerm, err := st1.CreatePermissionRequest(ctx, protocol.PermissionRequest{
 		TaskID:        taskID,
 		WorkerID:      permWorker.Worker.ID,
@@ -1625,17 +1571,11 @@ func TestRestartRehydrationRecoveryAndRevival(t *testing.T) {
 		Decision:      protocol.DecisionPending,
 		NonDelegable:  false,
 	})
-	if err != nil {
-		t.Fatalf("CreatePermissionRequest delegable: %v", err)
-	}
+	testutil.NoError(t, err, "CreatePermissionRequest delegable")
 
 	// Shut down first coordinator & SQLite store.
-	if err := coord1.Close(); err != nil {
-		t.Fatalf("coord1.Close: %v", err)
-	}
-	if err := st1.Close(); err != nil {
-		t.Fatalf("st1.Close: %v", err)
-	}
+	testutil.NoError(t, coord1.Close(), "coord1.Close")
+	testutil.NoError(t, st1.Close(), "st1.Close")
 
 	// --- Second daemon lifetime (rehydrated from same SQLite DB) ---
 	revivedCh := make(chan string, 8)
@@ -1654,11 +1594,8 @@ func TestRestartRehydrationRecoveryAndRevival(t *testing.T) {
 			},
 		}, nil
 	})
-	st2, coord2 := openCoord(rt2)
-	defer func() {
-		_ = coord2.Close()
-		_ = st2.Close()
-	}()
+	coord2 := openCoord(rt2)
+	st2 := coord2.Store()
 
 	// Verify idle workers were normalized to stopped with empty last_error, waiting_permission normalized
 	// to stopped with "daemon restarted", and verified_sha preserved.
@@ -1766,11 +1703,11 @@ func TestMonitorDedupWaitEventAndTargetedVerifierPing(t *testing.T) {
 
 	t.Run("deduplicates ping per idle window and delivers EventMonitorPing to Wait", func(t *testing.T) {
 		coord, repoDir, _ := newTestCoordinator(t, nil, nil, 60*time.Millisecond)
-		taskResp, _ := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+		taskResp := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 			WorkspacePath: repoDir, Title: "Monitor dedup", Goal: "Single ping per silence", LeadAgent: protocol.AgentAntigravity,
 		})
 		taskID := taskResp.Task.ID
-		_, _ = coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+		mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 			Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "work",
 		})
 
@@ -1781,12 +1718,8 @@ func TestMonitorDedupWaitEventAndTargetedVerifierPing(t *testing.T) {
 
 		// Wait > 2.5x MonitorInterval with no new activity: count of monitor_ping MUST stay 1!
 		time.Sleep(170 * time.Millisecond)
-		board, err := coord.ListBoard(ctx, taskID, 0, 0, "")
-		if err != nil {
-			t.Fatalf("ListBoard: %v", err)
-		}
 		pingCount := 0
-		for _, p := range board.Posts {
+		for _, p := range readTestBoard(t, ctx, coord, taskID) {
 			if p.Kind == protocol.PostMonitorPing {
 				pingCount++
 			}
@@ -1796,7 +1729,7 @@ func TestMonitorDedupWaitEventAndTargetedVerifierPing(t *testing.T) {
 		}
 
 		// New activity resets dedup flag so a subsequent silence window can ping once again.
-		_, _ = coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
+		mustPostMessage(t, ctx, coord, taskID, protocol.PostMessageRequest{
 			AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Body: "still checking",
 		})
 		ev2, err := coord.Wait(ctx, taskID, 0, 2*time.Second)
@@ -1822,14 +1755,14 @@ func TestMonitorDedupWaitEventAndTargetedVerifierPing(t *testing.T) {
 		wt := newStubWorktree()
 		coord, repoDir, _ := newTestCoordinator(t, rt, wt, 80*time.Millisecond)
 
-		taskResp, _ := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+		taskResp := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 			WorkspacePath: repoDir, Title: "Targeted monitor", Goal: "Ping unverified verifier", LeadAgent: protocol.AgentAntigravity,
 		})
 		taskID := taskResp.Task.ID
-		fixer, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+		fixer := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 			Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "fix",
 		})
-		_, _ = coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+		mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 			Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "verify",
 		})
 		waitUntil(t, 2*time.Second, "verifier initial turn", func() bool {
@@ -1850,19 +1783,16 @@ func TestMonitorDedupWaitEventAndTargetedVerifierPing(t *testing.T) {
 		waitUntil(t, 2*time.Second, "monitor pings and wakes verifier", func() bool {
 			return verifierTurns.Load() >= 3
 		})
-		board, err := coord.ListBoard(ctx, taskID, 0, 0, "")
-		if err != nil {
-			t.Fatalf("ListBoard: %v", err)
-		}
+		posts := readTestBoard(t, ctx, coord, taskID)
 		var foundTargeted bool
-		for _, p := range board.Posts {
+		for _, p := range posts {
 			if p.Kind == protocol.PostMonitorPing && len(p.Recipients) == 1 && p.Recipients[0] == "verifier" {
 				foundTargeted = true
 				break
 			}
 		}
 		if !foundTargeted {
-			t.Fatalf("expected monitor_ping targeted at verifier, posts=%+v", board.Posts)
+			t.Fatalf("expected monitor_ping targeted at verifier, posts=%+v", posts)
 		}
 
 		// Verifier ran turn 3 without calling ReportVerify and went silent again:
@@ -1879,15 +1809,15 @@ func TestVerifyPassResetsConsecutiveReworkCount(t *testing.T) {
 	wt := newStubWorktree()
 	coord, repoDir, _ := newTestCoordinator(t, nil, wt, -1)
 
-	taskResp, _ := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	taskResp := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir, Title: "Rework reset", Goal: "Consecutive rework count",
 		LeadAgent: protocol.AgentAntigravity, ReworkLimit: 3, WorktreeMode: protocol.WorktreeOff,
 	})
 	taskID := taskResp.Task.ID
-	fixer, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	fixer := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "fix",
 	})
-	verifier, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	verifier := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "verify",
 	})
 
@@ -1962,15 +1892,15 @@ func TestStoppedAndQuotaExhaustedReviveOnDirectMentionOnly(t *testing.T) {
 	})
 	coord, repoDir, _ := newTestCoordinator(t, rt, nil, -1)
 
-	taskResp, _ := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	taskResp := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir, Title: "Revival rules", Goal: "Direct mention revives stopped/quota only", LeadAgent: protocol.AgentAntigravity,
 	})
 	taskID := taskResp.Task.ID
 
-	wStopped, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	wStopped := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "w-stopped", Role: protocol.RoleFixer, ProfileID: "self", Brief: "work 1",
 	})
-	wQuota, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	wQuota := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "w-quota", Role: protocol.RoleFixer, ProfileID: "self", Brief: "work 2",
 	})
 
@@ -2029,7 +1959,7 @@ func TestMergeRequiresVerifiedSHAAndSubmitClearsOldVerifiedSHA(t *testing.T) {
 
 	// 1) Task with verifier: unverified merge is rejected; mismatched expected_sha is rejected;
 	// new SubmitVerify clears verified_sha so merge is rejected again until re-verified.
-	taskResp, _ := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	taskResp := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath:  repoDir,
 		Title:          "Verified SHA merge gate",
 		Goal:           "Require verified_sha before merge",
@@ -2038,19 +1968,16 @@ func TestMergeRequiresVerifiedSHAAndSubmitClearsOldVerifiedSHA(t *testing.T) {
 		WorktreeMode:   protocol.WorktreeOn,
 	})
 	taskID := taskResp.Task.ID
-	fixer, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	fixer := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "fix", Worktree: protocol.WorktreeOn,
 	})
-	verifier, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	verifier := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "verify", Worktree: protocol.WorktreeOff,
 	})
 
-	sub1, err := coord.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{
+	sub1 := mustSubmitVerify(t, ctx, coord, taskID, protocol.SubmitVerifyRequest{
 		WorkerID: fixer.Worker.ID, Summary: "first submission",
 	})
-	if err != nil {
-		t.Fatalf("SubmitVerify 1: %v", err)
-	}
 
 	if _, err := coord.MergeWorker(ctx, taskID, protocol.MergeRequest{
 		WorkerID: fixer.Worker.ID, Actor: protocol.MemberLead,
@@ -2072,9 +1999,7 @@ func TestMergeRequiresVerifiedSHAAndSubmitClearsOldVerifiedSHA(t *testing.T) {
 
 	// An invalid explicit reviewer must fail before a new anchor replaces the verified SHA.
 	beforeSeq, err := coord.Store().LatestBoardSeq(ctx, taskID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	_, err = coord.SubmitVerify(ctx, taskID, protocol.SubmitVerifyRequest{WorkerID: fixer.Worker.ID, Verifiers: []string{"verifier", "oai"}, Summary: "invalid destination"})
 	if !protocol.IsCode(err, protocol.ErrInvalidArgument) || !strings.Contains(err.Error(), "oai") {
 		t.Fatalf("unknown verifier: %v", err)
@@ -2083,9 +2008,7 @@ func TestMergeRequiresVerifiedSHAAndSubmitClearsOldVerifiedSHA(t *testing.T) {
 	if err != nil || after.VerifiedSHA != sub1.RefSHA || after.HeadSHA != sub1.RefSHA {
 		t.Fatalf("invalid submission changed git state: %+v (%v)", after, err)
 	}
-	if err := wt.VerifyAnchor(ctx, repoDir, worktreeHandleFromWorker(after, repoDir), sub1.RefSHA); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, wt.VerifyAnchor(ctx, repoDir, worktreeHandleFromWorker(after, repoDir), sub1.RefSHA))
 	if seq, err := coord.Store().LatestBoardSeq(ctx, taskID); err != nil || seq != beforeSeq {
 		t.Fatalf("invalid submission advanced board: %d (%v)", seq, err)
 	}
@@ -2115,7 +2038,7 @@ func TestMergeRequiresVerifiedSHAAndSubmitClearsOldVerifiedSHA(t *testing.T) {
 	}
 
 	// 2) Task WITHOUT verifier: merge succeeds and explicitly notes lack of independent verifier.
-	taskNoVer, _ := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	taskNoVer := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath:  repoDir,
 		Title:          "No verifier merge",
 		Goal:           "Merge without verifier notes warning",
@@ -2123,7 +2046,7 @@ func TestMergeRequiresVerifiedSHAAndSubmitClearsOldVerifiedSHA(t *testing.T) {
 		AllowLeadMerge: true,
 		WorktreeMode:   protocol.WorktreeOn,
 	})
-	soloFixer, _ := coord.SpawnWorker(ctx, taskNoVer.Task.ID, protocol.SpawnWorkerRequest{
+	soloFixer := mustSpawnWorker(t, ctx, coord, taskNoVer.Task.ID, protocol.SpawnWorkerRequest{
 		Name: "solo", Role: protocol.RoleFixer, ProfileID: "self", Brief: "solo fix", Worktree: protocol.WorktreeOn,
 	})
 	_, _ = coord.SubmitVerify(ctx, taskNoVer.Task.ID, protocol.SubmitVerifyRequest{
@@ -2142,19 +2065,19 @@ func TestVerifierRoleCheckPairingRoleGroupMentionsAndLeadWakeup(t *testing.T) {
 	wt := newStubWorktree()
 	coord, repoDir, _ := newTestCoordinator(t, nil, wt, -1)
 
-	taskResp, _ := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	taskResp := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir, Title: "Routing and roles", Goal: "P2-1, P2-2, P2-4 checks",
 		LeadAgent: protocol.AgentAntigravity, WorktreeMode: protocol.WorktreeOff,
 	})
 	taskID := taskResp.Task.ID
 
-	v1, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	v1 := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "verifier-1", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "v1",
 	})
-	v2, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	v2 := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "verifier-2", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "v2",
 	})
-	vStopped, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	vStopped := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "verifier-3", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "v3",
 	})
 	_, _ = coord.StopWorker(ctx, taskID, vStopped.Worker.ID, protocol.StopWorkerRequest{Reason: "paused"})
@@ -2165,7 +2088,7 @@ func TestVerifierRoleCheckPairingRoleGroupMentionsAndLeadWakeup(t *testing.T) {
 	if err != nil || fixerA.Worker.AssignedVerifier != "verifier-2" {
 		t.Fatalf("expected fixer-a assigned_verifier=verifier-2, got %+v (%v)", fixerA.Worker, err)
 	}
-	fixerB, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	fixerB := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer-b", Role: protocol.RoleFixer, ProfileID: "self", Brief: "b",
 	})
 
@@ -2194,23 +2117,17 @@ func TestVerifierRoleCheckPairingRoleGroupMentionsAndLeadWakeup(t *testing.T) {
 	}
 
 	// 4) @verifiers group mention expands to active (non-stopped) verifiers only.
-	groupPost, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
+	groupPost := mustPostMessage(t, ctx, coord, taskID, protocol.PostMessageRequest{
 		AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Recipients: []string{"verifiers"}, Body: "Check test matrix @verifiers",
 	})
-	if err != nil {
-		t.Fatalf("PostMessage @verifiers: %v", err)
-	}
 	if len(groupPost.Post.Recipients) != 2 || groupPost.Post.Recipients[0] != "verifier-1" || groupPost.Post.Recipients[1] != "verifier-2" {
 		t.Fatalf("expected @verifiers expanded to [verifier-1 verifier-2], got %+v", groupPost.Post.Recipients)
 	}
 
 	// 5) Ordinary worker post directly mentioning @lead immediately wakes Wait(0) with EventBoardMessage.
-	leadMsg, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
+	leadMsg := mustPostMessage(t, ctx, coord, taskID, protocol.PostMessageRequest{
 		AuthorID: fixerA.Worker.ID, Kind: protocol.PostProgress, Recipients: []string{"lead"}, Body: "Heads up @lead, schema ready",
 	})
-	if err != nil {
-		t.Fatalf("PostMessage @lead: %v", err)
-	}
 	ev, err := coord.Wait(ctx, taskID, 0, time.Second)
 	if err != nil || ev.Type != protocol.EventBoardMessage || ev.Post == nil || ev.Post.Seq != leadMsg.Post.Seq || ev.WorkerName != "fixer-a" {
 		t.Fatalf("expected EventBoardMessage from fixer-a, got %+v (%v)", ev, err)
@@ -2219,37 +2136,22 @@ func TestVerifierRoleCheckPairingRoleGroupMentionsAndLeadWakeup(t *testing.T) {
 
 func TestWaitingClarificationNotRevivedByUnrelatedPost(t *testing.T) {
 	ctx := context.Background()
-	tmp := t.TempDir()
-	dbPath := filepath.Join(tmp, "state.db")
-	repoDir := filepath.Join(tmp, "repo")
-	globalProfiles := filepath.Join(tmp, "config", "profiles.yaml")
-	lookPath := fakeLookPath(map[string]string{"agy": "/opt/homebrew/bin/agy"})
+	cfg, dbPath, repoDir := newRestartTestConfig(t)
 
 	// 1) First instance: worker asks 2 clarifications -> enters waiting_clarification.
-	st1, err := store.Open(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("store.Open 1: %v", err)
-	}
-	coord1, err := New(Config{
-		Store:              st1,
-		GlobalProfilesPath: globalProfiles,
-		LookPath:           lookPath,
-		MonitorInterval:    -1,
-	})
-	if err != nil {
-		t.Fatalf("New 1: %v", err)
-	}
-	taskResp, _ := coord1.CreateTask(ctx, protocol.CreateTaskRequest{
+	coord1 := openStoredTestCoordinator(t, ctx, dbPath, cfg)
+	st1 := coord1.Store()
+	taskResp := mustCreateTask(t, ctx, coord1, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir, Title: "Clarification guard", Goal: "Do not bypass waiting_clarification", LeadAgent: protocol.AgentAntigravity,
 	})
 	taskID := taskResp.Task.ID
-	w, _ := coord1.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	w := mustSpawnWorker(t, ctx, coord1, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "work",
 	})
 	q1, _ := coord1.AskLead(ctx, taskID, protocol.AskLeadRequest{WorkerID: w.Worker.ID, Question: "Question 1?"})
 	q2, _ := coord1.AskLead(ctx, taskID, protocol.AskLeadRequest{WorkerID: w.Worker.ID, Question: "Question 2?"})
-	_ = coord1.Close()
-	_ = st1.Close()
+	testutil.NoError(t, coord1.Close(), "close original coordinator")
+	testutil.NoError(t, st1.Close(), "close original store")
 
 	// 2) Reopen with a live runtime: fixer has NO runner and remains in waiting_clarification.
 	var turns atomic.Int32
@@ -2263,28 +2165,15 @@ func TestWaitingClarificationNotRevivedByUnrelatedPost(t *testing.T) {
 			},
 		}, nil
 	})
-	st2, err := store.Open(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("store.Open 2: %v", err)
-	}
-	defer st2.Close()
-	coord2, err := New(Config{
-		Store:              st2,
-		Runtime:            rt2,
-		GlobalProfilesPath: globalProfiles,
-		LookPath:           lookPath,
-		MonitorInterval:    -1,
-	})
-	if err != nil {
-		t.Fatalf("New 2: %v", err)
-	}
-	defer coord2.Close()
+	cfg.Runtime = rt2
+	coord2 := openStoredTestCoordinator(t, ctx, dbPath, cfg)
+	st2 := coord2.Store()
 
 	// Unrelated @all AND direct @fixer progress post MUST NOT revive fixer while clarifications are pending!
-	_, _ = coord2.PostMessage(ctx, taskID, protocol.PostMessageRequest{
+	mustPostMessage(t, ctx, coord2, taskID, protocol.PostMessageRequest{
 		AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Recipients: []string{protocol.MemberAll}, Body: "unrelated broadcast",
 	})
-	_, _ = coord2.PostMessage(ctx, taskID, protocol.PostMessageRequest{
+	mustPostMessage(t, ctx, coord2, taskID, protocol.PostMessageRequest{
 		AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Recipients: []string{"fixer"}, Body: "unrelated ping to @fixer",
 	})
 	// Answering only Q1 still leaves Q2 unanswered -> MUST NOT revive yet!
@@ -2338,27 +2227,27 @@ func TestRoleGroupExcludesFailedAndQuotaAndRespectsLiteralMemberName(t *testing.
 	wt := newStubWorktree()
 	coord, repoDir, _ := newTestCoordinator(t, rt, wt, -1)
 
-	taskResp, _ := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	taskResp := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir, Title: "Group routing filter", Goal: "Filter failed/quota & honor literal names", LeadAgent: protocol.AgentAntigravity,
 	})
 	taskID := taskResp.Task.ID
 
-	fActive, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	fActive := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer-active", Role: protocol.RoleFixer, ProfileID: "self", Brief: "active",
 	})
-	fQuota, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	fQuota := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer-quota", Role: protocol.RoleFixer, ProfileID: "self", Brief: "quota",
 	})
-	fFailed, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	fFailed := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer-failed", Role: protocol.RoleFixer, ProfileID: "self", Brief: "failed",
 	})
-	vGood, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	vGood := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "v-good", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "good verifier",
 	})
-	vFailed, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	vFailed := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "v-failed", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "failed verifier",
 	})
-	vQuota, _ := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	vQuota := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{
 		Name: "v-quota", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "quota verifier",
 	})
 
@@ -2376,12 +2265,9 @@ func TestRoleGroupExcludesFailedAndQuotaAndRespectsLiteralMemberName(t *testing.
 	})
 
 	// 1) @fixers authored by fixer-active excludes author itself, fixer-failed, AND fixer-quota (must NOT revive fixer-quota!).
-	postFixers, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
+	postFixers := mustPostMessage(t, ctx, coord, taskID, protocol.PostMessageRequest{
 		AuthorID: fActive.Worker.Name, Kind: protocol.PostProgress, Recipients: []string{"fixers"}, Body: "ping @fixers",
 	})
-	if err != nil {
-		t.Fatalf("PostMessage @fixers: %v", err)
-	}
 	if len(postFixers.Post.Recipients) != 0 {
 		t.Fatalf("expected @fixers by sole active fixer to exclude self/failed/quota, got %+v", postFixers.Post.Recipients)
 	}
@@ -2412,12 +2298,9 @@ func TestRoleGroupExcludesFailedAndQuotaAndRespectsLiteralMemberName(t *testing.
 	}); err != nil {
 		t.Fatalf("expected singular 'verifier' to be allowed, got %v", err)
 	}
-	literalPost, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
+	literalPost := mustPostMessage(t, ctx, coord, taskID, protocol.PostMessageRequest{
 		AuthorID: protocol.MemberLead, Kind: protocol.PostProgress, Recipients: []string{"verifier"}, Body: "hello @verifier",
 	})
-	if err != nil {
-		t.Fatalf("PostMessage @verifier: %v", err)
-	}
 	if len(literalPost.Post.Recipients) != 1 || literalPost.Post.Recipients[0] != "verifier" {
 		t.Fatalf("expected @verifier routed strictly to singular 'verifier', got %+v", literalPost.Post.Recipients)
 	}
@@ -2425,61 +2308,32 @@ func TestRoleGroupExcludesFailedAndQuotaAndRespectsLiteralMemberName(t *testing.
 
 func TestRehydrateHonorsLeadAckCursorLastProcessedSeq(t *testing.T) {
 	ctx := context.Background()
-	tmp := t.TempDir()
-	dbPath := filepath.Join(tmp, "state.db")
-	repoDir := filepath.Join(tmp, "repo")
-	globalProfiles := filepath.Join(tmp, "config", "profiles.yaml")
-	lookPath := fakeLookPath(map[string]string{"agy": "/opt/homebrew/bin/agy"})
+	cfg, dbPath, repoDir := newRestartTestConfig(t)
 
-	st1, err := store.Open(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("store.Open 1: %v", err)
-	}
-	coord1, err := New(Config{
-		Store:              st1,
-		GlobalProfilesPath: globalProfiles,
-		LookPath:           lookPath,
-		MonitorInterval:    -1,
-	})
-	if err != nil {
-		t.Fatalf("New 1: %v", err)
-	}
-	taskResp, _ := coord1.CreateTask(ctx, protocol.CreateTaskRequest{
+	coord1 := openStoredTestCoordinator(t, ctx, dbPath, cfg)
+	st1 := coord1.Store()
+	taskResp := mustCreateTask(t, ctx, coord1, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir, Title: "AckCursor restart", Goal: "Respect LastProcessedSeq on rehydrate", LeadAgent: protocol.AgentAntigravity,
 	})
 	taskID := taskResp.Task.ID
-	w, _ := coord1.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{
+	w := mustSpawnWorker(t, ctx, coord1, taskID, protocol.SpawnWorkerRequest{
 		Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "work",
 	})
-	pAcked, _ := coord1.PostMessage(ctx, taskID, protocol.PostMessageRequest{
+	pAcked := mustPostMessage(t, ctx, coord1, taskID, protocol.PostMessageRequest{
 		AuthorID: w.Worker.Name, Kind: protocol.PostProgress, Recipients: []string{"lead"}, Body: "acked via cursor @lead",
 	})
 	// Lead acks via MarkProcessed(LastProcessedSeq) WITHOUT calling Wait(0), so task.LeadWaitSeq remains 0.
 	if _, err := st1.MarkProcessed(ctx, taskID, protocol.MemberLead, pAcked.Post.Seq); err != nil {
 		t.Fatalf("MarkProcessed: %v", err)
 	}
-	pUnacked, _ := coord1.PostMessage(ctx, taskID, protocol.PostMessageRequest{
+	pUnacked := mustPostMessage(t, ctx, coord1, taskID, protocol.PostMessageRequest{
 		AuthorID: w.Worker.Name, Kind: protocol.PostProgress, Recipients: []string{"lead"}, Body: "unacked after cursor @lead",
 	})
-	_ = coord1.Close()
-	_ = st1.Close()
+	testutil.NoError(t, coord1.Close(), "close original coordinator")
+	testutil.NoError(t, st1.Close(), "close original store")
 
 	// Reopen: rehydrate must NOT replay pAcked (even for explicit Wait(since_seq=1)), only pUnacked!
-	st2, err := store.Open(ctx, dbPath)
-	if err != nil {
-		t.Fatalf("store.Open 2: %v", err)
-	}
-	defer st2.Close()
-	coord2, err := New(Config{
-		Store:              st2,
-		GlobalProfilesPath: globalProfiles,
-		LookPath:           lookPath,
-		MonitorInterval:    -1,
-	})
-	if err != nil {
-		t.Fatalf("New 2: %v", err)
-	}
-	defer coord2.Close()
+	coord2 := openStoredTestCoordinator(t, ctx, dbPath, cfg)
 
 	evExplicit, err := coord2.Wait(ctx, taskID, 1, time.Second)
 	if err != nil || evExplicit.Type != protocol.EventBoardMessage || evExplicit.Post == nil || evExplicit.Post.Seq != pUnacked.Post.Seq {
@@ -2495,14 +2349,10 @@ func TestCreateTaskInheritsPolicyDefaultsAndExplicitOverrides(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	globalPolicy := filepath.Join(tmp, "global-policy.yaml")
-	if err := os.WriteFile(globalPolicy, []byte("default_approval_mode: lead_delegated\ndefault_allow_lead_merge: true\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(globalPolicy, []byte("default_approval_mode: lead_delegated\ndefault_allow_lead_merge: true\n"), 0o644))
 
 	st, err := store.Open(ctx, ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	defer st.Close()
 
 	coord, err := New(Config{
@@ -2510,61 +2360,42 @@ func TestCreateTaskInheritsPolicyDefaultsAndExplicitOverrides(t *testing.T) {
 		GlobalPolicyPath: globalPolicy,
 		MonitorInterval:  -1,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	defer coord.Close()
 
 	repoA := filepath.Join(tmp, "repo-a")
-	if err := os.MkdirAll(filepath.Join(repoA, ".swarx"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.MkdirAll(filepath.Join(repoA, ".swarx"), 0o755))
 	// repo-a inherits global lead_delegated + allow_lead_merge=true when omitted.
-	tA, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	tA := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: repoA, Title: "Repo A", Goal: "Test global defaults", LeadAgent: protocol.AgentCodex,
 	})
-	if err != nil {
-		t.Fatalf("CreateTask repoA: %v", err)
-	}
 	if tA.Task.LeadApprovalMode != protocol.ApprovalLeadDelegated || !tA.Task.AllowLeadMerge {
 		t.Fatalf("expected global defaults (lead_delegated, true), got %+v", tA.Task)
 	}
 
 	// Explicit AllowLeadMergeOverride=false overrides global true on creation.
 	denyMerge := false
-	tAOverride, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	tAOverride := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: repoA, Title: "Repo A Override", Goal: "Explicit false", LeadAgent: protocol.AgentCodex,
 		LeadApprovalMode: protocol.ApprovalManual, AllowLeadMergeOverride: &denyMerge,
 	})
-	if err != nil {
-		t.Fatalf("CreateTask override: %v", err)
-	}
 	if tAOverride.Task.LeadApprovalMode != protocol.ApprovalManual || tAOverride.Task.AllowLeadMerge {
 		t.Fatalf("expected explicit override (manual, false), got %+v", tAOverride.Task)
 	}
 
 	// repo-b overrides global in .swarx/policy.yaml.
 	repoB := filepath.Join(tmp, "repo-b")
-	if err := os.MkdirAll(filepath.Join(repoB, ".swarx"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(repoB, ".swarx", "policy.yaml"), []byte("default_approval_mode: manual\ndefault_allow_lead_merge: false\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.MkdirAll(filepath.Join(repoB, ".swarx"), 0o755))
+	testutil.NoError(t, os.WriteFile(filepath.Join(repoB, ".swarx", "policy.yaml"), []byte("default_approval_mode: manual\ndefault_allow_lead_merge: false\n"), 0o644))
 	defsB, err := coord.GetPolicyDefaults(ctx, repoB)
-	if err != nil {
-		t.Fatalf("GetPolicyDefaults repoB: %v", err)
-	}
+	testutil.NoError(t, err, "GetPolicyDefaults repoB")
 	if defsB.ApprovalMode != protocol.ApprovalManual || defsB.ApprovalModeSource != "repo" ||
 		defsB.AllowLeadMerge || defsB.AllowLeadMergeSource != "repo" {
 		t.Fatalf("unexpected GetPolicyDefaults repoB: %+v", defsB)
 	}
-	tB, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	tB := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: repoB, Title: "Repo B", Goal: "Test repo override", LeadAgent: protocol.AgentCodex,
 	})
-	if err != nil {
-		t.Fatalf("CreateTask repoB: %v", err)
-	}
 	if tB.Task.LeadApprovalMode != protocol.ApprovalManual || tB.Task.AllowLeadMerge {
 		t.Fatalf("expected repo override (manual, false), got %+v", tB.Task)
 	}

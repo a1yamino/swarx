@@ -158,9 +158,9 @@ func (s *Session) ServeFrameConn(ctx context.Context, fc *FrameConn, mode Attach
 // ServeAttachHTTP handles GET /v1/pty/sessions/{id}/attach?mode=mirror|raw by
 // upgrading the HTTP/1.1 connection to UpgradeProtocol (NDJSON protocol.PTYFrame).
 func (m *Manager) ServeAttachHTTP(w http.ResponseWriter, r *http.Request, sessionID string) {
-	s, ok := m.Get(sessionID)
-	if !ok {
-		writeJSONError(w, protocol.Errorf(protocol.ErrNotFound, "PTY session %q not found", sessionID))
+	s, err := m.lookup(sessionID)
+	if err != nil {
+		writeJSONError(w, err)
 		return
 	}
 
@@ -289,9 +289,9 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !hasAction || action == "" {
 		switch r.Method {
 		case http.MethodGet:
-			s, ok := m.Get(id)
-			if !ok {
-				writeJSONError(w, protocol.Errorf(protocol.ErrNotFound, "PTY session %q not found", id))
+			s, err := m.lookup(id)
+			if err != nil {
+				writeJSONError(w, err)
 				return
 			}
 			writeJSON(w, http.StatusOK, s.Metadata())
@@ -314,65 +314,50 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		m.ServeAttachHTTP(w, r, id)
-	case "resize":
+		return
+	case "resize", "clear", "theme", "activity":
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
+	default:
+		http.NotFound(w, r)
+		return
+	}
+
+	var err error
+	var result any = map[string]any{"ok": true}
+	decoder := json.NewDecoder(r.Body)
+	switch action {
+	case "resize":
 		var req protocol.ResizePTYRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := decoder.Decode(&req); err != nil {
 			writeJSONError(w, protocol.WrapError(protocol.ErrInvalidArgument, "invalid resize body", err))
 			return
 		}
-		if err := m.Resize(id, req.Cols, req.Rows, req.CellW, req.CellH); err != nil {
-			writeJSONError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		err = m.Resize(id, req.Cols, req.Rows, req.CellW, req.CellH)
 	case "clear":
-		if r.Method != http.MethodPost {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		if err := m.ClearScreen(id); err != nil {
-			writeJSONError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		err = m.ClearScreen(id)
 	case "theme":
-		if r.Method != http.MethodPost {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
 		var payload ThemePayload
-		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		if err := decoder.Decode(&payload); err != nil {
 			writeJSONError(w, protocol.WrapError(protocol.ErrInvalidArgument, "invalid theme body", err))
 			return
 		}
-		if err := m.UseTheme(id, payload.ToTerminalTheme()); err != nil {
-			writeJSONError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		err = m.UseTheme(id, payload.ToTerminalTheme())
 	case "activity":
-		if r.Method != http.MethodPost {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
 		var req protocol.ReportPTYActivityRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := decoder.Decode(&req); err != nil {
 			writeJSONError(w, protocol.WrapError(protocol.ErrInvalidArgument, "invalid activity body", err))
 			return
 		}
-		act, err := m.ReportActivity(id, req.State, req.Source)
-		if err != nil {
-			writeJSONError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, act)
-	default:
-		http.NotFound(w, r)
+		result, err = m.ReportActivity(id, req.State, req.Source)
 	}
+	if err != nil {
+		writeJSONError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

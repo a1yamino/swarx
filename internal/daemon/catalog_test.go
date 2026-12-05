@@ -12,6 +12,7 @@ import (
 
 	"github.com/a1yamino/swarx/internal/acp"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 	"github.com/a1yamino/swarx/tests/fakeacp"
 	sdk "github.com/coder/acp-go-sdk"
 )
@@ -37,9 +38,7 @@ func TestCatalogDiscoveryAndDirectWorker(t *testing.T) {
 		}}, sessions)
 		return fakeacp.NewPipeTransport(fake), nil
 	})))
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	srv, cli, repo := startTestDaemon(t, func(cfg *Config) {
 		cfg.Runtime = nil
 		cfg.ACPPool = acp.NewClientPool(reg)
@@ -72,14 +71,10 @@ func TestCatalogDiscoveryAndDirectWorker(t *testing.T) {
 		t.Fatalf("missing persistent catalog: %+v %v", stored, err)
 	}
 	task, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: repo, Title: "catalog", LeadAgent: "agy", WorktreeMode: protocol.WorktreeOff})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	req := protocol.SpawnWorkerRequest{Name: "direct", Agent: "codex", Model: "o4-mini", Thinking: "high", Brief: "inspect"}
 	w, err := cli.SpawnWorker(ctx, task.Task.ID, req)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	wantTurn := func(model, effort string) {
 		t.Helper()
 		select {

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func fakeLookPath(bins map[string]string) LookPathFunc {
@@ -37,9 +38,7 @@ func TestDefaultSelfSynthesisNeverAuthorizesOtherLocalCLIs(t *testing.T) {
 		LeadAgent:  protocol.AgentAntigravity,
 		LookPath:   lp,
 	})
-	if err != nil {
-		t.Fatalf("Resolve: %v", err)
-	}
+	testutil.NoError(t, err, "Resolve")
 
 	// Default catalog drivers do not create persistent or named profiles.
 	if len(res.Profiles) != 1 || res.Profiles[0].ID != "self" {
@@ -79,23 +78,19 @@ func TestThreeLayerMergeAndNarrowing(t *testing.T) {
 	repoPath := RepoConfigPath(repoRoot)
 
 	// Layer 1 (global): codex + pi_helper
-	if err := SetProfile(globalPath, Profile{
+	testutil.NoError(t, SetProfile(globalPath, Profile{
 		ID:      "codex",
 		Agent:   "codex",
 		BestFor: "Verification and code review",
-	}); err != nil {
-		t.Fatalf("SetProfile global codex: %v", err)
-	}
-	if err := SetProfile(globalPath, Profile{
+	}), "SetProfile global codex")
+	testutil.NoError(t, SetProfile(globalPath, Profile{
 		ID:      "pi-fast",
 		Agent:   "pi",
 		BestFor: "Quick scratch scripts",
-	}); err != nil {
-		t.Fatalf("SetProfile global pi-fast: %v", err)
-	}
+	}), "SetProfile global pi-fast")
 
 	// Layer 2 (repo): overrides codex with high thinking, adds repo-verifier, narrows allow_profiles to [self, codex, repo-verifier] (excludes pi-fast).
-	if err := SaveFile(repoPath, FileConfig{
+	testutil.NoError(t, SaveFile(repoPath, FileConfig{
 		AllowProfiles: []string{"self", "codex", "repo-verifier"},
 		Profiles: map[string]Profile{
 			"codex": {
@@ -109,9 +104,7 @@ func TestThreeLayerMergeAndNarrowing(t *testing.T) {
 				Fallback: "codex",
 			},
 		},
-	}); err != nil {
-		t.Fatalf("SaveFile repo: %v", err)
-	}
+	}), "SaveFile repo")
 
 	lp := fakeLookPath(map[string]string{
 		"agy":       "/opt/homebrew/bin/agy",
@@ -126,9 +119,7 @@ func TestThreeLayerMergeAndNarrowing(t *testing.T) {
 		LeadAgent:  "agy",
 		LookPath:   lp,
 	})
-	if err != nil {
-		t.Fatalf("Resolve repo layer: %v", err)
-	}
+	testutil.NoError(t, err, "Resolve repo layer")
 	if len(res.ByID) != 3 {
 		t.Fatalf("expected 3 authorized profiles, got %+v", res.ByID)
 	}
@@ -150,9 +141,7 @@ func TestThreeLayerMergeAndNarrowing(t *testing.T) {
 		TaskAllowlist: []string{"self", "codex", "pi-fast"},
 		LookPath:      lp,
 	})
-	if err != nil {
-		t.Fatalf("Resolve task layer: %v", err)
-	}
+	testutil.NoError(t, err, "Resolve task layer")
 	if len(resTask.ByID) != 2 {
 		t.Fatalf("expected task allowlist to keep only [self, codex], got %+v", resTask.ByID)
 	}
@@ -242,9 +231,7 @@ func TestValidateWarningsAndErrors(t *testing.T) {
 		LeadAgent:  "agy",
 		LookPath:   lp,
 	})
-	if err != nil {
-		t.Fatalf("Resolve: %v", err)
-	}
+	testutil.NoError(t, err, "Resolve")
 
 	report := res.Validate()
 	if report.Valid {
@@ -272,17 +259,13 @@ func TestValidateWarningsAndErrors(t *testing.T) {
 	}
 
 	// Remove the broken profile and re-validate -> Valid should be true even with warnings.
-	if err := RemoveProfile(globalPath, "bad-fallback"); err != nil {
-		t.Fatalf("RemoveProfile: %v", err)
-	}
+	testutil.NoError(t, RemoveProfile(globalPath, "bad-fallback"), "RemoveProfile")
 	res2, err := Resolve(ResolveOptions{
 		GlobalPath: globalPath,
 		LeadAgent:  "agy",
 		LookPath:   lp,
 	})
-	if err != nil {
-		t.Fatalf("Resolve 2: %v", err)
-	}
+	testutil.NoError(t, err, "Resolve 2")
 	report2 := res2.Validate()
 	if !report2.Valid {
 		t.Fatalf("expected Valid=true when only warnings remain, got issues=%+v", report2.Issues)
@@ -294,29 +277,21 @@ func TestYAMLReadWriteRoundTripAndListFormatSupport(t *testing.T) {
 	path := filepath.Join(tmp, "sub", "profiles.yaml")
 
 	// L1 config update: unset model/thinking stay omitted on disk.
-	if err := SetProfile(path, Profile{
+	testutil.NoError(t, SetProfile(path, Profile{
 		ID:      "codex",
 		Agent:   "codex",
 		BestFor: "Independent verifier",
-	}); err != nil {
-		t.Fatalf("SetProfile: %v", err)
-	}
-	if err := SetAllowProfiles(path, []string{"self", "codex"}); err != nil {
-		t.Fatalf("SetAllowProfiles: %v", err)
-	}
+	}), "SetProfile")
+	testutil.NoError(t, SetAllowProfiles(path, []string{"self", "codex"}), "SetAllowProfiles")
 
 	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("ReadFile: %v", err)
-	}
+	testutil.NoError(t, err, "ReadFile")
 	if strings.Contains(string(raw), "model:") || strings.Contains(string(raw), "thinking:") {
 		t.Fatalf("empty model/thinking should be omitted from YAML, got:\n%s", string(raw))
 	}
 
 	loaded, err := LoadFile(path)
-	if err != nil {
-		t.Fatalf("LoadFile: %v", err)
-	}
+	testutil.NoError(t, err, "LoadFile")
 	if len(loaded.AllowProfiles) != 2 || loaded.Profiles["codex"].Agent != "codex" || loaded.Profiles["codex"].Model != "" {
 		t.Fatalf("unexpected round-trip config: %+v", loaded)
 	}
@@ -333,13 +308,9 @@ profiles:
     thinking: medium
     best_for: "Verify PRs"
 `
-	if err := os.WriteFile(listPath, []byte(listYAML), 0o644); err != nil {
-		t.Fatalf("write list yaml: %v", err)
-	}
+	testutil.NoError(t, os.WriteFile(listPath, []byte(listYAML), 0o644), "write list yaml")
 	listCfg, err := LoadFile(listPath)
-	if err != nil {
-		t.Fatalf("LoadFile list format: %v", err)
-	}
+	testutil.NoError(t, err, "LoadFile list format")
 	if listCfg.Profiles["verifier"].Thinking != "medium" || listCfg.Profiles["verifier"].Agent != "codex" {
 		t.Fatalf("unexpected list-form parse: %+v", listCfg)
 	}
@@ -351,9 +322,7 @@ func TestShellLeadDoesNotSynthesizeBrokenSelfProfile(t *testing.T) {
 		LeadAgent:     "shell",
 		LookPath:      fakeLookPath(map[string]string{}),
 	})
-	if err != nil {
-		t.Fatalf("Resolve(shell): %v", err)
-	}
+	testutil.NoError(t, err, "Resolve(shell)")
 	if _, hasSelf := res.AllDefined["self"]; hasSelf {
 		t.Fatalf("shell lead must not synthesize a self ACP profile, got %+v", res.AllDefined["self"])
 	}
@@ -366,22 +335,18 @@ func TestShellLeadDoesNotSynthesizeBrokenSelfProfile(t *testing.T) {
 func TestPiSelfHiddenWhenExplicitPresetExcludedFromTask(t *testing.T) {
 	tmp := t.TempDir()
 	globalPath := filepath.Join(tmp, "profiles.yaml")
-	if err := SetProfile(globalPath, Profile{
+	testutil.NoError(t, SetProfile(globalPath, Profile{
 		ID:      "pi-worker",
 		Agent:   protocol.AgentPi,
 		BestFor: "Pi worker",
-	}); err != nil {
-		t.Fatalf("SetProfile: %v", err)
-	}
+	}), "SetProfile")
 	res, err := Resolve(ResolveOptions{
 		GlobalPath:    globalPath,
 		LeadAgent:     protocol.AgentPi,
 		TaskAllowlist: []string{"self"},
 		LookPath:      fakeLookPath(map[string]string{"pi": "/Users/pluto/.local/bin/pi"}),
 	})
-	if err != nil {
-		t.Fatalf("Resolve: %v", err)
-	}
+	testutil.NoError(t, err, "Resolve")
 	if res.AgentAuthorized(protocol.AgentPi) {
 		t.Fatalf("expected pi NOT authorized when task allowlist excluded pi-worker")
 	}

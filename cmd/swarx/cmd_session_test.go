@@ -16,23 +16,18 @@ import (
 	"github.com/a1yamino/swarx/internal/daemon"
 	"github.com/a1yamino/swarx/internal/mcp"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 	"github.com/a1yamino/swarx/tests/fakeacp"
 	"gopkg.in/yaml.v3"
 )
 
 func startSessionTestDaemon(t *testing.T, options ...func(*daemon.Config)) (string, *client.Client, string) {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "swarx-sess-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	dir := testutil.ShortTempDir(t, "swarx-sess-*")
 
 	sock := filepath.Join(dir, "d.sock")
 	repo := filepath.Join(dir, "repo")
-	if err := os.MkdirAll(repo, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.MkdirAll(repo, 0o755))
 	cfg := daemon.Config{
 		SocketPath:          sock,
 		StateDir:            dir,
@@ -43,13 +38,9 @@ func startSessionTestDaemon(t *testing.T, options ...func(*daemon.Config)) (stri
 		configure(&cfg)
 	}
 	srv, err := daemon.NewServer(cfg)
-	if err != nil {
-		t.Fatalf("NewServer: %v", err)
-	}
+	testutil.NoError(t, err, "NewServer")
 	ctx := context.Background()
-	if err := srv.Start(ctx); err != nil {
-		t.Fatalf("srv.Start: %v", err)
-	}
+	testutil.NoError(t, srv.Start(ctx), "srv.Start")
 	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
 
 	cli := client.New(client.Options{SocketPath: sock, DisableAutoStart: true, InteractiveUser: true})
@@ -62,20 +53,14 @@ func startSessionTestPTY(t *testing.T, cli *client.Client, taskID, cwd, agent st
 	dir := t.TempDir()
 	name := filepath.Join(dir, agent)
 	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(exe, name); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
+	testutil.NoError(t, os.Symlink(exe, name))
 	argvFile := filepath.Join(dir, "argv.json")
 	pty, err := cli.CreatePTYSession(context.Background(), protocol.CreatePTYRequest{
 		TaskID: taskID, WorkspacePath: cwd, Cwd: cwd, Command: name, Args: args,
 		Env: map[string]string{"SWARX_TEST_FOREGROUND_ARGV": argvFile},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	t.Cleanup(func() { _ = cli.DeletePTYSession(context.Background(), pty.Session.ID) })
 	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 		if raw, err := os.ReadFile(argvFile); err == nil {
@@ -110,9 +95,7 @@ func TestSessionBindAndClearCLI(t *testing.T) {
 		Title:         "Shell",
 		LeadAgent:     "shell",
 	})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
+	testutil.NoError(t, err, "CreateTask")
 	taskID := created.Task.ID
 
 	// Missing --task and --provider fail explicitly with invalid_argument.
@@ -170,9 +153,7 @@ func TestSessionHookGenericAndAdapters(t *testing.T) {
 		Title:         "Shell",
 		LeadAgent:     "shell",
 	})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
+	testutil.NoError(t, err, "CreateTask")
 	taskID := created.Task.ID
 
 	// 1. Outside a Swarx terminal (SWARX_TASK_ID empty), hook is a silent no-op.
@@ -248,9 +229,7 @@ func TestSessionHookManageAndOnUseAutoBind(t *testing.T) {
 		Title:         "Shell",
 		LeadAgent:     "shell",
 	})
-	if err != nil {
-		t.Fatalf("CreateTask: %v", err)
-	}
+	testutil.NoError(t, err, "CreateTask")
 	t.Setenv("SWARX_SOCKET", sock)
 	t.Setenv("SWARX_TASK_ID", shellTask.Task.ID)
 	ptyID, _ := startSessionTestPTY(t, cli, shellTask.Task.ID, repo, "codex")
@@ -278,9 +257,7 @@ func TestSessionHookManageAndOnUseAutoBind(t *testing.T) {
 	t.Setenv("CODEX_HOME", "")
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	fakeBin := filepath.Join(t.TempDir(), "swarx")
-	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0o755))
 
 	code, out, errOut = runCLI(t, "", "--json", "session", "hook-install", "codex", "--binary", fakeBin)
 	if code != 0 {
@@ -307,12 +284,8 @@ func TestSetupAgyAndCodexPreservesConflicts(t *testing.T) {
 	t.Setenv("SWARX_SOCKET", filepath.Join(t.TempDir(), "unused.sock"))
 
 	skillDir := filepath.Join(t.TempDir(), "skills", "swarx")
-	if err := os.MkdirAll(skillDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("# Swarx\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.MkdirAll(skillDir, 0o755))
+	testutil.NoError(t, os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("# Swarx\n"), 0o644))
 
 	// Setup agy links ~/.gemini/config/skills/swarx idempotently.
 	code, out, errOut := runCLI(t, "", "--json", "setup", "agy", "--skill-dir", skillDir)
@@ -329,9 +302,7 @@ func TestSetupAgyAndCodexPreservesConflicts(t *testing.T) {
 	// Setup codex with a fake codex binary verifying conflict preservation (C06).
 	binDir := t.TempDir()
 	fakeSwarx := filepath.Join(binDir, "swarx")
-	if err := os.WriteFile(fakeSwarx, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(fakeSwarx, []byte("#!/bin/sh\nexit 0\n"), 0o755))
 	stateFile := filepath.Join(t.TempDir(), "codex-mcp.json")
 	fakeCodex := filepath.Join(binDir, "codex")
 	codexScript := `#!/bin/sh
@@ -355,9 +326,7 @@ if [ "$1" = "mcp" ] && [ "$2" = "get" ]; then
 fi
 exit 1
 `
-	if err := os.WriteFile(fakeCodex, []byte(codexScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(fakeCodex, []byte(codexScript), 0o755))
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
 
 	code, out, errOut = runCLI(t, "", "--json", "setup", "codex", "--skill-dir", skillDir, "--binary", fakeSwarx)
@@ -369,16 +338,12 @@ exit 1
 	}
 
 	// Conflicting existing MCP server (disabled) must be rejected and preserved.
-	if err := os.WriteFile(stateFile, []byte(`{"enabled":false,"transport":{"type":"stdio","command":"`+fakeSwarx+`","args":["mcp","--mode=lead","--lead-agent","codex"]}}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(stateFile, []byte(`{"enabled":false,"transport":{"type":"stdio","command":"`+fakeSwarx+`","args":["mcp","--mode=lead","--lead-agent","codex"]}}`), 0o644))
 	if code, _, _ := runCLI(t, "", "--json", "setup", "codex", "--skill-dir", skillDir, "--binary", fakeSwarx); code == 0 {
 		t.Fatal("expected setup codex to fail on conflicting disabled swarx MCP server")
 	}
 	spec := `{"enabled":true,"disabled_tools":["swarm_assign"],"transport":{"type":"stdio","command":"` + fakeSwarx + `","args":["mcp","--mode=lead","--lead-agent","codex"]}}`
-	if err := os.WriteFile(stateFile, []byte(spec), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(stateFile, []byte(spec), 0o644))
 	code, out, errOut = runCLI(t, "", "--json", "setup", "codex", "--skill-dir", skillDir, "--binary", fakeSwarx)
 	if code == 0 || !strings.Contains(out, "missing lead tools: swarm_assign") {
 		t.Fatalf("setup codex missed the disabled lead tool: out=%s err=%s", out, errOut)
@@ -391,17 +356,11 @@ func TestSetupClaudeLinksSkillAndPreservesConflicts(t *testing.T) {
 	t.Setenv("SWARX_SOCKET", filepath.Join(t.TempDir(), "unused.sock"))
 
 	skillDir := filepath.Join(t.TempDir(), "skills", "swarx")
-	if err := os.MkdirAll(skillDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("# Swarx\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.MkdirAll(skillDir, 0o755))
+	testutil.NoError(t, os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("# Swarx\n"), 0o644))
 	binDir := t.TempDir()
 	fakeSwarx := filepath.Join(binDir, "swarx")
-	if err := os.WriteFile(fakeSwarx, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(fakeSwarx, []byte("#!/bin/sh\nexit 0\n"), 0o755))
 
 	code, out, errOut := runCLI(t, "", "--json", "setup", "claude", "--skill-dir", skillDir, "--binary", fakeSwarx)
 	if code != 0 {
@@ -428,16 +387,10 @@ func TestSetupClaudeLinksSkillAndPreservesConflicts(t *testing.T) {
 	conflictHome := t.TempDir()
 	t.Setenv("HOME", conflictHome)
 	otherDir := filepath.Join(t.TempDir(), "other-skill")
-	if err := os.MkdirAll(otherDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.MkdirAll(otherDir, 0o755))
 	conflictLink := filepath.Join(conflictHome, ".claude", "skills", "swarx")
-	if err := os.MkdirAll(filepath.Dir(conflictLink), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(otherDir, conflictLink); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.MkdirAll(filepath.Dir(conflictLink), 0o755))
+	testutil.NoError(t, os.Symlink(otherDir, conflictLink))
 	if code, _, _ := runCLI(t, "", "--json", "setup", "claude", "--skill-dir", skillDir, "--binary", fakeSwarx); code == 0 {
 		t.Fatal("expected setup claude to fail on conflicting skill symlink")
 	}
@@ -454,9 +407,7 @@ func TestSetupClaudeLinksSkillAndPreservesConflicts(t *testing.T) {
 func TestSwarxSkillExplicitInvocationConfig(t *testing.T) {
 	skillPath := filepath.Join("..", "..", "skills", "swarx", "SKILL.md")
 	rawSkill, err := os.ReadFile(skillPath)
-	if err != nil {
-		t.Fatalf("read SKILL.md: %v", err)
-	}
+	testutil.NoError(t, err, "read SKILL.md")
 	text := string(rawSkill)
 	if !strings.HasPrefix(text, "---\n") {
 		t.Fatalf("SKILL.md must start with YAML frontmatter")
@@ -471,9 +422,7 @@ func TestSwarxSkillExplicitInvocationConfig(t *testing.T) {
 		Description            string `yaml:"description"`
 		DisableModelInvocation bool   `yaml:"disable-model-invocation"`
 	}
-	if err := yaml.Unmarshal([]byte(frontmatterRaw), &fm); err != nil {
-		t.Fatalf("parse SKILL.md frontmatter: %v", err)
-	}
+	testutil.NoError(t, yaml.Unmarshal([]byte(frontmatterRaw), &fm), "parse SKILL.md frontmatter")
 	if fm.Name != "swarx" {
 		t.Fatalf("frontmatter name = %q, want swarx", fm.Name)
 	}
@@ -491,9 +440,7 @@ func TestSwarxSkillExplicitInvocationConfig(t *testing.T) {
 
 	openAIPath := filepath.Join("..", "..", "skills", "swarx", "agents", "openai.yaml")
 	rawOpenAI, err := os.ReadFile(openAIPath)
-	if err != nil {
-		t.Fatalf("read agents/openai.yaml: %v", err)
-	}
+	testutil.NoError(t, err, "read agents/openai.yaml")
 	var oa struct {
 		Interface struct {
 			DisplayName      string `yaml:"display_name"`
@@ -504,9 +451,7 @@ func TestSwarxSkillExplicitInvocationConfig(t *testing.T) {
 			AllowImplicitInvocation *bool `yaml:"allow_implicit_invocation"`
 		} `yaml:"policy"`
 	}
-	if err := yaml.Unmarshal(rawOpenAI, &oa); err != nil {
-		t.Fatalf("parse agents/openai.yaml: %v", err)
-	}
+	testutil.NoError(t, yaml.Unmarshal(rawOpenAI, &oa), "parse agents/openai.yaml")
 	if oa.Policy.AllowImplicitInvocation == nil || *oa.Policy.AllowImplicitInvocation {
 		t.Fatalf("agents/openai.yaml must explicitly set policy.allow_implicit_invocation: false")
 	}
@@ -519,9 +464,7 @@ func TestManagedAGYCreateBindsTheCallingConversation(t *testing.T) {
 	ctx := context.Background()
 	sock, cli, repo := startSessionTestDaemon(t)
 	task, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: repo, Title: "Shell", LeadAgent: "shell"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	t.Setenv("SWARX_SOCKET", sock)
 	t.Setenv("SWARX_TASK_ID", task.Task.ID)
 	ptyID, _ := startSessionTestPTY(t, cli, task.Task.ID, repo, "agy")
@@ -534,9 +477,7 @@ func TestManagedAGYCreateBindsTheCallingConversation(t *testing.T) {
 		t.Fatalf("create: %s %s", out, stderr)
 	}
 	snap, err := cli.GetTask(ctx, task.Task.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	b := snap.SessionBinding
 	if b == nil || b.Provider != "agy" || strings.Join(b.ResumeArgv, " ") != "agy --conversation test-agy-turn" || b.ExternalSessionID != "test-agy-turn" {
 		t.Fatalf("binding: %+v", b)
@@ -567,9 +508,7 @@ func TestManagedAGYContinuationBindsStatusAndSpawn(t *testing.T) {
 			return fakeacp.NewPipeTransport(fakeacp.NewServer(fakeacp.Config{Dialect: fakeacp.DialectAntigravity})), nil
 		}))
 	registry := acp.NewRegistry()
-	if err := registry.Register(driver); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, registry.Register(driver))
 	pool := acp.NewClientPool(registry)
 	sock, cli, repo := startSessionTestDaemon(t, func(cfg *daemon.Config) {
 		cfg.ACPPool = pool
@@ -580,9 +519,7 @@ func TestManagedAGYContinuationBindsStatusAndSpawn(t *testing.T) {
 		resp, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
 			WorkspacePath: repo, Title: title, Goal: "Continue the existing task", LeadAgent: "agy", WorktreeMode: protocol.WorktreeOff,
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		return resp.Task.ID
 	}
 	assertCLI := func(args ...string) {
@@ -594,9 +531,7 @@ func TestManagedAGYContinuationBindsStatusAndSpawn(t *testing.T) {
 	assertBinding := func(taskID, ptyID string, argv []string) *protocol.SessionBinding {
 		t.Helper()
 		snap, err := cli.GetTask(ctx, taskID)
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		binding := snap.SessionBinding
 		if argv == nil {
 			if binding != nil {
@@ -655,9 +590,7 @@ func TestManagedAGYContinuationBindsStatusAndSpawn(t *testing.T) {
 	assertCLI("status")
 	assertBinding(taskID, "", nil)
 
-	if err := cli.DeletePTYSession(ctx, ptyID); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, cli.DeletePTYSession(ctx, ptyID))
 	_, restoredArgv := startSessionTestPTY(t, cli, taskID, original.Cwd, original.ResumeArgv[0], original.ResumeArgv[1:]...)
 	if !slices.Equal(restoredArgv, wantArgv[1:]) {
 		t.Fatalf("restored process received %v, want %v", restoredArgv, wantArgv[1:])
@@ -668,9 +601,7 @@ func TestManagedMCPStatusBindsExplicitAGYConversation(t *testing.T) {
 	ctx := context.Background()
 	sock, cli, repo := startSessionTestDaemon(t)
 	task, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: repo, Title: "Continue via MCP", LeadAgent: "agy"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	ptyID, _ := startSessionTestPTY(t, cli, task.Task.ID, repo, "agy", "--conversation", "agy-mcp-resume")
 	t.Setenv("SWARX_SOCKET", sock)
 	t.Setenv("SWARX_TASK_ID", task.Task.ID)
@@ -689,9 +620,7 @@ func TestManagedMCPStatusBindsExplicitAGYConversation(t *testing.T) {
 		t.Fatalf("mcp status: %s (%v)", out, err)
 	}
 	var snap protocol.TaskSnapshot
-	if err := json.Unmarshal([]byte(response.Result.Content[0].Text), &snap); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, json.Unmarshal([]byte(response.Result.Content[0].Text), &snap))
 	if snap.SessionBinding == nil || snap.SessionBinding.PTYSessionID != ptyID || !slices.Equal(snap.SessionBinding.ResumeArgv, []string{"agy", "--conversation", "agy-mcp-resume"}) {
 		t.Fatalf("mcp snapshot lost the running conversation: %+v", snap.SessionBinding)
 	}
@@ -722,17 +651,11 @@ func TestAGYResumeRetainsExplicitPermissionFlag(t *testing.T) {
 	ctx := context.Background()
 	sock, cli, repo := startSessionTestDaemon(t)
 	task, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: repo, Title: "AGY", LeadAgent: "shell"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	agy := filepath.Join(repo, "agy")
-	if err := os.Symlink(exe, agy); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.Symlink(exe, agy))
 	t.Setenv("SWARX_SOCKET", sock)
 	t.Setenv("SWARX_TASK_ID", task.Task.ID)
 	const flag = "--dangerously-skip-permissions"
@@ -748,9 +671,7 @@ func TestAGYResumeRetainsExplicitPermissionFlag(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pty, err := cli.CreatePTYSession(ctx, protocol.CreatePTYRequest{TaskID: task.Task.ID, WorkspacePath: repo, Cwd: repo, Command: agy, Args: tc.args, Env: map[string]string{"SWARX_TEST_FOREGROUND_AGY": "1"}})
-			if err != nil {
-				t.Fatal(err)
-			}
+			testutil.NoError(t, err)
 			t.Cleanup(func() { _ = cli.DeletePTYSession(ctx, pty.Session.ID) })
 			t.Setenv("SWARX_PTY_SESSION_ID", pty.Session.ID)
 			code, out, stderr := runCLI(t, `{"session_id":"session-1"}`, "session", "hook", "agy")
@@ -758,9 +679,7 @@ func TestAGYResumeRetainsExplicitPermissionFlag(t *testing.T) {
 				t.Fatalf("hook: %s %s", out, stderr)
 			}
 			snap, err := cli.GetTask(ctx, task.Task.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
+			testutil.NoError(t, err)
 			if snap.SessionBinding == nil || strings.Join(snap.SessionBinding.ResumeArgv, " ") != "agy --conversation session-1"+tc.want {
 				t.Fatalf("binding: %+v", snap.SessionBinding)
 			}

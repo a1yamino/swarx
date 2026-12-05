@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestWorkspaceProjectPathSharesMainCheckoutAndKeepsSubdirectories(t *testing.T) {
@@ -25,14 +26,10 @@ func TestWorkspaceProjectPathSharesMainCheckoutAndKeepsSubdirectories(t *testing
 	runWorkspaceProjectGit(t, main, "worktree", "add", "--detach", linked)
 	runWorkspaceProjectGit(t, base, "clone", main, clone)
 	for _, dir := range []string{filepath.Join(main, subdir), filepath.Join(linked, subdir), plain} {
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, os.MkdirAll(dir, 0755))
 	}
 	alias := filepath.Join(base, "linked alias")
-	if err := os.Symlink(linked, alias); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.Symlink(linked, alias))
 
 	// The Git context of the daemon process must not redirect checkout discovery.
 	t.Setenv("GIT_DIR", filepath.Join(clone, ".git"))
@@ -63,9 +60,7 @@ func TestWorkspaceProjectPathSharesMainCheckoutAndKeepsSubdirectories(t *testing
 		workspaceIDs[ws.ID] = struct{}{}
 	}
 	_, workspaces, err := s.ListTasksAndWorkspaces(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	if len(workspaces) != len(expected) {
 		t.Fatalf("got %d workspaces, want %d", len(workspaces), len(expected))
 	}
@@ -87,9 +82,7 @@ func TestWorkspaceProjectPathMigrationSurvivesWorktreeRemoval(t *testing.T) {
 
 	dbPath := filepath.Join(base, "state.db")
 	raw, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	defer raw.Close()
 	created := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	if _, err := raw.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)`); err != nil {
@@ -112,24 +105,18 @@ func TestWorkspaceProjectPathMigrationSurvivesWorktreeRemoval(t *testing.T) {
 	if _, err := raw.ExecContext(ctx, `INSERT INTO workspaces(id, root_path, created_at) VALUES ('legacy-linked', ?, ?), ('legacy-missing', ?, ?)`, linked, formatTime(created), missing, formatTime(created)); err != nil {
 		t.Fatal(err)
 	}
-	if err := raw.Close(); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, raw.Close())
 
 	open := func() *Store {
 		t.Helper()
 		s, err := Open(ctx, dbPath)
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		t.Cleanup(func() { _ = s.Close() })
 		return s
 	}
 	check := func(ws protocol.Workspace, err error) {
 		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		if ws.ID != "legacy-linked" || ws.RootPath != linked || ws.ProjectPath != main || !ws.CreatedAt.Equal(created) {
 			t.Fatalf("migrated workspace = %+v, want previous workspace with project %q", ws, main)
 		}
@@ -144,9 +131,7 @@ func TestWorkspaceProjectPathMigrationSurvivesWorktreeRemoval(t *testing.T) {
 	if err := s.db.QueryRowContext(ctx, "SELECT name FROM schema_migrations WHERE version = 13").Scan(&migrationName); err != nil || migrationName != "worker_worktree_selection" {
 		t.Fatalf("previous migration = %q, err = %v", migrationName, err)
 	}
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, s.Close())
 
 	runWorkspaceProjectGit(t, main, "worktree", "remove", linked)
 	t.Setenv("PATH", t.TempDir())
@@ -169,9 +154,7 @@ func TestWorkspaceProjectPathMigrationSurvivesWorktreeRemoval(t *testing.T) {
 func canonicalTestDirectory(t *testing.T) string {
 	t.Helper()
 	dir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	return dir
 }
 
@@ -180,9 +163,7 @@ func seedWorkspaceProject(t *testing.T, path string) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git unavailable")
 	}
-	if err := os.MkdirAll(path, 0755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.MkdirAll(path, 0755))
 	runWorkspaceProjectGit(t, path, "init")
 	runWorkspaceProjectGit(t, path, "-c", "user.name=Swarx Test", "-c", "user.email=test@example.com", "-c", "commit.gpgSign=false", "commit", "--allow-empty", "-m", "seed")
 }

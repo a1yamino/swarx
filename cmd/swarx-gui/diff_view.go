@@ -433,29 +433,8 @@ func (w *Workbench) renderDiffTab(c *ui.Context) {
 				BorderWidth(1, 0, 0, 0).BorderColor(p.Hairline).
 				Transition(swarxDockSlideUpTransition()).Children(func() {
 				if matchedMerge != nil {
-					m := *matchedMerge
-					mergeKey := w.uiTaskID + "|" + m.WorkerID + "|" + m.BranchName
-					merging := w.review.mergesPending[mergeKey]
 					ui.Row(c.Key("diff-merge-row")).Gap(6).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
-						mergeBtn := swarxPrimaryButton(c.Key("diff-merge-once"), p, "", merging).
-							Label("Diff 仅本次合入 " + m.BranchName)
-						mergeBtn.Children(func() {
-							ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
-								ui.Icon(c, iconGitMerge).FontSize(12).TextColor(p.PrimaryBtnFg)
-								ui.Text(c, "仅本次合入").FontSize(11).FontWeight(600).SingleLine().TextColor(p.PrimaryBtnFg)
-								ui.Text(c, "⌘↩").Font("monospace").FontSize(10).TextColor(p.PrimaryBtnFg.Alpha(0.68)).SingleLine()
-							})
-						})
-						if mergeBtn.Clicked() {
-							w.mergeBranch(w.uiTaskID, m, false)
-						}
-						if !w.uiSnap.Task.AllowLeadMerge {
-							allowBtn := swarxSecondaryButton(c.Key("diff-merge-allow"), p, "合入并开启持续代合入", merging).
-								Label("Diff 合入并开启持续代合入 " + m.BranchName)
-							if allowBtn.Clicked() {
-								w.mergeBranch(w.uiTaskID, m, true)
-							}
-						}
+						w.renderMergeButtons(c, p, w.uiTaskID, *matchedMerge, w.uiSnap.Task.AllowLeadMerge, true)
 					})
 				}
 				if targetWorker != "" {

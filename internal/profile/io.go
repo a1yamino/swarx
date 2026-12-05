@@ -114,14 +114,6 @@ func LoadFile(path string) (FileConfig, error) {
 	return cfg, nil
 }
 
-type diskProfile struct {
-	Agent    string `yaml:"agent"`
-	Model    string `yaml:"model,omitempty"`
-	Thinking string `yaml:"thinking,omitempty"`
-	BestFor  string `yaml:"best_for,omitempty"`
-	Fallback string `yaml:"fallback,omitempty"`
-}
-
 // SaveFile atomically writes cfg to path in clean, deterministic YAML.
 func SaveFile(path string, cfg FileConfig) error {
 	if strings.TrimSpace(path) == "" {
@@ -154,14 +146,14 @@ func SaveFile(path string, cfg FileConfig) error {
 		profMap := &yaml.Node{Kind: yaml.MappingNode}
 		for _, id := range ids {
 			p := cfg.Profiles[id]
+			p.ID = "" // IDs are the YAML mapping keys.
+			p.Agent = normalizeAgent(p.Agent)
+			p.Model = strings.TrimSpace(p.Model)
+			p.Thinking = strings.TrimSpace(p.Thinking)
+			p.BestFor = strings.TrimSpace(p.BestFor)
+			p.Fallback = strings.TrimSpace(p.Fallback)
 			var valNode yaml.Node
-			if err := valNode.Encode(diskProfile{
-				Agent:    normalizeAgent(p.Agent),
-				Model:    strings.TrimSpace(p.Model),
-				Thinking: strings.TrimSpace(p.Thinking),
-				BestFor:  strings.TrimSpace(p.BestFor),
-				Fallback: strings.TrimSpace(p.Fallback),
-			}); err != nil {
+			if err := valNode.Encode(p); err != nil {
 				return err
 			}
 			profMap.Content = append(profMap.Content,
@@ -185,12 +177,7 @@ func SaveFile(path string, cfg FileConfig) error {
 		return fmt.Errorf("create temp file: %w", err)
 	}
 	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
+	defer os.Remove(tmpName)
 
 	if _, err := tmp.Write(out); err != nil {
 		_ = tmp.Close()
@@ -202,11 +189,7 @@ func SaveFile(path string, cfg FileConfig) error {
 	if err := os.Chmod(tmpName, 0o644); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return os.Rename(tmpName, path)
 }
 
 // SetProfile adds or updates a single named profile in the YAML file at path.
@@ -224,9 +207,6 @@ func SetProfile(path string, p Profile) error {
 	cfg, err := LoadFile(path)
 	if err != nil {
 		return err
-	}
-	if cfg.Profiles == nil {
-		cfg.Profiles = make(map[string]Profile)
 	}
 	cfg.Profiles[p.ID] = p
 	return SaveFile(path, cfg)

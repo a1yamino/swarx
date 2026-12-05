@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"testing"
 	"time"
@@ -9,6 +8,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestTrayCompanionPopoverApproveAndInlineClarify(t *testing.T) {
@@ -53,14 +53,7 @@ func TestTrayCompanionPopoverApproveAndInlineClarify(t *testing.T) {
 	daemon.boards["task_csv"] = append(daemon.boards["task_csv"], clarifyPost)
 	daemon.mu.Unlock()
 
-	cli := newDaemonClient(daemon.sockPath)
-	wb := NewWorkbench(cli, "", "")
-	defer wb.DetachPTY()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
+	wb := loadWorkbenchFixture(t, daemon, "", "")
 
 	dismissed := false
 	opened := false
@@ -77,9 +70,7 @@ func TestTrayCompanionPopoverApproveAndInlineClarify(t *testing.T) {
 	})
 
 	// Approve redline permission once directly from tray popover.
-	if err := tt.Click("允许一次"); err != nil {
-		t.Fatalf("click 允许一次: %v", err)
-	}
+	clickUI(t, tt, "允许一次")
 	waitUI(t, tt, "permission approved on daemon", func() bool {
 		daemon.mu.Lock()
 		req, ok := daemon.approvedPerms["perm_tray_1"]
@@ -88,13 +79,9 @@ func TestTrayCompanionPopoverApproveAndInlineClarify(t *testing.T) {
 	})
 
 	// Type clarification answer inline and send directly from tray popover.
-	if err := tt.Click("回复澄清"); err != nil {
-		t.Fatalf("focus reply input: %v", err)
-	}
+	clickUI(t, tt, "回复澄清")
 	tt.Type("同意清理，继续执行回归")
-	if err := tt.Click("发送澄清回复"); err != nil {
-		t.Fatalf("click 发送澄清回复: %v", err)
-	}
+	clickUI(t, tt, "发送澄清回复")
 	waitUI(t, tt, "clarification reply sent and tray enters calm empty state", func() bool {
 		daemon.mu.Lock()
 		replies := append([]protocol.ReplyRequest(nil), daemon.replies...)
@@ -113,9 +100,7 @@ func TestTrayCompanionPopoverApproveAndInlineClarify(t *testing.T) {
 	tt.Key(0, ui.KeyEscape)
 	waitUI(t, tt, "escape dismisses tray popover", func() bool { return dismissed })
 
-	if err := tt.Click("打开工作台"); err != nil {
-		t.Fatalf("click 打开工作台: %v", err)
-	}
+	clickUI(t, tt, "打开工作台")
 	waitUI(t, tt, "open workbench callback invoked", func() bool { return opened })
 }
 
@@ -172,19 +157,12 @@ func TestTrayTriageCardsMergeRetryRedlineFocusAndDedup(t *testing.T) {
 	daemon.snapshots["task_bench"] = snap2
 	daemon.mu.Unlock()
 
-	cli := newDaemonClient(daemon.sockPath)
-	wb := NewWorkbench(cli, "", "")
-	defer wb.DetachPTY()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
+	wb := loadWorkbenchFixture(t, daemon, "", "")
 
 	// Focus task_bench so its perm card pins ahead of task_csv's cards.
 	wb.FocusTrayTask("task_bench")
 	triage := wb.collectGlobalTrayTriage()
-	if len(triage.Perms) != 2 || triage.Perms[0].TaskID != "task_bench" {
+	if len(triage.Perms) != 2 || triage.Perms[0].ID != "task_bench" {
 		t.Fatalf("expected focused task_bench pinned first, got %+v", triage.Perms)
 	}
 	wb.FocusTrayTask("")
@@ -208,15 +186,11 @@ func TestTrayTriageCardsMergeRetryRedlineFocusAndDedup(t *testing.T) {
 			tt.HasText("重试")
 	})
 
-	if err := tt.Click("查看 Diff"); err != nil {
-		t.Fatalf("click 查看 Diff: %v", err)
-	}
+	clickUI(t, tt, "查看 Diff")
 	select {
 	case target := <-targets:
 		encoded, err := json.Marshal(target)
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		routed := decodeTrayTarget(string(encoded), "")
 		if routed.TaskID != "task_csv" || routed.Merge == nil || routed.Merge.WorkerID != "w_fixer" ||
 			routed.Merge.BranchName != "swarm/task_csv/fixer" || routed.Merge.HeadSHA != "9f1c2ab0000001" {
@@ -227,9 +201,7 @@ func TestTrayTriageCardsMergeRetryRedlineFocusAndDedup(t *testing.T) {
 	}
 
 	// 1-click merge directly from tray.
-	if err := tt.Click("授权并合入"); err != nil {
-		t.Fatalf("click 授权并合入: %v", err)
-	}
+	clickUI(t, tt, "授权并合入")
 	waitUI(t, tt, "tray merge request delivered with AllowLeadFlag=true", func() bool {
 		daemon.mu.Lock()
 		defer daemon.mu.Unlock()
@@ -237,9 +209,7 @@ func TestTrayTriageCardsMergeRetryRedlineFocusAndDedup(t *testing.T) {
 	})
 
 	// 1-click retry directly from tray.
-	if err := tt.Click("重试"); err != nil {
-		t.Fatalf("click 重试: %v", err)
-	}
+	clickUI(t, tt, "重试")
 	waitUI(t, tt, "tray worker retry executed", func() bool {
 		daemon.mu.Lock()
 		defer daemon.mu.Unlock()
@@ -281,7 +251,7 @@ func TestTrayTriageCardsMergeRetryRedlineFocusAndDedup(t *testing.T) {
 		CommandOrPath: "ls",
 		Decision:      protocol.DecisionPending,
 	})
-	wb.HandleStreamEvent(ctx, protocol.StreamEvent{Type: protocol.StreamPermissionUpdated, TaskID: "task_csv", Payload: permRaw})
+	wb.HandleStreamEvent(t.Context(), protocol.StreamEvent{Type: protocol.StreamPermissionUpdated, TaskID: "task_csv", Payload: permRaw})
 	wb.notifyWaitEvent(protocol.WaitEvent{
 		Type:       protocol.EventPermissionRequested,
 		TaskID:     "task_csv",

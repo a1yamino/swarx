@@ -8,6 +8,7 @@ import (
 
 	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestLeadHandoffFencesDispatchAndSurvivesRestart(t *testing.T) {
@@ -61,17 +62,11 @@ func TestLeadHandoffFencesDispatchAndSurvivesRestart(t *testing.T) {
 	}
 
 	cfg := srv.cfg
-	if err := srv.Shutdown(ctx); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, srv.Shutdown(ctx))
 	reopened, err := NewServer(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	defer reopened.Shutdown(ctx)
-	if err := reopened.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, reopened.Start(ctx))
 	if _, err := a.CompleteTask(ctx, id, protocol.CompleteTaskRequest{}); !protocol.IsCode(err, protocol.ErrConflict) {
 		t.Fatalf("restart lost lease: %v", err)
 	}
@@ -89,9 +84,7 @@ func TestTwoLeadsClaimLegacyTaskOnlyOnce(t *testing.T) {
 	srv, _, repo := startTestDaemon(t, nil)
 	// Pre-ownership records and GUI placeholders have no lead owner.
 	created, err := srv.coord.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: repo, Title: "Open", LeadAgent: "agy"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	start := make(chan struct{})
 	results := make(chan error, 2)
 	for _, source := range []string{"external:a", "external:b"} {
@@ -128,9 +121,7 @@ func TestHandoffDuringWaitLeavesEventForNewLead(t *testing.T) {
 	defer cancel()
 	srv, next, repo := startTestDaemon(t, nil)
 	task, err := srv.coord.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: repo, Title: "Wait handoff", LeadAgent: "agy"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	id := task.Task.ID
 	prev := client.New(client.Options{SocketPath: srv.SocketPath(), LeadSource: "external:waiting"})
 	defer prev.Close()
@@ -138,9 +129,7 @@ func TestHandoffDuringWaitLeavesEventForNewLead(t *testing.T) {
 	go func() { _, err := prev.Wait(ctx, id, protocol.WaitRequest{TimeoutSeconds: 4}); wait <- err }()
 	for {
 		current, err := srv.store.GetTask(ctx, id)
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		if current.LeadOwner == "external:waiting" {
 			break
 		}
@@ -150,13 +139,9 @@ func TestHandoffDuringWaitLeavesEventForNewLead(t *testing.T) {
 		t.Fatal(err)
 	}
 	worker, err := next.SpawnWorker(ctx, id, protocol.SpawnWorkerRequest{Name: "writer", ProfileID: "self", Brief: "Ask before proceeding", Worktree: protocol.WorktreeOff})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	question, err := srv.coord.AskLead(ctx, id, protocol.AskLeadRequest{WorkerID: worker.Worker.ID, Question: "Which fixture?"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	if err := <-wait; !protocol.IsCode(err, protocol.ErrConflict) {
 		t.Fatalf("old wait consumed event: %v", err)
 	}

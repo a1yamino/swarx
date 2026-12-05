@@ -189,8 +189,41 @@ func (w *Workbench) openDiffPreview(preview *mergeDiffPreview, apply func(*proto
 	})
 }
 
+func mergeReviewKey(taskID, workerID, branch string) string {
+	return taskID + "|" + workerID + "|" + branch
+}
+
+// Board and Diff offer the same merge choices. Diff adds the shortcut hint
+// and prefixes its accessibility labels so the controls can be reached directly.
+func (w *Workbench) renderMergeButtons(c *ui.Context, p swarxPalette, taskID string, merge protocol.MergeConflictInfo, leadAuthorized, inDiff bool) {
+	merging := w.review.mergesPending[mergeReviewKey(taskID, merge.WorkerID, merge.BranchName)]
+	const once, persist = "仅本次合入", "合入并开启持续代合入"
+	onceKey, persistKey, labelPrefix, onceText := "merge", "merge-allow", "", once
+	if inDiff {
+		onceKey, persistKey, labelPrefix, onceText = "diff-merge-once", "diff-merge-allow", "Diff ", ""
+	}
+	mergeBtn := swarxPrimaryButton(c.Key(onceKey), p, onceText, merging).
+		Label(labelPrefix + once + " " + merge.BranchName)
+	if inDiff {
+		mergeBtn.Children(func() {
+			ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
+				ui.Icon(c, iconGitMerge).FontSize(12).TextColor(p.PrimaryBtnFg)
+				ui.Text(c, once).FontSize(11).FontWeight(600).SingleLine().TextColor(p.PrimaryBtnFg)
+				ui.Text(c, "⌘↩").Font("monospace").FontSize(10).TextColor(p.PrimaryBtnFg.Alpha(0.68)).SingleLine()
+			})
+		})
+	}
+	if mergeBtn.Clicked() {
+		w.mergeBranch(taskID, merge, false)
+	}
+	if !leadAuthorized && swarxSecondaryButton(c.Key(persistKey), p, persist, merging).
+		Label(labelPrefix+persist+" "+merge.BranchName).Clicked() {
+		w.mergeBranch(taskID, merge, true)
+	}
+}
+
 func (w *Workbench) mergeBranch(taskID string, item protocol.MergeConflictInfo, enableLeadMerge bool) {
-	key := taskID + "|" + item.WorkerID + "|" + item.BranchName
+	key := mergeReviewKey(taskID, item.WorkerID, item.BranchName)
 	if w.review.mergesPending[key] {
 		return
 	}
@@ -395,13 +428,13 @@ func verifyPostMatchesDiff(post protocol.BoardPost, diff protocol.BranchDiff) bo
 	if post.Kind != protocol.PostVerifyPass && post.Kind != protocol.PostVerifyFail {
 		return false
 	}
-	targetID := boardMetaString(post.Metadata, "target_worker_id")
+	targetID := post.MetaString("target_worker_id")
 	if diff.WorkerID != "" && targetID != "" {
 		if targetID != diff.WorkerID {
 			return false
 		}
 	} else {
-		targetName := boardMetaString(post.Metadata, "target_worker_name")
+		targetName := post.MetaString("target_worker_name")
 		if diff.WorkerName == "" || targetName != diff.WorkerName {
 			return false
 		}
@@ -433,14 +466,14 @@ func latestBranchVerification(posts []protocol.BoardPost, diff protocol.BranchDi
 }
 
 func submitPostMatchesDiff(post protocol.BoardPost, diff protocol.BranchDiff) bool {
-	authorID := boardMetaString(post.Metadata, "author_worker_id")
+	authorID := post.MetaString("author_worker_id")
 	if authorID == "" {
-		authorID = boardMetaString(post.Metadata, "worker_id")
+		authorID = post.MetaString("worker_id")
 	}
 	if diff.WorkerID != "" && authorID != "" {
 		return authorID == diff.WorkerID
 	}
-	authorName := boardMetaString(post.Metadata, "author_worker_name")
+	authorName := post.MetaString("author_worker_name")
 	if diff.WorkerName != "" && (post.AuthorID == diff.WorkerName || authorName == diff.WorkerName) {
 		return true
 	}
@@ -449,7 +482,7 @@ func submitPostMatchesDiff(post protocol.BoardPost, diff protocol.BranchDiff) bo
 
 func findBranchSubmitPost(posts []protocol.BoardPost, diff protocol.BranchDiff, verifyPost *protocol.BoardPost) (*protocol.BoardPost, int64) {
 	if verifyPost != nil {
-		if submitSeq := boardMetaInt64(verifyPost.Metadata, "submit_post_seq"); submitSeq > 0 {
+		if submitSeq := boardMetaInt64(verifyPost, "submit_post_seq"); submitSeq > 0 {
 			for i := range posts {
 				if posts[i].Seq == submitSeq && posts[i].Kind == protocol.PostSubmitVerify {
 					return &posts[i], submitSeq

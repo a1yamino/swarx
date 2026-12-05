@@ -5,7 +5,10 @@
 // SQLite. Call Valid() on incoming values at API and config boundaries.
 package protocol
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // TaskStatus represents the lifecycle state of a swarm task.
 type TaskStatus string
@@ -29,7 +32,7 @@ var TaskStatuses = []TaskStatus{
 	TaskCancelled,
 }
 
-func (s TaskStatus) Valid() bool { return contains(TaskStatuses, s) }
+func (s TaskStatus) Valid() bool { return slices.Contains(TaskStatuses, s) }
 
 // Terminal reports whether a task has reached an irreversible terminal state
 // (`failed` or `cancelled`). Completed tasks enter a standby state that may be
@@ -70,7 +73,7 @@ var WorkerStatuses = []WorkerStatus{
 	WorkerStopped,
 }
 
-func (s WorkerStatus) Valid() bool { return contains(WorkerStatuses, s) }
+func (s WorkerStatus) Valid() bool { return slices.Contains(WorkerStatuses, s) }
 
 // Active reports whether the worker is actively executing or starting a turn.
 func (s WorkerStatus) Active() bool { return s == WorkerStarting || s == WorkerRunning }
@@ -98,7 +101,7 @@ const (
 // WorkerRoles lists all valid WorkerRole values.
 var WorkerRoles = []WorkerRole{RoleFixer, RoleVerifier, RoleGeneral}
 
-func (r WorkerRole) Valid() bool { return contains(WorkerRoles, r) }
+func (r WorkerRole) Valid() bool { return slices.Contains(WorkerRoles, r) }
 
 // PostKind classifies an append-only board post.
 type PostKind string
@@ -140,7 +143,7 @@ var PostKinds = []PostKind{
 	PostMonitorPing,
 }
 
-func (k PostKind) Valid() bool { return contains(PostKinds, k) }
+func (k PostKind) Valid() bool { return slices.Contains(PostKinds, k) }
 
 // AssignmentType distinguishes implementation and independent review work.
 type AssignmentType string
@@ -172,7 +175,7 @@ const (
 // ApprovalModes lists all valid ApprovalMode values.
 var ApprovalModes = []ApprovalMode{ApprovalManual, ApprovalLeadDelegated, ApprovalAlwaysAllow}
 
-func (m ApprovalMode) Valid() bool { return contains(ApprovalModes, m) }
+func (m ApprovalMode) Valid() bool { return slices.Contains(ApprovalModes, m) }
 
 // LeadMayApprove reports whether the lead LLM is allowed to resolve delegable
 // permission requests under this mode.
@@ -192,7 +195,7 @@ const (
 // Verdicts lists all valid Verdict values.
 var Verdicts = []Verdict{VerdictAllow, VerdictDeny, VerdictAsk}
 
-func (v Verdict) Valid() bool { return contains(Verdicts, v) }
+func (v Verdict) Valid() bool { return slices.Contains(Verdicts, v) }
 
 // Decision is the persisted resolution state of a permission request.
 type Decision string
@@ -206,7 +209,7 @@ const (
 // Decisions lists all valid Decision values.
 var Decisions = []Decision{DecisionPending, DecisionAllow, DecisionDeny}
 
-func (d Decision) Valid() bool { return contains(Decisions, d) }
+func (d Decision) Valid() bool { return slices.Contains(Decisions, d) }
 
 // Resolved reports whether the permission request has reached a final decision.
 func (d Decision) Resolved() bool { return d == DecisionAllow || d == DecisionDeny }
@@ -229,7 +232,7 @@ var DecidedBys = []DecidedBy{
 	DecidedByAlwaysAllow,
 }
 
-func (d DecidedBy) Valid() bool { return contains(DecidedBys, d) }
+func (d DecidedBy) Valid() bool { return slices.Contains(DecidedBys, d) }
 
 // WorktreeMode selects whether workers share the workspace or get isolated git
 // worktrees.
@@ -244,7 +247,7 @@ const (
 // WorktreeModes lists all valid WorktreeMode values.
 var WorktreeModes = []WorktreeMode{WorktreeAuto, WorktreeOn, WorktreeOff}
 
-func (m WorktreeMode) Valid() bool { return contains(WorktreeModes, m) }
+func (m WorktreeMode) Valid() bool { return slices.Contains(WorktreeModes, m) }
 
 // WorktreeScope describes the working directory prepared for a member.
 type WorktreeScope string
@@ -301,7 +304,7 @@ var WaitEventTypes = []WaitEventType{
 	EventHeartbeat,
 }
 
-func (t WaitEventType) Valid() bool { return contains(WaitEventTypes, t) }
+func (t WaitEventType) Valid() bool { return slices.Contains(WaitEventTypes, t) }
 
 // NeedsLead reports whether this wait event requires attention from the lead or
 // user, rather than being a periodic timeout heartbeat.
@@ -341,7 +344,7 @@ var StreamEventTypes = []StreamEventType{
 	StreamKeepalive,
 }
 
-func (t StreamEventType) Valid() bool { return contains(StreamEventTypes, t) }
+func (t StreamEventType) Valid() bool { return slices.Contains(StreamEventTypes, t) }
 
 // AgentTabStatus represents the 4-state indicator light model for an Agent tab.
 type AgentTabStatus string
@@ -361,7 +364,7 @@ var AgentTabStatuses = []AgentTabStatus{
 	AgentTabError,
 }
 
-func (s AgentTabStatus) Valid() bool { return contains(AgentTabStatuses, s) }
+func (s AgentTabStatus) Valid() bool { return slices.Contains(AgentTabStatuses, s) }
 
 // PTYStatus represents the lifecycle state of a daemon-hosted foreground PTY.
 type PTYStatus string
@@ -375,7 +378,7 @@ const (
 // PTYStatuses lists all valid PTYStatus values.
 var PTYStatuses = []PTYStatus{PTYRunning, PTYExited, PTYLost}
 
-func (s PTYStatus) Valid() bool { return contains(PTYStatuses, s) }
+func (s PTYStatus) Valid() bool { return slices.Contains(PTYStatuses, s) }
 
 // PTYFrameType identifies a frame exchanged over a PTY attach/mirror stream.
 type PTYFrameType string
@@ -407,7 +410,7 @@ var PTYFrameTypes = []PTYFrameType{
 	PTYFramePong,
 }
 
-func (t PTYFrameType) Valid() bool { return contains(PTYFrameTypes, t) }
+func (t PTYFrameType) Valid() bool { return slices.Contains(PTYFrameTypes, t) }
 
 // VerifyResult is the outcome of a verification or review.
 type VerifyResult string
@@ -451,12 +454,3 @@ func IsReservedMemberName(name string) bool {
 // DefaultReworkLimit is the default number of failed verification rounds before
 // rework escalates to the foreground lead.
 const DefaultReworkLimit = 3
-
-func contains[T comparable](set []T, v T) bool {
-	for _, s := range set {
-		if s == v {
-			return true
-		}
-	}
-	return false
-}

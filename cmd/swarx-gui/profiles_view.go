@@ -163,16 +163,33 @@ func (w *Workbench) saveProfileEditor() {
 	validation := e.validationRequest()
 	req.Scope = e.scopeName()
 	req.WorkspacePath = validation.WorkspacePath
+	w.persistProfileEditor(req, validation, false)
+}
+
+func (w *Workbench) persistProfileEditor(req protocol.SetProfileRequest, validation protocol.ValidateProfilesRequest, recommended bool) {
+	e := &w.profileEditor
 	e.problem, e.notice = "", ""
 	e.request++
 	request := e.request
 	e.busy = true
+	saveError := "保存预设失败"
+	saved := "已保存预设"
+	if recommended {
+		saveError = "授权添加预设失败"
+		saved = "已授权添加预设"
+	}
 	w.runAction(func(ctx context.Context) {
 		_, saveErr := w.client.SetProfile(ctx, req)
 		var checked *protocol.ValidateProfilesResponse
 		var checkErr error
 		if saveErr == nil {
 			checked, checkErr = w.client.ValidateProfiles(ctx, validation)
+			if recommended && req.Scope == "repo" && checkErr == nil &&
+				checked.RepoAllowlist != nil && len(*checked.RepoAllowlist) > 0 {
+				if authorized, err := authorizeProjectProfile(ctx, w.client, validation, req.ID); err == nil {
+					checked = &authorized
+				}
+			}
 		}
 		w.postUI(func() {
 			e := &w.profileEditor
@@ -181,24 +198,21 @@ func (w *Workbench) saveProfileEditor() {
 			}
 			e.busy = false
 			if saveErr != nil {
-				e.problem = fmt.Sprintf("保存预设失败：%v", saveErr)
+				e.problem = fmt.Sprintf("%s：%v", saveError, saveErr)
 				return
 			}
-			e.editing = req.ID
-			e.draft = req
-			e.notice = fmt.Sprintf("已保存预设 %s", req.ID)
-			if checkErr != nil || checked == nil {
+			e.editing, e.draft = req.ID, req
+			e.notice = saved + " " + req.ID
+			if checkErr != nil {
 				e.loaded = false
 				e.problem = fmt.Sprintf("保存后的校验未完成：%v", checkErr)
 				return
 			}
-			e.checked = *checked
+			e.checked, e.loaded = *checked, true
 		})
-		if saveErr != nil {
-			return
+		if saveErr == nil {
+			w.refreshActiveTaskProfiles(ctx)
 		}
-
-		w.refreshActiveTaskProfiles(ctx)
 	})
 }
 
@@ -327,50 +341,7 @@ func (w *Workbench) quickAuthorizeDriverPreset(rec recommendedDriverPreset) {
 		Agent:         rec.Agent,
 		BestFor:       rec.BestFor,
 	}
-	isProject := e.scope == profileScopeProject
-	e.problem, e.notice = "", ""
-	e.request++
-	request := e.request
-	e.busy = true
-	w.runAction(func(ctx context.Context) {
-		if _, err := w.client.SetProfile(ctx, req); err != nil {
-			w.postUI(func() {
-				if e := &w.profileEditor; e.request == request {
-					e.busy = false
-					e.problem = fmt.Sprintf("授权添加预设失败：%v", err)
-				}
-			})
-			return
-		}
-		checkedPtr, checkErr := w.client.ValidateProfiles(ctx, validation)
-		var checked protocol.ValidateProfilesResponse
-		if checkErr == nil && checkedPtr != nil {
-			checked = *checkedPtr
-			if isProject && checked.RepoAllowlist != nil && len(*checked.RepoAllowlist) > 0 {
-				if authChecked, authErr := authorizeProjectProfile(ctx, w.client, validation, rec.ID); authErr == nil {
-					checked = authChecked
-				}
-			}
-		}
-		w.postUI(func() {
-			e := &w.profileEditor
-			if e.request != request {
-				return
-			}
-			e.busy = false
-			e.editing = req.ID
-			e.draft = req
-			e.notice = fmt.Sprintf("已授权添加预设 %s", req.ID)
-			if checkErr != nil {
-				e.loaded = false
-				e.problem = fmt.Sprintf("保存后的校验未完成：%v", checkErr)
-				return
-			}
-			e.checked = checked
-			e.loaded = true
-		})
-		w.refreshActiveTaskProfiles(ctx)
-	})
+	w.persistProfileEditor(req, validation, true)
 }
 
 func (w *Workbench) renderProfileEditor(c *ui.Context) {

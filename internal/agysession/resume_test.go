@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 const resumeTestID = "fa20be41-315f-43dc-9ed7-9d16bdca53f0"
@@ -40,17 +42,13 @@ func TestInspectResume(t *testing.T) {
 			case "damaged":
 				writeResumeFixture(t, path, "not a database")
 			case "unknown-schema":
-				if err := openResumeTestDB(t, path, "CREATE TABLE other (idx INTEGER PRIMARY KEY)").Close(); err != nil {
-					t.Fatal(err)
-				}
+				testutil.NoError(t, openResumeTestDB(t, path, "CREATE TABLE other (idx INTEGER PRIMARY KEY)").Close())
 			case "empty", "populated":
 				db := openResumeTestDB(t, path, "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_payload BLOB)")
 				if tc.sqlite == "populated" {
 					execResumeSQL(t, db, "INSERT INTO steps (idx, step_payload) VALUES (1, X'0102')")
 				}
-				if err := db.Close(); err != nil {
-					t.Fatal(err)
-				}
+				testutil.NoError(t, db.Close())
 			}
 			got := InspectResume(context.Background(), dir, resumeTestID)
 			if want := (ResumeInspection{tc.status, tc.reason}); got != want {
@@ -77,13 +75,9 @@ func TestInspectResumeRejectsForeignPaths(t *testing.T) {
 	}
 	foreignDir := t.TempDir()
 	file := resumeDBPath(foreignDir)
-	if err := openResumeTestDB(t, file, "CREATE TABLE steps (idx INTEGER PRIMARY KEY)").Close(); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, openResumeTestDB(t, file, "CREATE TABLE steps (idx INTEGER PRIMARY KEY)").Close())
 	mkdirResumeFixture(t, filepath.Join(dir, "conversations"))
-	if err := os.Symlink(file, resumeDBPath(dir)); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.Symlink(file, resumeDBPath(dir)))
 	if got := InspectResume(context.Background(), dir, resumeTestID); got != (ResumeInspection{ResumeUnknown, ResumeInvalidLocation}) {
 		t.Fatalf("another SQLite file is not evidence for this conversation, got %+v", got)
 	}
@@ -135,9 +129,7 @@ func openResumeTestDB(t *testing.T, path string, queries ...string) *sql.DB {
 	t.Helper()
 	mkdirResumeFixture(t, filepath.Dir(path))
 	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { db.Close() })
 	execResumeSQL(t, db, queries...)
@@ -156,14 +148,10 @@ func execResumeSQL(t *testing.T, db *sql.DB, queries ...string) {
 func writeResumeFixture(t *testing.T, path, contents string) {
 	t.Helper()
 	mkdirResumeFixture(t, filepath.Dir(path))
-	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(path, []byte(contents), 0o600))
 }
 
 func mkdirResumeFixture(t *testing.T, dir string) {
 	t.Helper()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.MkdirAll(dir, 0o700))
 }

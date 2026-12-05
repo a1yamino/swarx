@@ -11,6 +11,7 @@ import (
 
 	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestSharedImplementationCompletionAcceptsBothDeliveriesAtLatestAnchor(t *testing.T) {
@@ -63,9 +64,7 @@ func TestSharedImplementationCompletionAcceptsBothDeliveriesAtLatestAnchor(t *te
 				t.Fatalf("the lead could not accept both deliveries: %+v (%v)", task, err)
 			}
 			history, err := f.lead.ListBoard(t.Context(), f.id, client.ListBoardOptions{SinceSeq: newest.Post.Seq})
-			if err != nil {
-				t.Fatal(err)
-			}
+			testutil.NoError(t, err)
 			i := slices.IndexFunc(history.Posts, func(p protocol.BoardPost) bool { return p.Kind == protocol.PostTaskCompleted })
 			if i < 0 {
 				t.Fatal("missing completion post")
@@ -150,9 +149,7 @@ func TestSharedImplementationCompletesAfterInitialBriefDelivery(t *testing.T) {
 				t.Fatalf("explicit acceptance of a brief and a formal assignment did not complete: %+v (%v)", result, err)
 			}
 			board, err := f.lead.ListBoard(ctx, f.id, client.ListBoardOptions{SinceSeq: followUp.Post.Seq})
-			if err != nil {
-				t.Fatal(err)
-			}
+			testutil.NoError(t, err)
 			i := slices.IndexFunc(board.Posts, func(p protocol.BoardPost) bool { return p.Kind == protocol.PostTaskCompleted })
 			if i < 0 {
 				t.Fatal("missing completion post")
@@ -198,16 +195,12 @@ func TestSharedImplementationReworkKeepsOwningAssignment(t *testing.T) {
 		})
 	}
 	failed, err := report(first, protocol.VerifyFail)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	if failed.Post.Metadata["assignment_seq"] != float64(assignment) || failed.Post.Metadata["submit_post_seq"] != float64(first.Post.Seq) {
 		t.Fatalf("verifier failure lost the exact assignment and its rejected submission: %+v", failed.Post.Metadata)
 	}
 	snapshot, err := f.lead.GetTask(ctx, f.id)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	if len(snapshot.PendingAssignments) != 2 || snapshot.PendingAssignments[0].Seq != assignment || snapshot.PendingAssignments[1].Seq != review {
 		t.Fatalf("failure did not reopen the original assignment alongside the review: %+v", snapshot.PendingAssignments)
 	}
@@ -260,24 +253,18 @@ func TestSharedImplementationRecoversPreviouslyGrantedAssignmentBeforeRework(t *
 		_, err := qa.ReportVerify(ctx, f.id, protocol.ReportVerifyRequest{
 			TargetID: sub.Worker.ID, RefSHA: sub.RefSHA, SubmitPostSeq: sub.Post.Seq, Result: result, Summary: "Checked the submitted implementation",
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 	}
 	report(first, protocol.VerifyFail)
 	nextWorker, err := f.srv.store.GetWorkerByName(ctx, f.id, "next")
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	// Older releases could grant this assignment while an earlier delivery
 	// already needed rework. Use the same persisted post shape for recovery.
 	priorGrant, err := f.srv.store.AppendBoardPost(ctx, protocol.BoardPost{
 		TaskID: f.id, AuthorID: protocol.MemberLead, Kind: protocol.PostAssignment, Recipients: []string{"next"}, Body: "Already granted work",
 		Metadata: map[string]any{"assignment_type": string(protocol.AssignmentImplementation), "target_worker_id": nextWorker.ID, "target_worker_name": nextWorker.Name},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	assertReworkWaits := func() {
 		t.Helper()
 		if _, err := original.SubmitVerify(ctx, f.id, protocol.SubmitVerifyRequest{
@@ -316,9 +303,7 @@ func newImplementationFixture(t *testing.T, useGit bool) implementationFixture {
 	task, err := lead.CreateTask(t.Context(), protocol.CreateTaskRequest{
 		WorkspacePath: root, Title: "Shared formal deliveries", LeadAgent: protocol.AgentAntigravity, WorktreeMode: protocol.WorktreeOff,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	return implementationFixture{t: t, srv: srv, lead: lead, id: task.Task.ID, root: root}
 }
 

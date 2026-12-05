@@ -9,9 +9,9 @@ import (
 	"github.com/a1yamino/swarx/internal/protocol"
 )
 
-func (a *App) cmdProfiles(ctx context.Context, g *globalOpts, args []string) int {
-	fs := a.newFlagSet("profiles", g)
-	if code, ok := a.parseFlags(fs, args, g); !ok {
+func (a *invocation) cmdProfiles(ctx context.Context, args []string) int {
+	fs := a.newFlagSet("profiles")
+	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	rest := fs.Args()
@@ -28,15 +28,15 @@ func (a *App) cmdProfiles(ctx context.Context, g *globalOpts, args []string) int
 		a.printProfilesUsage(a.Stdout)
 		return 0
 	case "list":
-		return a.cmdProfilesList(ctx, g, subArgs)
+		return a.cmdProfilesList(ctx, subArgs)
 	case "set":
-		return a.cmdProfilesSet(ctx, g, subArgs)
+		return a.cmdProfilesSet(ctx, subArgs)
 	case "allow":
-		return a.cmdProfilesAllow(ctx, g, subArgs)
+		return a.cmdProfilesAllow(ctx, subArgs)
 	case "validate":
-		return a.cmdProfilesValidate(ctx, g, subArgs)
+		return a.cmdProfilesValidate(ctx, subArgs)
 	default:
-		return a.fail(*g, protocol.Errorf(protocol.ErrInvalidArgument, "unknown profiles subcommand %q (want list, set, allow, validate)", sub))
+		return a.fail(protocol.Errorf(protocol.ErrInvalidArgument, "unknown profiles subcommand %q (want list, set, allow, validate)", sub))
 	}
 }
 
@@ -52,7 +52,7 @@ Subcommands:
 `)
 }
 
-func (a *App) cmdProfilesList(ctx context.Context, g *globalOpts, args []string) int {
+func (a *invocation) cmdProfilesList(ctx context.Context, args []string) int {
 	var (
 		workspace     string
 		taskID        string
@@ -61,7 +61,7 @@ func (a *App) cmdProfilesList(ctx context.Context, g *globalOpts, args []string)
 		includeDetect bool
 		refresh       bool
 	)
-	fs := a.newFlagSet("profiles list", g)
+	fs := a.newFlagSet("profiles list")
 	fs.StringVar(&workspace, "workspace", "", "Workspace root path (defaults to the task workspace, or cwd without a task)")
 	fs.StringVar(&taskID, "task", "", "Task ID (defaults to $SWARX_TASK_ID)")
 	fs.StringVar(&leadAgent, "lead-agent", "", "Foreground client identifier for the self profile (defaults to the task's lead)")
@@ -69,18 +69,15 @@ func (a *App) cmdProfilesList(ctx context.Context, g *globalOpts, args []string)
 	fs.BoolVar(&refresh, "refresh", false, "Force authorized drivers to refresh their model choices")
 	fs.BoolVar(&includeDetect, "detect", false, "Include locally installed unauthorized CLI candidates")
 
-	if code, ok := a.parseFlags(fs, args, g); !ok {
+	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
 	}
-
-	cli := a.newClient(*g)
-	defer cli.Close()
 
 	taskID = resolveTaskIDFlag(taskID)
 	if taskID == "" {
 		workspace = a.defaultWorkspace(workspace)
 	}
-	resp, err := cli.ListProfiles(ctx, protocol.ListProfilesRequest{
+	resp, err := a.client().ListProfiles(ctx, protocol.ListProfilesRequest{
 		WorkspacePath: workspace,
 		TaskID:        taskID,
 		LeadAgent:     leadAgent,
@@ -89,11 +86,7 @@ func (a *App) cmdProfilesList(ctx context.Context, g *globalOpts, args []string)
 		IncludeModels: true,
 		Refresh:       refresh,
 	})
-	if err != nil {
-		return a.fail(*g, err)
-	}
-
-	return a.succeed(*g, resp, func(w io.Writer) {
+	return a.result(resp, err, func(w io.Writer) {
 		if len(resp.Profiles) == 0 {
 			fmt.Fprintln(w, "No authorized profiles found.")
 		} else {
@@ -163,98 +156,66 @@ func (a *App) cmdProfilesList(ctx context.Context, g *globalOpts, args []string)
 	})
 }
 
-func (a *App) cmdProfilesSet(ctx context.Context, g *globalOpts, args []string) int {
-	var (
-		id        string
-		agent     string
-		model     string
-		thinking  string
-		bestFor   string
-		fallback  string
-		scope     = "global"
-		workspace string
-	)
-	fs := a.newFlagSet("profiles set", g)
-	fs.StringVar(&id, "id", "", "Profile ID (required)")
-	fs.StringVar(&agent, "agent", "", "Official agent CLI identifier, e.g. agy or codex (required)")
-	fs.StringVar(&model, "model", "", "Optional model override (leave empty to inherit official CLI default)")
-	fs.StringVar(&thinking, "thinking", "", "Optional thinking level (leave empty to inherit official CLI default)")
-	fs.StringVar(&bestFor, "best-for", "", "Natural-language description of what this profile excels at")
-	fs.StringVar(&fallback, "fallback", "", "Optional fallback profile ID on quota exhaustion or failure")
-	fs.StringVar(&scope, "scope", scope, "Target config scope: global or repo")
-	fs.StringVar(&workspace, "workspace", "", "Workspace root path (used when --scope=repo)")
+func (a *invocation) cmdProfilesSet(ctx context.Context, args []string) int {
+	var req protocol.SetProfileRequest
+	fs := a.newFlagSet("profiles set")
+	fs.StringVar(&req.ID, "id", "", "Profile ID (required)")
+	fs.StringVar(&req.Agent, "agent", "", "Official agent CLI identifier, e.g. agy or codex (required)")
+	fs.StringVar(&req.Model, "model", "", "Optional model override (leave empty to inherit official CLI default)")
+	fs.StringVar(&req.Thinking, "thinking", "", "Optional thinking level (leave empty to inherit official CLI default)")
+	fs.StringVar(&req.BestFor, "best-for", "", "Natural-language description of what this profile excels at")
+	fs.StringVar(&req.Fallback, "fallback", "", "Optional fallback profile ID on quota exhaustion or failure")
+	fs.StringVar(&req.Scope, "scope", "global", "Target config scope: global or repo")
+	fs.StringVar(&req.WorkspacePath, "workspace", "", "Workspace root path (used when --scope=repo)")
 
-	if code, ok := a.parseFlags(fs, args, g); !ok {
+	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
 	}
 
-	if strings.TrimSpace(id) == "" {
-		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--id is required"))
+	if strings.TrimSpace(req.ID) == "" {
+		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--id is required"))
 	}
-	if strings.TrimSpace(agent) == "" {
-		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "--agent is required"))
+	if strings.TrimSpace(req.Agent) == "" {
+		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "--agent is required"))
 	}
-	if scope != "global" && scope != "repo" {
-		return a.fail(*g, protocol.Errorf(protocol.ErrInvalidArgument, "invalid --scope %q (want global or repo)", scope))
+	if req.Scope != "global" && req.Scope != "repo" {
+		return a.fail(protocol.Errorf(protocol.ErrInvalidArgument, "invalid --scope %q (want global or repo)", req.Scope))
 	}
-	if scope == "repo" {
-		workspace = a.defaultWorkspace(workspace)
-	}
-
-	cli := a.newClient(*g)
-	defer cli.Close()
-
-	pv, err := cli.SetProfile(ctx, protocol.SetProfileRequest{
-		Scope:         scope,
-		WorkspacePath: workspace,
-		ID:            id,
-		Agent:         agent,
-		Model:         model,
-		Thinking:      thinking,
-		BestFor:       bestFor,
-		Fallback:      fallback,
-	})
-	if err != nil {
-		return a.fail(*g, err)
+	if req.Scope == "repo" {
+		req.WorkspacePath = a.defaultWorkspace(req.WorkspacePath)
 	}
 
-	return a.succeed(*g, pv, func(w io.Writer) {
-		fmt.Fprintf(w, "Saved profile %q (agent=%s, scope=%s)\n", pv.ID, pv.Agent, scope)
+	pv, err := a.client().SetProfile(ctx, req)
+	return a.result(pv, err, func(w io.Writer) {
+		fmt.Fprintf(w, "Saved profile %q (agent=%s, scope=%s)\n", pv.ID, pv.Agent, req.Scope)
 	})
 }
 
-func (a *App) cmdProfilesAllow(ctx context.Context, g *globalOpts, args []string) int {
+func (a *invocation) cmdProfilesAllow(ctx context.Context, args []string) int {
 	var (
 		workspace string
 		profiles  stringSliceFlag
 	)
-	fs := a.newFlagSet("profiles allow", g)
+	fs := a.newFlagSet("profiles allow")
 	fs.StringVar(&workspace, "workspace", "", "Workspace root path (defaults to cwd)")
 	fs.Var(&profiles, "profiles", "Allowed profile IDs (repeatable or comma-separated)")
 	fs.Var(&profiles, "profile", "Alias for --profiles")
 
-	if code, ok := a.parseFlags(fs, args, g); !ok {
+	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
 	}
 	for _, pos := range fs.Args() {
 		_ = profiles.Set(pos)
 	}
 	if len(profiles) == 0 {
-		return a.fail(*g, protocol.NewError(protocol.ErrInvalidArgument, "at least one profile ID is required"))
+		return a.fail(protocol.NewError(protocol.ErrInvalidArgument, "at least one profile ID is required"))
 	}
 
-	cli := a.newClient(*g)
-	defer cli.Close()
-
-	resp, err := cli.AllowProfiles(ctx, protocol.AllowProfilesRequest{
+	resp, err := a.client().AllowProfiles(ctx, protocol.AllowProfilesRequest{
 		WorkspacePath: a.defaultWorkspace(workspace),
 		AllowProfiles: profiles,
 	})
-	if err != nil {
-		return a.fail(*g, err)
-	}
-
-	return a.succeed(*g, resp, func(w io.Writer) {
+	return a.result(resp, err, func(w io.Writer) {
 		ids := make([]string, 0, len(resp.Profiles))
 		for _, p := range resp.Profiles {
 			ids = append(ids, p.ID)
@@ -263,34 +224,31 @@ func (a *App) cmdProfilesAllow(ctx context.Context, g *globalOpts, args []string
 	})
 }
 
-func (a *App) cmdProfilesValidate(ctx context.Context, g *globalOpts, args []string) int {
+func (a *invocation) cmdProfilesValidate(ctx context.Context, args []string) int {
 	var (
 		workspace string
 		leadAgent string
 		allowlist stringSliceFlag
 	)
-	fs := a.newFlagSet("profiles validate", g)
+	fs := a.newFlagSet("profiles validate")
 	fs.StringVar(&workspace, "workspace", "", "Workspace root path (defaults to cwd)")
 	fs.StringVar(&leadAgent, "lead-agent", "", "Foreground lead agent identifier")
 	fs.Var(&allowlist, "allow", "Optional task-level allowlist")
 
-	if code, ok := a.parseFlags(fs, args, g); !ok {
+	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
 	}
 
-	cli := a.newClient(*g)
-	defer cli.Close()
-
-	resp, err := cli.ValidateProfiles(ctx, protocol.ValidateProfilesRequest{
+	resp, err := a.client().ValidateProfiles(ctx, protocol.ValidateProfilesRequest{
 		WorkspacePath: a.defaultWorkspace(workspace),
 		LeadAgent:     leadAgent,
 		TaskAllowlist: allowlist,
 	})
 	if err != nil {
-		return a.fail(*g, err)
+		return a.fail(err)
 	}
 
-	code := a.succeed(*g, resp, func(w io.Writer) {
+	code := a.succeed(resp, func(w io.Writer) {
 		if resp.Valid {
 			fmt.Fprintf(w, "Profiles valid (%d active profile(s)).\n", len(resp.Profiles))
 		} else {
@@ -300,7 +258,7 @@ func (a *App) cmdProfilesValidate(ctx context.Context, g *globalOpts, args []str
 			fmt.Fprintf(w, "  [%s] %s (%s): %s\n", strings.ToUpper(iss.Severity), iss.ProfileID, iss.Code, iss.Message)
 		}
 	})
-	if !g.jsonOut && !resp.Valid {
+	if !a.jsonOut && !resp.Valid {
 		return 1
 	}
 	return code

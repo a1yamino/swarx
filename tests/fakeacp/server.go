@@ -13,8 +13,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -146,9 +148,7 @@ func (st *SessionStore) create(cwd string, defaults map[string]string, mcpNames 
 	st.nextSeq++
 	id := fmt.Sprintf("fake-sess-%d-%d", time.Now().UnixNano(), st.nextSeq)
 	cfgCopy := make(map[string]string, len(defaults))
-	for k, v := range defaults {
-		cfgCopy[k] = v
-	}
+	maps.Copy(cfgCopy, defaults)
 	rec := &SessionRecord{
 		ID:             id,
 		Cwd:            cwd,
@@ -234,9 +234,7 @@ func cloneRecord(r *SessionRecord) *SessionRecord {
 	cp.MCPServerNames = append([]string(nil), r.MCPServerNames...)
 	cp.PermissionOutcomes = append([]string(nil), r.PermissionOutcomes...)
 	cp.Config = make(map[string]string, len(r.Config))
-	for k, v := range r.Config {
-		cp.Config[k] = v
-	}
+	maps.Copy(cp.Config, r.Config)
 	return &cp
 }
 
@@ -488,14 +486,7 @@ func (s *Server) SetSessionConfigOption(_ context.Context, params sdk.SetSession
 	if allowed == nil {
 		return sdk.SetSessionConfigOptionResponse{}, sdk.NewInvalidParams(fmt.Sprintf("unsupported configId %q", cid))
 	}
-	valid := false
-	for _, a := range allowed {
-		if a == val {
-			valid = true
-			break
-		}
-	}
-	if !valid {
+	if !slices.Contains(allowed, val) {
 		return sdk.SetSessionConfigOptionResponse{}, sdk.NewInvalidParams(fmt.Sprintf("unsupported value %q for configId %q", val, cid))
 	}
 
@@ -519,27 +510,15 @@ func (s *Server) SetSessionConfigOption(_ context.Context, params sdk.SetSession
 func (s *Server) Prompt(ctx context.Context, params sdk.PromptRequest) (sdk.PromptResponse, error) {
 	promptText := joinPromptText(params.Prompt)
 
-	var (
-		turn        int
-		priorHist   []string
-		cwd         string
-		cfgSnapshot map[string]string
-	)
+	var priorHist []string
 	rec, ok := s.store.update(string(params.SessionId), func(r *SessionRecord) {
 		priorHist = append([]string(nil), r.History...)
 		r.TurnCount++
-		turn = r.TurnCount
 		r.History = append(r.History, promptText)
-		cwd = r.Cwd
-		cfgSnapshot = make(map[string]string, len(r.Config))
-		for k, v := range r.Config {
-			cfgSnapshot[k] = v
-		}
 	})
 	if !ok {
 		return sdk.PromptResponse{}, sdk.NewInvalidParams("session not found")
 	}
-	_ = rec
 
 	turnCtx, cancel := context.WithCancel(ctx)
 	s.registerCancel(params.SessionId, cancel)
@@ -550,11 +529,11 @@ func (s *Server) Prompt(ctx context.Context, params sdk.PromptRequest) (sdk.Prom
 
 	tc := &TurnContext{
 		SessionID:  params.SessionId,
-		Cwd:        cwd,
-		Turn:       turn,
+		Cwd:        rec.Cwd,
+		Turn:       rec.TurnCount,
 		PromptText: promptText,
 		History:    priorHist,
-		Config:     cfgSnapshot,
+		Config:     rec.Config,
 		Conn:       s.connection(),
 		Server:     s,
 	}
@@ -564,8 +543,6 @@ func (s *Server) Prompt(ctx context.Context, params sdk.PromptRequest) (sdk.Prom
 	}
 
 	switch s.cfg.Scenario {
-	case ScenarioNormalFix:
-		return s.runNormalFix(turnCtx, tc)
 	case ScenarioVerifyFailThenPass:
 		return s.runVerifyFailThenPass(turnCtx, tc)
 	case ScenarioReworkEscalation:
@@ -944,10 +921,12 @@ func (s *Server) allowedConfigValues(configID string) []string {
 }
 
 func (s *Server) buildConfigOptions(current map[string]string) []sdk.SessionConfigOption {
-	modelCat := sdk.SessionConfigOptionCategoryModel
-	thoughtCat := sdk.SessionConfigOptionCategoryThoughtLevel
-
-	makeSelect := func(id, name string, cat sdk.SessionConfigOptionCategory, values []string, cur string) sdk.SessionConfigOption {
+	var opts []sdk.SessionConfigOption
+	add := func(id, name string, category sdk.SessionConfigOptionCategory) {
+		values := s.allowedConfigValues(id)
+		if len(values) == 0 {
+			return
+		}
 		choices := make(sdk.SessionConfigSelectOptionsUngrouped, 0, len(values))
 		for _, v := range values {
 			choices = append(choices, sdk.SessionConfigSelectOption{
@@ -955,35 +934,25 @@ func (s *Server) buildConfigOptions(current map[string]string) []sdk.SessionConf
 				Name:  v,
 			})
 		}
-		if cur == "" && len(values) > 0 {
+		cur := current[id]
+		if cur == "" {
 			cur = values[0]
 		}
-		return sdk.SessionConfigOption{
+		opts = append(opts, sdk.SessionConfigOption{
 			Select: &sdk.SessionConfigOptionSelect{
 				Id:           sdk.SessionConfigId(id),
 				Name:         name,
-				Category:     &cat,
+				Category:     &category,
 				CurrentValue: sdk.SessionConfigValueId(cur),
 				Options:      sdk.SessionConfigSelectOptions{Ungrouped: &choices},
 				Type:         "select",
 			},
-		}
+		})
 	}
-
-	opts := []sdk.SessionConfigOption{
-		makeSelect("model", "Model", modelCat, s.allowedConfigValues("model"), current["model"]),
-	}
-	switch s.cfg.Dialect {
-	case DialectAntigravity:
-		opts = append(opts, makeSelect("thought_level", "Thought Level", thoughtCat, s.allowedConfigValues("thought_level"), current["thought_level"]))
-	case DialectCodex:
-		opts = append(opts, makeSelect("reasoning_effort", "Reasoning Effort", thoughtCat, s.allowedConfigValues("reasoning_effort"), current["reasoning_effort"]))
-		if choices := s.allowedConfigValues("mode"); len(choices) > 0 {
-			opts = append(opts, makeSelect("mode", "Mode", sdk.SessionConfigOptionCategoryMode, choices, current["mode"]))
-		}
-	case DialectNoThinking:
-		// Intentionally omit thinking option.
-	}
+	add("model", "Model", sdk.SessionConfigOptionCategoryModel)
+	add("thought_level", "Thought Level", sdk.SessionConfigOptionCategoryThoughtLevel)
+	add("reasoning_effort", "Reasoning Effort", sdk.SessionConfigOptionCategoryThoughtLevel)
+	add("mode", "Mode", sdk.SessionConfigOptionCategoryMode)
 	return opts
 }
 

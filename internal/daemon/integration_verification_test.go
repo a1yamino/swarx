@@ -12,6 +12,7 @@ import (
 	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/mcp"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 	"github.com/a1yamino/swarx/internal/worktree"
 )
 
@@ -21,35 +22,25 @@ func TestSharedIntegrationVerificationCompletesCurrentCoveredSubmissions(t *test
 	initGitRepo(t, repo)
 	write := func(path, data string) {
 		t.Helper()
-		if err := os.WriteFile(filepath.Join(repo, path), []byte(data), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, os.WriteFile(filepath.Join(repo, path), []byte(data), 0o644))
 	}
 	write(".gitignore", "local-dependency\n")
 	write("local-dependency", "dependency at submission\n")
 	canonicalRepo, err := filepath.EvalSymlinks(repo)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	workspaceAlias := filepath.Join(filepath.Dir(repo), "workspace-alias")
-	if err := os.Symlink(repo, workspaceAlias); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.Symlink(repo, workspaceAlias))
 	task, err := lead.CreateTask(ctx, protocol.CreateTaskRequest{
 		WorkspacePath: workspaceAlias, Title: "Integrated release", LeadAgent: protocol.AgentAntigravity, WorktreeMode: protocol.WorktreeOff,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	id := task.Task.ID
 	spawn := func(name string, role protocol.WorkerRole, mode protocol.WorktreeMode, paths ...string) (*client.Client, protocol.Worker, string) {
 		t.Helper()
 		created, err := lead.SpawnWorker(ctx, id, protocol.SpawnWorkerRequest{
 			Name: name, Role: role, Worktree: mode, ProfileID: "self", VerifyPaths: paths,
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		worker := created.Worker
 		token, ok := srv.Coordinator().WorkerToken(worker.ID)
 		if !ok {
@@ -64,17 +55,13 @@ func TestSharedIntegrationVerificationCompletesCurrentCoveredSubmissions(t *test
 	reviewer, reviewWorker, token := spawn("qa", protocol.RoleVerifier, protocol.WorktreeOff)
 	isolatedReviewer, _, _ := spawn("isolated-qa", protocol.RoleVerifier, protocol.WorktreeOn)
 	workerMCP, err := mcp.NewServer(reviewer, mcp.Config{Mode: mcp.ModeWorker, TaskID: id, WorkerID: reviewWorker.ID, WorkerToken: token})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	callWorker := func(tool string, args any, dst any) {
 		t.Helper()
 		req, err := json.Marshal(map[string]any{
 			"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": tool, "arguments": args},
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		raw, _ := workerMCP.HandleMessage(ctx, req)
 		var reply struct {
 			Result mcp.CallToolResult `json:"result"`
@@ -89,9 +76,7 @@ func TestSharedIntegrationVerificationCompletesCurrentCoveredSubmissions(t *test
 	submit := func(author *client.Client) protocol.SubmitVerifyResponse {
 		t.Helper()
 		res, err := author.SubmitVerify(ctx, id, protocol.SubmitVerifyRequest{Summary: "Review this shard", Verifiers: []string{protocol.MemberLead}})
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		return *res
 	}
 	snapshot := func(coverage ...int64) int64 {
@@ -116,9 +101,7 @@ func TestSharedIntegrationVerificationCompletesCurrentCoveredSubmissions(t *test
 		deadline := time.Now().Add(2 * time.Second)
 		for {
 			state, err := lead.GetTask(ctx, id)
-			if err != nil {
-				t.Fatal(err)
-			}
+			testutil.NoError(t, err)
 			active := false
 			for _, w := range state.Workers {
 				active = active || w.Status.Active() || w.Status.Blocked()
@@ -199,16 +182,10 @@ func TestSharedIntegrationVerificationCompletesCurrentCoveredSubmissions(t *test
 	final := verdict(prepared, protocol.VerifyPass)
 	idle()
 	cfg := srv.cfg
-	if err := srv.Shutdown(ctx); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, srv.Shutdown(ctx))
 	restored, err := NewServer(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := restored.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
+	testutil.NoError(t, restored.Start(ctx))
 	t.Cleanup(func() { _ = restored.Shutdown(ctx) })
 	wake, err := lead.Wait(ctx, id, protocol.WaitRequest{SinceSeq: prepared, TimeoutSeconds: 1})
 	if err != nil || wake.Event.Post == nil || wake.Event.Post.Seq != final || wake.Event.Post.Kind != protocol.PostVerifyPass {
@@ -238,25 +215,17 @@ func TestSharedIntegrationVerificationRejectsIsolatedSubmission(t *testing.T) {
 	srv, lead, repo := startTestDaemon(t, nil)
 	initGitRepo(t, repo)
 	created, err := lead.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: repo, Title: "Mixed worktrees", LeadAgent: protocol.AgentAntigravity, WorktreeMode: protocol.WorktreeOff})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	id := created.Task.ID
 	fixer, err := lead.SpawnWorker(ctx, id, protocol.SpawnWorkerRequest{Name: "isolated-fixer", Role: protocol.RoleFixer, ProfileID: "self", Worktree: protocol.WorktreeOn})
 	if err != nil || fixer.Worker.BranchName == "" {
 		t.Fatalf("isolated worktree missing: %+v (%v)", fixer, err)
 	}
-	if err := os.WriteFile(filepath.Join(fixer.Worker.WorktreePath, "isolated.txt"), []byte("exists only on the worker branch"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(filepath.Join(fixer.Worker.WorktreePath, "isolated.txt"), []byte("exists only on the worker branch"), 0o644))
 	sub, err := lead.SubmitVerify(ctx, id, protocol.SubmitVerifyRequest{WorkerID: fixer.Worker.ID, Summary: "Isolated branch"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	qa, err := lead.SpawnWorker(ctx, id, protocol.SpawnWorkerRequest{Name: "qa", Role: protocol.RoleVerifier, ProfileID: "self"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	token, ok := srv.Coordinator().WorkerToken(qa.Worker.ID)
 	if !ok {
 		t.Fatal("verifier token not initialized")
@@ -278,9 +247,7 @@ func TestNonGitSharedIntegrationVerificationAndVerifyDirCleanup(t *testing.T) {
 	// Intentionally NO initGitRepo(t, workspace): plain shared directory.
 	write := func(rel, data string) {
 		t.Helper()
-		if err := os.WriteFile(filepath.Join(workspace, rel), []byte(data), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, os.WriteFile(filepath.Join(workspace, rel), []byte(data), 0o644))
 	}
 	write("mod_a.js", "export const a = 1;\n")
 	write("mod_b.js", "export const b = 2;\n")
@@ -288,9 +255,7 @@ func TestNonGitSharedIntegrationVerificationAndVerifyDirCleanup(t *testing.T) {
 	task, err := lead.CreateTask(ctx, protocol.CreateTaskRequest{
 		WorkspacePath: workspace, Title: "Plain Dir Release", LeadAgent: protocol.AgentAntigravity, WorktreeMode: protocol.WorktreeOff,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	id := task.Task.ID
 
 	spawn := func(name string, role protocol.WorkerRole, paths ...string) (*client.Client, protocol.Worker) {
@@ -298,9 +263,7 @@ func TestNonGitSharedIntegrationVerificationAndVerifyDirCleanup(t *testing.T) {
 		created, err := lead.SpawnWorker(ctx, id, protocol.SpawnWorkerRequest{
 			Name: name, Role: role, Worktree: protocol.WorktreeOff, ProfileID: "self", VerifyPaths: paths,
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		tok, ok := srv.Coordinator().WorkerToken(created.Worker.ID)
 		if !ok {
 			t.Fatalf("missing token for %s", name)
@@ -315,17 +278,11 @@ func TestNonGitSharedIntegrationVerificationAndVerifyDirCleanup(t *testing.T) {
 	qa, qaWorker := spawn("qa", protocol.RoleVerifier)
 
 	subB, err := fixerB.SubmitVerify(ctx, id, protocol.SubmitVerifyRequest{Summary: "B ready", Verifiers: []string{protocol.MemberLead}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	assigned, err := lead.PostMessage(ctx, id, protocol.PostMessageRequest{Kind: protocol.PostAssignment, AssignmentType: protocol.AssignmentImplementation, Recipients: []string{"fixer-a"}, Body: "Deliver the integrated module"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	subA, err := fixerA.SubmitVerify(ctx, id, protocol.SubmitVerifyRequest{AssignmentSeq: assigned.Post.Seq, Summary: "A ready"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 
 	// Built integration artifact outside individual fixer verify_paths.
 	write("bundle.html", "<html>v1</html>\n")
@@ -337,21 +294,13 @@ func TestNonGitSharedIntegrationVerificationAndVerifyDirCleanup(t *testing.T) {
 		CoveredSubmitSeqs: []int64{subA.Post.Seq, subB.Post.Seq},
 		VerifyPaths:       []string{"bundle.html"},
 	})
-	if err != nil {
-		t.Fatalf("non-git IntegrationSnapshot failed: %v", err)
-	}
+	testutil.NoError(t, err, "non-git IntegrationSnapshot failed")
 
 	// Simulate verifier temporary output directory (.swarx-verify-*); writing evidence must NOT cause drift.
 	verifyDir := filepath.Join(workspace, ".swarx-verify-test123")
-	if err := os.MkdirAll(verifyDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(verifyDir, "e2e-report.json"), []byte(`{"ok":true}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := srv.Coordinator().Store().UpdateWorkerVerificationOutputDir(ctx, qaWorker.ID, verifyDir); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.MkdirAll(verifyDir, 0o700))
+	testutil.NoError(t, os.WriteFile(filepath.Join(verifyDir, "e2e-report.json"), []byte(`{"ok":true}`), 0o600))
+	testutil.NoError(t, srv.Coordinator().Store().UpdateWorkerVerificationOutputDir(ctx, qaWorker.ID, verifyDir))
 
 	if _, err := qa.ReportVerify(ctx, id, protocol.ReportVerifyRequest{
 		VerifierID: qaWorker.ID, IntegrationSnapshotSeq: snap.Post.Seq, Result: protocol.VerifyPass, Summary: "E2E passed",
@@ -378,12 +327,8 @@ func TestNonGitSharedIntegrationVerificationAndVerifyDirCleanup(t *testing.T) {
 	// Inverse path (L2): interrupted completion preserves .swarx-verify-*, and
 	// CleanupVerificationOutput never deletes non-.swarx-verify-* directories.
 	regularDir := filepath.Join(workspace, "keep-me")
-	if err := os.MkdirAll(regularDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := worktree.CleanupVerificationOutput(workspace, regularDir); err != nil {
-		t.Fatalf("CleanupVerificationOutput regularDir: %v", err)
-	}
+	testutil.NoError(t, os.MkdirAll(regularDir, 0o755))
+	testutil.NoError(t, worktree.CleanupVerificationOutput(workspace, regularDir), "CleanupVerificationOutput regularDir")
 	if _, err := os.Stat(regularDir); err != nil {
 		t.Fatalf("CleanupVerificationOutput must not delete non-verify dir: %v", err)
 	}
@@ -391,22 +336,14 @@ func TestNonGitSharedIntegrationVerificationAndVerifyDirCleanup(t *testing.T) {
 	t2, err := lead.CreateTask(ctx, protocol.CreateTaskRequest{
 		WorkspacePath: workspace, Title: "Interrupted Release", LeadAgent: protocol.AgentAntigravity, WorktreeMode: protocol.WorktreeOff,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	qa2Resp, err := lead.SpawnWorker(ctx, t2.Task.ID, protocol.SpawnWorkerRequest{
 		Name: "qa2", Role: protocol.RoleVerifier, ProfileID: "self",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	interruptDir := filepath.Join(workspace, ".swarx-verify-interrupt")
-	if err := os.MkdirAll(interruptDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := srv.Coordinator().Store().UpdateWorkerVerificationOutputDir(ctx, qa2Resp.Worker.ID, interruptDir); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.MkdirAll(interruptDir, 0o700))
+	testutil.NoError(t, srv.Coordinator().Store().UpdateWorkerVerificationOutputDir(ctx, qa2Resp.Worker.ID, interruptDir))
 	if _, err := lead.CompleteTask(ctx, t2.Task.ID, protocol.CompleteTaskRequest{
 		Interrupt: true, Reason: "preserve evidence",
 	}); err != nil {

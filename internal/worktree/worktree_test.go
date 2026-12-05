@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func initTempRepo(t *testing.T) (string, *Manager) {
@@ -23,9 +24,7 @@ func initTempRepo(t *testing.T) (string, *Manager) {
 	if _, err := runGit(ctx, repoDir, "init", "-b", "main"); err != nil {
 		t.Fatalf("git init: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("initial\n"), 0o644); err != nil {
-		t.Fatalf("write README: %v", err)
-	}
+	testutil.NoError(t, os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("initial\n"), 0o644), "write README")
 	if err := os.WriteFile(filepath.Join(repoDir, "exporter.go"), []byte("package csvexport\n// v1\n"), 0o644); err != nil {
 		t.Fatalf("write exporter.go: %v", err)
 	}
@@ -37,9 +36,7 @@ func initTempRepo(t *testing.T) (string, *Manager) {
 	}
 
 	mgr, err := NewManager(repoDir, WithWorktreeRoot(wtBase))
-	if err != nil {
-		t.Fatalf("NewManager: %v", err)
-	}
+	testutil.NoError(t, err, "NewManager")
 	return repoDir, mgr
 }
 
@@ -69,9 +66,7 @@ func TestSharedWorkspacePrepareAndCleanupNoop(t *testing.T) {
 		Mode:                  protocol.WorktreeAuto,
 		ExistingActiveWriters: 0,
 	})
-	if err != nil {
-		t.Fatalf("Prepare shared: %v", err)
-	}
+	testutil.NoError(t, err, "Prepare shared")
 	if !h.Shared || h.Path != mgr.RepoRoot() || h.BranchName != "" {
 		t.Fatalf("unexpected shared handle: %+v", h)
 	}
@@ -80,9 +75,7 @@ func TestSharedWorkspacePrepareAndCleanupNoop(t *testing.T) {
 	}
 
 	// Cleanup on shared handle must be a safe no-op and never remove the repo.
-	if err := mgr.Cleanup(ctx, h, CleanupOptions{ExplicitDiscard: true}); err != nil {
-		t.Fatalf("Cleanup shared: %v", err)
-	}
+	testutil.NoError(t, mgr.Cleanup(ctx, h, CleanupOptions{ExplicitDiscard: true}), "Cleanup shared")
 	if _, err := os.Stat(filepath.Join(repoDir, "README.md")); err != nil {
 		t.Fatalf("shared cleanup damaged repo: %v", err)
 	}
@@ -98,9 +91,7 @@ func TestIsolatedBranchCommitVerifyDiffAndAuthorizedMerge(t *testing.T) {
 		WorkerName: "csv-fixer",
 		Mode:       protocol.WorktreeOn,
 	})
-	if err != nil {
-		t.Fatalf("Prepare isolated: %v", err)
-	}
+	testutil.NoError(t, err, "Prepare isolated")
 	if h.Shared {
 		t.Fatal("expected isolated worktree")
 	}
@@ -116,15 +107,11 @@ func TestIsolatedBranchCommitVerifyDiffAndAuthorizedMerge(t *testing.T) {
 
 	// Edit a file inside the worker worktree.
 	fixedContent := "package csvexport\n// v2 fixed\n"
-	if err := os.WriteFile(filepath.Join(h.Path, "exporter.go"), []byte(fixedContent), 0o644); err != nil {
-		t.Fatalf("write worktree file: %v", err)
-	}
+	testutil.NoError(t, os.WriteFile(filepath.Join(h.Path, "exporter.go"), []byte(fixedContent), 0o644), "write worktree file")
 
 	// Commit to worker's independent branch and obtain immutable SHA anchor.
 	anchor, err := mgr.CommitAnchor(ctx, h, "fix(csv): escape special characters")
-	if err != nil {
-		t.Fatalf("CommitAnchor: %v", err)
-	}
+	testutil.NoError(t, err, "CommitAnchor")
 	if !anchor.Committed || !anchor.HasChanges || anchor.HeadSHA == "" || anchor.HeadSHA == anchor.BaseSHA {
 		t.Fatalf("unexpected anchor: %+v", anchor)
 	}
@@ -143,17 +130,13 @@ func TestIsolatedBranchCommitVerifyDiffAndAuthorizedMerge(t *testing.T) {
 
 	// Calling CommitAnchor again when clean is idempotent and preserves SHA.
 	anchor2, err := mgr.CommitAnchor(ctx, h, "ignored")
-	if err != nil {
-		t.Fatalf("second CommitAnchor: %v", err)
-	}
+	testutil.NoError(t, err, "second CommitAnchor")
 	if anchor2.Committed || anchor2.HeadSHA != anchor.HeadSHA {
 		t.Fatalf("expected idempotent anchor, got: %+v", anchor2)
 	}
 
 	h.HeadSHA = anchor.HeadSHA
-	if err := mgr.VerifyAnchor(ctx, h, anchor.HeadSHA); err != nil {
-		t.Fatalf("VerifyAnchor failed on valid anchor: %v", err)
-	}
+	testutil.NoError(t, mgr.VerifyAnchor(ctx, h, anchor.HeadSHA), "VerifyAnchor failed on valid anchor")
 
 	// Unauthorized lead merge must fail safely and keep worktree & branch.
 	unauthRes, unauthErr := mgr.Merge(ctx, MergeOptions{
@@ -185,9 +168,7 @@ func TestIsolatedBranchCommitVerifyDiffAndAuthorizedMerge(t *testing.T) {
 		Actor:          protocol.MemberLead,
 		CleanupAfter:   true,
 	})
-	if err != nil {
-		t.Fatalf("authorized Merge failed: %v", err)
-	}
+	testutil.NoError(t, err, "authorized Merge failed")
 	if !mergeRes.Merged || !mergeRes.CleanedUp {
 		t.Fatalf("expected merged and cleaned up, got: %+v", mergeRes)
 	}
@@ -214,16 +195,12 @@ func TestMergeSHADriftBlocked(t *testing.T) {
 		WorkerName: "fixer",
 		Mode:       protocol.WorktreeOn,
 	})
-	if err != nil {
-		t.Fatalf("Prepare: %v", err)
-	}
+	testutil.NoError(t, err, "Prepare")
 	if err := os.WriteFile(filepath.Join(h.Path, "exporter.go"), []byte("package csvexport\n// verified\n"), 0o644); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 	verified, err := mgr.CommitAnchor(ctx, h, "verified commit")
-	if err != nil {
-		t.Fatalf("CommitAnchor: %v", err)
-	}
+	testutil.NoError(t, err, "CommitAnchor")
 
 	// Case A: uncommitted dirty modification inside worker worktree after verification.
 	if err := os.WriteFile(filepath.Join(h.Path, "exporter.go"), []byte("package csvexport\n// sneaky edit\n"), 0o644); err != nil {
@@ -268,26 +245,18 @@ func TestMergeDirtyMainWorktreePreservesUserEdits(t *testing.T) {
 		WorkerName: "fixer",
 		Mode:       protocol.WorktreeOn,
 	})
-	if err != nil {
-		t.Fatalf("Prepare: %v", err)
-	}
+	testutil.NoError(t, err, "Prepare")
 	if err := os.WriteFile(filepath.Join(h.Path, "exporter.go"), []byte("package csvexport\n// worker fix\n"), 0o644); err != nil {
 		t.Fatalf("write worker file: %v", err)
 	}
 	anchor, err := mgr.CommitAnchor(ctx, h, "worker fix")
-	if err != nil {
-		t.Fatalf("CommitAnchor: %v", err)
-	}
+	testutil.NoError(t, err, "CommitAnchor")
 
 	// User has uncommitted edits in main worktree (both modified tracked file and untracked file).
 	userEdit := "package csvexport\n// user WIP do not lose!\n"
-	if err := os.WriteFile(filepath.Join(repoDir, "exporter.go"), []byte(userEdit), 0o644); err != nil {
-		t.Fatalf("write user WIP: %v", err)
-	}
+	testutil.NoError(t, os.WriteFile(filepath.Join(repoDir, "exporter.go"), []byte(userEdit), 0o644), "write user WIP")
 	userScratch := "my local notes\n"
-	if err := os.WriteFile(filepath.Join(repoDir, "notes.txt"), []byte(userScratch), 0o644); err != nil {
-		t.Fatalf("write untracked notes: %v", err)
-	}
+	testutil.NoError(t, os.WriteFile(filepath.Join(repoDir, "notes.txt"), []byte(userScratch), 0o644), "write untracked notes")
 
 	res, err := mgr.Merge(ctx, MergeOptions{
 		Handle:         h,
@@ -334,24 +303,18 @@ func TestMergeConflictAbortsCleanlyAndPreservesWorktree(t *testing.T) {
 		WorkerName: "fixer",
 		Mode:       protocol.WorktreeOn,
 	})
-	if err != nil {
-		t.Fatalf("Prepare: %v", err)
-	}
+	testutil.NoError(t, err, "Prepare")
 
 	// Worker modifies exporter.go on its branch.
 	if err := os.WriteFile(filepath.Join(h.Path, "exporter.go"), []byte("package csvexport\n// worker branch line\n"), 0o644); err != nil {
 		t.Fatalf("write worker file: %v", err)
 	}
 	anchor, err := mgr.CommitAnchor(ctx, h, "worker change")
-	if err != nil {
-		t.Fatalf("CommitAnchor: %v", err)
-	}
+	testutil.NoError(t, err, "CommitAnchor")
 
 	// Meanwhile main commits a conflicting edit to the exact same line.
 	mainContent := "package csvexport\n// main branch conflicting line\n"
-	if err := os.WriteFile(filepath.Join(repoDir, "exporter.go"), []byte(mainContent), 0o644); err != nil {
-		t.Fatalf("write main conflicting file: %v", err)
-	}
+	testutil.NoError(t, os.WriteFile(filepath.Join(repoDir, "exporter.go"), []byte(mainContent), 0o644), "write main conflicting file")
 	if _, err := runGit(ctx, repoDir, "add", "exporter.go"); err != nil {
 		t.Fatalf("git add main: %v", err)
 	}
@@ -359,9 +322,7 @@ func TestMergeConflictAbortsCleanlyAndPreservesWorktree(t *testing.T) {
 		t.Fatalf("git commit main: %v", err)
 	}
 	mainHeadBefore, err := mgr.MainHeadSHA(ctx)
-	if err != nil {
-		t.Fatalf("MainHeadSHA: %v", err)
-	}
+	testutil.NoError(t, err, "MainHeadSHA")
 
 	res, err := mgr.Merge(ctx, MergeOptions{
 		Handle:         h,
@@ -396,9 +357,7 @@ func TestMergeConflictAbortsCleanlyAndPreservesWorktree(t *testing.T) {
 	if err := mgr.Cleanup(ctx, h, CleanupOptions{}); !protocol.IsCode(err, protocol.ErrForbidden) {
 		t.Fatalf("expected ErrForbidden when neither ConfirmedMerged nor ExplicitDiscard is set, got %v", err)
 	}
-	if err := mgr.Cleanup(ctx, h, CleanupOptions{ExplicitDiscard: true}); err != nil {
-		t.Fatalf("Cleanup ExplicitDiscard failed: %v", err)
-	}
+	testutil.NoError(t, mgr.Cleanup(ctx, h, CleanupOptions{ExplicitDiscard: true}), "Cleanup ExplicitDiscard failed")
 	if branchExists(ctx, repoDir, h.BranchName) {
 		t.Fatal("branch still exists after ExplicitDiscard")
 	}
@@ -417,9 +376,7 @@ func TestParallelWorkersNonConflictingSequentialMerge(t *testing.T) {
 		WorkerName: "csv",
 		Mode:       protocol.WorktreeOn,
 	})
-	if err != nil {
-		t.Fatalf("Prepare w1: %v", err)
-	}
+	testutil.NoError(t, err, "Prepare w1")
 	h2, err := mgr.Prepare(ctx, PrepareOptions{
 		TaskID:                "task-par",
 		WorkerID:              "w-2",
@@ -427,9 +384,7 @@ func TestParallelWorkersNonConflictingSequentialMerge(t *testing.T) {
 		Mode:                  protocol.WorktreeAuto,
 		ExistingActiveWriters: 1,
 	})
-	if err != nil {
-		t.Fatalf("Prepare w2: %v", err)
-	}
+	testutil.NoError(t, err, "Prepare w2")
 	if h2.Shared {
 		t.Fatal("expected second concurrent writer in auto mode to be isolated")
 	}
@@ -442,13 +397,9 @@ func TestParallelWorkersNonConflictingSequentialMerge(t *testing.T) {
 	}
 
 	a1, err := mgr.CommitAnchor(ctx, h1, "add csv.go")
-	if err != nil {
-		t.Fatalf("CommitAnchor w1: %v", err)
-	}
+	testutil.NoError(t, err, "CommitAnchor w1")
 	a2, err := mgr.CommitAnchor(ctx, h2, "add json.go")
-	if err != nil {
-		t.Fatalf("CommitAnchor w2: %v", err)
-	}
+	testutil.NoError(t, err, "CommitAnchor w2")
 
 	// Merge worker 1 (fast-forward) then worker 2 (true merge commit).
 	if res, err := mgr.Merge(ctx, MergeOptions{Handle: h1, ExpectedSHA: a1.HeadSHA, AllowLeadMerge: true, CleanupAfter: true}); err != nil || !res.Merged {
@@ -476,18 +427,14 @@ func TestCleanupRejectsStaleMergedHeadSHAWhenBranchHasNewerUnmergedCommit(t *tes
 		WorkerName: "fixer",
 		Mode:       protocol.WorktreeOn,
 	})
-	if err != nil {
-		t.Fatalf("Prepare: %v", err)
-	}
+	testutil.NoError(t, err, "Prepare")
 
 	// Commit 1 and merge it into main (without cleanup yet).
 	if err := os.WriteFile(filepath.Join(h.Path, "exporter.go"), []byte("package csvexport\n// commit 1\n"), 0o644); err != nil {
 		t.Fatalf("write c1: %v", err)
 	}
 	a1, err := mgr.CommitAnchor(ctx, h, "commit 1")
-	if err != nil {
-		t.Fatalf("CommitAnchor c1: %v", err)
-	}
+	testutil.NoError(t, err, "CommitAnchor c1")
 	h.HeadSHA = a1.HeadSHA
 	if res, err := mgr.Merge(ctx, MergeOptions{
 		Handle:         h,
@@ -533,9 +480,7 @@ func TestMergeWithEmptyExpectedSHAStillChecksDirtyWorkerWorktree(t *testing.T) {
 		WorkerName: "fixer",
 		Mode:       protocol.WorktreeOn,
 	})
-	if err != nil {
-		t.Fatalf("Prepare: %v", err)
-	}
+	testutil.NoError(t, err, "Prepare")
 	if err := os.WriteFile(filepath.Join(h.Path, "exporter.go"), []byte("package csvexport\n// committed\n"), 0o644); err != nil {
 		t.Fatalf("write committed: %v", err)
 	}
@@ -594,36 +539,28 @@ func TestSharedWorkspaceAnchorAndDriftDetection(t *testing.T) {
 		Mode:                  protocol.WorktreeAuto,
 		ExistingActiveWriters: 0,
 	})
-	if err != nil {
-		t.Fatalf("Prepare shared: %v", err)
-	}
+	testutil.NoError(t, err, "Prepare shared")
 	if !h.Shared {
 		t.Fatal("expected shared workspace handle")
 	}
 
 	// 1. Clean shared workspace returns plain HEAD SHA.
 	cleanAnchor, err := mgr.CommitAnchor(ctx, h, "")
-	if err != nil {
-		t.Fatalf("CommitAnchor clean: %v", err)
-	}
+	testutil.NoError(t, err, "CommitAnchor clean")
 	if cleanAnchor.Committed || cleanAnchor.HasChanges {
 		t.Fatalf("expected uncommitted clean anchor, got %+v", cleanAnchor)
 	}
 	if cleanAnchor.HeadSHA != h.BaseSHA {
 		t.Fatalf("clean anchor HeadSHA = %q, want plain HEAD %q", cleanAnchor.HeadSHA, h.BaseSHA)
 	}
-	if err := mgr.VerifyAnchor(ctx, h, cleanAnchor.HeadSHA); err != nil {
-		t.Fatalf("VerifyAnchor clean failed: %v", err)
-	}
+	testutil.NoError(t, mgr.VerifyAnchor(ctx, h, cleanAnchor.HeadSHA), "VerifyAnchor clean failed")
 
 	// 2. Uncommitted tracked edit produces <HEAD>+patch:<16hex> and passes VerifyAnchor while unchanged.
 	if err := os.WriteFile(filepath.Join(repoDir, "exporter.go"), []byte("package csvexport\n// v2\n"), 0o644); err != nil {
 		t.Fatalf("write tracked edit: %v", err)
 	}
 	dirtyAnchor, err := mgr.CommitAnchor(ctx, h, "")
-	if err != nil {
-		t.Fatalf("CommitAnchor dirty: %v", err)
-	}
+	testutil.NoError(t, err, "CommitAnchor dirty")
 	if dirtyAnchor.Committed || !dirtyAnchor.HasChanges {
 		t.Fatalf("expected HasChanges=true Committed=false, got %+v", dirtyAnchor)
 	}
@@ -631,23 +568,15 @@ func TestSharedWorkspaceAnchorAndDriftDetection(t *testing.T) {
 	if !patchPattern.MatchString(dirtyAnchor.HeadSHA) {
 		t.Fatalf("dirty anchor HeadSHA = %q, want <HEAD>+patch:<16hex>", dirtyAnchor.HeadSHA)
 	}
-	if err := mgr.VerifyAnchor(ctx, h, dirtyAnchor.HeadSHA); err != nil {
-		t.Fatalf("VerifyAnchor failed on unchanged dirty workspace: %v", err)
-	}
+	testutil.NoError(t, mgr.VerifyAnchor(ctx, h, dirtyAnchor.HeadSHA), "VerifyAnchor failed on unchanged dirty workspace")
 
 	// Independent evidence generated after submission stays outside the anchor.
 	output, err := NewVerificationOutput(repoDir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	for _, name := range []string{"browser-check.mjs", "screen.png"} {
-		if err := os.WriteFile(filepath.Join(output, name), []byte("evidence"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, os.WriteFile(filepath.Join(output, name), []byte("evidence"), 0o600))
 	}
-	if err := mgr.VerifyAnchor(ctx, h, dirtyAnchor.HeadSHA); err != nil {
-		t.Fatalf("verification output invalidated the submitted workspace: %v", err)
-	}
+	testutil.NoError(t, mgr.VerifyAnchor(ctx, h, dirtyAnchor.HeadSHA), "verification output invalidated the submitted workspace")
 
 	// 3. Modifying tracked file after anchor must return ErrSHADrift.
 	if err := os.WriteFile(filepath.Join(repoDir, "exporter.go"), []byte("package csvexport\n// v3 sneaky\n"), 0o644); err != nil {
@@ -657,67 +586,41 @@ func TestSharedWorkspaceAnchorAndDriftDetection(t *testing.T) {
 
 	// Re-anchor and verify passes.
 	reanchored, err := mgr.CommitAnchor(ctx, h, "")
-	if err != nil {
-		t.Fatalf("re-anchor after tracked edit: %v", err)
-	}
-	if err := mgr.VerifyAnchor(ctx, h, reanchored.HeadSHA); err != nil {
-		t.Fatalf("VerifyAnchor after re-anchor failed: %v", err)
-	}
+	testutil.NoError(t, err, "re-anchor after tracked edit")
+	testutil.NoError(t, mgr.VerifyAnchor(ctx, h, reanchored.HeadSHA), "VerifyAnchor after re-anchor failed")
 
 	// 4. Adding an untracked file (with spaces in filename) must return ErrSHADrift.
 	untrackedPath := filepath.Join(repoDir, "extra notes.txt")
-	if err := os.WriteFile(untrackedPath, []byte("draft 1\n"), 0o644); err != nil {
-		t.Fatalf("write untracked file: %v", err)
-	}
+	testutil.NoError(t, os.WriteFile(untrackedPath, []byte("draft 1\n"), 0o644), "write untracked file")
 	assertSHADrift(t, mgr.VerifyAnchor(ctx, h, reanchored.HeadSHA), reanchored.HeadSHA)
 
 	withUntracked, err := mgr.CommitAnchor(ctx, h, "")
-	if err != nil {
-		t.Fatalf("CommitAnchor with untracked file: %v", err)
-	}
-	if err := mgr.VerifyAnchor(ctx, h, withUntracked.HeadSHA); err != nil {
-		t.Fatalf("VerifyAnchor with untracked file failed: %v", err)
-	}
+	testutil.NoError(t, err, "CommitAnchor with untracked file")
+	testutil.NoError(t, mgr.VerifyAnchor(ctx, h, withUntracked.HeadSHA), "VerifyAnchor with untracked file failed")
 
 	// 5. Modifying the untracked file must return ErrSHADrift.
-	if err := os.WriteFile(untrackedPath, []byte("draft 2\n"), 0o644); err != nil {
-		t.Fatalf("modify untracked file: %v", err)
-	}
+	testutil.NoError(t, os.WriteFile(untrackedPath, []byte("draft 2\n"), 0o644), "modify untracked file")
 	assertSHADrift(t, mgr.VerifyAnchor(ctx, h, withUntracked.HeadSHA), withUntracked.HeadSHA)
 
 	withModifiedUntracked, err := mgr.CommitAnchor(ctx, h, "")
-	if err != nil {
-		t.Fatalf("CommitAnchor after modifying untracked file: %v", err)
-	}
-	if err := mgr.VerifyAnchor(ctx, h, withModifiedUntracked.HeadSHA); err != nil {
-		t.Fatalf("VerifyAnchor after re-anchoring untracked file failed: %v", err)
-	}
+	testutil.NoError(t, err, "CommitAnchor after modifying untracked file")
+	testutil.NoError(t, mgr.VerifyAnchor(ctx, h, withModifiedUntracked.HeadSHA), "VerifyAnchor after re-anchoring untracked file failed")
 
 	// 6. Adding an untracked symlink (dangling target) must return ErrSHADrift and re-anchor cleanly.
 	symlinkPath := filepath.Join(repoDir, "dangling-link")
-	if err := os.Symlink("missing-target-1", symlinkPath); err != nil {
-		t.Fatalf("create dangling symlink: %v", err)
-	}
+	testutil.NoError(t, os.Symlink("missing-target-1", symlinkPath), "create dangling symlink")
 	assertSHADrift(t, mgr.VerifyAnchor(ctx, h, withModifiedUntracked.HeadSHA), withModifiedUntracked.HeadSHA)
 
 	withSymlink, err := mgr.CommitAnchor(ctx, h, "")
-	if err != nil {
-		t.Fatalf("CommitAnchor with dangling symlink: %v", err)
-	}
+	testutil.NoError(t, err, "CommitAnchor with dangling symlink")
 	if !patchPattern.MatchString(withSymlink.HeadSHA) {
 		t.Fatalf("symlink anchor HeadSHA = %q, want <HEAD>+patch:<16hex>", withSymlink.HeadSHA)
 	}
-	if err := mgr.VerifyAnchor(ctx, h, withSymlink.HeadSHA); err != nil {
-		t.Fatalf("VerifyAnchor with dangling symlink failed: %v", err)
-	}
+	testutil.NoError(t, mgr.VerifyAnchor(ctx, h, withSymlink.HeadSHA), "VerifyAnchor with dangling symlink failed")
 
 	// Changing symlink target must return ErrSHADrift.
-	if err := os.Remove(symlinkPath); err != nil {
-		t.Fatalf("remove symlink: %v", err)
-	}
-	if err := os.Symlink("missing-target-2", symlinkPath); err != nil {
-		t.Fatalf("recreate symlink with new target: %v", err)
-	}
+	testutil.NoError(t, os.Remove(symlinkPath), "remove symlink")
+	testutil.NoError(t, os.Symlink("missing-target-2", symlinkPath), "recreate symlink with new target")
 	assertSHADrift(t, mgr.VerifyAnchor(ctx, h, withSymlink.HeadSHA), withSymlink.HeadSHA)
 
 	// 7. Advancing HEAD after a clean anchor must also return ErrSHADrift.
@@ -741,66 +644,40 @@ func TestSharedWorkspaceAnchorHashCollisionResistance(t *testing.T) {
 		Mode:                  protocol.WorktreeAuto,
 		ExistingActiveWriters: 0,
 	})
-	if err != nil {
-		t.Fatalf("Prepare shared: %v", err)
-	}
+	testutil.NoError(t, err, "Prepare shared")
 
 	// Regression 1: replacing an untracked regular file `foo` ("bar") with a
 	// symlink `foo -> "bar"` must not collide and must trigger ErrSHADrift.
 	fooPath := filepath.Join(repoDir, "foo")
-	if err := os.WriteFile(fooPath, []byte("bar"), 0o644); err != nil {
-		t.Fatalf("write foo file: %v", err)
-	}
+	testutil.NoError(t, os.WriteFile(fooPath, []byte("bar"), 0o644), "write foo file")
 	fileAnchor, err := mgr.CommitAnchor(ctx, h, "")
-	if err != nil {
-		t.Fatalf("CommitAnchor foo file: %v", err)
-	}
-	if err := os.Remove(fooPath); err != nil {
-		t.Fatalf("remove foo file: %v", err)
-	}
-	if err := os.Symlink("bar", fooPath); err != nil {
-		t.Fatalf("create foo symlink: %v", err)
-	}
+	testutil.NoError(t, err, "CommitAnchor foo file")
+	testutil.NoError(t, os.Remove(fooPath), "remove foo file")
+	testutil.NoError(t, os.Symlink("bar", fooPath), "create foo symlink")
 	assertSHADrift(t, mgr.VerifyAnchor(ctx, h, fileAnchor.HeadSHA), fileAnchor.HeadSHA)
 
 	symlinkAnchor, err := mgr.CommitAnchor(ctx, h, "")
-	if err != nil {
-		t.Fatalf("CommitAnchor foo symlink: %v", err)
-	}
+	testutil.NoError(t, err, "CommitAnchor foo symlink")
 	if symlinkAnchor.HeadSHA == fileAnchor.HeadSHA {
 		t.Fatalf("file and symlink produced identical anchor %q", symlinkAnchor.HeadSHA)
 	}
-	if err := os.Remove(fooPath); err != nil {
-		t.Fatalf("remove foo symlink: %v", err)
-	}
+	testutil.NoError(t, os.Remove(fooPath), "remove foo symlink")
 
 	// Regression 2: cross-file boundary collision (`a`="foo" + `b`="bar" vs
 	// single file `a`="foob\x00bar") must produce distinct anchors and trigger ErrSHADrift.
 	aPath := filepath.Join(repoDir, "a")
 	bPath := filepath.Join(repoDir, "b")
-	if err := os.WriteFile(aPath, []byte("foo"), 0o644); err != nil {
-		t.Fatalf("write a: %v", err)
-	}
-	if err := os.WriteFile(bPath, []byte("bar"), 0o644); err != nil {
-		t.Fatalf("write b: %v", err)
-	}
+	testutil.NoError(t, os.WriteFile(aPath, []byte("foo"), 0o644), "write a")
+	testutil.NoError(t, os.WriteFile(bPath, []byte("bar"), 0o644), "write b")
 	twoFileAnchor, err := mgr.CommitAnchor(ctx, h, "")
-	if err != nil {
-		t.Fatalf("CommitAnchor two files: %v", err)
-	}
+	testutil.NoError(t, err, "CommitAnchor two files")
 
-	if err := os.Remove(bPath); err != nil {
-		t.Fatalf("remove b: %v", err)
-	}
-	if err := os.WriteFile(aPath, []byte("foob\x00bar"), 0o644); err != nil {
-		t.Fatalf("rewrite a with boundary payload: %v", err)
-	}
+	testutil.NoError(t, os.Remove(bPath), "remove b")
+	testutil.NoError(t, os.WriteFile(aPath, []byte("foob\x00bar"), 0o644), "rewrite a with boundary payload")
 	assertSHADrift(t, mgr.VerifyAnchor(ctx, h, twoFileAnchor.HeadSHA), twoFileAnchor.HeadSHA)
 
 	oneFileAnchor, err := mgr.CommitAnchor(ctx, h, "")
-	if err != nil {
-		t.Fatalf("CommitAnchor one file: %v", err)
-	}
+	testutil.NoError(t, err, "CommitAnchor one file")
 	if oneFileAnchor.HeadSHA == twoFileAnchor.HeadSHA {
 		t.Fatalf("cross-file boundary collision produced identical anchor %q", oneFileAnchor.HeadSHA)
 	}
@@ -810,9 +687,7 @@ func TestWithStateDirIsolatesWorktreeRoot(t *testing.T) {
 	repoDir, _ := initTempRepo(t)
 	customState := filepath.Join(t.TempDir(), "isolated-state")
 	mgr, err := NewManager(repoDir, WithStateDir(customState))
-	if err != nil {
-		t.Fatalf("NewManager with WithStateDir: %v", err)
-	}
+	testutil.NoError(t, err, "NewManager with WithStateDir")
 	wantPrefix := filepath.Join(customState, "worktrees") + string(filepath.Separator)
 	if !strings.HasPrefix(mgr.WorktreeRoot(), wantPrefix) {
 		t.Fatalf("expected WorktreeRoot under %q, got %q", wantPrefix, mgr.WorktreeRoot())

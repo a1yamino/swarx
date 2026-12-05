@@ -17,6 +17,7 @@ import (
 	"github.com/egoist/mygo/plugins/terminal"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestRingBufferWrapAndCopy(t *testing.T) {
@@ -128,22 +129,16 @@ func TestSessionMirrorAttachDetachReattach(t *testing.T) {
 		Cols:        80,
 		Rows:        24,
 	})
-	if err != nil {
-		t.Fatalf("mgr.Start failed: %v", err)
-	}
+	testutil.NoError(t, err, "mgr.Start failed")
 
 	// Client 1 attaches in Mirror mode and feeds a real Ghostty client terminal
 	// configured with ResizeByConn: true.
 	c1, err := sess.Attach(AttachModeMirror)
-	if err != nil {
-		t.Fatalf("Attach #1 failed: %v", err)
-	}
+	testutil.NoError(t, err, "Attach #1 failed")
 
 	pipe1 := newTestPipeConn()
 	term1, err := terminal.New(terminal.Options{Conn: pipe1, ResizeByConn: true, NoExitMessage: true})
-	if err != nil {
-		t.Fatalf("client terminal #1 failed: %v", err)
-	}
+	testutil.NoError(t, err, "client terminal #1 failed")
 
 	var (
 		mu1        sync.Mutex
@@ -191,9 +186,7 @@ func TestSessionMirrorAttachDetachReattach(t *testing.T) {
 	})
 
 	// ResizePixels must emit in-band PTYFrameResize before emitting new-size Mirror frames.
-	if err := c1.Resize(104, 30, 9, 18); err != nil {
-		t.Fatalf("Resize failed: %v", err)
-	}
+	testutil.NoError(t, c1.Resize(104, 30, 9, 18), "Resize failed")
 	waitUntil(t, 5*time.Second, "in-band resize 104x30", func() bool {
 		mu1.Lock()
 		defer mu1.Unlock()
@@ -217,16 +210,12 @@ func TestSessionMirrorAttachDetachReattach(t *testing.T) {
 
 	// Client 2 attaches and receives exact server size + complete mirrored state.
 	c2, err := sess.Attach(AttachModeMirror)
-	if err != nil {
-		t.Fatalf("Attach #2 failed: %v", err)
-	}
+	testutil.NoError(t, err, "Attach #2 failed")
 	defer c2.Close()
 
 	pipe2 := newTestPipeConn()
 	term2, err := terminal.New(terminal.Options{Conn: pipe2, ResizeByConn: true, NoExitMessage: true})
-	if err != nil {
-		t.Fatalf("client terminal #2 failed: %v", err)
-	}
+	testutil.NoError(t, err, "client terminal #2 failed")
 	defer term2.Close()
 
 	go func() {
@@ -267,21 +256,15 @@ func TestSessionMode2026SyncOutputDueFlush(t *testing.T) {
 		Cols:    80,
 		Rows:    24,
 	})
-	if err != nil {
-		t.Fatalf("mgr.Start failed: %v", err)
-	}
+	testutil.NoError(t, err, "mgr.Start failed")
 
 	c, err := sess.Attach(AttachModeMirror)
-	if err != nil {
-		t.Fatalf("Attach failed: %v", err)
-	}
+	testutil.NoError(t, err, "Attach failed")
 	defer c.Close()
 
 	pipe := newTestPipeConn()
 	term, err := terminal.New(terminal.Options{Conn: pipe, ResizeByConn: true, NoExitMessage: true})
-	if err != nil {
-		t.Fatalf("client terminal failed: %v", err)
-	}
+	testutil.NoError(t, err, "client terminal failed")
 	defer term.Close()
 
 	go func() {
@@ -330,9 +313,7 @@ func TestSessionRawAttachRingBufferAndDetach(t *testing.T) {
 		Cols:    80,
 		Rows:    24,
 	})
-	if err != nil {
-		t.Fatalf("mgr.Start failed: %v", err)
-	}
+	testutil.NoError(t, err, "mgr.Start failed")
 
 	if _, err := sess.WriteInput([]byte("echo BEFORE_RAW_ATTACH\n")); err != nil {
 		t.Fatalf("WriteInput failed: %v", err)
@@ -342,9 +323,7 @@ func TestSessionRawAttachRingBufferAndDetach(t *testing.T) {
 	})
 
 	rawClient, err := sess.Attach(AttachModeRaw)
-	if err != nil {
-		t.Fatalf("Attach raw failed: %v", err)
-	}
+	testutil.NoError(t, err, "Attach raw failed")
 
 	var (
 		mu        sync.Mutex
@@ -401,21 +380,15 @@ func TestSessionClearScreenAndExitCode(t *testing.T) {
 		Cols:    80,
 		Rows:    24,
 	})
-	if err != nil {
-		t.Fatalf("mgr.Start failed: %v", err)
-	}
+	testutil.NoError(t, err, "mgr.Start failed")
 
 	c, err := sess.Attach(AttachModeMirror)
-	if err != nil {
-		t.Fatalf("Attach failed: %v", err)
-	}
+	testutil.NoError(t, err, "Attach failed")
 	defer c.Close()
 
 	pipe := newTestPipeConn()
 	term, err := terminal.New(terminal.Options{Conn: pipe, ResizeByConn: true, NoExitMessage: true})
-	if err != nil {
-		t.Fatalf("client terminal failed: %v", err)
-	}
+	testutil.NoError(t, err, "client terminal failed")
 	defer term.Close()
 
 	exitedCh := make(chan int, 1)
@@ -470,20 +443,8 @@ func TestUnixSocketHTTPUpgradeAttachEndToEnd(t *testing.T) {
 	mgr := NewManager()
 	defer mgr.Shutdown()
 
-	sockDir, err := os.MkdirTemp("/tmp", "osw-pty-*")
-	if err != nil {
-		t.Fatalf("MkdirTemp failed: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	sockPath := filepath.Join(sockDir, "p.sock")
-	ln, err := net.Listen("unix", sockPath)
-	if err != nil {
-		t.Fatalf("listen unix failed: %v", err)
-	}
-	defer ln.Close()
-
-	srv := &http.Server{Handler: mgr}
-	go func() { _ = srv.Serve(ln) }()
+	sockPath := filepath.Join(testutil.ShortTempDir(t, "osw-pty-*"), "p.sock")
+	srv := testutil.StartUnixHTTP(t, sockPath, mgr)
 	defer srv.Close()
 
 	dialUnix := func(ctx context.Context) (net.Conn, error) {
@@ -508,17 +469,13 @@ func TestUnixSocketHTTPUpgradeAttachEndToEnd(t *testing.T) {
 		Rows:          24,
 	})
 	resp, err := httpClient.Post("http://unix"+protocol.PathPTYSessions, "application/json", bytes.NewReader(createBody))
-	if err != nil {
-		t.Fatalf("POST /v1/pty/sessions failed: %v", err)
-	}
+	testutil.NoError(t, err, "POST /v1/pty/sessions failed")
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("POST status = %d, want 201", resp.StatusCode)
 	}
 	var created protocol.CreatePTYResponse
-	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
-		t.Fatalf("decode create response failed: %v", err)
-	}
+	testutil.NoError(t, json.NewDecoder(resp.Body).Decode(&created), "decode create response failed")
 	sid := created.Session.ID
 	if sid == "" || created.Session.Status != protocol.PTYRunning {
 		t.Fatalf("unexpected session: %+v", created.Session)
@@ -527,9 +484,7 @@ func TestUnixSocketHTTPUpgradeAttachEndToEnd(t *testing.T) {
 	// 2. Sync theme over REST.
 	themeBody, _ := json.Marshal(ThemePayloadFrom(terminal.DarkTheme()))
 	themeResp, err := httpClient.Post("http://unix"+protocol.PathPTYSessions+"/"+sid+"/theme", "application/json", bytes.NewReader(themeBody))
-	if err != nil {
-		t.Fatalf("POST theme failed: %v", err)
-	}
+	testutil.NoError(t, err, "POST theme failed")
 	_ = themeResp.Body.Close()
 	if themeResp.StatusCode != http.StatusOK {
 		t.Fatalf("theme status = %d, want 200", themeResp.StatusCode)
@@ -537,25 +492,15 @@ func TestUnixSocketHTTPUpgradeAttachEndToEnd(t *testing.T) {
 
 	// 3. Attach over Unix socket HTTP Upgrade (mirror mode).
 	fc, err := DialAttach(context.Background(), dialUnix, sid, AttachModeMirror)
-	if err != nil {
-		t.Fatalf("DialAttach failed: %v", err)
-	}
+	testutil.NoError(t, err, "DialAttach failed")
 
-	if err := fc.WriteFrame(protocol.PTYFrame{Type: protocol.PTYFramePing}); err != nil {
-		t.Fatalf("WriteFrame ping failed: %v", err)
-	}
-	if err := fc.WriteFrame(protocol.PTYFrame{Type: protocol.PTYFrameResize, Cols: 96, Rows: 28, CellW: 8, CellH: 16}); err != nil {
-		t.Fatalf("WriteFrame resize failed: %v", err)
-	}
-	if err := fc.WriteFrame(protocol.PTYFrame{Type: protocol.PTYFrameInput, Data: []byte("echo SOCKET_MIRROR_OK\n")}); err != nil {
-		t.Fatalf("WriteFrame input failed: %v", err)
-	}
+	testutil.NoError(t, fc.WriteFrame(protocol.PTYFrame{Type: protocol.PTYFramePing}), "WriteFrame ping failed")
+	testutil.NoError(t, fc.WriteFrame(protocol.PTYFrame{Type: protocol.PTYFrameResize, Cols: 96, Rows: 28, CellW: 8, CellH: 16}), "WriteFrame resize failed")
+	testutil.NoError(t, fc.WriteFrame(protocol.PTYFrame{Type: protocol.PTYFrameInput, Data: []byte("echo SOCKET_MIRROR_OK\n")}), "WriteFrame input failed")
 
 	pipe := newTestPipeConn()
 	clientTerm, err := terminal.New(terminal.Options{Conn: pipe, ResizeByConn: true, NoExitMessage: true})
-	if err != nil {
-		t.Fatalf("clientTerm failed: %v", err)
-	}
+	testutil.NoError(t, err, "clientTerm failed")
 	defer clientTerm.Close()
 
 	var (
@@ -604,9 +549,7 @@ func TestUnixSocketHTTPUpgradeAttachEndToEnd(t *testing.T) {
 	// 5. Explicitly delete session over REST.
 	delReq, _ := http.NewRequest(http.MethodDelete, "http://unix"+protocol.PathPTYSessions+"/"+sid, nil)
 	delResp, err := httpClient.Do(delReq)
-	if err != nil {
-		t.Fatalf("DELETE session failed: %v", err)
-	}
+	testutil.NoError(t, err, "DELETE session failed")
 	_ = delResp.Body.Close()
 	if delResp.StatusCode != http.StatusOK {
 		t.Fatalf("DELETE status = %d, want 200", delResp.StatusCode)
@@ -673,18 +616,14 @@ func TestSessionInjectsSwarxPTYAndTaskEnv(t *testing.T) {
 		Cwd:           t.TempDir(),
 		DisableMirror: true,
 	})
-	if err != nil {
-		t.Fatalf("Start: %v", err)
-	}
+	testutil.NoError(t, err, "Start")
 	t.Cleanup(func() { _ = mgr.CloseSession(sess.ID()) })
 	waitUntil(t, 3*time.Second, "env file written by PTY child", func() bool {
 		b, err := os.ReadFile(outFile)
 		return err == nil && len(bytes.TrimSpace(b)) > 0
 	})
 	raw, err := os.ReadFile(outFile)
-	if err != nil {
-		t.Fatalf("ReadFile: %v", err)
-	}
+	testutil.NoError(t, err, "ReadFile")
 	want := sess.ID() + "|task_env_1"
 	if got := strings.TrimSpace(string(raw)); got != want {
 		t.Fatalf("PTY child env = %q, want %q", got, want)
@@ -715,9 +654,7 @@ func TestSessionActivityTwoLayerStateMachine(t *testing.T) {
 		Rows:          24,
 		DisableMirror: true,
 	})
-	if err != nil {
-		t.Fatalf("Start: %v", err)
-	}
+	testutil.NoError(t, err, "Start")
 	id := sess.ID()
 
 	// Layer-2 output burst transitions idle -> working, then silence reverts to idle.
@@ -783,9 +720,7 @@ func TestSessionActivityTwoLayerStateMachine(t *testing.T) {
 		Args:          []string{"-c", "exit 1"},
 		DisableMirror: true,
 	})
-	if err != nil {
-		t.Fatalf("Start failing pty: %v", err)
-	}
+	testutil.NoError(t, err, "Start failing pty")
 	waitUntil(t, 3*time.Second, "exit 1 -> error", func() bool {
 		s := sessErr.Metadata()
 		return s.Status == protocol.PTYExited && s.Activity != nil && s.Activity.State == protocol.AgentTabError &&

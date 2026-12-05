@@ -5,7 +5,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -21,6 +20,7 @@ import (
 	"github.com/a1yamino/swarx/internal/protocol"
 	"github.com/a1yamino/swarx/internal/sessionhook"
 	"github.com/a1yamino/swarx/internal/swarm"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 // disabledWorkerRuntime prevents background ACP catalog warm-up probes from
@@ -33,27 +33,42 @@ func (disabledWorkerRuntime) OpenSession(_ context.Context, cfg swarm.SessionCon
 
 func startLeadTestDaemon(t *testing.T) *client.Client {
 	t.Helper()
-	stateDir, err := os.MkdirTemp("/tmp", "swarx-gui-lead-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
-	sock := filepath.Join(stateDir, "d.sock")
-	srv, err := daemon.NewServer(daemon.Config{
-		SocketPath: sock, StateDir: stateDir, Runtime: disabledWorkerRuntime{}, DisableGlobalConfig: true, MonitorInterval: -1,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	if err := srv.Start(ctx); err != nil {
-		t.Fatal(err)
+	return startLeadTestDaemonIn(t, ctx, testutil.ShortTempDir(t, "swarx-gui-lead-"))
+}
+
+func startLeadTestDaemonIn(t *testing.T, ctx context.Context, stateDir string) *client.Client {
+	t.Helper()
+	sock := filepath.Join(stateDir, "d.sock")
+	startTestWorkbenchDaemon(t, ctx, daemon.Config{
+		SocketPath: sock, StateDir: stateDir, Runtime: disabledWorkerRuntime{}, DisableGlobalConfig: true, MonitorInterval: -1,
+	})
+	return newTestDaemonClient(t, sock)
+}
+
+// The fake foreground binaries record the argument boundary seen by the PTY,
+// then stay alive while the workbench attaches to them.
+func installRecordingLeads(t *testing.T, dir, suffix string) {
+	t.Helper()
+	script := "#!/bin/sh\nprintf '%s\\0' \"$PWD\" \"$SWARX_TASK_ID\" \"$SWARX_SOCKET\" \"$@\" > \"$SWARX_TASK_ID." + suffix + "\"\nexec /bin/cat\n"
+	for _, agent := range []string{protocol.AgentCodex, protocol.AgentAntigravity} {
+		testutil.NoError(t, os.WriteFile(filepath.Join(dir, agent), []byte(script), 0o755))
 	}
-	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
-	cli := newDaemonClient(sock)
-	t.Cleanup(func() { _ = cli.Close() })
-	return cli
+}
+
+func readLeadRecording(t *testing.T, path string, timeout time.Duration) []string {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		raw, _ := os.ReadFile(path)
+		if len(raw) != 0 && raw[len(raw)-1] == 0 {
+			return strings.Split(string(bytes.TrimSuffix(raw, []byte{0})), "\x00")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for process arguments in %s", path)
+	return nil
 }
 
 func TestExplicitHostedLeadQueriesCurrentTaskPolicy(t *testing.T) {
@@ -62,14 +77,8 @@ func TestExplicitHostedLeadQueriesCurrentTaskPolicy(t *testing.T) {
 	t.Setenv("PATH", binDir)
 	// Record the official CLI's argument boundary and environment as seen
 	// from a real hosted process, without opening a model session.
-	script := "#!/bin/sh\nprintf '%s\\0' \"$PWD\" \"$SWARX_TASK_ID\" \"$SWARX_SOCKET\" \"$@\" > \"$SWARX_TASK_ID.call\"\nexec /bin/cat\n"
-	for _, agent := range []string{protocol.AgentCodex, protocol.AgentAntigravity} {
-		if err := os.WriteFile(filepath.Join(binDir, agent), []byte(script), 0755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	w := NewWorkbench(cli, "", "")
-	defer w.DetachPTY()
+	installRecordingLeads(t, binDir, "call")
+	w := newTestWorkbench(t, cli, "", "")
 	ctx := context.Background()
 	tt := ui.NewTester(w.View, 1380, 800)
 	workspace := t.TempDir()
@@ -83,36 +92,19 @@ func TestExplicitHostedLeadQueriesCurrentTaskPolicy(t *testing.T) {
 				WorkspacePath: workspace, Title: tc.agent, Goal: goal, LeadAgent: tc.agent,
 				LeadApprovalMode: tc.mode, AllowLeadMerge: tc.mode == protocol.ApprovalAlwaysAllow,
 			})
-			if err != nil {
-				t.Fatal(err)
-			}
+			testutil.NoError(t, err)
 			taskID := created.Task.ID
 			w.selectTask(taskID)
-			if err := w.RefreshTask(ctx, taskID); err != nil {
-				t.Fatal(err)
-			}
+			testutil.NoError(t, w.RefreshTask(ctx, taskID))
 			waitUI(t, tt, "the explicit lead launch is available", func() bool {
 				return w.uiTaskID == taskID && tt.HasText("启动自动接续")
 			})
-			if err := tt.Click("启动自动接续"); err != nil {
-				t.Fatal(err)
-			}
+			testutil.NoError(t, tt.Click("启动自动接续"))
 			out := filepath.Join(workspace, taskID+".call")
-			deadline := time.Now().Add(10 * time.Second)
-			var raw []byte
-			for time.Now().Before(deadline) {
-				raw, _ = os.ReadFile(out)
-				if len(raw) != 0 && raw[len(raw)-1] == 0 {
-					break
-				}
-				time.Sleep(time.Millisecond * 10)
-			}
-			record := strings.Split(string(bytes.TrimSuffix(raw, []byte{0})), "\x00")
+			record := readLeadRecording(t, out, 10*time.Second)
 			// macOS exposes /var through /private/var. Both identify the same cwd.
 			wantDir, err := filepath.EvalSymlinks(workspace)
-			if err != nil {
-				t.Fatal(err)
-			}
+			testutil.NoError(t, err)
 			gotDir, err := filepath.EvalSymlinks(record[0])
 			if err != nil || len(record) < 4 || gotDir != wantDir || record[1] != taskID || record[2] != cli.SocketPath() {
 				t.Fatalf("wrong project, task or socket in new lead: %q (notice=%q)", record, w.uiNotice)
@@ -160,9 +152,7 @@ func TestOrdinaryTerminalDoesNotTakeOverExternalLead(t *testing.T) {
 	binDir := t.TempDir()
 	t.Setenv("PATH", binDir+":/bin:/usr/bin")
 	t.Setenv("SHELL", "/bin/sh")
-	if err := os.WriteFile(filepath.Join(binDir, "agy"), []byte("#!/bin/sh\nprintf '%s\\n' \"$SWARX_PTY_SESSION_ID\" > lead-started\nexec /bin/cat\n"), 0755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(filepath.Join(binDir, "agy"), []byte("#!/bin/sh\nprintf '%s\\n' \"$SWARX_PTY_SESSION_ID\" > lead-started\nexec /bin/cat\n"), 0755))
 	const owner = "external:desktop-test"
 	external := client.New(client.Options{SocketPath: cli.SocketPath(), DisableAutoStart: true, LeadSource: owner})
 	defer external.Close()
@@ -170,25 +160,13 @@ func TestOrdinaryTerminalDoesNotTakeOverExternalLead(t *testing.T) {
 	created, err := external.CreateTask(ctx, protocol.CreateTaskRequest{
 		WorkspacePath: workspace, Title: "从外部运行的任务", Goal: "继续处理导出", LeadAgent: protocol.AgentAntigravity,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	taskID := created.Task.ID
 	if created.Task.LeadOwner != owner {
 		t.Fatalf("expected external create to own the task, got %q", created.Task.LeadOwner)
 	}
-	w := NewWorkbench(cli, workspace, "")
-	defer w.DetachPTY()
-	if err := w.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
+	w := loadTestWorkbench(t, ctx, cli, workspace, "")
 	tt := ui.NewTester(w.View, 1380, 800)
-	click := func(label string) {
-		t.Helper()
-		if err := tt.Click(label); err != nil {
-			t.Fatalf("click %q: %v", label, err)
-		}
-	}
 	sessions := func(want int) []protocol.PTYSession {
 		t.Helper()
 		got, err := cli.ListPTYSessions(ctx, client.ListPTYFilter{TaskID: taskID})
@@ -197,11 +175,9 @@ func TestOrdinaryTerminalDoesNotTakeOverExternalLead(t *testing.T) {
 		}
 		return got.Sessions
 	}
-	if err := w.EnsurePTYAttached(ctx, taskID); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, w.EnsurePTYAttached(ctx, taskID))
 	sessions(0)
-	click("打开终端")
+	clickUI(t, tt, "打开终端")
 	waitUI(t, tt, "ordinary shell opens", func() bool { return w.uiTerm != nil })
 	shell := sessions(1)[0]
 	if !strings.HasPrefix(shell.Command, "/bin/sh") || shell.ID != w.uiSessionID {
@@ -210,23 +186,21 @@ func TestOrdinaryTerminalDoesNotTakeOverExternalLead(t *testing.T) {
 	if live, err := cli.GetTask(ctx, taskID); err != nil || live.Task.LeadOwner != owner {
 		t.Fatalf("opening a shell must preserve external ownership: %+v, %v", live, err)
 	}
-	click("终端操作")
-	click("接管并自动接续")
+	clickUI(t, tt, "终端操作")
+	clickUI(t, tt, "接管并自动接续")
 	waitUI(t, tt, "takeover requires confirmation", func() bool { return tt.HasText("接管任务负责人？") })
 	sessions(1)
-	click("取消")
+	clickUI(t, tt, "取消")
 	sessions(1)
 
-	click("终端操作")
-	click("接管并自动接续")
+	clickUI(t, tt, "终端操作")
+	clickUI(t, tt, "接管并自动接续")
 	confirmed := owner
 	competing, err := cli.CreatePTYSession(ctx, protocol.CreatePTYRequest{
 		TaskID: taskID, WorkspacePath: workspace, Command: "/bin/cat", ExpectedLeadOwner: &confirmed,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	click("接管并自动接续")
+	testutil.NoError(t, err)
+	clickUI(t, tt, "接管并自动接续")
 	waitUI(t, tt, "a takeover confirmation for the old owner is rejected", func() bool {
 		return tt.HasText("接管并自动接续失败") && w.uiSnap.Task.LeadOwner == "pty:"+competing.Session.ID
 	})
@@ -236,30 +210,22 @@ func TestOrdinaryTerminalDoesNotTakeOverExternalLead(t *testing.T) {
 	}
 
 	resume := filepath.Join(binDir, "resume-fixture")
-	if err := os.WriteFile(resume, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > restored-argv\nexec /bin/cat\n"), 0755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(resume, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > restored-argv\nexec /bin/cat\n"), 0755))
 	if _, err := cli.BindTaskSession(ctx, taskID, protocol.BindSessionRequest{
 		Provider: "fixture", PTYSessionID: competing.Session.ID, ExternalSessionID: "original",
 		Cwd: workspace, ResumeArgv: []string{resume, "--resume", "original"},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := cli.DeletePTYSession(ctx, competing.Session.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.RefreshTask(ctx, taskID); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.EnsurePTYAttached(ctx, taskID); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, cli.DeletePTYSession(ctx, competing.Session.ID))
+	testutil.NoError(t, w.RefreshTask(ctx, taskID))
+	testutil.NoError(t, w.EnsurePTYAttached(ctx, taskID))
 	sessions(1)
-	click("终端操作")
-	click("恢复并接管")
+	clickUI(t, tt, "终端操作")
+	clickUI(t, tt, "恢复并接管")
 	waitUI(t, tt, "restoring dispatch control requires confirmation", func() bool { return tt.HasText("接管任务负责人？") })
 	sessions(1)
-	click("恢复并接管")
+	clickUI(t, tt, "恢复并接管")
 	var argv []byte
 	waitUI(t, tt, "the restored conversation is attached and owns the task", func() bool {
 		argv, _ = os.ReadFile(filepath.Join(workspace, "restored-argv"))
@@ -269,11 +235,7 @@ func TestOrdinaryTerminalDoesNotTakeOverExternalLead(t *testing.T) {
 	if string(argv) != "--resume\noriginal\n" {
 		t.Fatalf("takeover should restore the original conversation without injecting a prompt: %q", argv)
 	}
-	cold := NewWorkbench(cli, workspace, "")
-	defer cold.DetachPTY()
-	if err := cold.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
+	cold := loadTestWorkbench(t, ctx, cli, workspace, "")
 	coldUI := ui.NewTester(cold.View, 1380, 800)
 	waitUI(t, coldUI, "another window attaches the running lead instead of launching a new one", func() bool {
 		return cold.uiTerm != nil && cold.uiSessionID == w.uiSessionID
@@ -285,15 +247,9 @@ func TestQuickLaunchEmptyGoalStartsCleanInteractiveCLI(t *testing.T) {
 	d := startTestDaemonServer(t)
 	binDir := t.TempDir()
 	t.Setenv("PATH", binDir)
-	script := "#!/bin/sh\nprintf '%s\\0' \"$PWD\" \"$SWARX_TASK_ID\" \"$SWARX_SOCKET\" \"$@\" > \"$SWARX_TASK_ID.clean\"\nexec /bin/cat\n"
-	for _, agent := range []string{protocol.AgentCodex, protocol.AgentAntigravity} {
-		if err := os.WriteFile(filepath.Join(binDir, agent), []byte(script), 0755); err != nil {
-			t.Fatal(err)
-		}
-	}
+	installRecordingLeads(t, binDir, "clean")
 
-	w := NewWorkbench(newDaemonClient(d.sockPath), "", "")
-	defer w.DetachPTY()
+	w := newTestWorkbench(t, newTestDaemonClient(t, d.sockPath), "", "")
 
 	for _, tc := range []struct{ taskID, agent string }{{"task_csv", protocol.AgentAntigravity}, {"task_bench", protocol.AgentCodex}} {
 		t.Run(tc.agent, func(t *testing.T) {
@@ -304,24 +260,11 @@ func TestQuickLaunchEmptyGoalStartsCleanInteractiveCLI(t *testing.T) {
 			d.snapshots[tc.taskID] = snap
 			d.mu.Unlock()
 
-			if err := w.openCreatedTask(context.Background(), snap.Task); err != nil {
-				t.Fatal(err)
-			}
+			testutil.NoError(t, w.openCreatedTask(context.Background(), snap.Task))
 			out := filepath.Join(snap.Workspace.RootPath, tc.taskID+".clean")
-			deadline := time.Now().Add(3 * time.Second)
-			var raw []byte
-			for time.Now().Before(deadline) {
-				raw, _ = os.ReadFile(out)
-				if len(raw) != 0 && raw[len(raw)-1] == 0 {
-					break
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
-			record := strings.Split(string(bytes.TrimSuffix(raw, []byte{0})), "\x00")
+			record := readLeadRecording(t, out, 3*time.Second)
 			wantDir, err := filepath.EvalSymlinks(snap.Workspace.RootPath)
-			if err != nil {
-				t.Fatal(err)
-			}
+			testutil.NoError(t, err)
 			gotDir, err := filepath.EvalSymlinks(record[0])
 			if err != nil || len(record) != 3 || gotDir != wantDir || record[1] != tc.taskID || record[2] != d.sockPath {
 				t.Fatalf("clean quick-launch must pass zero argv prompts and keep cwd/env, got %q", record)
@@ -334,13 +277,9 @@ func TestExtensibleLeadTerminalSupportsShellAndCustomCommands(t *testing.T) {
 	binDir := t.TempDir()
 	t.Setenv("PATH", binDir+":/bin:/usr/bin")
 	customBin := filepath.Join(binDir, "myagent")
-	if err := os.WriteFile(customBin, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(customBin, []byte("#!/bin/sh\nexit 0\n"), 0755))
 	shellBin := filepath.Join(binDir, "myzsh")
-	if err := os.WriteFile(shellBin, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(shellBin, []byte("#!/bin/sh\nexit 0\n"), 0755))
 	t.Setenv("SHELL", shellBin)
 
 	wsDir := t.TempDir()
@@ -350,9 +289,7 @@ func TestExtensibleLeadTerminalSupportsShellAndCustomCommands(t *testing.T) {
 		Task:      protocol.Task{ID: "t_sh", LeadAgent: "shell"},
 		Workspace: protocol.Workspace{RootPath: wsDir},
 	}, startTerminal)
-	if err != nil {
-		t.Fatalf("shell leadTerminalRequest failed: %v", err)
-	}
+	testutil.NoError(t, err, "shell leadTerminalRequest failed")
 	if shellReq.Command != shellBin || len(shellReq.Args) != 1 || shellReq.Args[0] != "-l" {
 		t.Fatalf("unexpected shell request: cmd=%q args=%q", shellReq.Command, shellReq.Args)
 	}
@@ -361,9 +298,7 @@ func TestExtensibleLeadTerminalSupportsShellAndCustomCommands(t *testing.T) {
 		Task:      protocol.Task{ID: "t_custom", LeadAgent: "myagent --model foo"},
 		Workspace: protocol.Workspace{RootPath: wsDir},
 	}, startTerminal)
-	if err != nil {
-		t.Fatalf("custom leadTerminalRequest failed: %v", err)
-	}
+	testutil.NoError(t, err, "custom leadTerminalRequest failed")
 	if customCleanReq.Command != customBin || len(customCleanReq.Args) != 2 ||
 		customCleanReq.Args[0] != "--model" || customCleanReq.Args[1] != "foo" {
 		t.Fatalf("unexpected custom clean request: cmd=%q args=%q", customCleanReq.Command, customCleanReq.Args)
@@ -373,9 +308,7 @@ func TestExtensibleLeadTerminalSupportsShellAndCustomCommands(t *testing.T) {
 		Task:      protocol.Task{ID: "t_custom_goal", LeadAgent: "myagent --fast", Goal: "Inspect bug"},
 		Workspace: protocol.Workspace{RootPath: wsDir},
 	}, startLeadTerminal)
-	if err != nil {
-		t.Fatalf("custom with goal leadTerminalRequest failed: %v", err)
-	}
+	testutil.NoError(t, err, "custom with goal leadTerminalRequest failed")
 	if customGoalReq.Command != customBin || len(customGoalReq.Args) != 2 ||
 		customGoalReq.Args[0] != "--fast" || !strings.Contains(customGoalReq.Args[1], "swarx --json status --task t_custom_goal") ||
 		strings.HasPrefix(customGoalReq.Args[1], "/swarx ") || strings.HasPrefix(customGoalReq.Args[1], "$swarx ") {
@@ -383,16 +316,12 @@ func TestExtensibleLeadTerminalSupportsShellAndCustomCommands(t *testing.T) {
 	}
 
 	claudeBin := filepath.Join(binDir, "claude")
-	if err := os.WriteFile(claudeBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(claudeBin, []byte("#!/bin/sh\nexit 0\n"), 0o755))
 	claudeGoalReq, err := w.leadTerminalRequest(protocol.TaskSnapshot{
 		Task:      protocol.Task{ID: "t_claude_goal", LeadAgent: "claude --model sonnet", Goal: "Inspect bug"},
 		Workspace: protocol.Workspace{RootPath: wsDir},
 	}, startLeadTerminal)
-	if err != nil {
-		t.Fatalf("claude leadTerminalRequest failed: %v", err)
-	}
+	testutil.NoError(t, err, "claude leadTerminalRequest failed")
 	if claudeGoalReq.Command != claudeBin || len(claudeGoalReq.Args) != 3 ||
 		claudeGoalReq.Args[0] != "--model" || claudeGoalReq.Args[1] != "sonnet" ||
 		!strings.HasPrefix(claudeGoalReq.Args[2], "/swarx ") ||
@@ -407,17 +336,13 @@ func TestResumeLeadTerminalUsesGenericSessionBindingAndOpenShell(t *testing.T) {
 	customBin := filepath.Join(binDir, "myagent")
 	shellBin := filepath.Join(binDir, "myzsh")
 	for _, b := range []string{customBin, shellBin} {
-		if err := os.WriteFile(b, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, os.WriteFile(b, []byte("#!/bin/sh\nexit 0\n"), 0755))
 	}
 	t.Setenv("SHELL", shellBin)
 
 	wsDir := t.TempDir()
 	subDir := filepath.Join(wsDir, "sub")
-	if err := os.MkdirAll(subDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.MkdirAll(subDir, 0o755))
 	w := NewWorkbench(newDaemonClient("/tmp/unused.sock"), wsDir, "")
 
 	boundSnap := protocol.TaskSnapshot{
@@ -434,9 +359,7 @@ func TestResumeLeadTerminalUsesGenericSessionBindingAndOpenShell(t *testing.T) {
 
 	// Resume uses the generic SessionBinding ResumeArgv and falls back to binding Cwd.
 	resumeReq, err := w.leadTerminalRequest(boundSnap, resumeTerminal)
-	if err != nil {
-		t.Fatalf("resumeTerminal failed: %v", err)
-	}
+	testutil.NoError(t, err, "resumeTerminal failed")
 	if resumeReq.Command != customBin || len(resumeReq.Args) != 2 ||
 		resumeReq.Args[0] != "--continue-id" || resumeReq.Args[1] != "sess-42" {
 		t.Fatalf("expected generic resume command, got cmd=%q args=%q", resumeReq.Command, resumeReq.Args)
@@ -449,9 +372,7 @@ func TestResumeLeadTerminalUsesGenericSessionBindingAndOpenShell(t *testing.T) {
 	openShellSnap := boundSnap
 	openShellSnap.Workspace.RootPath = wsDir
 	shellReq, err := w.leadTerminalRequest(openShellSnap, openShellTerminal)
-	if err != nil {
-		t.Fatalf("openShellTerminal failed: %v", err)
-	}
+	testutil.NoError(t, err, "openShellTerminal failed")
 	if shellReq.Command != shellBin || len(shellReq.Args) != 1 || shellReq.Args[0] != "-l" {
 		t.Fatalf("expected clean login shell, got cmd=%q args=%q", shellReq.Command, shellReq.Args)
 	}
@@ -464,9 +385,7 @@ func TestResumeLeadTerminalUsesGenericSessionBindingAndOpenShell(t *testing.T) {
 		Task:      protocol.Task{ID: "task_shell_2", LeadAgent: "shell"},
 		Workspace: protocol.Workspace{RootPath: wsDir},
 	}, resumeTerminal)
-	if err != nil {
-		t.Fatalf("unbound resumeTerminal failed: %v", err)
-	}
+	testutil.NoError(t, err, "unbound resumeTerminal failed")
 	if unboundReq.Command != shellBin || len(unboundReq.Args) != 1 || unboundReq.Args[0] != "-l" {
 		t.Fatalf("expected unbound shell fallback, got cmd=%q args=%q", unboundReq.Command, unboundReq.Args)
 	}
@@ -481,9 +400,7 @@ func TestExitedTerminalTabRequiresExplicitNativeResume(t *testing.T) {
 	created, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
 		WorkspacePath: workspace, Title: "绑定对话", LeadAgent: "shell",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	taskID := created.Task.ID
 	if _, err := cli.BindTaskSession(ctx, taskID, protocol.BindSessionRequest{
 		Provider: "myagent", ExternalSessionID: "old-native-session", Cwd: workspace, ResumeArgv: resume,
@@ -493,22 +410,16 @@ func TestExitedTerminalTabRequiresExplicitNativeResume(t *testing.T) {
 	tab, err := cli.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{
 		WorkspacePath: workspace, Cwd: workspace, Title: "保留的终端", Provider: "shell", ActiveTaskID: taskID,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	last, err := cli.CreatePTYSession(ctx, protocol.CreatePTYRequest{
 		WorkspacePath: workspace, Cwd: workspace, TabID: tab.ID, TaskID: taskID,
 		Command: "/bin/sh", Args: []string{"-c", "exit 7"},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	limit := time.Now().Add(5 * time.Second)
 	for {
 		tab, err = cli.GetAgentTab(ctx, tab.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		if tab.TerminalStatus == protocol.PTYExited && tab.ExitCode != nil && *tab.ExitCode == 7 {
 			break
 		}
@@ -517,11 +428,7 @@ func TestExitedTerminalTabRequiresExplicitNativeResume(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	workbench := NewWorkbench(cli, workspace, "")
-	defer workbench.DetachPTY()
-	if err := workbench.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
+	workbench := loadTestWorkbench(t, ctx, cli, workspace, "")
 	view := ui.NewTester(workbench.View, 1380, 800)
 	waitUI(t, view, "finished tab shows its exit code and offers manual resume", func() bool {
 		return view.HasText("终端已结束（退出码 7）") && view.HasText("恢复 myagent 会话")
@@ -529,9 +436,7 @@ func TestExitedTerminalTabRequiresExplicitNativeResume(t *testing.T) {
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("opening the ended tab replayed its native binding: %v", err)
 	}
-	if err := view.Click("恢复 myagent 会话"); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, view.Click("恢复 myagent 会话"))
 	waitUI(t, view, "explicit resume opens a new native PTY", func() bool {
 		_, err := os.Stat(marker)
 		return err == nil && workbench.uiSessionID != "" && workbench.uiSessionID != last.Session.ID
@@ -542,47 +447,23 @@ func TestShellSessionBindingResumeAndClearUI(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	stateDir, err := os.MkdirTemp("/tmp", "swarx-gui-bind-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
+	stateDir := testutil.ShortTempDir(t, "swarx-gui-bind-")
 
 	binDir := t.TempDir()
 	t.Setenv("PATH", binDir+":/bin:/usr/bin")
 	outFile := filepath.Join(stateDir, "resumed.call")
 	fakeAgent := filepath.Join(binDir, "myagent")
 	script := "#!/bin/sh\nprintf '%s\\0%s\\0%s\\0' \"$PWD\" \"$SWARX_TASK_ID\" \"$SWARX_PTY_SESSION_ID\" > " + outFile + "\nprintf '%s\\0' \"$@\" >> " + outFile + "\nexec /bin/cat\n"
-	if err := os.WriteFile(fakeAgent, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(fakeAgent, []byte(script), 0o755))
 
-	sock := filepath.Join(stateDir, "d.sock")
-	srv, err := daemon.NewServer(daemon.Config{
-		SocketPath:          sock,
-		StateDir:            stateDir,
-		Runtime:             disabledWorkerRuntime{},
-		DisableGlobalConfig: true,
-		MonitorInterval:     -1,
-	})
-	if err != nil {
-		t.Fatalf("NewServer: %v", err)
-	}
-	if err := srv.Start(ctx); err != nil {
-		t.Fatalf("srv.Start: %v", err)
-	}
-	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
-
-	cli := newDaemonClient(sock)
+	cli := startLeadTestDaemonIn(t, ctx, stateDir)
 	wsDir := t.TempDir()
 	create := func(title string) protocol.Task {
 		t.Helper()
 		created, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
 			WorkspacePath: wsDir, Title: title, LeadAgent: "shell",
 		})
-		if err != nil {
-			t.Fatalf("CreateTask: %v", err)
-		}
+		testutil.NoError(t, err, "CreateTask")
 		return created.Task
 	}
 	bind := func(taskID, externalID string) {
@@ -604,18 +485,8 @@ func TestShellSessionBindingResumeAndClearUI(t *testing.T) {
 	task := create("Shell")
 	taskID := task.ID
 
-	wb := NewWorkbench(cli, wsDir, "")
-	defer wb.DetachPTY()
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatalf("RefreshAll: %v", err)
-	}
-	streamCtx, stopStream := context.WithCancel(ctx)
-	defer stopStream()
-	streamDone := make(chan struct{})
-	go func() {
-		defer close(streamDone)
-		wb.RunEventLoop(streamCtx)
-	}()
+	wb := loadTestWorkbench(t, ctx, cli, wsDir, "")
+	stopStream := startTestWorkbenchEvents(t, ctx, wb)
 
 	tt := ui.NewTester(wb.View, 1380, 800)
 	waitUI(t, tt, "unbound task offers a terminal without creating one", func() bool {
@@ -624,9 +495,7 @@ func TestShellSessionBindingResumeAndClearUI(t *testing.T) {
 	assertHostedSessions := func(taskID, wantID string) {
 		t.Helper()
 		resp, err := cli.ListPTYSessions(ctx, client.ListPTYFilter{TaskID: taskID})
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		if wantID == "" {
 			if len(resp.Sessions) != 0 {
 				t.Fatalf("unexpected hosted sessions: %+v", resp.Sessions)
@@ -637,29 +506,21 @@ func TestShellSessionBindingResumeAndClearUI(t *testing.T) {
 			t.Fatalf("expected one running PTY %s, got %+v", wantID, resp.Sessions)
 		}
 	}
-	if err := wb.EnsurePTYAttached(ctx, taskID); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, wb.EnsurePTYAttached(ctx, taskID))
 	assertHostedSessions(taskID, "")
 	assertHostedSessions(unselected.ID, "")
 	assertHostedSessions(cancelled.ID, "")
 
-	if err := tt.Click(cancelled.Title); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, tt.Click(cancelled.Title))
 	waitUI(t, tt, "cancelled task is selected", func() bool {
 		return wb.uiSnap != nil && wb.uiTaskID == cancelled.ID && wb.uiSnap.Task.Status == protocol.TaskCancelled
 	})
-	if err := wb.EnsurePTYAttached(ctx, cancelled.ID); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, wb.EnsurePTYAttached(ctx, cancelled.ID))
 	assertHostedSessions(cancelled.ID, "")
 	if wb.uiTerm != nil || tt.HasText("正在恢复终端") {
 		t.Fatalf("cancelled task should stay detached: %q", tt.Texts())
 	}
-	if err := tt.Click(task.Title); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, tt.Click(task.Title))
 	waitUI(t, tt, "unbound task is selected again", func() bool { return wb.uiTaskID == taskID && tt.HasText("打开终端") })
 	assertLaunch := func(window *Workbench, tester *ui.Tester, externalID string) string {
 		t.Helper()
@@ -684,9 +545,7 @@ func TestShellSessionBindingResumeAndClearUI(t *testing.T) {
 	waitUI(t, tt, "replacement binding is visible while the running PTY is reused", func() bool {
 		return wb.uiSnap.SessionBinding != nil && wb.uiSnap.SessionBinding.ExternalSessionID == "sess-901" && wb.uiSessionID == firstID
 	})
-	if err := wb.EnsurePTYAttached(ctx, taskID); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, wb.EnsurePTYAttached(ctx, taskID))
 	assertHostedSessions(taskID, firstID)
 
 	tt.Key(ui.Ctrl, ui.KeyD)
@@ -695,58 +554,39 @@ func TestShellSessionBindingResumeAndClearUI(t *testing.T) {
 	if err != nil || exited.Status != protocol.PTYExited {
 		t.Fatalf("expected PTY %s to exit after foreground EOF: %+v, %v", firstID, exited, err)
 	}
-	if err := cli.DeletePTYSession(ctx, firstID); err != nil {
-		t.Fatal(err)
-	}
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, cli.DeletePTYSession(ctx, firstID))
+	refreshWorkbenchUI(t, ctx, wb)
 	for range 2 {
-		if err := wb.EnsurePTYAttached(ctx, taskID); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, wb.EnsurePTYAttached(ctx, taskID))
 	}
 	assertHostedSessions(taskID, "")
 	assertHostedSessions(unselected.ID, "")
 	assertHostedSessions(cancelled.ID, "")
 	stopStream()
-	<-streamDone
 
 	// A fresh workbench preserves the ended tab and offers its native binding
 	// explicitly, even with a different -cmd for new terminals.
-	cold := NewWorkbench(cli, wsDir, "/usr/bin/false")
-	defer cold.DetachPTY()
-	if err := cold.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
+	cold := loadTestWorkbench(t, ctx, cli, wsDir, "/usr/bin/false")
 	coldUI := ui.NewTester(cold.View, 1380, 800)
 	waitUI(t, coldUI, "the ended terminal remains detached", func() bool {
 		return cold.uiTerm == nil && coldUI.HasText("恢复 myagent 会话")
 	})
 	assertHostedSessions(taskID, "")
-	if err := coldUI.Click("恢复 myagent 会话"); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, coldUI.Click("恢复 myagent 会话"))
 	secondID := assertLaunch(cold, coldUI, "sess-901")
 	if secondID == firstID {
 		t.Fatalf("new workbench reused stopped PTY %q", secondID)
 	}
 
 	// Clearing the binding preserves the running PTY and removes the next auto-start.
-	if err := cli.ClearTaskSessionBinding(ctx, taskID); err != nil {
-		t.Fatalf("ClearTaskSessionBinding: %v", err)
-	}
-	if err := cold.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, cli.ClearTaskSessionBinding(ctx, taskID), "ClearTaskSessionBinding")
+	testutil.NoError(t, cold.RefreshAll(ctx))
 	assertHostedSessions(taskID, secondID)
 	coldUI.Key(ui.Ctrl, ui.KeyD)
 	waitUI(t, coldUI, "clearing session binding restores plain 打开终端", func() bool {
 		return cold.uiSnap != nil && cold.uiSnap.SessionBinding == nil && cold.uiTerm == nil && coldUI.HasText("打开终端")
 	})
-	if err := cli.DeletePTYSession(ctx, secondID); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, cli.DeletePTYSession(ctx, secondID))
 	assertHostedSessions(taskID, "")
 }
 
@@ -763,22 +603,14 @@ func TestAGYRecoveryUIOnCompletedTask(t *testing.T) {
 	conversations := filepath.Join(agyDir, "conversations")
 	transcriptDir := filepath.Join(agyDir, "brain", conversationID, ".system_generated", "logs")
 	for _, dir := range []string{conversations, transcriptDir} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, os.MkdirAll(dir, 0o755))
 	}
-	if err := os.WriteFile(filepath.Join(conversations, conversationID+".pb"), []byte("legacy fixture"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(filepath.Join(conversations, conversationID+".pb"), []byte("legacy fixture"), 0o600))
 	transcript := []byte("{\"step_index\":0,\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\"}\n")
-	if err := os.WriteFile(filepath.Join(transcriptDir, "transcript.jsonl"), transcript, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(filepath.Join(transcriptDir, "transcript.jsonl"), transcript, 0o600))
 	shadowDB := filepath.Join(conversations, conversationID+".db")
 	db, err := sql.Open("sqlite", shadowDB)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	_, execErr := db.Exec("CREATE TABLE steps (id INTEGER PRIMARY KEY)")
 	closeErr := db.Close()
 	if execErr != nil || closeErr != nil {
@@ -796,33 +628,14 @@ while [ ! -f release-redraw ]; do /bin/sleep 0.025; done
 printf 'I1125 10:00:00.000002 123 redraw.go:42] Full redraw completed (RerenderAll) for conversation %s (epoch 1, items 17) in 2ms\n' "$2" >> "$4"
 exec /bin/cat
 `
-	if err := os.WriteFile(filepath.Join(binDir, "agy"), []byte(agentScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	stateDir, err := os.MkdirTemp("/tmp", "swarx-gui-recovery-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
-	sock := filepath.Join(stateDir, "d.sock")
-	srv, err := daemon.NewServer(daemon.Config{
-		SocketPath: sock, StateDir: stateDir, Runtime: disabledWorkerRuntime{}, DisableGlobalConfig: true, MonitorInterval: -1,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := srv.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
-	cli := newDaemonClient(sock)
+	testutil.NoError(t, os.WriteFile(filepath.Join(binDir, "agy"), []byte(agentScript), 0o755))
+	stateDir := testutil.ShortTempDir(t, "swarx-gui-recovery-")
+	cli := startLeadTestDaemonIn(t, ctx, stateDir)
 	wsDir := t.TempDir()
 	bound, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
 		WorkspacePath: wsDir, Title: "已完成的恢复测试", LeadAgent: "shell",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	logPath := filepath.Join(wsDir, "agy-resume.log")
 	if _, err := cli.BindTaskSession(ctx, bound.Task.ID, protocol.BindSessionRequest{
 		Provider: protocol.AgentAntigravity, Cwd: wsDir, ExternalSessionID: conversationID,
@@ -836,32 +649,14 @@ exec /bin/cat
 	other, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
 		WorkspacePath: wsDir, Title: "另一个普通会话", LeadAgent: "shell",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	t.Setenv("SHELL", "/bin/sh")
-	wb := NewWorkbench(cli, wsDir, "")
-	defer wb.DetachPTY()
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
-	streamCtx, stopStream := context.WithCancel(ctx)
-	defer stopStream()
-	streamDone := make(chan struct{})
-	go func() {
-		defer close(streamDone)
-		wb.RunEventLoop(streamCtx)
-	}()
+	wb := loadTestWorkbench(t, ctx, cli, wsDir, "")
+	stopStream := startTestWorkbenchEvents(t, ctx, wb)
 	tt := ui.NewTester(wb.View, 1380, 800)
 	tt.Frame()
-	click := func(label string) {
-		t.Helper()
-		if err := tt.Click(label); err != nil {
-			t.Fatalf("click %s: %v", label, err)
-		}
-	}
 	if wb.uiTaskID != bound.Task.ID {
-		click(bound.Task.Title)
+		clickUI(t, tt, bound.Task.Title)
 	}
 	const conflict = "请先备份该会话文件"
 	waitUI(t, tt, "selecting a completed task attempts recovery and shows the actionable conflict", func() bool {
@@ -870,27 +665,21 @@ exec /bin/cat
 	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
 		t.Fatalf("shadowed recovery must not spawn AGY, log stat: %v", err)
 	}
-	click(other.Task.Title)
+	clickUI(t, tt, other.Task.Title)
 	waitUI(t, tt, "ordinary task does not show the other task's conflict", func() bool {
 		return wb.uiTaskID == other.Task.ID && tt.HasText("打开终端") && !tt.HasText(conflict) && !tt.HasText("重试恢复")
 	})
-	click("打开终端")
+	clickUI(t, tt, "打开终端")
 	waitUI(t, tt, "ordinary PTY opened", func() bool { return wb.uiTerm != nil && wb.uiSessionID != "" })
 	ordinaryID := wb.uiSessionID
-	click(bound.Task.Title)
+	clickUI(t, tt, bound.Task.Title)
 	waitUI(t, tt, "shadow conflict remains visible on return", func() bool {
 		return wb.uiTaskID == bound.Task.ID && tt.HasText(conflict) && tt.HasText("重试恢复")
 	})
 
-	if err := os.Rename(shadowDB, shadowDB+".fixture-backup"); err != nil {
-		t.Fatal(err)
-	}
-	if err := wb.RefreshAll(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := wb.EnsurePTYAttached(ctx, bound.Task.ID); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.Rename(shadowDB, shadowDB+".fixture-backup"))
+	refreshWorkbenchUI(t, ctx, wb)
+	testutil.NoError(t, wb.EnsurePTYAttached(ctx, bound.Task.ID))
 	tt.Frame()
 	if !tt.HasText(conflict) || !tt.HasText("重试恢复") || wb.uiTerm != nil {
 		t.Fatalf("refresh must keep the failure visible until explicit retry: %q", tt.Texts())
@@ -906,28 +695,26 @@ exec /bin/cat
 	noStatusBanner := func() bool {
 		return !tt.HasText("正在核对 AGY 会话历史") && !tt.HasText("AGY 报告已渲染") && !tt.HasText("暂时无法确认 AGY")
 	}
-	click("重试恢复")
+	clickUI(t, tt, "重试恢复")
 	waitUI(t, tt, "real resumed PTY attaches and checking has no status banner", func() bool {
 		return wb.uiTerm != nil && strings.Contains(wb.uiTerm.Text(), "hosted AGY fixture ready") && hasRecovery("checking", 0) && noStatusBanner() && !tt.HasText(conflict)
 	})
 	restoredID := wb.uiSessionID
-	if err := os.WriteFile(filepath.Join(wsDir, "release-redraw"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(filepath.Join(wsDir, "release-redraw"), nil, 0o600))
 	waitUI(t, tt, "AGY redraw evidence reaches the open terminal via SSE without a banner", func() bool {
 		return wb.uiSessionID == restoredID && hasRecovery("rendered", 17) && noStatusBanner()
 	})
-	click(other.Task.Title)
+	clickUI(t, tt, other.Task.Title)
 	waitUI(t, tt, "ordinary PTY has no AGY recovery notice", func() bool {
 		return wb.uiTaskID == other.Task.ID && wb.uiTerm != nil && wb.uiSessionID == ordinaryID && noStatusBanner()
 	})
-	click(bound.Task.Title)
+	clickUI(t, tt, bound.Task.Title)
 	waitUI(t, tt, "return shows the bound PTY and its own recovery state", func() bool {
 		return wb.uiSessionID == restoredID && hasRecovery("rendered", 17) && noStatusBanner()
 	})
 	oldView := wb.uiTerm
-	click("终端操作")
-	click("重连终端")
+	clickUI(t, tt, "终端操作")
+	clickUI(t, tt, "重连终端")
 	waitUI(t, tt, "reattaching the same PTY retains current metadata", func() bool {
 		return wb.uiTerm != nil && wb.uiTerm != oldView && wb.uiSessionID == restoredID && hasRecovery("rendered", 17) && noStatusBanner()
 	})
@@ -936,7 +723,7 @@ exec /bin/cat
 		t.Fatalf("resuming a terminal must keep the task completed: %+v, %v", snap, err)
 	}
 
-	click(other.Task.Title)
+	clickUI(t, tt, other.Task.Title)
 	waitUI(t, tt, "ordinary task is selected before binding AGY", func() bool { return wb.uiSessionID == ordinaryID })
 	tt.Type("exit")
 	tt.Key(0, ui.KeyEnter)
@@ -945,9 +732,7 @@ exec /bin/cat
 	if err != nil || exited.Status != protocol.PTYExited {
 		t.Fatalf("expected shell PTY %s to exit: %+v, %v", ordinaryID, exited, err)
 	}
-	if err := cli.DeletePTYSession(ctx, ordinaryID); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, cli.DeletePTYSession(ctx, ordinaryID))
 	// The parent of this configured log is a file, so observation is unavailable
 	// on startup. The foreground session itself can still render its prompt.
 	unavailableLog := filepath.Join(wsDir, "release-redraw", "unavailable.log")
@@ -961,12 +746,12 @@ exec /bin/cat
 	waitUI(t, tt, "the replacement native binding is available on the ended tab", func() bool {
 		return wb.uiTaskID == other.Task.ID && wb.uiTerm == nil && tt.HasText("恢复 Antigravity 会话")
 	})
-	click("恢复 Antigravity 会话")
+	clickUI(t, tt, "恢复 Antigravity 会话")
 	waitUI(t, tt, "unconfirmed recovery retains its state without blocking the terminal or adding a warning", func() bool {
 		return wb.uiTaskID == other.Task.ID && wb.uiSessionID != ordinaryID && wb.uiTerm != nil &&
 			strings.Contains(wb.uiTerm.Text(), "hosted AGY fixture ready") && hasRecovery("unconfirmed", 0) && noStatusBanner()
 	})
-	click("终端操作")
+	clickUI(t, tt, "终端操作")
 	waitUI(t, tt, "unconfirmed recovery is readable on demand", func() bool {
 		return tt.HasText("暂时无法确认 AGY 是否已显示会话历史")
 	})
@@ -976,7 +761,6 @@ exec /bin/cat
 	// Exercise the renderer with the empty wire state without waiting for the
 	// native observation timeout. The earlier checks use live daemon updates.
 	stopStream()
-	<-streamDone
 	wb.ptyMu.Lock()
 	wb.mu.Lock()
 	for i := range wb.store.ptySessions {
@@ -997,17 +781,12 @@ exec /bin/cat
 func TestWorkbenchAutoSessionHooksRegisterOnceOnFirstShellOpen(t *testing.T) {
 	fakeHome := t.TempDir()
 	codexDir := filepath.Join(fakeHome, ".codex")
-	if err := os.MkdirAll(codexDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.MkdirAll(codexDir, 0o755))
 	fakeSwarx := filepath.Join(t.TempDir(), "swarx")
-	if err := os.WriteFile(fakeSwarx, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(fakeSwarx, []byte("#!/bin/sh\nexit 0\n"), 0o755))
 
 	d := startTestDaemonServer(t)
-	w := NewWorkbench(newDaemonClient(d.sockPath), "", "/bin/sh")
-	defer w.DetachPTY()
+	w := newTestWorkbench(t, newTestDaemonClient(t, d.sockPath), "", "/bin/sh")
 	w.EnableAutoSessionHooks(fakeSwarx)
 	w.autoHooksOpts = &sessionhook.Options{
 		BinaryPath: fakeSwarx,
@@ -1027,16 +806,10 @@ func TestWorkbenchAutoSessionHooksRegisterOnceOnFirstShellOpen(t *testing.T) {
 		t.Fatalf("hooks.json must not exist before first shell open")
 	}
 
-	if err := w.RefreshAll(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.StartAndAttachPTY(context.Background(), "task_csv"); err != nil {
-		t.Fatalf("StartAndAttachPTY: %v", err)
-	}
+	testutil.NoError(t, w.RefreshAll(context.Background()))
+	testutil.NoError(t, w.StartAndAttachPTY(context.Background(), "task_csv"), "StartAndAttachPTY")
 	raw, err := os.ReadFile(hooksPath)
-	if err != nil {
-		t.Fatalf("expected hooks.json created lazily on first shell open: %v", err)
-	}
+	testutil.NoError(t, err, "expected hooks.json created lazily on first shell open")
 	if !strings.Contains(string(raw), sessionhook.Marker) || !strings.Contains(string(raw), fakeSwarx) {
 		t.Fatalf("unexpected auto-registered hook contents:\n%s", string(raw))
 	}
@@ -1074,17 +847,8 @@ func TestShellTabTaskReconnectReusesExistingPTYWithoutDuplication(t *testing.T) 
 			Status:      protocol.PTYRunning,
 		},
 	}
-	sockDir, err := os.MkdirTemp("", "swarx-gui-sock-*")
-	if err != nil {
-		t.Fatalf("mkdtemp sock: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	sock := filepath.Join(sockDir, "m.sock")
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatalf("listen mock unix: %v", err)
-	}
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	sock := filepath.Join(testutil.ShortTempDir(t, "swarx-gui-sock-*"), "m.sock")
+	srv := testutil.StartUnixHTTP(t, sock, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == protocol.PathPTYSessions:
@@ -1110,12 +874,8 @@ func TestShellTabTaskReconnectReusesExistingPTYWithoutDuplication(t *testing.T) 
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
-	})}
-	go func() { _ = srv.Serve(ln) }()
-	t.Cleanup(func() {
-		_ = srv.Close()
-		_ = ln.Close()
-	})
+	}))
+	t.Cleanup(func() { _ = srv.Close() })
 
 	wb := NewWorkbench(newDaemonClient(sock), origTab.Cwd, "/bin/sh")
 	wb.mu.Lock()

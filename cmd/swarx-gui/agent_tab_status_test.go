@@ -12,13 +12,12 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func intPtr(v int) *int { return &v }
 
 func TestEvaluateAgentTabStatusPriorityAndRedlineMapping(t *testing.T) {
-	tab := &protocol.AgentTab{ID: "tab_1", Provider: "codex"}
-
 	tests := []struct {
 		name     string
 		pty      *protocol.PTYSession
@@ -117,7 +116,7 @@ func TestEvaluateAgentTabStatusPriorityAndRedlineMapping(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := EvaluateAgentTabStatus(tab, tc.pty, tc.activity, tc.snap, tc.inbox)
+			got := EvaluateAgentTabStatus(tc.pty, tc.activity, tc.snap, tc.inbox)
 			if got != tc.want {
 				t.Fatalf("got %+v, want %+v", got, tc.want)
 			}
@@ -239,16 +238,14 @@ func TestShellRailFollowsForegroundActivity(t *testing.T) {
 					t.Fatalf("sidebar has %d rows", len(w.uiRailTasks))
 				}
 				row := w.uiRailTasks[0]
-				if w.railEntryIcon(row) != icon || w.railEntryVisual(row).Status != state || row.displayTitle() != task.Title {
+				if w.railEntryIcon(row) != icon || row.Visual.Status != state || row.displayTitle() != task.Title {
 					t.Fatalf("unexpected sidebar row: %+v", row)
 				}
 			}
 			send := func(act protocol.PTYActivity) {
 				t.Helper()
 				payload, err := json.Marshal(act)
-				if err != nil {
-					t.Fatal(err)
-				}
+				testutil.NoError(t, err)
 				w.HandleStreamEvent(context.Background(), protocol.StreamEvent{Type: protocol.StreamPTYActivity, Payload: payload})
 			}
 			check(iconAgentShell, protocol.AgentTabIdle)
@@ -303,9 +300,7 @@ func TestStandaloneShellShowsLiveCodexInRailAndHeader(t *testing.T) {
 			send := func(eventType protocol.StreamEventType, value any) {
 				t.Helper()
 				payload, err := json.Marshal(value)
-				if err != nil {
-					t.Fatal(err)
-				}
+				testutil.NoError(t, err)
 				w.HandleStreamEvent(context.Background(), protocol.StreamEvent{Type: eventType, Payload: payload})
 			}
 			refresh(shell)

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,75 +18,27 @@ import (
 	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/mcp"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 type cliMockDaemon struct {
 	sock string
-	mu   sync.Mutex
-	reqs []struct {
-		Method string
-		Path   string
-		Query  string
-		Body   map[string]any
-	}
+	testutil.RequestLog
 }
 
 func startCLIMockDaemon(t *testing.T, handler func(w http.ResponseWriter, r *http.Request, body []byte)) *cliMockDaemon {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "osw-cmd-*")
-	if err != nil {
-		t.Fatalf("mkdtemp: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	sock := filepath.Join(dir, "d.sock")
-
-	md := &cliMockDaemon{sock: sock}
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatalf("listen unix: %v", err)
-	}
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	md := &cliMockDaemon{sock: filepath.Join(testutil.ShortTempDir(t, "osw-cmd-*"), "d.sock")}
+	record := md.Wrap(handler)
+	testutil.StartUnixHTTPGracefully(t, md.sock, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/attach") {
 			// Do not read body before hijack for PTY upgrade requests.
 			handler(w, r, nil)
 			return
 		}
-		body, _ := io.ReadAll(r.Body)
-		var m map[string]any
-		if len(bytes.TrimSpace(body)) > 0 {
-			_ = json.Unmarshal(body, &m)
-		}
-		md.mu.Lock()
-		md.reqs = append(md.reqs, struct {
-			Method string
-			Path   string
-			Query  string
-			Body   map[string]any
-		}{Method: r.Method, Path: r.URL.Path, Query: r.URL.RawQuery, Body: m})
-		md.mu.Unlock()
-		handler(w, r, body)
-	})}
-	go func() { _ = srv.Serve(ln) }()
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-		_ = ln.Close()
-	})
+		record(w, r)
+	}))
 	return md
-}
-
-func (m *cliMockDaemon) last() (method, path, query string, body map[string]any) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	r := m.reqs[len(m.reqs)-1]
-	return r.Method, r.Path, r.Query, r.Body
-}
-
-func writeJSONResp(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
 }
 
 func newTestApp(sock string, stdin io.Reader) (*App, *bytes.Buffer, *bytes.Buffer) {
@@ -204,88 +155,88 @@ func TestProfilesAndTaskSubcommandsJSONAndHuman(t *testing.T) {
 	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == protocol.PathProfiles:
-			writeJSONResp(w, http.StatusOK, protocol.ListProfilesResponse{
+			testutil.WriteJSON(w, http.StatusOK, protocol.ListProfilesResponse{
 				Profiles:   []protocol.ProfileView{{ID: "self", Agent: "agy", Available: true, BestFor: "general"}},
 				Candidates: []protocol.DetectedCLI{{Agent: "codex", Binary: "codex", Installed: true, ACPAvailable: true}},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == protocol.PathProfilesSet:
-			writeJSONResp(w, http.StatusOK, protocol.ProfileView{ID: "codex-v", Agent: "codex", BestFor: "verify", Available: true})
+			testutil.WriteJSON(w, http.StatusOK, protocol.ProfileView{ID: "codex-v", Agent: "codex", BestFor: "verify", Available: true})
 		case r.Method == http.MethodPost && r.URL.Path == protocol.PathProfilesAllow:
-			writeJSONResp(w, http.StatusOK, protocol.ListProfilesResponse{
+			testutil.WriteJSON(w, http.StatusOK, protocol.ListProfilesResponse{
 				Profiles: []protocol.ProfileView{{ID: "self", Agent: "agy"}, {ID: "codex-v", Agent: "codex"}},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == protocol.PathProfilesValidate:
-			writeJSONResp(w, http.StatusOK, protocol.ValidateProfilesResponse{
+			testutil.WriteJSON(w, http.StatusOK, protocol.ValidateProfilesResponse{
 				Valid:    true,
 				Profiles: []protocol.ProfileView{{ID: "self", Agent: "agy", Available: true}},
 				Issues:   []protocol.ProfileIssue{{ProfileID: "codex-v", Severity: "warning", Code: "thinking_unsupported", Message: "ignored"}},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == protocol.PathTasks:
-			writeJSONResp(w, http.StatusCreated, protocol.CreateTaskResponse{
+			testutil.WriteJSON(w, http.StatusCreated, protocol.CreateTaskResponse{
 				Task: protocol.Task{ID: "t-1", Title: "Fix CSV", Status: protocol.TaskActive, LeadApprovalMode: protocol.ApprovalLeadDelegated, AllowLeadMerge: true},
 			})
 		case r.Method == http.MethodGet && r.URL.Path == protocol.PathTasks:
-			writeJSONResp(w, http.StatusOK, protocol.ListTasksResponse{
+			testutil.WriteJSON(w, http.StatusOK, protocol.ListTasksResponse{
 				Tasks: []protocol.Task{{ID: "t-1", Title: "Fix CSV", Status: protocol.TaskActive, LeadApprovalMode: protocol.ApprovalManual}},
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-1":
-			writeJSONResp(w, http.StatusOK, protocol.TaskSnapshot{
+			testutil.WriteJSON(w, http.StatusOK, protocol.TaskSnapshot{
 				Task:           protocol.Task{ID: "t-1", Title: "Fix CSV", Status: protocol.TaskActive},
 				Workers:        []protocol.Worker{{ID: "w-1", Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Status: protocol.WorkerRunning, BranchName: "swarm/t-1/fixer", HeadSHA: "abcdef123456"}},
 				LatestBoardSeq: 3,
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/workers":
-			writeJSONResp(w, http.StatusCreated, protocol.SpawnWorkerResponse{
+			testutil.WriteJSON(w, http.StatusCreated, protocol.SpawnWorkerResponse{
 				Worker: protocol.Worker{ID: "w-1", Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Status: protocol.WorkerRunning},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/wait":
-			writeJSONResp(w, http.StatusOK, protocol.WaitResponse{
+			testutil.WriteJSON(w, http.StatusOK, protocol.WaitResponse{
 				Event: protocol.WaitEvent{Type: protocol.EventReadyForLead, TaskID: "t-1", Seq: 4, WorkerName: "fixer", Summary: "ready"},
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-1/inbox":
-			writeJSONResp(w, http.StatusOK, protocol.InboxResponse{
+			testutil.WriteJSON(w, http.StatusOK, protocol.InboxResponse{
 				TaskID:      "t-1",
 				MemberID:    "lead",
 				UnreadPosts: []protocol.BoardPost{{Seq: 4, AuthorID: "w-1", Kind: protocol.PostClarification, Body: "quote empty?"}},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/board":
-			writeJSONResp(w, http.StatusCreated, protocol.PostMessageResponse{
+			testutil.WriteJSON(w, http.StatusCreated, protocol.PostMessageResponse{
 				Post: protocol.BoardPost{Seq: 5, TaskID: "t-1", Kind: protocol.PostProgress, Body: "yes"},
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-1/board":
-			writeJSONResp(w, http.StatusOK, protocol.ListBoardResponse{
+			testutil.WriteJSON(w, http.StatusOK, protocol.ListBoardResponse{
 				TaskID: "t-1",
 				Posts:  []protocol.BoardPost{{Seq: 5, AuthorID: "lead", Recipients: []string{"fixer"}, Kind: protocol.PostProgress, Body: "yes"}},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/reply":
-			writeJSONResp(w, http.StatusOK, protocol.PostMessageResponse{
+			testutil.WriteJSON(w, http.StatusOK, protocol.PostMessageResponse{
 				Post: protocol.BoardPost{Seq: 6, TaskID: "t-1", Kind: protocol.PostReply, Body: "use RFC 4180"},
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-1/diff":
-			writeJSONResp(w, http.StatusOK, protocol.DiffResponse{
+			testutil.WriteJSON(w, http.StatusOK, protocol.DiffResponse{
 				TaskID: "t-1",
 				Diffs:  []protocol.BranchDiff{{WorkerName: "fixer", BranchName: "swarm/t-1/fixer", BaseSHA: "1111111", HeadSHA: "2222222", Stat: "1 file", Patch: "+csv"}},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/permissions/perm-1/approve":
-			writeJSONResp(w, http.StatusOK, protocol.ApprovePermissionResponse{
+			testutil.WriteJSON(w, http.StatusOK, protocol.ApprovePermissionResponse{
 				Permission: protocol.PermissionRequest{ID: "perm-1", Decision: protocol.DecisionAllow, DecidedBy: protocol.DecidedByUser},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/approval-mode":
-			writeJSONResp(w, http.StatusOK, protocol.SetApprovalModeResponse{
+			testutil.WriteJSON(w, http.StatusOK, protocol.SetApprovalModeResponse{
 				Task: protocol.Task{ID: "t-1", LeadApprovalMode: protocol.ApprovalAlwaysAllow},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/merge":
-			writeJSONResp(w, http.StatusOK, protocol.MergeResponse{
+			testutil.WriteJSON(w, http.StatusOK, protocol.MergeResponse{
 				Merged: true, TaskStatus: protocol.TaskActive, BranchName: "swarm/t-1/fixer", MergedSHA: "9999999",
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/workers/w-1/switch-profile":
-			writeJSONResp(w, http.StatusOK, protocol.WorkerActionResponse{
+			testutil.WriteJSON(w, http.StatusOK, protocol.WorkerActionResponse{
 				Worker: protocol.Worker{ID: "w-1", ProfileID: "codex-v", Status: protocol.WorkerRunning}, Handoff: "context_injection",
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/complete":
-			writeJSONResp(w, http.StatusOK, protocol.Task{ID: "t-1", Status: protocol.TaskCompleted})
+			testutil.WriteJSON(w, http.StatusOK, protocol.Task{ID: "t-1", Status: protocol.TaskCompleted})
 		default:
-			writeJSONResp(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, r.URL.Path)})
+			testutil.WriteJSON(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, r.URL.Path)})
 		}
 	})
 
@@ -306,7 +257,7 @@ func TestProfilesAndTaskSubcommandsJSONAndHuman(t *testing.T) {
 	// Global --json works BOTH before and after subcommand.
 	runJSON("--json", "profiles", "list", "--detect")
 	runJSON("profiles", "set", "--json", "--id", "codex-v", "--agent", "codex", "--best-for", "verify")
-	_, _, _, setBody := md.last()
+	setBody := md.Last().Body
 	if setBody["model"] != nil || setBody["thinking"] != nil {
 		t.Fatalf("unspecified model/thinking must remain omitted/empty, got %+v", setBody)
 	}
@@ -315,17 +266,17 @@ func TestProfilesAndTaskSubcommandsJSONAndHuman(t *testing.T) {
 
 	// Both `create` and `create-task` (from SKILL.md) work.
 	runJSON("--json", "create", "--title", "Fix CSV", "--goal", "Fix export", "--lead-agent", "codex", "--approval-mode", "lead_delegated", "--allow-lead-merge")
-	_, _, _, explicitCreateBody := md.last()
+	explicitCreateBody := md.Last().Body
 	if explicitCreateBody["lead_approval_mode"] != "lead_delegated" || explicitCreateBody["allow_lead_merge"] != true || explicitCreateBody["allow_lead_merge_override"] != true {
 		t.Fatalf("expected explicit flags forwarded in create body, got %+v", explicitCreateBody)
 	}
 	runJSON("--json", "create", "--title", "Fix CSV", "--goal", "Fix export", "--lead-agent", "codex", "--allow-lead-merge=false")
-	_, _, _, explicitFalseBody := md.last()
+	explicitFalseBody := md.Last().Body
 	if explicitFalseBody["allow_lead_merge_override"] != false {
 		t.Fatalf("expected explicit --allow-lead-merge=false override in create body, got %+v", explicitFalseBody)
 	}
 	runJSON("--json", "create-task", "--title", "Fix CSV", "--goal", "Fix export", "--lead-agent", "codex")
-	_, _, _, omittedCreateBody := md.last()
+	omittedCreateBody := md.Last().Body
 	if _, hasMode := omittedCreateBody["lead_approval_mode"]; hasMode {
 		t.Fatalf("expected omitted --approval-mode to stay unset so policy.yaml governs, got %+v", omittedCreateBody)
 	}
@@ -334,7 +285,7 @@ func TestProfilesAndTaskSubcommandsJSONAndHuman(t *testing.T) {
 	}
 
 	runJSON("--json", "spawn", "--task", "t-1", "--name", "fixer", "--role", "fixer", "--profile", "self", "--verifier", "verifier-1", "--brief", "fix exporter.go")
-	_, _, _, spawnBody := md.last()
+	spawnBody := md.Last().Body
 	if spawnBody["verifier"] != "verifier-1" {
 		t.Fatalf("expected --verifier verifier-1 in spawn request, got %+v", spawnBody)
 	}
@@ -349,7 +300,7 @@ func TestProfilesAndTaskSubcommandsJSONAndHuman(t *testing.T) {
 	runJSON("--json", "approve", "--task", "t-1", "--id", "perm-1", "--allow", "--reason", "approved")
 	runJSON("--json", "approve-mode", "--task", "t-1", "always_allow")
 	runJSON("--json", "merge", "--task", "t-1", "--worker", "fixer", "--cleanup", "--authorize-lead=true")
-	_, _, _, mergeBody := md.last()
+	mergeBody := md.Last().Body
 	if mergeBody["allow_lead_merge"] != true {
 		t.Fatalf("expected --authorize-lead=true to set allow_lead_merge, got %+v", mergeBody)
 	}
@@ -366,10 +317,10 @@ func TestProfilesAndTaskSubcommandsJSONAndHuman(t *testing.T) {
 func TestMCPSubcommandModesAndWorkerIsolation(t *testing.T) {
 	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
 		if r.URL.Path == "/v1/tasks/t-5/board" {
-			writeJSONResp(w, http.StatusOK, protocol.ListBoardResponse{TaskID: "t-5", LatestSeq: 1})
+			testutil.WriteJSON(w, http.StatusOK, protocol.ListBoardResponse{TaskID: "t-5", LatestSeq: 1})
 			return
 		}
-		writeJSONResp(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, r.URL.Path)})
+		testutil.WriteJSON(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, r.URL.Path)})
 	})
 
 	// Worker mode without --task/--worker fails cleanly.
@@ -422,7 +373,7 @@ func TestAttachSubcommandStreamAndDetach(t *testing.T) {
 	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
 		switch r.URL.Path {
 		case protocol.PathPTYSessions:
-			writeJSONResp(w, http.StatusOK, protocol.ListPTYResponse{
+			testutil.WriteJSON(w, http.StatusOK, protocol.ListPTYResponse{
 				Sessions: []protocol.PTYSession{{ID: "pty-9", TaskID: "t-1", Status: protocol.PTYRunning}},
 			})
 		case "/v1/pty/sessions/pty-9/attach":
@@ -528,9 +479,9 @@ func TestNativeDriverInDoctorAndProfiles(t *testing.T) {
 	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
 		switch r.URL.Path {
 		case protocol.PathHealth:
-			writeJSONResp(w, http.StatusOK, protocol.HealthResponse{Status: "ok"})
+			testutil.WriteJSON(w, http.StatusOK, protocol.HealthResponse{Status: "ok"})
 		case protocol.PathProfiles:
-			writeJSONResp(w, http.StatusOK, protocol.ListProfilesResponse{Candidates: []protocol.DetectedCLI{{
+			testutil.WriteJSON(w, http.StatusOK, protocol.ListProfilesResponse{Candidates: []protocol.DetectedCLI{{
 				Agent: protocol.AgentPi, Binary: "pi", Installed: true, ACPBinary: "pi", ACPAvailable: true,
 			}}})
 		default:
@@ -589,11 +540,11 @@ func TestDoctorSubcommandRunningAndStoppedDaemon(t *testing.T) {
 	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
 		switch r.URL.Path {
 		case protocol.PathHealth:
-			writeJSONResp(w, http.StatusOK, protocol.HealthResponse{
+			testutil.WriteJSON(w, http.StatusOK, protocol.HealthResponse{
 				Status: "ok", PID: 777, BuildID: daemonBuild, ForegroundProviderSupported: true,
 			})
 		case protocol.PathProfilesValidate:
-			writeJSONResp(w, http.StatusOK, protocol.ValidateProfilesResponse{Valid: true, Profiles: []protocol.ProfileView{{ID: "self"}}})
+			testutil.WriteJSON(w, http.StatusOK, protocol.ValidateProfilesResponse{Valid: true, Profiles: []protocol.ProfileView{{ID: "self"}}})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -631,35 +582,35 @@ func TestSwarxTaskIDEnvFallbackInCLI(t *testing.T) {
 	var postBody protocol.PostMessageRequest
 	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
 		if r.URL.Path == protocol.PathHealth {
-			writeJSONResp(w, http.StatusOK, protocol.HealthResponse{LeadOwnershipSupported: true, AssignmentWorkflowSupported: true, ReviewCheckpointSupported: true})
+			testutil.WriteJSON(w, http.StatusOK, protocol.HealthResponse{LeadOwnershipSupported: true, AssignmentWorkflowSupported: true, ReviewCheckpointSupported: true})
 			return
 		}
 		seenPaths = append(seenPaths, r.Method+" "+r.URL.Path)
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == protocol.PathTasks:
 			_ = json.Unmarshal(body, &createBody)
-			writeJSONResp(w, http.StatusCreated, protocol.CreateTaskResponse{
+			testutil.WriteJSON(w, http.StatusCreated, protocol.CreateTaskResponse{
 				Task: protocol.Task{ID: "t-env-9", Title: "Upgraded"},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-env-9/spawn":
 			w.WriteHeader(http.StatusNotFound)
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-env-9/workers":
-			writeJSONResp(w, http.StatusCreated, protocol.SpawnWorkerResponse{
+			testutil.WriteJSON(w, http.StatusCreated, protocol.SpawnWorkerResponse{
 				Worker: protocol.Worker{ID: "w-9", Name: "alice", Status: protocol.WorkerRunning},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-env-9/board":
 			_ = json.Unmarshal(body, &postBody)
-			writeJSONResp(w, http.StatusCreated, protocol.PostMessageResponse{
+			testutil.WriteJSON(w, http.StatusCreated, protocol.PostMessageResponse{
 				Post: protocol.BoardPost{Seq: 2, TaskID: "t-env-9", Kind: protocol.PostProgress, Body: "ping"},
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-env-9":
-			writeJSONResp(w, http.StatusOK, protocol.TaskSnapshot{
+			testutil.WriteJSON(w, http.StatusOK, protocol.TaskSnapshot{
 				Task: protocol.Task{ID: "t-env-9", Title: "Upgraded", Status: protocol.TaskActive},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-env-9/complete":
-			writeJSONResp(w, http.StatusOK, protocol.Task{ID: "t-env-9", Status: protocol.TaskCompleted})
+			testutil.WriteJSON(w, http.StatusOK, protocol.Task{ID: "t-env-9", Status: protocol.TaskCompleted})
 		default:
-			writeJSONResp(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, r.URL.Path)})
+			testutil.WriteJSON(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, r.URL.Path)})
 		}
 	})
 
@@ -712,21 +663,13 @@ func TestSwarxTaskIDEnvFallbackInCLI(t *testing.T) {
 func TestResolveGUILaunchCommand(t *testing.T) {
 	tmp := t.TempDir()
 	appDir := filepath.Join(tmp, "Swarx.app")
-	if err := os.MkdirAll(appDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.MkdirAll(appDir, 0o755))
 	appInfo, err := os.Stat(appDir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	binFile := filepath.Join(tmp, "swarx-gui")
-	if err := os.WriteFile(binFile, []byte("#!/bin/sh\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(binFile, []byte("#!/bin/sh\n"), 0o755))
 	binInfo, err := os.Stat(binFile)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 
 	// macOS prefers installed /Applications/Swarx.app and forwards --socket & --task.
 	cmd, args, err := resolveGUILaunchCommand(
@@ -734,6 +677,7 @@ func TestResolveGUILaunchCommand(t *testing.T) {
 		"/usr/local/bin/swarx",
 		"/tmp/swarxd.sock",
 		"task_42",
+		false,
 		func(p string) (os.FileInfo, error) {
 			if p == macOSAppBundlePath {
 				return appInfo, nil
@@ -742,9 +686,7 @@ func TestResolveGUILaunchCommand(t *testing.T) {
 		},
 		nil,
 	)
-	if err != nil {
-		t.Fatalf("resolveGUILaunchCommand darwin app: %v", err)
-	}
+	testutil.NoError(t, err, "resolveGUILaunchCommand darwin app")
 	wantArgs := []string{"-a", macOSAppBundlePath, "--args", "--socket", "/tmp/swarxd.sock", "--task", "task_42"}
 	if cmd != "open" || strings.Join(args, "|") != strings.Join(wantArgs, "|") {
 		t.Fatalf("unexpected macOS app launch: cmd=%q args=%v (want %v)", cmd, args, wantArgs)
@@ -756,6 +698,7 @@ func TestResolveGUILaunchCommand(t *testing.T) {
 		filepath.Join(tmp, "swarx"),
 		"",
 		"task_sibling",
+		false,
 		func(p string) (os.FileInfo, error) {
 			if p == binFile {
 				return binInfo, nil
@@ -764,9 +707,7 @@ func TestResolveGUILaunchCommand(t *testing.T) {
 		},
 		nil,
 	)
-	if err != nil {
-		t.Fatalf("resolveGUILaunchCommand sibling: %v", err)
-	}
+	testutil.NoError(t, err, "resolveGUILaunchCommand sibling")
 	if cmd != binFile || strings.Join(args, "|") != "--task|task_sibling" {
 		t.Fatalf("unexpected sibling launch: cmd=%q args=%v", cmd, args)
 	}
@@ -777,6 +718,7 @@ func TestResolveGUILaunchCommand(t *testing.T) {
 		"/nonexistent/swarx",
 		"/tmp/s.sock",
 		"",
+		false,
 		func(string) (os.FileInfo, error) { return nil, os.ErrNotExist },
 		func(name string) (string, error) {
 			if name == "swarx-gui" {
@@ -794,6 +736,7 @@ func TestResolveGUILaunchCommand(t *testing.T) {
 		"/nonexistent/swarx",
 		"",
 		"",
+		false,
 		func(string) (os.FileInfo, error) { return nil, os.ErrNotExist },
 		func(string) (string, error) { return "", os.ErrNotExist },
 	)
@@ -806,16 +749,16 @@ func TestStopAndRetryCLI(t *testing.T) {
 	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/workers/w-1/stop":
-			writeJSONResp(w, http.StatusOK, protocol.WorkerActionResponse{
+			testutil.WriteJSON(w, http.StatusOK, protocol.WorkerActionResponse{
 				Worker: protocol.Worker{ID: "w-1", Name: "alice", Status: protocol.WorkerStopped},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/t-1/workers/w-1/retry":
-			writeJSONResp(w, http.StatusOK, protocol.WorkerActionResponse{
+			testutil.WriteJSON(w, http.StatusOK, protocol.WorkerActionResponse{
 				Worker:  protocol.Worker{ID: "w-1", Name: "alice", Status: protocol.WorkerRunning},
 				Resumed: true,
 			})
 		default:
-			writeJSONResp(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, r.URL.Path)})
+			testutil.WriteJSON(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, r.URL.Path)})
 		}
 	})
 
@@ -845,9 +788,9 @@ func TestStopAndRetryCLI(t *testing.T) {
 	if !env.OK {
 		t.Fatalf("stop --json envelope not OK: %+v", env)
 	}
-	method, path, _, body := md.last()
-	if method != http.MethodPost || path != "/v1/tasks/t-1/workers/w-1/stop" || body["reason"] != "stuck" {
-		t.Fatalf("unexpected stop request: method=%s path=%s body=%+v", method, path, body)
+	req := md.Last()
+	if req.Method != http.MethodPost || req.Path != "/v1/tasks/t-1/workers/w-1/stop" || req.Body["reason"] != "stuck" {
+		t.Fatalf("unexpected stop request: method=%s path=%s body=%+v", req.Method, req.Path, req.Body)
 	}
 
 	// 3. swarx stop (human text)
@@ -868,9 +811,9 @@ func TestStopAndRetryCLI(t *testing.T) {
 	if !env.OK {
 		t.Fatalf("retry --json envelope not OK: %+v", env)
 	}
-	method, path, _, body = md.last()
-	if method != http.MethodPost || path != "/v1/tasks/t-1/workers/w-1/retry" || body["prompt"] != "continue" {
-		t.Fatalf("unexpected retry request: method=%s path=%s body=%+v", method, path, body)
+	req = md.Last()
+	if req.Method != http.MethodPost || req.Path != "/v1/tasks/t-1/workers/w-1/retry" || req.Body["prompt"] != "continue" {
+		t.Fatalf("unexpected retry request: method=%s path=%s body=%+v", req.Method, req.Path, req.Body)
 	}
 
 	// 5. swarx retry (human text)
@@ -891,7 +834,7 @@ func TestCLIBoardSeqsAndStatusWorkerStates(t *testing.T) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-1/board":
 			gotSeqsQuery = r.URL.Query().Get("seqs")
-			writeJSONResp(w, http.StatusOK, protocol.ListBoardResponse{
+			testutil.WriteJSON(w, http.StatusOK, protocol.ListBoardResponse{
 				TaskID:    "t-1",
 				LatestSeq: 4,
 				Posts: []protocol.BoardPost{
@@ -900,7 +843,7 @@ func TestCLIBoardSeqsAndStatusWorkerStates(t *testing.T) {
 				},
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/t-1":
-			writeJSONResp(w, http.StatusOK, protocol.TaskSnapshot{
+			testutil.WriteJSON(w, http.StatusOK, protocol.TaskSnapshot{
 				Task:           protocol.Task{ID: "t-1", Title: "Fix CSV", Status: protocol.TaskActive},
 				LatestBoardSeq: 7,
 				Workers: []protocol.Worker{
@@ -925,7 +868,7 @@ func TestCLIBoardSeqsAndStatusWorkerStates(t *testing.T) {
 				},
 			})
 		default:
-			writeJSONResp(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, r.URL.Path)})
+			testutil.WriteJSON(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, r.URL.Path)})
 		}
 	})
 
@@ -1009,7 +952,7 @@ func TestPolicyShowSubcommand(t *testing.T) {
 	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
 		if r.Method == http.MethodGet && r.URL.Path == protocol.PathPolicyDefaults {
 			seenWorkspace = r.URL.Query().Get("workspace_path")
-			writeJSONResp(w, http.StatusOK, protocol.PolicyDefaultsResponse{
+			testutil.WriteJSON(w, http.StatusOK, protocol.PolicyDefaultsResponse{
 				WorkspacePath:        seenWorkspace,
 				ApprovalMode:         protocol.ApprovalLeadDelegated,
 				ApprovalModeSource:   "repo",
@@ -1018,7 +961,7 @@ func TestPolicyShowSubcommand(t *testing.T) {
 			})
 			return
 		}
-		writeJSONResp(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, r.URL.Path)})
+		testutil.WriteJSON(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, r.URL.Path)})
 	})
 
 	app, stdout, stderr := newTestApp(md.sock, nil)
@@ -1045,14 +988,10 @@ func TestPolicyShowSubcommand(t *testing.T) {
 func TestTrayLaunchCommandAndSetupTrayPlist(t *testing.T) {
 	tmp := t.TempDir()
 	guiBin := filepath.Join(tmp, "swarx-gui")
-	if err := os.WriteFile(guiBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(guiBin, []byte("#!/bin/sh\nexit 0\n"), 0o755))
 	guiInfo, err := os.Stat(guiBin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd, args, err := resolveGUILaunchCommandWithFlags(
+	testutil.NoError(t, err)
+	cmd, args, err := resolveGUILaunchCommand(
 		"darwin",
 		filepath.Join(tmp, "swarx"),
 		"/tmp/tray.sock",
@@ -1066,9 +1005,7 @@ func TestTrayLaunchCommandAndSetupTrayPlist(t *testing.T) {
 		},
 		nil,
 	)
-	if err != nil {
-		t.Fatalf("resolveGUILaunchCommandWithFlags tray: %v", err)
-	}
+	testutil.NoError(t, err, "resolveGUILaunchCommand tray")
 	if cmd != guiBin || strings.Join(args, "|") != "--tray|--socket|/tmp/tray.sock" {
 		t.Fatalf("unexpected tray launch args: cmd=%q args=%v", cmd, args)
 	}
@@ -1076,13 +1013,9 @@ func TestTrayLaunchCommandAndSetupTrayPlist(t *testing.T) {
 	appBundle := filepath.Join(tmp, "Swarx.app")
 	bundledCLI := filepath.Join(appBundle, "Contents", "MacOS", "swarx")
 	trayBin := filepath.Join(appBundle, "Contents", "Helpers", "Swarx Tray.app", "Contents", "MacOS", "swarx-gui")
-	if err := os.MkdirAll(filepath.Dir(trayBin), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(trayBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	cmd, args, err = resolveGUILaunchCommandWithFlags("darwin", bundledCLI, "/tmp/tray.sock", "", true, os.Stat, nil)
+	testutil.NoError(t, os.MkdirAll(filepath.Dir(trayBin), 0o755))
+	testutil.NoError(t, os.WriteFile(trayBin, []byte("#!/bin/sh\nexit 0\n"), 0o755))
+	cmd, args, err = resolveGUILaunchCommand("darwin", bundledCLI, "/tmp/tray.sock", "", true, os.Stat, nil)
 	if err != nil || cmd != trayBin || strings.Join(args, "|") != "--tray|--socket|/tmp/tray.sock" {
 		t.Fatalf("unexpected bundled tray launch: cmd=%q args=%v err=%v", cmd, args, err)
 	}
@@ -1090,10 +1023,8 @@ func TestTrayLaunchCommandAndSetupTrayPlist(t *testing.T) {
 		t.Fatalf("resolved LaunchAgent executable = %q, want %q", got, trayBin)
 	}
 	appInfo, err := os.Stat(appBundle)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd, args, err = resolveGUILaunchCommandWithFlags("darwin", bundledCLI, "/tmp/tray.sock", "", true, func(path string) (os.FileInfo, error) {
+	testutil.NoError(t, err)
+	cmd, args, err = resolveGUILaunchCommand("darwin", bundledCLI, "/tmp/tray.sock", "", true, func(path string) (os.FileInfo, error) {
 		if path == macOSAppBundlePath {
 			return appInfo, nil
 		}
@@ -1114,9 +1045,7 @@ func TestTrayLaunchCommandAndSetupTrayPlist(t *testing.T) {
 	}
 	plistPath := filepath.Join(plistDir, "io.swarx.tray.plist")
 	rawPlist, err := os.ReadFile(plistPath)
-	if err != nil {
-		t.Fatalf("read generated plist: %v", err)
-	}
+	testutil.NoError(t, err, "read generated plist")
 	if !strings.Contains(string(rawPlist), guiBin) || !strings.Contains(string(rawPlist), "<string>--tray</string>") || !strings.Contains(string(rawPlist), "<key>RunAtLoad</key>") {
 		t.Fatalf("unexpected LaunchAgent plist:\n%s", string(rawPlist))
 	}
@@ -1146,9 +1075,7 @@ func TestPostRoutesOnlyExplicitCLIRecipients(t *testing.T) {
 	sock, cli, repo := startSessionTestDaemon(t)
 	t.Setenv("SWARX_SOCKET", sock)
 	task, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: repo, Title: "CLI routing", LeadAgent: "shell"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	body := "@oai/sky @codex @lead @all"
 	post := func(to ...string) (int, string, string) {
 		return runCLI(t, "", append([]string{"--json", "--no-auto-start", "post", "--task", task.Task.ID, "--body", body}, to...)...)
@@ -1167,9 +1094,7 @@ func TestPostRoutesOnlyExplicitCLIRecipients(t *testing.T) {
 		t.Fatalf("invalid recipient response: %s", out)
 	}
 	board, err := cli.ListBoard(ctx, task.Task.ID, client.ListBoardOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	if board.LatestSeq != 2 || len(board.Posts) != 2 || board.Posts[0].Body != body || len(board.Posts[0].Recipients) != 0 || strings.Join(board.Posts[1].Recipients, ",") != "user,lead" {
 		t.Fatalf("unexpected persisted board: %+v", board)
 	}

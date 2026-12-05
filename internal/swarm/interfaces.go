@@ -21,12 +21,7 @@ import (
 )
 
 // MCPServerConfig describes a stdio MCP server injected into a worker session.
-type MCPServerConfig struct {
-	Name    string            `json:"name"`
-	Command string            `json:"command"`
-	Args    []string          `json:"args,omitempty"`
-	Env     map[string]string `json:"env,omitempty"`
-}
+type MCPServerConfig = protocol.MCPServerConfig
 
 // PermissionPrompt carries trusted, normalized tool parameters extracted by
 // the ACP runtime layer before executing a worker tool call.

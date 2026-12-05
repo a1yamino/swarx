@@ -8,6 +8,7 @@ import (
 
 	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestPostReviewCLIForwardsWorkerIdentityAndEvidence(t *testing.T) {
@@ -20,7 +21,7 @@ func TestPostReviewCLIForwardsWorkerIdentityAndEvidence(t *testing.T) {
 	requests := make(chan received, 2)
 	daemon := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, body []byte) {
 		if r.Method == http.MethodGet && r.URL.Path == protocol.PathHealth {
-			writeJSONResp(w, http.StatusOK, protocol.HealthResponse{AssignmentWorkflowSupported: true, ReviewCheckpointSupported: true})
+			testutil.WriteJSON(w, http.StatusOK, protocol.HealthResponse{AssignmentWorkflowSupported: true, ReviewCheckpointSupported: true})
 			return
 		}
 		if r.Method != http.MethodPost || r.URL.Path != "/v1/tasks/task-1/board" {

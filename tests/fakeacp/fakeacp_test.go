@@ -12,6 +12,7 @@ import (
 
 	"github.com/a1yamino/swarx/internal/acp"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 	"github.com/a1yamino/swarx/tests/fakeacp"
 )
 
@@ -46,9 +47,7 @@ func openInProcess(t *testing.T, cfg fakeacp.Config, spec acp.SessionSpec) (*fak
 		spec.WorkerID = "w-test"
 	}
 	sess, err := driver.Open(context.Background(), spec)
-	if err != nil {
-		t.Fatalf("Open in-process fakeacp: %v", err)
-	}
+	testutil.NoError(t, err, "Open in-process fakeacp")
 	t.Cleanup(func() { _ = sess.Close() })
 	return srv, sess
 }
@@ -64,9 +63,7 @@ func TestScenarioNormalFixAppliesFileEdits(t *testing.T) {
 	}, acp.SessionSpec{Cwd: cwd})
 
 	res, err := sess.Prompt(context.Background(), "fix exporter.go")
-	if err != nil {
-		t.Fatalf("Prompt: %v", err)
-	}
+	testutil.NoError(t, err, "Prompt")
 	if !strings.Contains(res.Text, "FIX_APPLIED") {
 		t.Fatalf("unexpected response: %+v", res)
 	}
@@ -84,17 +81,13 @@ func TestScenarioVerifyFailThenPass(t *testing.T) {
 	}, acp.SessionSpec{})
 
 	r1, err := sess.Prompt(context.Background(), "verify sha=aaa")
-	if err != nil {
-		t.Fatalf("turn 1: %v", err)
-	}
+	testutil.NoError(t, err, "turn 1")
 	if !strings.Contains(r1.Text, "VERIFY_FAIL") || !strings.Contains(r1.Text, "@fixer") {
 		t.Fatalf("expected turn 1 verify failure with @fixer wakeup, got %q", r1.Text)
 	}
 
 	r2, err := sess.Prompt(context.Background(), "verify sha=bbb")
-	if err != nil {
-		t.Fatalf("turn 2: %v", err)
-	}
+	testutil.NoError(t, err, "turn 2")
 	if !strings.Contains(r2.Text, "VERIFY_PASS") {
 		t.Fatalf("expected turn 2 verify pass, got %q", r2.Text)
 	}
@@ -133,17 +126,13 @@ func TestScenarioClarificationRoundTrip(t *testing.T) {
 	}, acp.SessionSpec{})
 
 	r1, err := sess.Prompt(context.Background(), "fix empty orders")
-	if err != nil {
-		t.Fatalf("turn 1: %v", err)
-	}
+	testutil.NoError(t, err, "turn 1")
 	if !strings.Contains(r1.Text, "@lead CLARIFICATION_REQUESTED") || !strings.Contains(r1.Text, "Keep header only on empty orders?") {
 		t.Fatalf("expected clarification prompt, got %q", r1.Text)
 	}
 
 	r2, err := sess.Prompt(context.Background(), "Yes, emit only header row.")
-	if err != nil {
-		t.Fatalf("turn 2: %v", err)
-	}
+	testutil.NoError(t, err, "turn 2")
 	if !strings.Contains(r2.Text, "CLARIFICATION_RESOLVED") || !strings.Contains(r2.Text, "emit only header row") {
 		t.Fatalf("expected clarification resolved with lead reply, got %q", r2.Text)
 	}
@@ -186,9 +175,7 @@ func TestScenarioSilentStallCancelledCleanly(t *testing.T) {
 	case <-time.After(80 * time.Millisecond):
 	}
 
-	if err := sess.Cancel(context.Background()); err != nil {
-		t.Fatalf("Cancel: %v", err)
-	}
+	testutil.NoError(t, sess.Cancel(context.Background()), "Cancel")
 
 	select {
 	case res := <-done:
@@ -213,12 +200,8 @@ func TestStdioSpawnableCrossProcessSessionLoadAndScript(t *testing.T) {
 		Scenario:  fakeacp.ScenarioNormalFix,
 		StateFile: stateFile,
 	})
-	if err != nil {
-		t.Fatalf("marshal config: %v", err)
-	}
-	if err := os.WriteFile(cfgPath, cfgBytes, 0o644); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
+	testutil.NoError(t, err, "marshal config")
+	testutil.NoError(t, os.WriteFile(cfgPath, cfgBytes, 0o644), "write config")
 
 	driver := acp.NewACPDriver(acp.NewCustomAdapter(acp.CustomAdapterConfig{
 		Name:            "fakeacp-stdio",
@@ -234,17 +217,13 @@ func TestStdioSpawnableCrossProcessSessionLoadAndScript(t *testing.T) {
 		Model:    "gemini-flash",
 		Thinking: "high",
 	})
-	if err != nil {
-		t.Fatalf("Process 1 Open: %v", err)
-	}
+	testutil.NoError(t, err, "Process 1 Open")
 	nativeSID := sess1.NativeSessionID()
 	if _, err := sess1.Prompt(ctx, "STDIO_TOKEN_9942"); err != nil {
 		_ = sess1.Close()
 		t.Fatalf("Process 1 Prompt: %v", err)
 	}
-	if err := sess1.Close(); err != nil {
-		t.Fatalf("Process 1 Close: %v", err)
-	}
+	testutil.NoError(t, sess1.Close(), "Process 1 Close")
 	<-sess1.Done()
 
 	// OS Process 2: brand new subprocess resumes via ACP `session/load` from stateFile!
@@ -253,15 +232,11 @@ func TestStdioSpawnableCrossProcessSessionLoadAndScript(t *testing.T) {
 		Cwd:             cwd,
 		ResumeSessionID: nativeSID,
 	})
-	if err != nil {
-		t.Fatalf("Process 2 Open (session/load): %v", err)
-	}
+	testutil.NoError(t, err, "Process 2 Open (session/load)")
 	defer sess2.Close()
 
 	res, err := sess2.Prompt(ctx, "recall saved token")
-	if err != nil {
-		t.Fatalf("Process 2 Prompt: %v", err)
-	}
+	testutil.NoError(t, err, "Process 2 Prompt")
 	if !strings.Contains(res.Text, "STDIO_TOKEN_9942") {
 		t.Fatalf("expected Process 2 to recall token from Process 1, got %q", res.Text)
 	}
@@ -306,17 +281,13 @@ func TestStdioSpawnablePermissionBlockAndConcurrentWorker(t *testing.T) {
 			}
 		},
 	})
-	if err != nil {
-		t.Fatalf("Open fake-perm: %v", err)
-	}
+	testutil.NoError(t, err, "Open fake-perm")
 
 	sessFast, err := pool.Open(ctx, "fake-fast", acp.SessionSpec{
 		WorkerID: "w-fast",
 		Cwd:      cwd,
 	})
-	if err != nil {
-		t.Fatalf("Open fake-fast: %v", err)
-	}
+	testutil.NoError(t, err, "Open fake-fast")
 
 	donePerm := make(chan acp.PromptResult, 1)
 	go func() {
@@ -371,12 +342,8 @@ func TestStdioSpawnableScriptScenario(t *testing.T) {
 			},
 		},
 	})
-	if err != nil {
-		t.Fatalf("marshal script config: %v", err)
-	}
-	if err := os.WriteFile(cfgPath, cfgBytes, 0o644); err != nil {
-		t.Fatalf("write script config: %v", err)
-	}
+	testutil.NoError(t, err, "marshal script config")
+	testutil.NoError(t, os.WriteFile(cfgPath, cfgBytes, 0o644), "write script config")
 
 	var thoughts []string
 	driver := acp.NewACPDriver(acp.NewCustomAdapter(acp.CustomAdapterConfig{
@@ -394,9 +361,7 @@ func TestStdioSpawnableScriptScenario(t *testing.T) {
 			}
 		},
 	})
-	if err != nil {
-		t.Fatalf("Open script: %v", err)
-	}
+	testutil.NoError(t, err, "Open script")
 	defer sess.Close()
 
 	r1, err := sess.Prompt(ctx, "first-prompt")

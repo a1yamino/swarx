@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestInstallUpdateAndUninstallPreserveExistingHooks(t *testing.T) {
@@ -16,15 +17,11 @@ func TestInstallUpdateAndUninstallPreserveExistingHooks(t *testing.T) {
 	bin1 := filepath.Join(t.TempDir(), "swarx-v1")
 	bin2 := filepath.Join(t.TempDir(), "swarx-v2")
 	for _, b := range []string{bin1, bin2} {
-		if err := os.WriteFile(b, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, os.WriteFile(b, []byte("#!/bin/sh\nexit 0\n"), 0o755))
 	}
 
 	codexDir := filepath.Join(home, ".codex")
-	if err := os.MkdirAll(codexDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.MkdirAll(codexDir, 0o755))
 	hooksPath := filepath.Join(codexDir, "hooks.json")
 	original := `{
   "customTopLevel": true,
@@ -46,9 +43,7 @@ func TestInstallUpdateAndUninstallPreserveExistingHooks(t *testing.T) {
   }
 }
 `
-	if err := os.WriteFile(hooksPath, []byte(original), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(hooksPath, []byte(original), 0o600))
 
 	opts := Options{
 		BinaryPath: bin1,
@@ -59,17 +54,13 @@ func TestInstallUpdateAndUninstallPreserveExistingHooks(t *testing.T) {
 
 	// 1. Install appends Swarx hook without touching existing hooks or top-level keys.
 	res, err := Install(opts, "codex")
-	if err != nil {
-		t.Fatalf("Install(codex): %v", err)
-	}
+	testutil.NoError(t, err, "Install(codex)")
 	if len(res) != 1 || res[0].Action != "installed" || res[0].ConfigPath != hooksPath {
 		t.Fatalf("unexpected install result: %+v", res)
 	}
 
 	doc, err := readJSONObject(hooksPath)
-	if err != nil {
-		t.Fatalf("readJSONObject: %v", err)
-	}
+	testutil.NoError(t, err, "readJSONObject")
 	if doc["customTopLevel"] != true {
 		t.Fatalf("unrelated top-level key was lost: %+v", doc)
 	}
@@ -105,9 +96,7 @@ func TestInstallUpdateAndUninstallPreserveExistingHooks(t *testing.T) {
 		t.Fatalf("expected removed on uninstall, got %+v (%v)", unres, err)
 	}
 	docAfter, err := readJSONObject(hooksPath)
-	if err != nil {
-		t.Fatalf("readJSONObject after uninstall: %v", err)
-	}
+	testutil.NoError(t, err, "readJSONObject after uninstall")
 	ssAfter := docAfter["hooks"].(map[string]any)["SessionStart"].([]any)
 	if len(ssAfter) != 2 {
 		t.Fatalf("expected 2 original SessionStart groups preserved after uninstall, got %d", len(ssAfter))
@@ -130,18 +119,12 @@ func TestInstallUpdateAndUninstallPreserveExistingHooks(t *testing.T) {
 func TestEnsureDetectedOnceOnlyTouchesInstalledAndExistingConfigDirs(t *testing.T) {
 	home := t.TempDir()
 	bin := filepath.Join(t.TempDir(), "swarx")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\nexit 0\n"), 0o755))
 
 	// Only ~/.claude exists; ~/.codex does NOT exist even though codex is in PATH.
 	claudeDir := filepath.Join(home, ".claude")
-	if err := os.MkdirAll(claudeDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(claudeDir, "settings.json"), []byte(`{"theme":"dark"}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.MkdirAll(claudeDir, 0o755))
+	testutil.NoError(t, os.WriteFile(filepath.Join(claudeDir, "settings.json"), []byte(`{"theme":"dark"}`), 0o644))
 
 	opts := Options{
 		BinaryPath: bin,
@@ -156,9 +139,7 @@ func TestEnsureDetectedOnceOnlyTouchesInstalledAndExistingConfigDirs(t *testing.
 	}
 
 	res, err := EnsureDetectedOnce(opts)
-	if err != nil {
-		t.Fatalf("EnsureDetectedOnce: %v", err)
-	}
+	testutil.NoError(t, err, "EnsureDetectedOnce")
 	if len(res) != 1 || res[0].Provider != "claude" || res[0].Action != "installed" {
 		t.Fatalf("expected only claude installed, got %+v", res)
 	}
@@ -168,9 +149,7 @@ func TestEnsureDetectedOnceOnlyTouchesInstalledAndExistingConfigDirs(t *testing.
 
 	// Verify existing claude settings key ("theme") is preserved.
 	raw, err := os.ReadFile(filepath.Join(claudeDir, "settings.json"))
-	if err != nil {
-		t.Fatalf("ReadFile settings.json: %v", err)
-	}
+	testutil.NoError(t, err, "ReadFile settings.json")
 	var doc map[string]any
 	if err := json.Unmarshal(raw, &doc); err != nil || doc["theme"] != "dark" {
 		t.Fatalf("expected claude settings.json theme preserved, got %s (%v)", string(raw), err)

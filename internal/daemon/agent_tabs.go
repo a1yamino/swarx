@@ -33,42 +33,7 @@ func (s *Server) handleAgentTabs(w http.ResponseWriter, r *http.Request) {
 			}
 			writeJSON(w, http.StatusOK, protocol.ListAgentTabsResponse{Tabs: tabs})
 		case http.MethodPost:
-			var req protocol.CreateAgentTabRequest
-			if err := decodeJSONBody(r, &req, false); err != nil {
-				writeError(w, err)
-				return
-			}
-			wsPath := strings.TrimSpace(req.WorkspacePath)
-			if wsPath == "" {
-				wsPath = strings.TrimSpace(req.Cwd)
-			}
-			if wsPath == "" {
-				writeError(w, protocol.NewError(protocol.ErrInvalidArgument, "workspace_path or cwd is required"))
-				return
-			}
-			ws, err := s.store.EnsureWorkspace(r.Context(), wsPath)
-			if err != nil {
-				writeError(w, err)
-				return
-			}
-			tab, err := s.store.CreateAgentTab(r.Context(), protocol.AgentTab{
-				WorkspaceID:       ws.ID,
-				Title:             req.Title,
-				Provider:          req.Provider,
-				Cwd:               req.Cwd,
-				PTYSessionID:      req.PTYSessionID,
-				ExternalSessionID: req.ExternalSessionID,
-				ResumeArgv:        req.ResumeArgv,
-				ActiveTaskID:      req.ActiveTaskID,
-				Pinned:            req.Pinned,
-			})
-			if err != nil {
-				writeError(w, err)
-				return
-			}
-			s.coord.Events().PublishStream(protocol.StreamTabUpdated, tab.ActiveTaskID, tab)
-			s.coord.Events().PublishStream(protocol.StreamTaskListUpdated, "", nil)
-			writeJSON(w, http.StatusCreated, tab)
+			serveJSON(w, r, http.StatusCreated, false, s.createAgentTab)
 		default:
 			writeMethodNotAllowed(w, http.MethodGet, http.MethodPost)
 		}
@@ -99,24 +64,7 @@ func (s *Server) handleAgentTabs(w http.ResponseWriter, r *http.Request) {
 			s.withRecoveryError(&tab)
 			writeJSON(w, http.StatusOK, tab)
 		case http.MethodPatch:
-			var req protocol.UpdateAgentTabRequest
-			if err := decodeJSONBody(r, &req, false); err != nil {
-				writeError(w, err)
-				return
-			}
-			s.ptyLifecycle.Lock()
-			defer s.ptyLifecycle.Unlock()
-			tab, err := s.store.UpdateAgentTab(r.Context(), tabID, req)
-			if err != nil {
-				writeError(w, err)
-				return
-			}
-			if req.PTYSessionID != nil || (req.KeepAfterLoss != nil && *req.KeepAfterLoss && tab.TerminalStatus == protocol.PTYLost) {
-				s.queueTerminalRecovery(tab.ID)
-			}
-			s.withRecoveryError(&tab)
-			s.coord.Events().PublishStream(protocol.StreamTabUpdated, tab.ActiveTaskID, tab)
-			writeJSON(w, http.StatusOK, tab)
+			serveTaskJSON(w, r, http.StatusOK, tabID, false, s.patchAgentTab)
 		case http.MethodDelete:
 			s.ptyLifecycle.Lock()
 			defer s.ptyLifecycle.Unlock()
@@ -131,13 +79,13 @@ func (s *Server) handleAgentTabs(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			for _, meta := range sessions {
-				if (meta.TabID == tab.ID || meta.ID == tab.PTYSessionID) && s.terminalBlocksDeletion(r.Context(), host, meta) {
+				if terminalBelongsToTab(meta, tab) && s.terminalBlocksDeletion(r.Context(), host, meta) {
 					writeError(w, protocol.NewError(protocol.ErrConflict, "终端有正在运行的程序，请先选择“结束终端”再移除标签"))
 					return
 				}
 			}
 			for _, meta := range sessions {
-				if meta.Status == protocol.PTYRunning && (meta.TabID == tab.ID || meta.ID == tab.PTYSessionID) {
+				if meta.Status == protocol.PTYRunning && terminalBelongsToTab(meta, tab) {
 					if err := s.endTerminal(r.Context(), meta.ID); err != nil {
 						writeError(w, err)
 						return
@@ -200,31 +148,77 @@ func (s *Server) handleAgentTabs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if action == "session" {
-		if r.Method != http.MethodPost {
-			writeMethodNotAllowed(w, http.MethodPost)
-			return
+		if requireMethod(w, r, http.MethodPost) {
+			serveTaskJSON(w, r, http.StatusOK, tabID, false, s.bindAgentTabSession)
 		}
-		var req protocol.BindTabSessionRequest
-		if err := decodeJSONBody(r, &req, false); err != nil {
-			writeError(w, err)
-			return
-		}
-		s.ptyLifecycle.Lock()
-		defer s.ptyLifecycle.Unlock()
-		tab, unbound, err := s.store.UpdateAgentTabSession(r.Context(), tabID, req)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		if unbound && tab.PTYSessionID != "" {
-			s.syncTabPTYTask(r.Context(), tab.PTYSessionID, "")
-		}
-		s.coord.Events().PublishStream(protocol.StreamTabUpdated, tab.ActiveTaskID, tab)
-		writeJSON(w, http.StatusOK, tab)
 		return
 	}
 
 	http.NotFound(w, r)
+}
+
+func (s *Server) createAgentTab(ctx context.Context, req protocol.CreateAgentTabRequest) (protocol.AgentTab, error) {
+	wsPath := strings.TrimSpace(req.WorkspacePath)
+	if wsPath == "" {
+		wsPath = strings.TrimSpace(req.Cwd)
+	}
+	if wsPath == "" {
+		return protocol.AgentTab{}, protocol.NewError(protocol.ErrInvalidArgument, "workspace_path or cwd is required")
+	}
+	ws, err := s.store.EnsureWorkspace(ctx, wsPath)
+	if err != nil {
+		return protocol.AgentTab{}, err
+	}
+	tab, err := s.store.CreateAgentTab(ctx, protocol.AgentTab{
+		WorkspaceID:       ws.ID,
+		Title:             req.Title,
+		Provider:          req.Provider,
+		Cwd:               req.Cwd,
+		PTYSessionID:      req.PTYSessionID,
+		ExternalSessionID: req.ExternalSessionID,
+		ResumeArgv:        req.ResumeArgv,
+		ActiveTaskID:      req.ActiveTaskID,
+		Pinned:            req.Pinned,
+	})
+	if err != nil {
+		return protocol.AgentTab{}, err
+	}
+	s.coord.Events().PublishStream(protocol.StreamTabUpdated, tab.ActiveTaskID, tab)
+	s.coord.Events().PublishStream(protocol.StreamTaskListUpdated, "", nil)
+	return tab, nil
+}
+
+func (s *Server) patchAgentTab(ctx context.Context, tabID string, req protocol.UpdateAgentTabRequest) (protocol.AgentTab, error) {
+	s.ptyLifecycle.Lock()
+	defer s.ptyLifecycle.Unlock()
+	tab, err := s.store.UpdateAgentTab(ctx, tabID, req)
+	if err != nil {
+		return protocol.AgentTab{}, err
+	}
+	if req.PTYSessionID != nil || (req.KeepAfterLoss != nil && *req.KeepAfterLoss && tab.TerminalStatus == protocol.PTYLost) {
+		s.queueTerminalRecovery(tab.ID)
+	}
+	s.withRecoveryError(&tab)
+	s.coord.Events().PublishStream(protocol.StreamTabUpdated, tab.ActiveTaskID, tab)
+	return tab, nil
+}
+
+func (s *Server) bindAgentTabSession(ctx context.Context, tabID string, req protocol.BindTabSessionRequest) (protocol.AgentTab, error) {
+	s.ptyLifecycle.Lock()
+	defer s.ptyLifecycle.Unlock()
+	tab, unbound, err := s.store.UpdateAgentTabSession(ctx, tabID, req)
+	if err != nil {
+		return protocol.AgentTab{}, err
+	}
+	if unbound && tab.PTYSessionID != "" {
+		s.syncTabPTYTask(ctx, tab.PTYSessionID, "")
+	}
+	s.coord.Events().PublishStream(protocol.StreamTabUpdated, tab.ActiveTaskID, tab)
+	return tab, nil
+}
+
+func terminalBelongsToTab(meta protocol.PTYSession, tab protocol.AgentTab) bool {
+	return meta.TabID == tab.ID || meta.ID == tab.PTYSessionID
 }
 
 func (s *Server) syncTabPTYTask(ctx context.Context, ptyID, taskID string) {
@@ -255,22 +249,18 @@ func (s *Server) bindTaskToCallerTab(ctx context.Context, r *http.Request, expli
 			ptyID = strings.TrimSpace(strings.TrimPrefix(src, "pty:"))
 		}
 	}
-	var (
-		tab protocol.AgentTab
-		err error
-	)
-	if tabID != "" {
-		tab, err = s.store.BindAgentTabTask(ctx, tabID, taskID)
-	} else if ptyID != "" {
-		if found, ferr := s.store.GetAgentTabByPTYSession(ctx, ptyID); ferr == nil {
-			tab, err = s.store.BindAgentTabTask(ctx, found.ID, taskID)
-		} else {
+	if tabID == "" {
+		if ptyID == "" {
+			return
+		}
+		found, err := s.store.GetAgentTabByPTYSession(ctx, ptyID)
+		if err != nil {
 			s.syncTabPTYTask(ctx, ptyID, taskID)
 			return
 		}
-	} else {
-		return
+		tabID = found.ID
 	}
+	tab, err := s.store.BindAgentTabTask(ctx, tabID, taskID)
 	if err == nil {
 		if ptyID == "" {
 			ptyID = tab.PTYSessionID

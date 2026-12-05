@@ -7,32 +7,25 @@ import (
 
 	"github.com/a1yamino/swarx/internal/protocol"
 	"github.com/a1yamino/swarx/internal/store"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestClarificationInboxKeepsUnansweredQuestionsAcrossRestart(t *testing.T) {
 	ctx := context.Background()
 	coord, repoDir, _ := newTestCoordinator(t, nil, nil, -1)
-	created, err := coord.CreateTask(ctx, protocol.CreateTaskRequest{
+	created := mustCreateTask(t, ctx, coord, protocol.CreateTaskRequest{
 		WorkspacePath: repoDir, Title: "Export", Goal: "Agree on CSV output", LeadAgent: protocol.AgentAntigravity,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	taskID := created.Task.ID
 	addWorker := func(name string) protocol.Worker {
 		t.Helper()
-		result, err := coord.SpawnWorker(ctx, taskID, protocol.SpawnWorkerRequest{Name: name, ProfileID: "self"})
-		if err != nil {
-			t.Fatal(err)
-		}
+		result := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{Name: name, ProfileID: "self"})
 		return result.Worker
 	}
 	ask := func(worker protocol.Worker, question string) int64 {
 		t.Helper()
 		result, err := coord.AskLead(ctx, taskID, protocol.AskLeadRequest{WorkerID: worker.ID, Question: question})
-		if err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, err)
 		return result.Post.Seq
 	}
 	writer := addWorker("writer")
@@ -44,12 +37,9 @@ func TestClarificationInboxKeepsUnansweredQuestionsAcrossRestart(t *testing.T) {
 	encoding := ask(writer, "What encoding should the export use?")
 	formats := ask(reviewer, "Which date format should the tests expect?")
 	timezone := ask(reviewer, "Which timezone should the tests expect?")
-	ordinary, err := coord.PostMessage(ctx, taskID, protocol.PostMessageRequest{
+	ordinary := mustPostMessage(t, ctx, coord, taskID, protocol.PostMessageRequest{
 		AuthorID: writer.Name, Body: "Sample data is ready.", Recipients: []string{protocol.MemberLead},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 	// Before sequence references were provided, replies could identify just
 	// their recipient. Such a reply resolves that worker's most recent question.
 	if _, err := coord.Store().AppendBoardPost(ctx, protocol.BoardPost{
@@ -77,22 +67,14 @@ func TestClarificationInboxKeepsUnansweredQuestionsAcrossRestart(t *testing.T) {
 	}
 
 	st, err := store.Open(ctx, coord.Store().Path())
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	defer st.Close()
-	if err := coord.Close(); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, coord.Close())
 	reopened, err := New(Config{Store: st, MonitorInterval: -1})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	defer reopened.Close()
 	inbox, err := reopened.Inbox(ctx, taskID, protocol.MemberLead)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	var pending []int64
 	for _, post := range inbox.PendingClarifications {
 		pending = append(pending, post.Seq)

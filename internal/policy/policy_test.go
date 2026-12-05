@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestOptionABaselineFilesAndSymlinkEscape(t *testing.T) {
@@ -31,28 +32,18 @@ func TestOptionABaselineFilesAndSymlinkEscape(t *testing.T) {
 	// Create symlinks inside workspace that try to escape:
 	// 1) Symlink to an existing outside directory (writing a NON-EXISTENT leaf file!)
 	escapeDirLink := filepath.Join(ws, "escape_dir")
-	if err := os.Symlink(outside, escapeDirLink); err != nil {
-		t.Fatalf("symlink escape_dir: %v", err)
-	}
+	testutil.NoError(t, os.Symlink(outside, escapeDirLink), "symlink escape_dir")
 	// 2) Symlink to ~/.ssh directory (reading/writing a non-existent leaf file!)
 	sshLink := filepath.Join(ws, "ssh_escape")
-	if err := os.Symlink(filepath.Join(fakeHome, ".ssh"), sshLink); err != nil {
-		t.Fatalf("symlink ssh_escape: %v", err)
-	}
+	testutil.NoError(t, os.Symlink(filepath.Join(fakeHome, ".ssh"), sshLink), "symlink ssh_escape")
 	// 3) Dangling symlink pointing directly to a non-existent file inside ~/.aws!
 	danglingAWS := filepath.Join(ws, "dangling_aws")
-	if err := os.Symlink(filepath.Join(fakeHome, ".aws", "new_credentials"), danglingAWS); err != nil {
-		t.Fatalf("symlink dangling_aws: %v", err)
-	}
+	testutil.NoError(t, os.Symlink(filepath.Join(fakeHome, ".aws", "new_credentials"), danglingAWS), "symlink dangling_aws")
 	// 4) Symlink loop inside workspace -> must be denied!
 	loopA := filepath.Join(ws, "loop_a")
 	loopB := filepath.Join(ws, "loop_b")
-	if err := os.Symlink(loopB, loopA); err != nil {
-		t.Fatalf("symlink loop_a: %v", err)
-	}
-	if err := os.Symlink(loopA, loopB); err != nil {
-		t.Fatalf("symlink loop_b: %v", err)
-	}
+	testutil.NoError(t, os.Symlink(loopB, loopA), "symlink loop_a")
+	testutil.NoError(t, os.Symlink(loopA, loopB), "symlink loop_b")
 
 	eng := NewDefault(fakeHome)
 
@@ -277,21 +268,15 @@ rules:
     verdict: allow
     reason: "repo allows local test runner"
 `
-	if err := os.WriteFile(globalPath, []byte(globalYAML), 0o644); err != nil {
-		t.Fatalf("write global policy: %v", err)
-	}
-	if err := os.WriteFile(repoPath, []byte(repoYAML), 0o644); err != nil {
-		t.Fatalf("write repo policy: %v", err)
-	}
+	testutil.NoError(t, os.WriteFile(globalPath, []byte(globalYAML), 0o644), "write global policy")
+	testutil.NoError(t, os.WriteFile(repoPath, []byte(repoYAML), 0o644), "write repo policy")
 
 	eng, err := Load(LoadOptions{
 		GlobalPath: globalPath,
 		RepoRoot:   ws,
 		HomeDir:    fakeHome,
 	})
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
+	testutil.NoError(t, err, "Load")
 
 	// Repo rule overrides global rule for `docker compose`.
 	evDocker := eng.Evaluate(Request{
@@ -464,20 +449,12 @@ func TestSecurityBypassRegressions(t *testing.T) {
 	// ws/dir_link -> /outside/sub, /outside/sub/rel_link -> ../nonexistent_secret
 	// Must resolve to /outside/nonexistent_secret (NOT ws/nonexistent_secret!).
 	dirLink := filepath.Join(ws, "dir_link")
-	if err := os.Symlink(outsideSub, dirLink); err != nil {
-		t.Fatalf("symlink dir_link: %v", err)
-	}
-	if err := os.Symlink("../nonexistent_secret", filepath.Join(outsideSub, "rel_link")); err != nil {
-		t.Fatalf("symlink rel_link: %v", err)
-	}
+	testutil.NoError(t, os.Symlink(outsideSub, dirLink), "symlink dir_link")
+	testutil.NoError(t, os.Symlink("../nonexistent_secret", filepath.Join(outsideSub, "rel_link")), "symlink rel_link")
 	// And dangling relative symlink inside symlinked dir escaping into ~/.ssh!
 	relToSSH, err := filepath.Rel(outsideSub, filepath.Join(fakeHome, ".ssh", "authorized_keys"))
-	if err != nil {
-		t.Fatalf("rel to ssh: %v", err)
-	}
-	if err := os.Symlink(relToSSH, filepath.Join(outsideSub, "rel_ssh")); err != nil {
-		t.Fatalf("symlink rel_ssh: %v", err)
-	}
+	testutil.NoError(t, err, "rel to ssh")
+	testutil.NoError(t, os.Symlink(relToSSH, filepath.Join(outsideSub, "rel_ssh")), "symlink rel_ssh")
 
 	// Symlink loop inside workspace for command-arg regression (`cat loop_a`).
 	loopA := filepath.Join(ws, "loop_a")
@@ -501,9 +478,7 @@ rules:
 		RepoRoot:      ws,
 		HomeDir:       fakeHome,
 	})
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
+	testutil.NoError(t, err, "Load")
 
 	// Regression 1: Hard deny must NEVER be masked by an earlier VerdictAsk redirect or git -C!
 	hardDenyUnderAlwaysAllow := []string{
@@ -626,9 +601,7 @@ func TestPolicyDefaultsPrecedenceAndValidation(t *testing.T) {
 
 	// 1. Missing configs -> baseline manual / false.
 	engBase, err := Load(LoadOptions{GlobalPath: globalPath, RepoRoot: ws, HomeDir: fakeHome})
-	if err != nil {
-		t.Fatalf("Load baseline: %v", err)
-	}
+	testutil.NoError(t, err, "Load baseline")
 	defs := engBase.EffectiveDefaults()
 	if defs.ApprovalMode != protocol.ApprovalManual || defs.ApprovalModeSource != "baseline" ||
 		defs.AllowLeadMerge || defs.AllowLeadMergeSource != "baseline" {
@@ -637,16 +610,10 @@ func TestPolicyDefaultsPrecedenceAndValidation(t *testing.T) {
 
 	// 2. Global sets lead_delegated + true; repo overrides approval mode back to manual
 	// while inheriting global default_allow_lead_merge.
-	if err := os.WriteFile(globalPath, []byte("default_approval_mode: lead_delegated\ndefault_allow_lead_merge: true\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(repoPath, []byte("default_approval_mode: manual\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(globalPath, []byte("default_approval_mode: lead_delegated\ndefault_allow_lead_merge: true\n"), 0o644))
+	testutil.NoError(t, os.WriteFile(repoPath, []byte("default_approval_mode: manual\n"), 0o644))
 	engMerged, err := Load(LoadOptions{GlobalPath: globalPath, RepoRoot: ws, HomeDir: fakeHome})
-	if err != nil {
-		t.Fatalf("Load merged: %v", err)
-	}
+	testutil.NoError(t, err, "Load merged")
 	defs = engMerged.EffectiveDefaults()
 	if defs.ApprovalMode != protocol.ApprovalManual || defs.ApprovalModeSource != "repo" {
 		t.Fatalf("expected repo manual override, got %+v", defs)
@@ -656,13 +623,9 @@ func TestPolicyDefaultsPrecedenceAndValidation(t *testing.T) {
 	}
 
 	// 3. Repo explicit false overrides global true (L1/L3).
-	if err := os.WriteFile(repoPath, []byte("default_approval_mode: lead_delegated\ndefault_allow_lead_merge: false\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(repoPath, []byte("default_approval_mode: lead_delegated\ndefault_allow_lead_merge: false\n"), 0o644))
 	engRepoFalse, err := Load(LoadOptions{GlobalPath: globalPath, RepoRoot: ws, HomeDir: fakeHome})
-	if err != nil {
-		t.Fatalf("Load repo false: %v", err)
-	}
+	testutil.NoError(t, err, "Load repo false")
 	defs = engRepoFalse.EffectiveDefaults()
 	if defs.ApprovalMode != protocol.ApprovalLeadDelegated || defs.ApprovalModeSource != "repo" ||
 		defs.AllowLeadMerge || defs.AllowLeadMergeSource != "repo" {
@@ -670,7 +633,7 @@ func TestPolicyDefaultsPrecedenceAndValidation(t *testing.T) {
 	}
 
 	// 4. Hard redlines (`git push --force` and explicit non_delegable rules) remain blocked even under default always_allow/lead_delegated.
-	if err := os.WriteFile(repoPath, []byte(`default_approval_mode: always_allow
+	testutil.NoError(t, os.WriteFile(repoPath, []byte(`default_approval_mode: always_allow
 default_allow_lead_merge: false
 rules:
   - id: ask-make-deploy
@@ -679,13 +642,9 @@ rules:
     verdict: ask
     non_delegable: true
     reason: "deploy requires human confirmation"
-`), 0o644); err != nil {
-		t.Fatal(err)
-	}
+`), 0o644))
 	engRedline, err := Load(LoadOptions{GlobalPath: globalPath, RepoRoot: ws, HomeDir: fakeHome})
-	if err != nil {
-		t.Fatalf("Load redline: %v", err)
-	}
+	testutil.NoError(t, err, "Load redline")
 	defs = engRedline.EffectiveDefaults()
 	evForcePush := engRedline.EvaluateWithMode(Request{
 		ToolName:      "shell",
@@ -712,9 +671,7 @@ rules:
 	}
 
 	// 5. Invalid default_approval_mode must fail fast (L1).
-	if err := os.WriteFile(repoPath, []byte("default_approval_mode: auto_godmode\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(repoPath, []byte("default_approval_mode: auto_godmode\n"), 0o644))
 	if _, err := Load(LoadOptions{GlobalPath: globalPath, RepoRoot: ws, HomeDir: fakeHome}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
 		t.Fatalf("expected ErrInvalidArgument for invalid default_approval_mode, got %v", err)
 	}
@@ -745,17 +702,11 @@ func TestBroadMCPAllowCannotBypassForbiddenWorkerToolsAndRecordsRuleSource(t *te
     tool: mcp.repo.read
     verdict: allow
 `
-	if err := os.WriteFile(globalPath, []byte(globalYAML), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(repoPath, []byte(repoYAML), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(globalPath, []byte(globalYAML), 0o644))
+	testutil.NoError(t, os.WriteFile(repoPath, []byte(repoYAML), 0o644))
 
 	eng, err := Load(LoadOptions{GlobalPath: globalPath, RepoRoot: ws, HomeDir: fakeHome})
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
+	testutil.NoError(t, err, "Load")
 
 	for _, forbidden := range []string{"mcp.swarx.swarm_spawn", "mcp_swarx_swarm_complete", "swarm_create_task"} {
 		ev := eng.EvaluateWithMode(Request{
@@ -802,9 +753,7 @@ func TestDoubleUnderscoreMCPWorkerPolicy(t *testing.T) {
 		RepoRoot:   tmp,
 		HomeDir:    tmp,
 	})
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
+	testutil.NoError(t, err, "Load")
 
 	evAllow := eng.EvaluateWithMode(Request{
 		ToolName: "mcp__swarx__worker_post",

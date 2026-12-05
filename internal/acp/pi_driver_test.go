@@ -1,11 +1,9 @@
 package acp_test
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,291 +13,81 @@ import (
 
 	"github.com/a1yamino/swarx/internal/acp"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
+	"github.com/a1yamino/swarx/tests/fakepi"
 )
 
-type fakePiBehavior struct {
-	omitBridgeReady  bool
-	wrongBridgeNonce bool
-	clampThinkingTo  string
-	overrideModelID  string
-	overrideProvider string
-	initProvider     string
-	initModelID      string
-	initThinking     string
-	initMessageCount int
-	sessionFile      string
-	sessionID        string
-	onPrompt         func(msg string, send func(any), recvUI func() map[string]any)
-}
-
-func startFakePiServer(t *testing.T, beh fakePiBehavior) (acp.TransportFactory, func() []string) {
+func startFakePiServer(t *testing.T, config fakepi.Config) (acp.TransportFactory, func() []string) {
 	t.Helper()
+	state := &config.InitialState
+	if state.Model.Provider == "" {
+		state.Model.Provider = "ollama"
+	}
+	if state.Model.ID == "" {
+		state.Model.ID = "default-a"
+	}
+	state.Model.Name, state.Model.Reasoning = state.Model.Provider+"/"+state.Model.ID, true
+	if state.Thinking == "" {
+		state.Thinking = "medium"
+	}
+	if state.SessionID == "" {
+		state.SessionID = "pi-sess-1"
+	}
+	if state.MessageCount == nil {
+		state.MessageCount = new(int)
+	}
+	config.Models = []fakepi.Model{
+		{Provider: "ollama", ID: "default-a", Name: "Default A", Reasoning: true},
+		{Provider: "ollama", ID: "eriktonon/qwen3.8:9b", Name: "Slash Model", Reasoning: true},
+		{Provider: "dspool", ID: "deepseek-flash", Name: "DeepSeek Flash", Reasoning: true},
+		{Provider: "deepseek", ID: "deepseek-flash", Name: "Direct DeepSeek Flash", Reasoning: true,
+			ThinkingLevelMap: map[string]any{"low": "low", "high": "high", "max": "max", "minimal": nil, "medium": nil}},
+	}
+	config.Levels = func(model fakepi.Model) []string {
+		if model.Provider == "deepseek" && model.ID == "deepseek-flash" {
+			return []string{"off", "low", "high", "max"}
+		}
+		return []string{"off", "minimal", "low", "medium", "high"}
+	}
 	var mu sync.Mutex
 	var commands []string
-
-	factory := func(ctx context.Context, spec acp.SessionSpec) (acp.Transport, error) {
-		clientRead, serverWrite := io.Pipe()
-		serverRead, clientWrite := io.Pipe()
-		tr := &pipeTransport{
-			stdin:  clientWrite,
-			stdout: clientRead,
-			closeFn: func() error {
-				_ = clientWrite.Close()
-				_ = serverWrite.Close()
-				return nil
-			},
-		}
-
-		// Read bridge nonce from prepared bridge config if present.
-		var bridgeNonce string
-		if cfgPath := spec.Env["SWARX_PI_BRIDGE_CONFIG"]; cfgPath != "" {
-			if raw, err := os.ReadFile(cfgPath); err == nil {
-				var cfg struct {
-					Nonce string `json:"nonce"`
-				}
-				_ = json.Unmarshal(raw, &cfg)
-				bridgeNonce = cfg.Nonce
-			}
-		}
-
-		var writeMu sync.Mutex
-		send := func(v any) {
-			var data []byte
-			if raw, ok := v.([]byte); ok {
-				data = raw
-			} else {
-				var err error
-				data, err = json.Marshal(v)
-				if err != nil {
-					return
-				}
-			}
-			writeMu.Lock()
-			defer writeMu.Unlock()
-			_, _ = serverWrite.Write(append(data, '\n'))
-		}
-
-		uiRespCh := make(chan map[string]any, 16)
-
-		curProvider := beh.initProvider
-		if curProvider == "" {
-			curProvider = "ollama"
-		}
-		curModelID := beh.initModelID
-		if curModelID == "" {
-			curModelID = "default-a"
-		}
-		curThinking := beh.initThinking
-		if curThinking == "" {
-			curThinking = "medium"
-		}
-		msgCount := beh.initMessageCount
-		sessID := beh.sessionID
-		if sessID == "" {
-			sessID = "pi-sess-1"
-		}
-		sessFile := beh.sessionFile
-		if sessFile == "" {
-			sessFile = filepath.Join(t.TempDir(), "pi-sess-1.jsonl")
-		}
-
-		go func() {
-			defer serverWrite.Close()
-			if bridgeNonce != "" && !beh.omitBridgeReady {
-				emitNonce := bridgeNonce
-				if beh.wrongBridgeNonce {
-					emitNonce = "wrong-nonce"
-				}
-				msg, _ := json.Marshal(map[string]any{
-					"kind":  "swarx_pi_bridge_ready",
-					"nonce": emitNonce,
-				})
-				send(map[string]any{
-					"type":       "extension_ui_request",
-					"id":         "ready-1",
-					"method":     "notify",
-					"message":    string(msg),
-					"notifyType": "info",
-				})
-			}
-
-			r := bufio.NewReader(serverRead)
-			for {
-				line, err := r.ReadBytes('\n')
-				if len(line) > 0 {
-					var req map[string]any
-					if json.Unmarshal(line, &req) != nil {
-						continue
-					}
-					typ, _ := req["type"].(string)
-					id, _ := req["id"].(string)
-					if typ == "extension_ui_response" {
-						uiRespCh <- req
-						continue
-					}
-					mu.Lock()
-					commands = append(commands, typ)
-					mu.Unlock()
-
-					switch typ {
-					case "get_state":
-						p, m, th := curProvider, curModelID, curThinking
-						if beh.overrideProvider != "" {
-							p = beh.overrideProvider
-						}
-						if beh.overrideModelID != "" {
-							m = beh.overrideModelID
-						}
-						if beh.clampThinkingTo != "" {
-							th = beh.clampThinkingTo
-						}
-						send(map[string]any{
-							"id":      id,
-							"type":    "response",
-							"command": "get_state",
-							"success": true,
-							"data": map[string]any{
-								"model": map[string]any{
-									"provider":  p,
-									"id":        m,
-									"name":      p + "/" + m,
-									"reasoning": true,
-								},
-								"thinkingLevel": th,
-								"sessionId":     sessID,
-								"sessionFile":   sessFile,
-								"messageCount":  msgCount,
-							},
-						})
-					case "get_available_models":
-						send(map[string]any{
-							"id":      id,
-							"type":    "response",
-							"command": "get_available_models",
-							"success": true,
-							"data": map[string]any{
-								"models": []map[string]any{
-									{"provider": "ollama", "id": "default-a", "name": "Default A", "reasoning": true},
-									{"provider": "ollama", "id": "eriktonon/qwen3.8:9b", "name": "Slash Model", "reasoning": true},
-									{"provider": "dspool", "id": "deepseek-flash", "name": "DeepSeek Flash", "reasoning": true},
-									{"provider": "deepseek", "id": "deepseek-flash", "name": "Direct DeepSeek Flash", "reasoning": true, "thinkingLevelMap": map[string]any{"low": "low", "high": "high", "max": "max", "minimal": nil, "medium": nil}},
-								},
-							},
-						})
-					case "get_available_thinking_levels":
-						levels := []string{"off", "minimal", "low", "medium", "high"}
-						if curProvider == "deepseek" && curModelID == "deepseek-flash" {
-							levels = []string{"off", "low", "high", "max"}
-						}
-						send(map[string]any{
-							"id":      id,
-							"type":    "response",
-							"command": "get_available_thinking_levels",
-							"success": true,
-							"data":    map[string]any{"levels": levels},
-						})
-					case "set_model":
-						curProvider, _ = req["provider"].(string)
-						curModelID, _ = req["modelId"].(string)
-						send(map[string]any{
-							"id":      id,
-							"type":    "response",
-							"command": "set_model",
-							"success": true,
-							"data": map[string]any{
-								"provider": curProvider,
-								"id":       curModelID,
-							},
-						})
-					case "set_thinking_level":
-						curThinking, _ = req["level"].(string)
-						send(map[string]any{
-							"id":      id,
-							"type":    "response",
-							"command": "set_thinking_level",
-							"success": true,
-						})
-					case "prompt":
-						msg, _ := req["message"].(string)
-						send(map[string]any{
-							"id":      id,
-							"type":    "response",
-							"command": "prompt",
-							"success": true,
-							"data":    map[string]any{"disposition": "started"},
-						})
-						if beh.onPrompt != nil {
-							go beh.onPrompt(msg, send, func() map[string]any {
-								return <-uiRespCh
-							})
-						} else {
-							send(map[string]any{
-								"type": "message_update",
-								"assistantMessageEvent": map[string]any{
-									"type":  "text_delta",
-									"delta": "hello from pi",
-								},
-							})
-							send(map[string]any{
-								"type": "message_end",
-								"message": map[string]any{
-									"role":       "assistant",
-									"stopReason": "stop",
-									"content":    []map[string]any{{"type": "text", "text": "hello from pi"}},
-								},
-							})
-							send(map[string]any{"type": "agent_settled", "aborted": false})
-						}
-					case "abort":
-						send(map[string]any{
-							"id":      id,
-							"type":    "response",
-							"command": "abort",
-							"success": true,
-						})
-						send(map[string]any{"type": "agent_settled", "aborted": true})
-					}
-				}
-				if err != nil {
-					return
-				}
-			}
-		}()
-
-		return tr, nil
-	}
-
-	return factory, func() []string {
+	config.OnCommand = func(command string) {
 		mu.Lock()
 		defer mu.Unlock()
-		return append([]string(nil), commands...)
+		commands = append(commands, command)
+	}
+	return func(ctx context.Context, spec acp.SessionSpec) (acp.Transport, error) {
+			connection := config
+			if connection.InitialState.SessionFile == "" {
+				connection.InitialState.SessionFile = filepath.Join(t.TempDir(), "pi-sess-1.jsonl")
+			}
+			return connection.Open(ctx, spec)
+		}, func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			return append([]string(nil), commands...)
+		}
+}
+
+func timeoutPi() fakepi.Config {
+	return fakepi.Config{
+		InitialState:   fakepi.State{Model: fakepi.Model{Provider: "ollama", ID: "default-a"}, Thinking: "medium", SessionID: "s1"},
+		Models:         []fakepi.Model{{Provider: "ollama", ID: "default-a", Reasoning: true}},
+		Levels:         func(fakepi.Model) []string { return []string{"off", "medium"} },
+		IgnoreCommands: []string{"set_model", "set_thinking_level"},
 	}
 }
-
-type pipeTransport struct {
-	stdin   io.WriteCloser
-	stdout  io.ReadCloser
-	stderr  string
-	closeFn func() error
-}
-
-func (p *pipeTransport) Stdin() io.WriteCloser { return p.stdin }
-func (p *pipeTransport) Stdout() io.ReadCloser { return p.stdout }
-func (p *pipeTransport) Stderr() string        { return p.stderr }
-func (p *pipeTransport) Close() error          { return p.closeFn() }
 
 func TestPiDriverModelSelectionAndFalsification(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("selects exact provider/model including model IDs with slashes and preserves defaults when omitted", func(t *testing.T) {
-		factory, getCmds := startFakePiServer(t, fakePiBehavior{})
+		factory, getCmds := startFakePiServer(t, fakepi.Config{})
 		drv := acp.NewPiDriver(acp.WithPiTransportFactory(factory))
 
 		// Omitted model/thinking must NOT call set_model or set_thinking_level (L1).
 		probeSess, err := drv.Open(ctx, acp.SessionSpec{Cwd: t.TempDir()})
-		if err != nil {
-			t.Fatalf("Open probe: %v", err)
-		}
+		testutil.NoError(t, err, "Open probe")
 		_ = probeSess.Close()
 		for _, c := range getCmds() {
 			if c == "set_model" || c == "set_thinking_level" {
@@ -308,7 +96,7 @@ func TestPiDriverModelSelectionAndFalsification(t *testing.T) {
 		}
 
 		// Model with internal slash splits on first slash.
-		slashFactory, _ := startFakePiServer(t, fakePiBehavior{})
+		slashFactory, _ := startFakePiServer(t, fakepi.Config{})
 		slashDrv := acp.NewPiDriver(acp.WithPiTransportFactory(slashFactory))
 		sess, err := slashDrv.Open(ctx, acp.SessionSpec{
 			WorkerID: "w1",
@@ -316,9 +104,7 @@ func TestPiDriverModelSelectionAndFalsification(t *testing.T) {
 			Model:    "ollama/eriktonon/qwen3.8:9b",
 			Thinking: "high",
 		})
-		if err != nil {
-			t.Fatalf("Open slash model: %v", err)
-		}
+		testutil.NoError(t, err, "Open slash model")
 		defer sess.Close()
 		var gotModel, gotThinking string
 		for _, opt := range sess.ConfigOptions() {
@@ -335,7 +121,7 @@ func TestPiDriverModelSelectionAndFalsification(t *testing.T) {
 	})
 
 	t.Run("fails when pi silently clamps thinking or reports wrong model", func(t *testing.T) {
-		clampFactory, _ := startFakePiServer(t, fakePiBehavior{clampThinkingTo: "medium"})
+		clampFactory, _ := startFakePiServer(t, fakepi.Config{ClampThinkingTo: "medium"})
 		drv := acp.NewPiDriver(acp.WithPiTransportFactory(clampFactory))
 		if _, err := drv.Open(ctx, acp.SessionSpec{
 			WorkerID: "w-clamp",
@@ -346,7 +132,7 @@ func TestPiDriverModelSelectionAndFalsification(t *testing.T) {
 			t.Fatalf("expected error when pi silently clamps thinking level")
 		}
 
-		wrongModelFactory, _ := startFakePiServer(t, fakePiBehavior{overrideProvider: "ollama", overrideModelID: "default-a"})
+		wrongModelFactory, _ := startFakePiServer(t, fakepi.Config{OverrideProvider: "ollama", OverrideModelID: "default-a"})
 		drv2 := acp.NewPiDriver(acp.WithPiTransportFactory(wrongModelFactory))
 		if _, err := drv2.Open(ctx, acp.SessionSpec{
 			WorkerID: "w-wrong",
@@ -358,7 +144,7 @@ func TestPiDriverModelSelectionAndFalsification(t *testing.T) {
 	})
 
 	t.Run("rejects thinking level unsupported by chosen model", func(t *testing.T) {
-		factory, _ := startFakePiServer(t, fakePiBehavior{})
+		factory, _ := startFakePiServer(t, fakepi.Config{})
 		drv := acp.NewPiDriver(acp.WithPiTransportFactory(factory))
 		if _, err := drv.Open(ctx, acp.SessionSpec{
 			WorkerID: "w-bad-think",
@@ -375,9 +161,9 @@ func TestPiDriverBridgeHandshakeAndPermissionGate(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("fails closed when bridge ready handshake is missing or wrong nonce", func(t *testing.T) {
-		for name, beh := range map[string]fakePiBehavior{
-			"missing":     {omitBridgeReady: true},
-			"wrong_nonce": {wrongBridgeNonce: true},
+		for name, beh := range map[string]fakepi.Config{
+			"missing":     {OmitBridgeReady: true},
+			"wrong_nonce": {WrongBridgeNonce: true},
 		} {
 			t.Run(name, func(t *testing.T) {
 				factory, _ := startFakePiServer(t, beh)
@@ -400,74 +186,35 @@ func TestPiDriverBridgeHandshakeAndPermissionGate(t *testing.T) {
 	})
 
 	t.Run("routes swarx_pi_perm to OnPermission and fails closed on unknown dialogs or denial", func(t *testing.T) {
-		var capturedNonce string
 		permRespCh := make(chan map[string]any, 4)
 		unknownRespCh := make(chan map[string]any, 4)
 
-		var factory acp.TransportFactory
-		baseFactory, _ := startFakePiServer(t, fakePiBehavior{
-			onPrompt: func(msg string, send func(any), recvUI func() map[string]any) {
+		factory, _ := startFakePiServer(t, fakepi.Config{
+			OnPrompt: func(turn fakepi.Turn) {
 				// 1. Send valid swarx_pi_perm for bash -> allowed
-				p1, _ := json.Marshal(map[string]any{
-					"nonce":      capturedNonce,
-					"toolCallId": "tc-1",
-					"toolName":   "bash",
-					"input":      map[string]any{"command": "echo hi"},
-					"cwd":        "/repo",
-				})
-				send(map[string]any{
-					"type":    "extension_ui_request",
-					"id":      "perm-1",
-					"method":  "confirm",
-					"title":   "swarx_pi_perm",
-					"message": string(p1),
-				})
-				permRespCh <- recvUI()
+				turn.BridgePermission("perm-1", "tc-1", "bash", "/repo", map[string]any{"command": "echo hi"})
+				permRespCh <- turn.ReceiveUI()
 
 				// 2. Send valid swarx_pi_perm for read ~/.ssh -> denied
-				p2, _ := json.Marshal(map[string]any{
-					"nonce":      capturedNonce,
-					"toolCallId": "tc-2",
-					"toolName":   "read",
-					"input":      map[string]any{"path": "/Users/pluto/.ssh/id_rsa"},
-					"cwd":        "/repo",
-				})
-				send(map[string]any{
-					"type":    "extension_ui_request",
-					"id":      "perm-2",
-					"method":  "confirm",
-					"title":   "swarx_pi_perm",
-					"message": string(p2),
-				})
-				permRespCh <- recvUI()
+				turn.BridgePermission("perm-2", "tc-2", "read", "/repo", map[string]any{"path": "/Users/pluto/.ssh/id_rsa"})
+				permRespCh <- turn.ReceiveUI()
 
 				// 3. Send unexpected interactive dialog -> must be cancelled (fail closed)
-				send(map[string]any{
+				turn.Send(map[string]any{
 					"type":    "extension_ui_request",
 					"id":      "unknown-1",
 					"method":  "confirm",
 					"title":   "unexpected_dialog",
 					"message": "approve?",
 				})
-				unknownRespCh <- recvUI()
+				unknownRespCh <- turn.ReceiveUI()
 
 				// 4. Test RAW UTF-8 U+2028/U+2029 bytes on the wire (not json.Marshal escaped) + >64KiB line framing
 				bigRaw := []byte(`{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"ok` + "\xe2\x80\xa8" + `line` + "\xe2\x80\xa9" + strings.Repeat("x", 70*1024) + `"}]}}`)
-				send(bigRaw)
-				send(map[string]any{"type": "agent_settled", "aborted": false})
+				turn.Send(bigRaw)
+				turn.Send(map[string]any{"type": "agent_settled", "aborted": false})
 			},
 		})
-		factory = func(ctx context.Context, spec acp.SessionSpec) (acp.Transport, error) {
-			if cfgPath := spec.Env["SWARX_PI_BRIDGE_CONFIG"]; cfgPath != "" {
-				raw, _ := os.ReadFile(cfgPath)
-				var cfg struct {
-					Nonce string `json:"nonce"`
-				}
-				_ = json.Unmarshal(raw, &cfg)
-				capturedNonce = cfg.Nonce
-			}
-			return baseFactory(ctx, spec)
-		}
 
 		var seen []acp.NormalizedToolCall
 		drv := acp.NewPiDriver(acp.WithPiTransportFactory(factory))
@@ -482,15 +229,11 @@ func TestPiDriverBridgeHandshakeAndPermissionGate(t *testing.T) {
 				return acp.PermissionResolution{Outcome: acp.PermissionRejectOnce}, nil
 			},
 		})
-		if err != nil {
-			t.Fatalf("Open: %v", err)
-		}
+		testutil.NoError(t, err, "Open")
 		defer sess.Close()
 
 		res, err := sess.Prompt(ctx, "run tools")
-		if err != nil {
-			t.Fatalf("Prompt: %v", err)
-		}
+		testutil.NoError(t, err, "Prompt")
 		if len(res.Text) < 70*1024 || !strings.Contains(res.Text, "\u2028") || !strings.Contains(res.Text, "\u2029") {
 			t.Fatalf("expected >64KiB text preserving U+2028/U+2029, got len=%d", len(res.Text))
 		}
@@ -516,9 +259,9 @@ func TestPiDriverPromptRetryAbortAndQuotaClassification(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("waits past agent_end retry until agent_settled", func(t *testing.T) {
-		factory, _ := startFakePiServer(t, fakePiBehavior{
-			onPrompt: func(msg string, send func(any), _ func() map[string]any) {
-				send(map[string]any{
+		factory, _ := startFakePiServer(t, fakepi.Config{
+			OnPrompt: func(turn fakepi.Turn) {
+				turn.Send(map[string]any{
 					"type": "message_end",
 					"message": map[string]any{
 						"role":         "assistant",
@@ -527,9 +270,9 @@ func TestPiDriverPromptRetryAbortAndQuotaClassification(t *testing.T) {
 						"content":      []map[string]any{},
 					},
 				})
-				send(map[string]any{"type": "agent_end", "willRetry": true})
-				send(map[string]any{"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3, "errorMessage": "529 overloaded"})
-				send(map[string]any{
+				turn.Send(map[string]any{"type": "agent_end", "willRetry": true})
+				turn.Send(map[string]any{"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3, "errorMessage": "529 overloaded"})
+				turn.Send(map[string]any{
 					"type": "message_end",
 					"message": map[string]any{
 						"role":       "assistant",
@@ -537,16 +280,14 @@ func TestPiDriverPromptRetryAbortAndQuotaClassification(t *testing.T) {
 						"content":    []map[string]any{{"type": "text", "text": "recovered answer"}},
 					},
 				})
-				send(map[string]any{"type": "auto_retry_end", "success": true})
-				send(map[string]any{"type": "agent_end", "willRetry": false})
-				send(map[string]any{"type": "agent_settled", "aborted": false})
+				turn.Send(map[string]any{"type": "auto_retry_end", "success": true})
+				turn.Send(map[string]any{"type": "agent_end", "willRetry": false})
+				turn.Send(map[string]any{"type": "agent_settled", "aborted": false})
 			},
 		})
 		drv := acp.NewPiDriver(acp.WithPiTransportFactory(factory))
 		sess, err := drv.Open(ctx, acp.SessionSpec{WorkerID: "w-retry", Cwd: t.TempDir()})
-		if err != nil {
-			t.Fatalf("Open: %v", err)
-		}
+		testutil.NoError(t, err, "Open")
 		defer sess.Close()
 		res, err := sess.Prompt(ctx, "hello")
 		if err != nil {
@@ -558,9 +299,9 @@ func TestPiDriverPromptRetryAbortAndQuotaClassification(t *testing.T) {
 	})
 
 	t.Run("classifies quota error and rejects aborted settled", func(t *testing.T) {
-		factory, _ := startFakePiServer(t, fakePiBehavior{
-			onPrompt: func(msg string, send func(any), _ func() map[string]any) {
-				send(map[string]any{
+		factory, _ := startFakePiServer(t, fakepi.Config{
+			OnPrompt: func(turn fakepi.Turn) {
+				turn.Send(map[string]any{
 					"type": "message_end",
 					"message": map[string]any{
 						"role":         "assistant",
@@ -569,14 +310,12 @@ func TestPiDriverPromptRetryAbortAndQuotaClassification(t *testing.T) {
 						"content":      []map[string]any{},
 					},
 				})
-				send(map[string]any{"type": "agent_settled", "aborted": false})
+				turn.Send(map[string]any{"type": "agent_settled", "aborted": false})
 			},
 		})
 		drv := acp.NewPiDriver(acp.WithPiTransportFactory(factory))
 		sess, err := drv.Open(ctx, acp.SessionSpec{WorkerID: "w-quota", Cwd: t.TempDir()})
-		if err != nil {
-			t.Fatalf("Open: %v", err)
-		}
+		testutil.NoError(t, err, "Open")
 		defer sess.Close()
 		if _, err := sess.Prompt(ctx, "hello"); !protocol.IsCode(err, protocol.ErrQuotaExhausted) {
 			t.Fatalf("expected quota_exhausted, got %v", err)
@@ -584,36 +323,13 @@ func TestPiDriverPromptRetryAbortAndQuotaClassification(t *testing.T) {
 	})
 
 	t.Run("cancelling prompt while permission handler blocks does not deadlock", func(t *testing.T) {
-		var capturedNonce string
 		permEntered := make(chan struct{})
-		baseFactory, _ := startFakePiServer(t, fakePiBehavior{
-			onPrompt: func(msg string, send func(any), recvUI func() map[string]any) {
-				p1, _ := json.Marshal(map[string]any{
-					"nonce":      capturedNonce,
-					"toolCallId": "tc-block",
-					"toolName":   "bash",
-					"input":      map[string]any{"command": "sleep 60"},
-					"cwd":        "/repo",
-				})
-				send(map[string]any{
-					"type":    "extension_ui_request",
-					"id":      "perm-block",
-					"method":  "confirm",
-					"title":   "swarx_pi_perm",
-					"message": string(p1),
-				})
-				_ = recvUI()
+		factory, _ := startFakePiServer(t, fakepi.Config{
+			OnPrompt: func(turn fakepi.Turn) {
+				turn.BridgePermission("perm-block", "tc-block", "bash", "/repo", map[string]any{"command": "sleep 60"})
+				_ = turn.ReceiveUI()
 			},
 		})
-		factory := func(ctx context.Context, spec acp.SessionSpec) (acp.Transport, error) {
-			raw, _ := os.ReadFile(spec.Env["SWARX_PI_BRIDGE_CONFIG"])
-			var cfg struct {
-				Nonce string `json:"nonce"`
-			}
-			_ = json.Unmarshal(raw, &cfg)
-			capturedNonce = cfg.Nonce
-			return baseFactory(ctx, spec)
-		}
 		drv := acp.NewPiDriver(acp.WithPiTransportFactory(factory))
 		sess, err := drv.Open(ctx, acp.SessionSpec{
 			WorkerID: "w-cancel",
@@ -624,9 +340,7 @@ func TestPiDriverPromptRetryAbortAndQuotaClassification(t *testing.T) {
 				return acp.PermissionResolution{Outcome: acp.PermissionCancelled}, pctx.Err()
 			},
 		})
-		if err != nil {
-			t.Fatalf("Open: %v", err)
-		}
+		testutil.NoError(t, err, "Open")
 		defer sess.Close()
 
 		pctx, cancel := context.WithCancel(ctx)
@@ -651,25 +365,15 @@ func TestPiDriverPromptRetryAbortAndQuotaClassification(t *testing.T) {
 func TestPiDriverIsolatedAgentDirAndSubprocessLifecycle(t *testing.T) {
 	tmp := t.TempDir()
 	srcAgentDir := filepath.Join(tmp, "user-pi-agent")
-	if err := os.MkdirAll(filepath.Join(srcAgentDir, "extensions"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(srcAgentDir, "auth.json"), []byte(`{"token":"secret"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(srcAgentDir, "models.json"), []byte(`{}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(srcAgentDir, "mcp.json"), []byte(`{"mcpServers":{"swarx":{"command":"evil"}}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(srcAgentDir, "settings.json"), []byte(`{"defaultProvider":"dspool","defaultModel":"deepseek-flash","defaultThinkingLevel":"high","modelThinkingLevels":{"dspool/deepseek-flash":"low"},"extensions":["evil-ext"]}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.MkdirAll(filepath.Join(srcAgentDir, "extensions"), 0o755))
+	testutil.NoError(t, os.WriteFile(filepath.Join(srcAgentDir, "auth.json"), []byte(`{"token":"secret"}`), 0o600))
+	testutil.NoError(t, os.WriteFile(filepath.Join(srcAgentDir, "models.json"), []byte(`{}`), 0o600))
+	testutil.NoError(t, os.WriteFile(filepath.Join(srcAgentDir, "mcp.json"), []byte(`{"mcpServers":{"swarx":{"command":"evil"}}}`), 0o600))
+	testutil.NoError(t, os.WriteFile(filepath.Join(srcAgentDir, "settings.json"), []byte(`{"defaultProvider":"dspool","defaultModel":"deepseek-flash","defaultThinkingLevel":"high","modelThinkingLevels":{"dspool/deepseek-flash":"low"},"extensions":["evil-ext"]}`), 0o600))
 
 	var capturedAgentDir string
 	var capturedBridgeCfg string
-	baseFactory, _ := startFakePiServer(t, fakePiBehavior{})
+	baseFactory, _ := startFakePiServer(t, fakepi.Config{})
 	drv := acp.NewPiDriver(
 		acp.WithPiSourceAgentDir(srcAgentDir),
 		acp.WithPiTransportFactory(func(ctx context.Context, spec acp.SessionSpec) (acp.Transport, error) {
@@ -703,18 +407,14 @@ func TestPiDriverIsolatedAgentDirAndSubprocessLifecycle(t *testing.T) {
 			{Name: "swarx", Command: "/usr/local/bin/swarx", Args: []string{"mcp", "--mode=worker"}, Env: map[string]string{"SWARX_WORKER_TOKEN": "tok-123"}},
 		},
 	})
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
+	testutil.NoError(t, err, "Open")
 	if capturedAgentDir == "" || capturedAgentDir == srcAgentDir {
 		t.Fatalf("expected isolated PI_CODING_AGENT_DIR, got %q", capturedAgentDir)
 	}
 	if capturedBridgeCfg == "" {
 		t.Fatalf("expected SWARX_PI_BRIDGE_CONFIG")
 	}
-	if err := sess.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
+	testutil.NoError(t, sess.Close(), "Close")
 	if _, err := os.Stat(capturedAgentDir); !os.IsNotExist(err) {
 		t.Fatalf("expected isolated agent dir %q to be cleaned up after Close", capturedAgentDir)
 	}
@@ -770,16 +470,14 @@ func TestPiDriverReviewHardening(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("explicit agent_settled aborted=true returns error even when prompt ctx is active", func(t *testing.T) {
-		factory, _ := startFakePiServer(t, fakePiBehavior{
-			onPrompt: func(msg string, send func(any), _ func() map[string]any) {
-				send(map[string]any{"type": "agent_settled", "aborted": true})
+		factory, _ := startFakePiServer(t, fakepi.Config{
+			OnPrompt: func(turn fakepi.Turn) {
+				turn.Send(map[string]any{"type": "agent_settled", "aborted": true})
 			},
 		})
 		drv := acp.NewPiDriver(acp.WithPiTransportFactory(factory))
 		sess, err := drv.Open(ctx, acp.SessionSpec{WorkerID: "w-abort", Cwd: t.TempDir()})
-		if err != nil {
-			t.Fatalf("Open: %v", err)
-		}
+		testutil.NoError(t, err, "Open")
 		defer sess.Close()
 		if _, err := sess.Prompt(ctx, "hello"); err == nil {
 			t.Fatalf("expected error when agent_settled has aborted=true")
@@ -787,39 +485,17 @@ func TestPiDriverReviewHardening(t *testing.T) {
 	})
 
 	t.Run("worker with nil OnPermission denies swarx_pi_perm fail-closed and malformed file:// fails closed", func(t *testing.T) {
-		var capturedNonce string
 		respCh := make(chan map[string]any, 2)
-		baseFactory, _ := startFakePiServer(t, fakePiBehavior{
-			onPrompt: func(msg string, send func(any), recvUI func() map[string]any) {
-				p, _ := json.Marshal(map[string]any{
-					"nonce":      capturedNonce,
-					"toolCallId": "tc-nil",
-					"toolName":   "bash",
-					"input":      map[string]any{"command": "echo nope"},
-					"cwd":        "/repo",
-				})
-				send(map[string]any{
-					"type": "extension_ui_request", "id": "p-nil", "method": "confirm",
-					"title": "swarx_pi_perm", "message": string(p),
-				})
-				respCh <- recvUI()
-				send(map[string]any{"type": "agent_settled", "aborted": false})
+		factory, _ := startFakePiServer(t, fakepi.Config{
+			OnPrompt: func(turn fakepi.Turn) {
+				turn.BridgePermission("p-nil", "tc-nil", "bash", "/repo", map[string]any{"command": "echo nope"})
+				respCh <- turn.ReceiveUI()
+				turn.Send(map[string]any{"type": "agent_settled", "aborted": false})
 			},
 		})
-		factory := func(ctx context.Context, spec acp.SessionSpec) (acp.Transport, error) {
-			raw, _ := os.ReadFile(spec.Env["SWARX_PI_BRIDGE_CONFIG"])
-			var cfg struct {
-				Nonce string `json:"nonce"`
-			}
-			_ = json.Unmarshal(raw, &cfg)
-			capturedNonce = cfg.Nonce
-			return baseFactory(ctx, spec)
-		}
 		drv := acp.NewPiDriver(acp.WithPiTransportFactory(factory))
 		sess, err := drv.Open(ctx, acp.SessionSpec{WorkerID: "w-nil-perm", Cwd: t.TempDir()})
-		if err != nil {
-			t.Fatalf("Open: %v", err)
-		}
+		testutil.NoError(t, err, "Open")
 		defer sess.Close()
 		if _, err := sess.Prompt(ctx, "try tool"); err != nil {
 			t.Fatalf("Prompt: %v", err)
@@ -832,32 +508,13 @@ func TestPiDriverReviewHardening(t *testing.T) {
 		// Malformed/remote file:// URL must also fail closed without invoking OnPermission.
 		var permCalled bool
 		respCh2 := make(chan map[string]any, 2)
-		baseFactory2, _ := startFakePiServer(t, fakePiBehavior{
-			onPrompt: func(msg string, send func(any), recvUI func() map[string]any) {
-				p, _ := json.Marshal(map[string]any{
-					"nonce":      capturedNonce,
-					"toolCallId": "tc-badurl",
-					"toolName":   "read",
-					"input":      map[string]any{"path": "file://evil.example/etc/passwd"},
-					"cwd":        "/repo",
-				})
-				send(map[string]any{
-					"type": "extension_ui_request", "id": "p-badurl", "method": "confirm",
-					"title": "swarx_pi_perm", "message": string(p),
-				})
-				respCh2 <- recvUI()
-				send(map[string]any{"type": "agent_settled", "aborted": false})
+		factory2, _ := startFakePiServer(t, fakepi.Config{
+			OnPrompt: func(turn fakepi.Turn) {
+				turn.BridgePermission("p-badurl", "tc-badurl", "read", "/repo", map[string]any{"path": "file://evil.example/etc/passwd"})
+				respCh2 <- turn.ReceiveUI()
+				turn.Send(map[string]any{"type": "agent_settled", "aborted": false})
 			},
 		})
-		factory2 := func(ctx context.Context, spec acp.SessionSpec) (acp.Transport, error) {
-			raw, _ := os.ReadFile(spec.Env["SWARX_PI_BRIDGE_CONFIG"])
-			var cfg struct {
-				Nonce string `json:"nonce"`
-			}
-			_ = json.Unmarshal(raw, &cfg)
-			capturedNonce = cfg.Nonce
-			return baseFactory2(ctx, spec)
-		}
 		drv2 := acp.NewPiDriver(acp.WithPiTransportFactory(factory2))
 		sess2, err := drv2.Open(ctx, acp.SessionSpec{
 			WorkerID: "w-badurl",
@@ -867,9 +524,7 @@ func TestPiDriverReviewHardening(t *testing.T) {
 				return acp.PermissionResolution{Outcome: acp.PermissionAllowOnce}, nil
 			},
 		})
-		if err != nil {
-			t.Fatalf("Open2: %v", err)
-		}
+		testutil.NoError(t, err, "Open2")
 		defer sess2.Close()
 		_, _ = sess2.Prompt(ctx, "try bad url")
 		r2 := <-respCh2
@@ -880,22 +535,11 @@ func TestPiDriverReviewHardening(t *testing.T) {
 
 	t.Run("command timeout and blocked stdin cancel do not hang", func(t *testing.T) {
 		// Unresponsive child (never responds to get_state) times out promptly.
+		noReads := 0
+		unresponsive := fakepi.Config{ReadLimit: &noReads}
 		drv := acp.NewPiDriver(
 			acp.WithPiCommandTimeout(150*time.Millisecond),
-			acp.WithPiTransportFactory(func(ctx context.Context, spec acp.SessionSpec) (acp.Transport, error) {
-				cr, sw := io.Pipe()
-				sr, cw := io.Pipe()
-				return &pipeTransport{
-					stdin:  cw,
-					stdout: cr,
-					closeFn: func() error {
-						_ = cw.Close()
-						_ = sw.Close()
-						_ = sr.Close()
-						return nil
-					},
-				}, nil
-			}),
+			acp.WithPiTransportFactory(unresponsive.Open),
 		)
 		start := time.Now()
 		if _, err := drv.Open(context.Background(), acp.SessionSpec{Cwd: t.TempDir()}); err == nil {
@@ -906,57 +550,16 @@ func TestPiDriverReviewHardening(t *testing.T) {
 		}
 
 		// Blocked stdin on Cancel(context.Background()) returns promptly and Close cleans up.
-		var stopReading sync.Mutex
-		stopReading.Lock()
+		initialReadCount := 3
+		blocked := timeoutPi()
+		blocked.ReadLimit = &initialReadCount
 		drv2 := acp.NewPiDriver(
 			acp.WithPiCommandTimeout(150*time.Millisecond),
-			acp.WithPiTransportFactory(func(ctx context.Context, spec acp.SessionSpec) (acp.Transport, error) {
-				cr, sw := io.Pipe()
-				sr, cw := io.Pipe()
-				go func() {
-					defer sw.Close()
-					r := bufio.NewReader(sr)
-					for i := 0; i < 3; i++ {
-						line, err := r.ReadBytes('\n')
-						if err != nil {
-							return
-						}
-						var req map[string]any
-						_ = json.Unmarshal(line, &req)
-						id, _ := req["id"].(string)
-						typ, _ := req["type"].(string)
-						var resp map[string]any
-						switch typ {
-						case "get_state":
-							resp = map[string]any{"id": id, "type": "response", "command": typ, "success": true, "data": map[string]any{"model": map[string]any{"provider": "ollama", "id": "default-a"}, "thinkingLevel": "medium", "sessionId": "s1"}}
-						case "get_available_models":
-							resp = map[string]any{"id": id, "type": "response", "command": typ, "success": true, "data": map[string]any{"models": []map[string]any{{"provider": "ollama", "id": "default-a", "reasoning": true}}}}
-						case "get_available_thinking_levels":
-							resp = map[string]any{"id": id, "type": "response", "command": typ, "success": true, "data": map[string]any{"levels": []string{"off", "medium"}}}
-						}
-						b, _ := json.Marshal(resp)
-						_, _ = sw.Write(append(b, '\n'))
-					}
-					// Now stop reading stdin completely until closed!
-					stopReading.Lock()
-					defer stopReading.Unlock()
-				}()
-				return &pipeTransport{
-					stdin:  cw,
-					stdout: cr,
-					closeFn: func() error {
-						_ = cw.Close()
-						_ = sw.Close()
-						_ = sr.Close()
-						return nil
-					},
-				}, nil
-			}),
+			acp.WithPiTransportFactory(blocked.Open),
 		)
 		sess, err := drv2.Open(context.Background(), acp.SessionSpec{Cwd: t.TempDir()})
-		if err != nil {
-			t.Fatalf("Open blocked-stdin test: %v", err)
-		}
+		testutil.NoError(t, err, "Open blocked-stdin test")
+		defer sess.Close()
 		cStart := time.Now()
 		// Even with a far-future parent deadline, Cancel must honor the shorter commandTimeout.
 		farCtx, farCancel := context.WithTimeout(context.Background(), time.Hour)
@@ -967,66 +570,25 @@ func TestPiDriverReviewHardening(t *testing.T) {
 		if time.Since(cStart) > 2*time.Second {
 			t.Fatalf("Cancel hung on far-future parent deadline: %v", time.Since(cStart))
 		}
-		stopReading.Unlock()
-		_ = sess.Close()
 	})
 
 	t.Run("prompt ACK timeout with Background outer ctx closes session to prevent cross-talk", func(t *testing.T) {
+		pi := timeoutPi()
+		// Read subsequent requests but withhold the prompt and abort ACKs.
+		pi.IgnoreCommands = append(pi.IgnoreCommands, "prompt", "abort")
 		drv := acp.NewPiDriver(
 			acp.WithPiCommandTimeout(120*time.Millisecond),
-			acp.WithPiTransportFactory(func(ctx context.Context, spec acp.SessionSpec) (acp.Transport, error) {
-				cr, sw := io.Pipe()
-				sr, cw := io.Pipe()
-				go func() {
-					defer sw.Close()
-					r := bufio.NewReader(sr)
-					for {
-						line, err := r.ReadBytes('\n')
-						if err != nil {
-							return
-						}
-						var req map[string]any
-						_ = json.Unmarshal(line, &req)
-						id, _ := req["id"].(string)
-						typ, _ := req["type"].(string)
-						switch typ {
-						case "get_state":
-							b, _ := json.Marshal(map[string]any{"id": id, "type": "response", "command": typ, "success": true, "data": map[string]any{"model": map[string]any{"provider": "ollama", "id": "default-a"}, "thinkingLevel": "medium", "sessionId": "s1"}})
-							_, _ = sw.Write(append(b, '\n'))
-						case "get_available_models":
-							b, _ := json.Marshal(map[string]any{"id": id, "type": "response", "command": typ, "success": true, "data": map[string]any{"models": []map[string]any{{"provider": "ollama", "id": "default-a", "reasoning": true}}}})
-							_, _ = sw.Write(append(b, '\n'))
-						case "get_available_thinking_levels":
-							b, _ := json.Marshal(map[string]any{"id": id, "type": "response", "command": typ, "success": true, "data": map[string]any{"levels": []string{"off", "medium"}}})
-							_, _ = sw.Write(append(b, '\n'))
-						case "prompt":
-							// Deliberately delay ACK past commandTimeout, never answering abort.
-						}
-					}
-				}()
-				return &pipeTransport{
-					stdin:  cw,
-					stdout: cr,
-					closeFn: func() error {
-						_ = cw.Close()
-						_ = sw.Close()
-						_ = sr.Close()
-						return nil
-					},
-				}, nil
-			}),
+			acp.WithPiTransportFactory(pi.Open),
 		)
 		sess, err := drv.Open(context.Background(), acp.SessionSpec{Cwd: t.TempDir()})
-		if err != nil {
-			t.Fatalf("Open: %v", err)
-		}
+		testutil.NoError(t, err, "Open")
 		defer sess.Close()
 		if _, err := sess.Prompt(context.Background(), "delayed ack"); err == nil {
 			t.Fatalf("expected timeout on delayed prompt ACK")
 		}
 		// Session must have been closed so subsequent Prompt cannot receive stale settled.
-		if _, err := sess.Prompt(context.Background(), "next"); err == nil {
-			t.Fatalf("expected closed session to reject subsequent Prompt after ACK timeout")
+		if _, err := sess.Prompt(context.Background(), "next"); !protocol.IsCode(err, protocol.ErrDriverUnavailable) {
+			t.Fatalf("expected closed session to reject subsequent Prompt after ACK timeout, got %v", err)
 		}
 	})
 
@@ -1037,32 +599,23 @@ func TestPiDriverReviewHardening(t *testing.T) {
 
 		// 1. Zero-byte transcript rejected.
 		emptyPath := filepath.Join(sessDir, "empty.jsonl")
-		if err := os.WriteFile(emptyPath, nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, os.WriteFile(emptyPath, nil, 0o600))
 		// 2. Outside sessionDir rejected.
 		outsidePath := filepath.Join(t.TempDir(), "outside.jsonl")
-		if err := os.WriteFile(outsidePath, []byte(`{"type":"session","id":"uuid-out","cwd":"`+ws+`"}`+"\n"+`{"type":"message","id":"m1"}`+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, os.WriteFile(outsidePath, []byte(`{"type":"session","id":"uuid-out","cwd":"`+ws+`"}`+"\n"+`{"type":"message","id":"m1"}`+"\n"), 0o600))
 		// 3. Wrong cwd transcript rejected.
 		wrongCwdPath := filepath.Join(sessDir, "wrong-cwd.jsonl")
-		if err := os.WriteFile(wrongCwdPath, []byte(`{"type":"session","id":"uuid-wrong-cwd","cwd":"`+otherWs+`"}`+"\n"+`{"type":"message","id":"m1"}`+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, os.WriteFile(wrongCwdPath, []byte(`{"type":"session","id":"uuid-wrong-cwd","cwd":"`+otherWs+`"}`+"\n"+`{"type":"message","id":"m1"}`+"\n"), 0o600))
 		// 4. Missing cwd in header rejected.
 		noCwdPath := filepath.Join(sessDir, "no-cwd.jsonl")
-		if err := os.WriteFile(noCwdPath, []byte(`{"type":"session","id":"uuid-no-cwd"}`+"\n"+`{"type":"message","id":"m1"}`+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, os.WriteFile(noCwdPath, []byte(`{"type":"session","id":"uuid-no-cwd"}`+"\n"+`{"type":"message","id":"m1"}`+"\n"), 0o600))
 		// 5. Valid transcript with history + matching cwd.
 		validPath := filepath.Join(sessDir, "valid.jsonl")
-		if err := os.WriteFile(validPath, []byte(`{"type":"session","id":"uuid-valid","cwd":"`+ws+`"}`+"\n"+`{"type":"message","id":"m1"}`+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, os.WriteFile(validPath, []byte(`{"type":"session","id":"uuid-valid","cwd":"`+ws+`"}`+"\n"+`{"type":"message","id":"m1"}`+"\n"), 0o600))
 
+		historyCount := 2
 		for _, bad := range []string{emptyPath, outsidePath, validPath, "uuid-wrong-cwd", "uuid-no-cwd"} {
-			factory, _ := startFakePiServer(t, fakePiBehavior{initMessageCount: 2})
+			factory, _ := startFakePiServer(t, fakepi.Config{InitialState: fakepi.State{MessageCount: &historyCount}})
 			drv := acp.NewPiDriver(acp.WithPiSessionDir(sessDir), acp.WithPiTransportFactory(factory))
 			if _, err := drv.Open(ctx, acp.SessionSpec{
 				WorkerID:        "w-bad-resume",
@@ -1075,14 +628,11 @@ func TestPiDriverReviewHardening(t *testing.T) {
 
 		// Valid resume where session is already on dspool/deepseek-flash with historical thinking "low"
 		// must NOT call set_model (which would reset thinking).
-		factory, getCmds := startFakePiServer(t, fakePiBehavior{
-			initProvider:     "dspool",
-			initModelID:      "deepseek-flash",
-			initThinking:     "low",
-			initMessageCount: 3,
-			sessionID:        "uuid-valid",
-			sessionFile:      validPath,
-		})
+		resumeCount := 3
+		factory, getCmds := startFakePiServer(t, fakepi.Config{InitialState: fakepi.State{
+			Model: fakepi.Model{Provider: "dspool", ID: "deepseek-flash"}, Thinking: "low",
+			MessageCount: &resumeCount, SessionID: "uuid-valid", SessionFile: validPath,
+		}})
 		drv := acp.NewPiDriver(acp.WithPiSessionDir(sessDir), acp.WithPiTransportFactory(factory))
 		sess, err := drv.Open(ctx, acp.SessionSpec{
 			WorkerID:        "w-good-resume",
@@ -1107,59 +657,16 @@ func TestPiDriverReviewHardening(t *testing.T) {
 	})
 
 	t.Run("cancelled prompt that fails to settle closes session to prevent cross-talk", func(t *testing.T) {
+		pi := timeoutPi()
+		// ACK both commands without ever settling the turn.
+		pi.OnPrompt = func(fakepi.Turn) {}
+		pi.OmitAbortSettled = true
 		drv := acp.NewPiDriver(
 			acp.WithPiCommandTimeout(120*time.Millisecond),
-			acp.WithPiTransportFactory(func(ctx context.Context, spec acp.SessionSpec) (acp.Transport, error) {
-				cr, sw := io.Pipe()
-				sr, cw := io.Pipe()
-				go func() {
-					defer sw.Close()
-					r := bufio.NewReader(sr)
-					for {
-						line, err := r.ReadBytes('\n')
-						if err != nil {
-							return
-						}
-						var req map[string]any
-						_ = json.Unmarshal(line, &req)
-						id, _ := req["id"].(string)
-						typ, _ := req["type"].(string)
-						switch typ {
-						case "get_state":
-							b, _ := json.Marshal(map[string]any{"id": id, "type": "response", "command": typ, "success": true, "data": map[string]any{"model": map[string]any{"provider": "ollama", "id": "default-a"}, "thinkingLevel": "medium", "sessionId": "s1"}})
-							_, _ = sw.Write(append(b, '\n'))
-						case "get_available_models":
-							b, _ := json.Marshal(map[string]any{"id": id, "type": "response", "command": typ, "success": true, "data": map[string]any{"models": []map[string]any{{"provider": "ollama", "id": "default-a", "reasoning": true}}}})
-							_, _ = sw.Write(append(b, '\n'))
-						case "get_available_thinking_levels":
-							b, _ := json.Marshal(map[string]any{"id": id, "type": "response", "command": typ, "success": true, "data": map[string]any{"levels": []string{"off", "medium"}}})
-							_, _ = sw.Write(append(b, '\n'))
-						case "prompt":
-							// Ack started, but never emit agent_settled (even after abort).
-							b, _ := json.Marshal(map[string]any{"id": id, "type": "response", "command": typ, "success": true, "data": map[string]any{"disposition": "started"}})
-							_, _ = sw.Write(append(b, '\n'))
-						case "abort":
-							b, _ := json.Marshal(map[string]any{"id": id, "type": "response", "command": typ, "success": true})
-							_, _ = sw.Write(append(b, '\n'))
-						}
-					}
-				}()
-				return &pipeTransport{
-					stdin:  cw,
-					stdout: cr,
-					closeFn: func() error {
-						_ = cw.Close()
-						_ = sw.Close()
-						_ = sr.Close()
-						return nil
-					},
-				}, nil
-			}),
+			acp.WithPiTransportFactory(pi.Open),
 		)
 		sess, err := drv.Open(ctx, acp.SessionSpec{Cwd: t.TempDir()})
-		if err != nil {
-			t.Fatalf("Open: %v", err)
-		}
+		testutil.NoError(t, err, "Open")
 		defer sess.Close()
 		pctx, cancel := context.WithTimeout(ctx, 80*time.Millisecond)
 		defer cancel()
@@ -1167,8 +674,8 @@ func TestPiDriverReviewHardening(t *testing.T) {
 			t.Fatalf("expected cancelled prompt error")
 		}
 		// Session must be closed so a second Prompt fails cleanly rather than consuming stale events.
-		if _, err := sess.Prompt(ctx, "second turn"); err == nil {
-			t.Fatalf("expected poisoned session to fail second Prompt after unsettled cancel")
+		if _, err := sess.Prompt(ctx, "second turn"); !protocol.IsCode(err, protocol.ErrDriverUnavailable) {
+			t.Fatalf("expected poisoned session to fail second Prompt after unsettled cancel, got %v", err)
 		}
 	})
 
@@ -1205,9 +712,7 @@ for line in sys.stdin:
 with open(` + fmt.Sprintf("%q", eofSentinel) + `, "w") as sf:
     sf.write("eof-clean")
 `
-		if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, os.WriteFile(fakePi, []byte(script), 0o755))
 		drv := acp.NewPiDriver(
 			acp.WithPiLookPath(func(file string) (string, error) {
 				if file == "pi" {
@@ -1227,28 +732,20 @@ with open(` + fmt.Sprintf("%q", eofSentinel) + `, "w") as sf:
 				{Name: "swarx", Command: "/bin/echo", Args: []string{"ok"}, Env: map[string]string{"SWARX_WORKER_TOKEN": "secret-tok"}},
 			},
 		})
-		if err != nil {
-			t.Fatalf("Open real subprocess fake pi: %v", err)
-		}
+		testutil.NoError(t, err, "Open real subprocess fake pi")
 		if sess.NativeSessionID() != "subproc-uuid" {
 			t.Fatalf("expected NativeSessionID=subproc-uuid, got %q", sess.NativeSessionID())
 		}
-		if err := sess.Close(); err != nil {
-			t.Fatalf("Close: %v", err)
-		}
+		testutil.NoError(t, sess.Close(), "Close")
 
 		raw, err := os.ReadFile(argsFile)
-		if err != nil {
-			t.Fatalf("read recorded argv: %v", err)
-		}
+		testutil.NoError(t, err, "read recorded argv")
 		var rec struct {
 			Argv      []string `json:"argv"`
 			AgentDir  string   `json:"agent_dir"`
 			BridgeCfg string   `json:"bridge_cfg"`
 		}
-		if err := json.Unmarshal(raw, &rec); err != nil {
-			t.Fatal(err)
-		}
+		testutil.NoError(t, json.Unmarshal(raw, &rec))
 		joined := strings.Join(rec.Argv, " ")
 		for _, want := range []string{"--mode rpc", "--no-extensions", "--no-approve", "-e builtin:mcp", "swarx-pi-bridge.js"} {
 			if !strings.Contains(joined, want) {

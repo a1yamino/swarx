@@ -99,35 +99,6 @@ func swarxAnimateColor(c *ui.Context, e ui.Element, key any, target ui.Color) ui
 	return e.AnimateColor(key, target, swarxColorAnim)
 }
 
-// swarxApplyEnterPose smoothly springs a newly mounted container from a starting
-// pose into its resting state (even inside freshly created parents such as ui.Split),
-// keeping visual transforms, hit-testing, and accessibility bounds in lockstep.
-func swarxApplyEnterPose(c *ui.Context, e ui.Element, from ui.Pose, anim ui.Animation) {
-	if c == nil || c.Preferences().ReduceMotion {
-		return
-	}
-	entered := ui.Local(e, "swarx-entered", func() bool { return false })
-	if !*entered {
-		*entered = true
-		e.Jump("swarx-enter-p", 1)
-	}
-	p := e.AnimateTo("swarx-enter-p", 0, anim)
-	if p == 0 {
-		return
-	}
-	if from.X != 0 || from.Y != 0 {
-		e.Translate(from.X*p, from.Y*p)
-	}
-	if from.Scale != 0 && from.Scale != 1 {
-		s := 1 + (from.Scale-1)*p
-		e.Scale(s, s)
-	}
-	if from.Fade > 0 {
-		op := max(float32(0), min(float32(1), 1-from.Fade*p))
-		e.Opacity(op)
-	}
-}
-
 // swarxRotateChevron rotates a right-pointing chevron icon smoothly between
 // collapsed (0 deg) and expanded (90 deg).
 func swarxRotateChevron(c *ui.Context, icon ui.Element, expanded bool) {

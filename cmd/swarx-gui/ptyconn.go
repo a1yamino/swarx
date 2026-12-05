@@ -36,7 +36,6 @@ type streamChunk struct {
 // before returning the first byte of the subsequent Mirror frame so the local
 // Ghostty emulator lays out every byte at the exact server dimensions.
 type remotePTYConn struct {
-	sessionID    string
 	fc           *client.PTYConn
 	onTheme      func(*terminal.Theme) error
 	onExit       func(code int)
@@ -49,17 +48,14 @@ type remotePTYConn struct {
 	curData   []byte
 	closed    bool
 	closeOnce sync.Once
-	done      chan struct{}
 }
 
-func newRemotePTYConn(sessionID string, fc *client.PTYConn, onTheme func(*terminal.Theme) error, hooks terminalAttachHooks) *remotePTYConn {
+func newRemotePTYConn(fc *client.PTYConn, onTheme func(*terminal.Theme) error, hooks terminalAttachHooks) *remotePTYConn {
 	c := &remotePTYConn{
-		sessionID:    sessionID,
 		fc:           fc,
 		onTheme:      onTheme,
 		onExit:       hooks.OnExit,
 		onDisconnect: hooks.OnDisconnect,
-		done:         make(chan struct{}),
 	}
 	c.cond = sync.NewCond(&c.mu)
 	go c.readLoop()
@@ -81,7 +77,6 @@ func (c *remotePTYConn) readLoop() {
 		c.closed = true
 		c.mu.Unlock()
 		c.cond.Broadcast()
-		close(c.done)
 		if wasOpen && c.onDisconnect != nil {
 			c.onDisconnect()
 		}
@@ -92,21 +87,15 @@ func (c *remotePTYConn) readLoop() {
 		if err != nil {
 			return
 		}
+		var chunk streamChunk
 		switch f.Type {
 		case protocol.PTYFrameResize:
-			fCopy := f
-			c.mu.Lock()
-			c.queue = append(c.queue, streamChunk{resize: &fCopy})
-			c.mu.Unlock()
-			c.cond.Signal()
+			chunk.resize = &f
 		case protocol.PTYFrameMirrorFrame, protocol.PTYFrameOutput, protocol.PTYFrameSnapshot:
 			if len(f.Data) == 0 {
 				continue
 			}
-			c.mu.Lock()
-			c.queue = append(c.queue, streamChunk{data: f.Data})
-			c.mu.Unlock()
-			c.cond.Signal()
+			chunk.data = f.Data
 		case protocol.PTYFrameExited:
 			code := 0
 			if f.ExitCode != nil {
@@ -116,7 +105,13 @@ func (c *remotePTYConn) readLoop() {
 				c.onExit(code)
 			}
 			return
+		default:
+			continue
 		}
+		c.mu.Lock()
+		c.queue = append(c.queue, chunk)
+		c.mu.Unlock()
+		c.cond.Signal()
 	}
 }
 
@@ -135,13 +130,11 @@ func (c *remotePTYConn) Read(p []byte) (int, error) {
 		for (c.term == nil || (len(c.curData) == 0 && len(c.queue) == 0)) && !c.closed {
 			c.cond.Wait()
 		}
-		if len(c.curData) > 0 {
-			n := copy(p, c.curData)
-			c.curData = c.curData[n:]
-			c.mu.Unlock()
-			return n, nil
-		}
-		if len(c.queue) > 0 {
+		if len(c.curData) == 0 {
+			if len(c.queue) == 0 {
+				c.mu.Unlock()
+				return 0, io.EOF
+			}
 			item := c.queue[0]
 			c.queue = c.queue[1:]
 			term := c.term
@@ -156,13 +149,11 @@ func (c *remotePTYConn) Read(p []byte) (int, error) {
 				continue
 			}
 			c.curData = item.data
-			n := copy(p, c.curData)
-			c.curData = c.curData[n:]
-			c.mu.Unlock()
-			return n, nil
 		}
+		n := copy(p, c.curData)
+		c.curData = c.curData[n:]
 		c.mu.Unlock()
-		return 0, io.EOF
+		return n, nil
 	}
 }
 
@@ -170,20 +161,10 @@ func (c *remotePTYConn) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	c.mu.Lock()
-	closed := c.closed
-	c.mu.Unlock()
-	if closed {
+	if !c.isOpen() {
 		return 0, errors.New("remote PTY connection closed")
 	}
-	cp := make([]byte, len(p))
-	copy(cp, p)
-	if err := c.fc.SendFrame(protocol.PTYFrame{
-		Type:      protocol.PTYFrameInput,
-		SessionID: c.sessionID,
-		Data:      cp,
-		Timestamp: time.Now().UTC(),
-	}); err != nil {
+	if err := c.fc.WriteInput(p); err != nil {
 		return 0, err
 	}
 	return len(p), nil
@@ -194,15 +175,7 @@ func (c *remotePTYConn) ResizePixels(cols, rows, cellWidth, cellHeight int) erro
 	if cols <= 0 || rows <= 0 {
 		return nil
 	}
-	return c.fc.SendFrame(protocol.PTYFrame{
-		Type:      protocol.PTYFrameResize,
-		SessionID: c.sessionID,
-		Cols:      cols,
-		Rows:      rows,
-		CellW:     cellWidth,
-		CellH:     cellHeight,
-		Timestamp: time.Now().UTC(),
-	})
+	return c.fc.ResizePixels(cols, rows, cellWidth, cellHeight)
 }
 
 // Resize satisfies mygo plugins/terminal's fallback cell resize interface.
@@ -222,11 +195,7 @@ func (c *remotePTYConn) UseTheme(theme *terminal.Theme) error {
 // ClearScreen forwards user Cmd+K / context-menu Clear to the daemon's
 // headless server terminal so client and server scrollback never diverge.
 func (c *remotePTYConn) ClearScreen() error {
-	return c.fc.SendFrame(protocol.PTYFrame{
-		Type:      protocol.PTYFrameClear,
-		SessionID: c.sessionID,
-		Timestamp: time.Now().UTC(),
-	})
+	return c.fc.Clear()
 }
 
 // Close detaches this window's connection without terminating the daemon PTY.
@@ -256,7 +225,6 @@ func attachRemoteTerminal(
 		return nil, nil, err
 	}
 	conn := newRemotePTYConn(
-		sessionID,
 		fc,
 		func(theme *terminal.Theme) error {
 			payload := ptyhost.ThemePayloadFrom(theme)

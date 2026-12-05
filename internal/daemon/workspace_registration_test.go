@@ -11,12 +11,12 @@ import (
 
 	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/testutil"
 )
 
 func TestEnsureWorkspaceRegistersOnlyTheProject(t *testing.T) {
 	srv, lead, root := startTestDaemon(t, nil)
-	cli := client.New(client.Options{SocketPath: srv.SocketPath(), DisableAutoStart: true, InteractiveUser: true})
-	defer cli.Close()
+	cli := newSidebarTestClient(t, srv)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -24,13 +24,9 @@ func TestEnsureWorkspaceRegistersOnlyTheProject(t *testing.T) {
 	linked := filepath.Join(filepath.Dir(root), "linked checkout")
 	runGitInDir(t, root, "worktree", "add", "--detach", linked)
 	projectPath, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	file := filepath.Join(root, "existing file")
-	if err := os.WriteFile(file, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, os.WriteFile(file, nil, 0o600))
 	for _, path := range []string{"", ".", filepath.Join(root, "missing"), file} {
 		if _, err := cli.EnsureWorkspace(ctx, path); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
 			t.Fatalf("EnsureWorkspace(%q) = %v, want invalid argument", path, err)
@@ -49,9 +45,7 @@ func TestEnsureWorkspaceRegistersOnlyTheProject(t *testing.T) {
 	}
 
 	events, err := cli.SubscribeEvents(ctx, client.SubscribeOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	testutil.NoError(t, err)
 	defer events.Close()
 	main, err := cli.EnsureWorkspace(ctx, root)
 	if err != nil || main.ID == "" || main.RootPath != root || main.ProjectPath != projectPath {
