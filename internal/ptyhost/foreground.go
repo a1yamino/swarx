@@ -48,6 +48,37 @@ func isAGYProgram(argv []string) bool {
 		!strings.HasPrefix(argv[1], "-") && isAGYName(filepath.Base(argv[1]))
 }
 
+func isCodexProgram(argv []string) bool {
+	// The npm launcher can remain the process group leader. A shebang
+	// invocation through the npm symlink may pass "codex" instead of
+	// "codex.js"; only use the symlink form for live activity.
+	if len(argv) > 1 && filepath.Base(argv[0]) == "node" {
+		if strings.HasPrefix(argv[1], "-") {
+			return false
+		}
+		if filepath.Base(argv[1]) == "codex" {
+			return true
+		}
+	}
+	_, ok := codexProgramArgs(argv)
+	return ok
+}
+
+func foregroundAgent(argv []string) string {
+	switch {
+	case isAGYProgram(argv):
+		return protocol.AgentAntigravity
+	case isCodexProgram(argv):
+		return protocol.AgentCodex
+	default:
+		return ""
+	}
+}
+
+func isForegroundAgent(provider string) bool {
+	return provider == protocol.AgentAntigravity || provider == protocol.AgentCodex
+}
+
 // watchForeground detects job-control changes even when the new foreground
 // process produces no output or a previous hook has disabled the silence timer.
 func (s *Session) watchForeground() {
@@ -99,18 +130,15 @@ func (s *Session) refreshForegroundLocked() bool {
 	if pid == 0 || (pid == s.foregroundGroup && (len(argv) == 0 || argv[0] == "")) {
 		return false
 	}
-	var provider string
-	switch {
-	case isAGYProgram(argv):
-		provider = protocol.AgentAntigravity
-	case pid == s.cmd.Process.Pid && len(argv) > 0 && isShellCommand(argv[0]):
+	provider := foregroundAgent(argv)
+	if provider == "" && pid == s.cmd.Process.Pid && len(argv) > 0 && isShellCommand(argv[0]) {
 		provider = "shell"
 	}
 
 	changed := s.foregroundProvider != provider
 	if s.hookDriven && (changed || s.foregroundGroup != pid) &&
-		(s.foregroundProvider == protocol.AgentAntigravity || provider == protocol.AgentAntigravity) {
-		// A new AGY job and the job that follows it each start with output
+		(isForegroundAgent(s.foregroundProvider) || isForegroundAgent(provider)) {
+		// A new agent job and the job that follows it each start with output
 		// tracking until their own hooks arrive.
 		s.hookDriven = false
 		s.activityState = protocol.AgentTabIdle

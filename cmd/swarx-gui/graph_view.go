@@ -376,7 +376,7 @@ func (w *Workbench) renderGraphTab(c *ui.Context) {
 	if w.graphFullscreen {
 		return
 	}
-	availW := max(float32(340), w.splitW-12)
+	availW := max(float32(340), w.inspectorWidth-12)
 	availH := float32(420)
 	if lb := col.LayoutBounds(); lb.W > 120 {
 		availW = lb.W - 8

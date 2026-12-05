@@ -29,8 +29,8 @@ type CLIResponse struct {
 
 // HealthResponse is returned by GET /v1/health.
 type HealthResponse struct {
-	PTYHolderPID int `json:"pty_holder_pid,omitempty"`
-	TerminalRetentionSupported bool `json:"terminal_retention_supported,omitempty"`
+	PTYHolderPID                 int       `json:"pty_holder_pid,omitempty"`
+	TerminalRetentionSupported   bool      `json:"terminal_retention_supported,omitempty"`
 	Status                       string    `json:"status"` // "ok"
 	Version                      string    `json:"version,omitempty"`
 	BuildID                      string    `json:"build_id,omitempty"`
@@ -47,6 +47,11 @@ type HealthResponse struct {
 	TaskReopenSupported          bool      `json:"task_reopen_supported,omitempty"`
 	AssignmentWorkflowSupported  bool      `json:"assignment_workflow_supported,omitempty"`
 	ReviewCheckpointSupported    bool      `json:"review_checkpoint_supported,omitempty"`
+}
+
+// EnsureWorkspaceRequest registers an existing directory as a workspace.
+type EnsureWorkspaceRequest struct {
+	WorkspacePath string `json:"workspace_path"`
 }
 
 // ListProfilesRequest filters authorized profiles for a repo/task context.
@@ -494,6 +499,13 @@ type DiffResponse struct {
 	Diffs  []BranchDiff `json:"diffs"`
 }
 
+// WorkspaceDiffResponse describes the working tree of a registered workspace.
+// IsGit is false when the directory is outside a Git working tree.
+type WorkspaceDiffResponse struct {
+	IsGit bool       `json:"is_git"`
+	Diff  BranchDiff `json:"diff"`
+}
+
 // CreatePTYRequest starts a daemon-hosted foreground CLI PTY session.
 type CreatePTYRequest struct {
 	ExpectedLeadOwner *string           `json:"expected_lead_owner,omitempty"` // Compare and transfer ownership before running a lead.
@@ -544,7 +556,7 @@ type CreateAgentTabRequest struct {
 	ResumeArgv        []string `json:"resume_argv,omitempty"`
 	ActiveTaskID      string   `json:"active_task_id,omitempty"`
 	Pinned            bool     `json:"pinned,omitempty"`
-	KeepAfterLoss     bool     `json:"keep_after_loss,omitempty"`
+	KeepAfterLoss     bool     `json:"keep_after_loss,omitempty"` // Deprecated; recovery is automatic for all terminals.
 }
 
 // UpdateAgentTabRequest updates editable or binding metadata on an Agent tab.
@@ -554,7 +566,7 @@ type UpdateAgentTabRequest struct {
 	ActiveTaskID  *string `json:"active_task_id,omitempty"`
 	Pinned        *bool   `json:"pinned,omitempty"`
 	Archived      *bool   `json:"archived,omitempty"`
-	KeepAfterLoss *bool   `json:"keep_after_loss,omitempty"`
+	KeepAfterLoss *bool   `json:"keep_after_loss,omitempty"` // Deprecated; true can still retry recovery for older clients.
 }
 
 // BindTabSessionRequest records or rotates the CLI session bound to an Agent tab.

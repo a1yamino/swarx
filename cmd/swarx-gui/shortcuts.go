@@ -17,8 +17,8 @@ import (
 )
 
 type guiPrefs struct {
-	RailWidth  float32 `json:"rail_width,omitempty"`
-	SplitWidth float32 `json:"split_width,omitempty"`
+	RailWidth      float32 `json:"rail_width,omitempty"`
+	InspectorWidth float32 `json:"inspector_width,omitempty"`
 }
 
 func defaultGUIPrefsPath() string {
@@ -57,43 +57,47 @@ func (w *Workbench) loadPrefs() {
 	if p.RailWidth >= 180 && p.RailWidth <= 520 {
 		w.railW = p.RailWidth
 	}
-	if p.SplitWidth >= 280 && p.SplitWidth <= 900 {
-		w.splitW = p.SplitWidth
+	// Legacy split_width described the center pane, so it cannot give the
+	// inspector width without the window geometry from that session.
+	w.inspectorWidth = defaultInspectorWidth
+	w.lastSavedInspectorWidth = 0
+	if p.InspectorWidth >= minInspectorWidth && p.InspectorWidth <= maxInspectorWidth {
+		w.inspectorWidth = p.InspectorWidth
+		w.lastSavedInspectorWidth = p.InspectorWidth
 	}
 	w.lastSavedRailW = w.railW
-	w.lastSavedSplitW = w.splitW
-	w.prefsLoaded = true
 }
 
 func (w *Workbench) maybeSavePrefs() {
-	if w.prefsPath == "" {
+	if w.prefsPath == "" || w.inspectorResizing {
 		return
 	}
-	if w.railW == w.lastSavedRailW &&
-		w.splitW == w.lastSavedSplitW {
+	inspectorChanged := w.inspectorWidth != w.lastSavedInspectorWidth
+	if w.railW == w.lastSavedRailW && !inspectorChanged {
 		return
 	}
 	now := time.Now()
-	if !w.prefsSaveAt.IsZero() && now.Sub(w.prefsSaveAt) < 400*time.Millisecond {
+	if !inspectorChanged && now.Sub(w.prefsSaveAt) < 400*time.Millisecond {
+		return
+	}
+
+	p := guiPrefs{
+		RailWidth:      w.railW,
+		InspectorWidth: w.inspectorWidth,
+	}
+	data, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(w.prefsPath), 0o700); err != nil {
+		return
+	}
+	if err := os.WriteFile(w.prefsPath, data, 0o600); err != nil {
 		return
 	}
 	w.prefsSaveAt = now
 	w.lastSavedRailW = w.railW
-	w.lastSavedSplitW = w.splitW
-
-	p := guiPrefs{
-		RailWidth:  w.railW,
-		SplitWidth: w.splitW,
-	}
-	path := w.prefsPath
-	go func() {
-		if dir := filepath.Dir(path); dir != "" {
-			_ = os.MkdirAll(dir, 0o700)
-		}
-		if b, err := json.MarshalIndent(p, "", "  "); err == nil {
-			_ = os.WriteFile(path, b, 0o600)
-		}
-	}()
+	w.lastSavedInspectorWidth = w.inspectorWidth
 }
 
 type cmdPaletteState struct {
@@ -146,9 +150,6 @@ func (w *Workbench) jumpToNextAttention() {
 
 func (w *Workbench) toggleInspector() {
 	key := w.inspectorKey()
-	if key == "" {
-		return
-	}
 	if w.shouldShowInspector() {
 		if w.page != pageWorkbench {
 			w.closePage()
@@ -162,28 +163,11 @@ func (w *Workbench) toggleInspector() {
 
 func (w *Workbench) toggleGraphTab() {
 	key := w.inspectorKey()
-	if key == "" {
-		return
-	}
 	w.inspectorOverride[key] = true
 	if w.sideTab == sideTabGraph {
 		w.sideTab = sideTabBoard
 	} else {
 		w.sideTab = sideTabGraph
-	}
-	w.requestRedraw()
-}
-
-func (w *Workbench) toggleDiffTab() {
-	key := w.inspectorKey()
-	if key == "" {
-		return
-	}
-	w.inspectorOverride[key] = true
-	if w.sideTab == sideTabDiff {
-		w.sideTab = sideTabBoard
-	} else {
-		w.sideTab = sideTabDiff
 	}
 	w.requestRedraw()
 }
@@ -301,10 +285,10 @@ func (w *Workbench) handleAppShortcut(mods ui.Modifiers, key ui.Key) bool {
 		w.toggleInspector()
 		return true
 	case key == ui.KeyN && !hasShift:
-		w.openConversationComposer("")
+		w.openPlainTerminal("")
 		return true
 	case key == ui.KeyD && hasShift:
-		w.toggleDiffTab()
+		w.toggleToolbarPanel(sideTabDiff)
 		return true
 	case key == ui.KeyG && hasShift:
 		w.toggleGraphTab()
@@ -461,11 +445,20 @@ func (w *Workbench) buildCommandPaletteEntries(query string) []paletteEntry {
 	// 4. Built-in workbench commands.
 	cmds := []paletteEntry{
 		{
-			id:       "cmd-new-conversation",
+			id:       "cmd-new-terminal",
 			group:    "命令",
 			badge:    "命令",
 			shortcut: "⌘N",
-			title:    "新对话",
+			title:    "新建终端",
+			icon:     iconTerminal,
+			run:      func() { w.openPlainTerminal("") },
+		},
+		{
+			id:       "cmd-new-conversation",
+			group:    "命令",
+			badge:    "命令",
+			title:    "新建对话…",
+			subtitle: "选择目录和启动命令",
 			run:      func() { w.openConversationComposer("") },
 		},
 		{
@@ -504,12 +497,24 @@ func (w *Workbench) buildCommandPaletteEntries(query string) []paletteEntry {
 			run:      func() { w.toggleGraphTab() },
 		},
 		{
+			id:    "cmd-project-files",
+			group: "命令",
+			badge: "命令",
+			title: "浏览项目文件",
+			icon:  iconFolder,
+			run: func() {
+				w.inspectorOverride[w.inspectorKey()] = true
+				w.sideTab = sideTabFiles
+				w.requestRedraw()
+			},
+		},
+		{
 			id:       "cmd-toggle-diff",
 			group:    "命令",
 			badge:    "命令",
 			shortcut: "⌘⇧D",
 			title:    "查看代码差异",
-			run:      func() { w.toggleDiffTab() },
+			run:      func() { w.toggleToolbarPanel(sideTabDiff) },
 		},
 	}
 	if w.uiSnap != nil && !w.uiSnap.Task.Status.Terminal() {
@@ -784,10 +789,10 @@ func buildAppMenu(wb *Workbench, onOpenWindow func(), onQuit func()) *mygo.Menu 
 			},
 		},
 		{
-			Label: "对话",
+			Label: "终端",
 			Submenu: []*mygo.MenuItem{
 				{
-					Label:       "新对话",
+					Label:       "新建终端",
 					Accelerator: "CmdOrCtrl+N",
 					Click:       func(*mygo.MenuItem, *mygo.Window) { dispatch(ui.Cmd, ui.KeyN) },
 				},

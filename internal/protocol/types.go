@@ -171,7 +171,7 @@ type AgentTab struct {
 	ActiveTaskID      string    `json:"active_task_id,omitempty"`
 	Pinned            bool      `json:"pinned,omitempty"`
 	Archived          bool      `json:"archived,omitempty"`
-	KeepAfterLoss     bool      `json:"keep_after_loss"`
+	KeepAfterLoss     bool      `json:"keep_after_loss"` // Deprecated; current daemons always return true.
 	TerminalStatus    PTYStatus `json:"terminal_status,omitempty"`
 	ExitCode          *int      `json:"exit_code,omitempty"`
 	RecoveryError     string    `json:"recovery_error,omitempty"`

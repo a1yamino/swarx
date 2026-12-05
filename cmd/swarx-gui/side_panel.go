@@ -119,6 +119,10 @@ func (w *Workbench) workerDriverByIDOrName(workerID, name string) string {
 func (w *Workbench) renderSidePanel(c *ui.Context) {
 	t := c.Theme()
 	p := swarxPaletteOf(c)
+	if w.uiTaskID == "" || w.sideTab == sideTabFiles {
+		w.renderProjectPanel(c, p)
+		return
+	}
 	triage := w.collectTriageData(nil)
 	if w.sideTab != w.prevSideTab {
 		if w.sideTab > w.prevSideTab {
@@ -131,73 +135,76 @@ func (w *Workbench) renderSidePanel(c *ui.Context) {
 
 	ui.Column(c.Key("side-panel-root")).Fill().Background(p.InspectorBg).Children(func() {
 		swarxHeaderBar(c.Key("side-tabs"), p, func() {
-			tabs := []struct {
-				label   string
-				tooltip string
-				icon    *ui.SVG
-			}{
-				{"Board", "消息板 (Board)", iconTabBoard},
-				{"Graph", "协作拓扑 (Graph · ⌘⇧G)", iconTabGraph},
-				{"Members", "成员名册 (Members)", iconTabMembers},
-				{"Diff", "代码审查 (Diff · ⌘⇧D)", iconTabDiff},
-			}
-			seg := ui.SegmentedBase(c.Key("side-tab-picker"), &w.sideTab, len(tabs))
-			seg.Track.Label("侧栏视图").
-				Padding(2).
-				Gap(2).
-				Radius(7).
-				Background(p.SurfaceSubtle).
-				Border(1, p.Hairline).
-				Shrink(0)
-			seg.Track.Children(func() {
-				for i, tab := range tabs {
-					s := seg.Segment(i)
-					active := w.sideTab == i
-					hoverBg := ui.Transparent
-					fg := t.TextMuted
-					switch {
-					case active:
-						fg = p.ActiveSegmentFg
-					case s.Pressed():
-						hoverBg = t.SurfacePressed
-						fg = t.Text
-					case s.Hovered():
-						hoverBg = t.SurfaceHover
-						fg = t.Text
-					}
-					hoverBg = swarxAnimateColor(c, s, "seg-bg", hoverBg)
-					fg = swarxAnimateColor(c, s, "seg-fg", fg)
-					s.Size(26, 20).
-						Radius(5).
-						Background(hoverBg).
-						Label(tab.label).
-						Tooltip(tab.tooltip)
-					if active {
-						s.ZIndex(-1)
-					}
-					swarxApplyPressScale(c, s)
-					s.Children(func() {
-						if active {
-							shadowAlpha := float32(0.14)
-							if p.Dark {
-								shadowAlpha = 0.28
-							}
-							ui.Box(c.Key(fmt.Sprintf("side-tab-pill-%d", i))).
-								Absolute().Left(0).Top(0).Right(0).Bottom(0).
-								ZIndex(-1).
-								Radius(5).
-								Background(p.ActiveSegmentBg).
-								Shadow(0, 1, 4, 0, ui.RGBA(0, 0, 0, shadowAlpha)).
-								PassThrough().
-								Transition(ui.ElementTransition{
-									Animation: &swarxSpringSnap,
-									Match:     sideTabIndicatorMatch{},
-								})
-						}
-						ui.Icon(c, tab.icon).FontSize(12.5).TextColor(fg)
-					})
+			if w.sideTab == sideTabDiff {
+				ui.Text(c, "改动").FontSize(12).FontWeight(600)
+			} else {
+				tabs := []struct {
+					label   string
+					tooltip string
+					icon    *ui.SVG
+				}{
+					{"Board", "消息板 (Board)", iconTabBoard},
+					{"Graph", "协作拓扑 (Graph · ⌘⇧G)", iconTabGraph},
+					{"Members", "成员名册 (Members)", iconTabMembers},
 				}
-			})
+				seg := ui.SegmentedBase(c.Key("side-tab-picker"), &w.sideTab, len(tabs))
+				seg.Track.Label("侧栏视图").
+					Padding(2).
+					Gap(2).
+					Radius(7).
+					Background(p.SurfaceSubtle).
+					Border(1, p.Hairline).
+					Shrink(0)
+				seg.Track.Children(func() {
+					for i, tab := range tabs {
+						s := seg.Segment(i)
+						active := w.sideTab == i
+						hoverBg := ui.Transparent
+						fg := t.TextMuted
+						switch {
+						case active:
+							fg = p.ActiveSegmentFg
+						case s.Pressed():
+							hoverBg = t.SurfacePressed
+							fg = t.Text
+						case s.Hovered():
+							hoverBg = t.SurfaceHover
+							fg = t.Text
+						}
+						hoverBg = swarxAnimateColor(c, s, "seg-bg", hoverBg)
+						fg = swarxAnimateColor(c, s, "seg-fg", fg)
+						s.Size(26, 20).
+							Radius(5).
+							Background(hoverBg).
+							Label(tab.label).
+							Tooltip(tab.tooltip)
+						if active {
+							s.ZIndex(-1)
+						}
+						swarxApplyPressScale(c, s)
+						s.Children(func() {
+							if active {
+								shadowAlpha := float32(0.14)
+								if p.Dark {
+									shadowAlpha = 0.28
+								}
+								ui.Box(c.Key(fmt.Sprintf("side-tab-pill-%d", i))).
+									Absolute().Left(0).Top(0).Right(0).Bottom(0).
+									ZIndex(-1).
+									Radius(5).
+									Background(p.ActiveSegmentBg).
+									Shadow(0, 1, 4, 0, ui.RGBA(0, 0, 0, shadowAlpha)).
+									PassThrough().
+									Transition(ui.ElementTransition{
+										Animation: &swarxSpringSnap,
+										Match:     sideTabIndicatorMatch{},
+									})
+							}
+							ui.Icon(c, tab.icon).FontSize(12.5).TextColor(fg)
+						})
+					}
+				})
+			}
 
 			if triage.total > 0 && w.sideTab != sideTabBoard {
 				label := fmt.Sprintf("待办 %d", triage.total)
@@ -271,7 +278,7 @@ func (w *Workbench) renderSidePanel(c *ui.Context) {
 		ui.Column(c).Grow(1).FillWidth().Clip().
 			ChildExit(ui.Motion{Opacity: 0, X: -w.sideTabDir * 10}).Children(func() {
 			if w.uiSnap == nil {
-				w.renderDetachedInspectorEmpty(c, p)
+				ui.Text(c, "正在读取协作…").FontSize(11.5).Padding(12).TextColor(t.TextMuted)
 				return
 			}
 			paneKey := fmt.Sprintf("side-pane-%d", w.sideTab)
@@ -321,6 +328,17 @@ func (w *Workbench) renderWorkspaceSwarmSwitcher(c *ui.Context, p swarxPalette) 
 				}
 			})
 			ui.Row(c.Key("swarm-switcher-pills")).Gap(4).Wrap().FillWidth().Children(func() {
+				if tab.ActiveTaskID == "" && w.uiTaskID != "" {
+					btn, fg := swarxInteractiveChip(c.Key("inspect-project-diff"), p, "查看项目 Diff", false)
+					btn.Padding(2, 8).Children(func() {
+						ui.Text(c, "项目 Diff").FontSize(10.5).FontWeight(500).SingleLine().TextColor(fg)
+					})
+					if btn.Clicked() {
+						delete(w.inspectTaskChoice, tab.WorkspaceID)
+						w.sideTab = sideTabDiff
+						w.requestRedraw()
+					}
+				}
 				for _, tk := range wsTasks {
 					task := tk
 					active := w.uiTaskID == task.ID
@@ -330,6 +348,7 @@ func (w *Workbench) renderWorkspaceSwarmSwitcher(c *ui.Context, p swarxPalette) 
 					})
 					if btn.Clicked() {
 						w.inspectTaskChoice[tab.WorkspaceID] = task.ID
+						w.sideTab = sideTabBoard
 						w.mu.Lock()
 						w.store.bump()
 						w.mu.Unlock()
@@ -341,10 +360,6 @@ func (w *Workbench) renderWorkspaceSwarmSwitcher(c *ui.Context, p swarxPalette) 
 				}
 			})
 		})
-}
-
-func (w *Workbench) renderDetachedInspectorEmpty(c *ui.Context, p swarxPalette) {
-	swarxEmptyState(c, p, iconTabBoard, "当前标签尚未绑定协作", "在终端中执行 /swarx 发起多人协作，或从上方切换本项目已有的 Swarm 协作记录。", nil)
 }
 
 func (w *Workbench) openBoardTriage() {

@@ -83,7 +83,11 @@ func TestWorkbenchConversationAndDispatchForms(t *testing.T) {
 			t.Fatalf("click %q: %v (visible %q)", label, err, tester.Texts())
 		}
 	}
-	click("新对话")
+	openComposer := func() {
+		wb.openConversationComposer("")
+		tester.Frame()
+	}
+	openComposer()
 	click("开始对话")
 	if !tester.HasText("请选择项目目录或输入绝对路径") {
 		t.Fatalf("empty workspace was not rejected: %q", tester.Texts())
@@ -109,7 +113,7 @@ func TestWorkbenchConversationAndDispatchForms(t *testing.T) {
 		t.Fatalf("unexpected conversation defaults: %+v", snap)
 	}
 
-	click("展开侧栏")
+	click("协作")
 	click("Members")
 	click("派出成员")
 	waitUI(t, tester, "authorized profile dropdown", func() bool {
@@ -161,7 +165,7 @@ func TestWorkbenchConversationAndDispatchForms(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(project, ".swarx", "policy.yaml"), []byte("default_approval_mode: lead_delegated\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	tester.Key(ui.Cmd, ui.KeyN)
+	openComposer()
 	if wb.page != pageNewTask || wb.taskComposer.workspace != project {
 		t.Fatalf("new conversation did not prefill active project: %+v", wb.taskComposer)
 	}
@@ -173,7 +177,7 @@ func TestWorkbenchConversationAndDispatchForms(t *testing.T) {
 		t.Fatalf("expected GUI conversation to inherit repo policy lead_delegated, got %q", wb.uiSnap.Task.LeadApprovalMode)
 	}
 	// Optional startup command works without preset dropdowns.
-	tester.Key(ui.Cmd, ui.KeyN)
+	openComposer()
 	click("自定义启动命令")
 	tester.Type("mycli --fast")
 	click("开始对话")

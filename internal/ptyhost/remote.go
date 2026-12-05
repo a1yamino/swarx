@@ -13,6 +13,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -22,14 +24,15 @@ import (
 
 // Remote is bound to one instance. Reopen it to adopt a replacement holder.
 type Remote struct {
-	InstanceID string
-	PID        int
-	http       *http.Client
-	transport  *http.Transport
-	proxy      *httputil.ReverseProxy
-	lifetime   context.Context
-	close      context.CancelFunc
-	bindingMu  sync.Mutex
+	InstanceID       string
+	PID              int
+	http             *http.Client
+	transport        *http.Transport
+	proxy            *httputil.ReverseProxy
+	lifetime         context.Context
+	close            context.CancelFunc
+	bindingMu        sync.Mutex
+	legacyForeground bool
 }
 
 func newRemote(socketPath string) *Remote {
@@ -85,6 +88,7 @@ func handshake(ctx context.Context, socketPath string) (*Remote, error) {
 				return nil, fmt.Errorf("incompatible PTY holder at %s (protocol %d, expected %d)", socketPath, who.Version, holderVersion)
 			}
 			r.PID, r.InstanceID = who.PID, who.ID
+			r.legacyForeground = runtime.GOOS == "darwin" && !who.CodexForeground
 			return r, nil
 		}
 		r.Close()
@@ -215,6 +219,21 @@ func (r *Remote) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	stop := context.AfterFunc(r.lifetime, cancel)
 	defer stop()
 	defer cancel()
+	if r.legacyForeground && req.Method == http.MethodGet {
+		if rest, ok := strings.CutPrefix(req.URL.Path, protocol.PathPTYSessions+"/"); ok {
+			id := strings.TrimSuffix(rest, "/")
+			if id != "" && !strings.Contains(id, "/") {
+				var meta protocol.PTYSession
+				if err := r.call(ctx, http.MethodGet, req.URL.EscapedPath(), nil, &meta); err != nil {
+					writeJSONError(w, err)
+					return
+				}
+				enrichLegacyForeground(r.PID, []protocol.PTYSession{meta})
+				writeJSON(w, http.StatusOK, meta)
+				return
+			}
+		}
+	}
 	r.proxy.ServeHTTP(w, req.WithContext(ctx))
 }
 
@@ -264,6 +283,9 @@ func (r *Remote) command(ctx context.Context, action string, req holderCommand, 
 func (r *Remote) Sessions(ctx context.Context) ([]protocol.PTYSession, error) {
 	var result protocol.ListPTYResponse
 	err := r.call(ctx, http.MethodGet, protocol.PathPTYSessions, nil, &result)
+	if err == nil && r.legacyForeground {
+		enrichLegacyForeground(r.PID, result.Sessions)
+	}
 	return result.Sessions, err
 }
 

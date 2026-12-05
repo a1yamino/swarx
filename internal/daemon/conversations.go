@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -34,6 +35,38 @@ func (s *Server) handleConversationArchive(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleEnsureWorkspace(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeMethodNotAllowed(w, http.MethodPost)
+		return
+	}
+	if err := s.requireConversationUser(r); err != nil {
+		writeError(w, err)
+		return
+	}
+	var req protocol.EnsureWorkspaceRequest
+	if err := decodeJSONBody(r, &req, false); err != nil {
+		writeError(w, err)
+		return
+	}
+	path := filepath.Clean(strings.TrimSpace(req.WorkspacePath))
+	if !filepath.IsAbs(path) {
+		writeError(w, protocol.NewError(protocol.ErrInvalidArgument, "请指定项目目录的绝对路径"))
+		return
+	}
+	if info, err := os.Stat(path); err != nil || !info.IsDir() {
+		writeError(w, protocol.NewError(protocol.ErrInvalidArgument, "请选择存在且可访问的项目目录"))
+		return
+	}
+	ws, err := s.store.EnsureWorkspace(r.Context(), path)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	s.coord.Events().PublishStream(protocol.StreamTaskListUpdated, "", nil)
+	writeJSON(w, http.StatusOK, ws)
 }
 
 func (s *Server) handleWorkspaceDeletion(w http.ResponseWriter, r *http.Request) {

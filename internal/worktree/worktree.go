@@ -500,28 +500,9 @@ func (m *Manager) Diff(ctx context.Context, handle Handle) (protocol.BranchDiff,
 		if err != nil {
 			return protocol.BranchDiff{}, protocol.WrapError(protocol.ErrInternal, "read HEAD SHA", err)
 		}
-		headSHA = strings.TrimSpace(headSHA)
-		stat, err := runGit(ctx, handle.Path, verificationGitArgs([]string{"diff", "--stat", "HEAD"}, handle.VerifyPaths)...)
-		if err != nil {
-			return protocol.BranchDiff{}, err
-		}
-		patch, err := runGit(ctx, handle.Path, verificationGitArgs([]string{"diff", "HEAD"}, handle.VerifyPaths)...)
-		if err != nil {
-			return protocol.BranchDiff{}, err
-		}
-		_, dirtyFiles, err := isDirty(ctx, handle.Path, handle.VerifyPaths...)
-		if err != nil {
-			return protocol.BranchDiff{}, err
-		}
-		return protocol.BranchDiff{
-			WorkerID:     handle.WorkerID,
-			WorkerName:   handle.WorkerName,
-			BaseSHA:      handle.BaseSHA,
-			HeadSHA:      headSHA,
-			Stat:         strings.TrimSpace(stat),
-			Patch:        patch,
-			ChangedFiles: dirtyFiles,
-		}, nil
+		return readSharedDiff(func(args ...string) (string, error) {
+			return runGit(ctx, handle.Path, args...)
+		}, handle, strings.TrimSpace(headSHA), "HEAD")
 	}
 
 	headRef := handle.HeadSHA
@@ -910,7 +891,13 @@ func verificationGitArgs(args, paths []string) []string {
 }
 
 func isDirty(ctx context.Context, dir string, paths ...string) (bool, []string, error) {
-	out, err := runGit(ctx, dir, verificationGitArgs([]string{"status", "--porcelain"}, paths)...)
+	return readDirtyFiles(func(args ...string) (string, error) {
+		return runGit(ctx, dir, args...)
+	}, paths)
+}
+
+func readDirtyFiles(git func(...string) (string, error), paths []string) (bool, []string, error) {
+	out, err := git(verificationGitArgs([]string{"status", "--porcelain"}, paths)...)
 	if err != nil {
 		return false, nil, protocol.WrapError(protocol.ErrInternal, "check git status", err)
 	}
@@ -1044,6 +1031,10 @@ func runGitBytes(ctx context.Context, dir string, args ...string) ([]byte, error
 	cmd.Dir = dir
 	// Prevent git from prompting interactively on stdin.
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	return runGitCommand(cmd)
+}
+
+func runGitCommand(cmd *exec.Cmd) ([]byte, error) {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -1052,10 +1043,11 @@ func runGitBytes(ctx context.Context, dir string, args ...string) ([]byte, error
 		if msg == "" {
 			msg = strings.TrimSpace(stdout.String())
 		}
+		args := strings.Join(cmd.Args[1:], " ")
 		if msg != "" {
-			return stdout.Bytes(), fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, msg)
+			return stdout.Bytes(), fmt.Errorf("git %s: %w: %s", args, err, msg)
 		}
-		return stdout.Bytes(), fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+		return stdout.Bytes(), fmt.Errorf("git %s: %w", args, err)
 	}
 	return stdout.Bytes(), nil
 }

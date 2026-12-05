@@ -50,18 +50,31 @@ func (s *Session) managedBindingCandidate(taskID string, evidence protocol.Manag
 		if agySkipFlag(argv) {
 			binding.ResumeArgv = append(binding.ResumeArgv, "--dangerously-skip-permissions")
 		}
-	case "codex":
-		setCodexBinding(&binding, evidence.CodexID, argv[1:])
-	case "node":
-		// The official npm launcher can remain the foreground group leader.
-		if len(argv) > 1 && filepath.Base(argv[1]) == "codex.js" {
-			setCodexBinding(&binding, evidence.CodexID, argv[2:])
+	default:
+		if args, ok := codexProgramArgs(argv); ok {
+			setCodexBinding(&binding, evidence.CodexID, args)
 		}
 	}
 	if binding.ExternalSessionID == "" || protocol.NativeResumeID(binding.ResumeArgv) != binding.ExternalSessionID {
 		return nil, 0
 	}
 	return &binding, pid
+}
+
+func codexProgramArgs(argv []string) ([]string, bool) {
+	if len(argv) == 0 {
+		return nil, false
+	}
+	switch filepath.Base(argv[0]) {
+	case "codex":
+		return argv[1:], true
+	case "node":
+		// The official npm launcher can remain the foreground group leader.
+		if len(argv) > 1 && filepath.Base(argv[1]) == "codex.js" {
+			return argv[2:], true
+		}
+	}
+	return nil, false
 }
 
 func setCodexBinding(binding *protocol.SessionBinding, id string, args []string) {

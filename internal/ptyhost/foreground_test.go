@@ -5,6 +5,7 @@ package ptyhost
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -167,7 +168,7 @@ while [ ! -e "$AGY_TEST_CONTROL/exit" ]; do sleep 0.05; done
 	waitActivity(shell, "", protocol.AgentTabIdle, false)
 	waitActivity(shell, "shell", protocol.AgentTabIdle, false)
 
-	if _, err := mgr.ReportActivity(shell.ID(), protocol.AgentTabWaiting, "codex:PermissionRequest"); err != nil {
+	if _, err := mgr.ReportActivity(shell.ID(), protocol.AgentTabWaiting, "claude:PermissionRequest"); err != nil {
 		t.Fatal(err)
 	}
 	waitActivity(shell, "shell", protocol.AgentTabWaiting, true)
@@ -179,4 +180,105 @@ while [ ! -e "$AGY_TEST_CONTROL/exit" ]; do sleep 0.05; done
 	waitActivity(shell, protocol.AgentAntigravity, protocol.AgentTabIdle, false)
 	unblock(secondControl, "output")
 	unblock(secondControl, "exit")
+}
+
+func TestCodexForegroundProgram(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		argv       []string
+		foreground bool
+		resumeArgs []string
+	}{
+		{name: "native", argv: []string{"/opt/bin/codex", "resume", "native"}, foreground: true, resumeArgs: []string{"resume", "native"}},
+		{name: "npm script", argv: []string{"node", "/opt/lib/node_modules/@openai/codex/bin/codex.js", "resume", "npm"}, foreground: true, resumeArgs: []string{"resume", "npm"}},
+		{name: "npm symlink", argv: []string{"node", "/opt/bin/codex", "resume", "npm"}, foreground: true},
+		{name: "node option", argv: []string{"node", "--require=/tmp/codex.js", "other.js"}},
+		{name: "node argument", argv: []string{"node", "other.js", "/opt/bin/codex"}},
+		{name: "shell argument", argv: []string{"/bin/sh", "-c", "sleep 1", "/opt/bin/codex"}},
+		{name: "acp", argv: []string{"codex-acp", "codex"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isCodexProgram(tc.argv); got != tc.foreground {
+				t.Fatalf("isCodexProgram(%q) = %t, want %t", tc.argv, got, tc.foreground)
+			}
+			if tc.foreground {
+				args, ok := codexProgramArgs(tc.argv)
+				if ok != (tc.resumeArgs != nil) || !slices.Equal(args, tc.resumeArgs) {
+					t.Fatalf("codexProgramArgs(%q) = %q, %t; want %q, %t", tc.argv, args, ok, tc.resumeArgs, tc.resumeArgs != nil)
+				}
+			}
+		})
+	}
+}
+
+func TestShellForegroundCodexActivity(t *testing.T) {
+	codex := filepath.Join(t.TempDir(), "codex")
+	if err := os.Symlink("/bin/sleep", codex); err != nil {
+		t.Fatal(err)
+	}
+	// This deliberately uses the holder's callback-free configuration.
+	mgr := NewManager(WithSilenceDuration(120 * time.Millisecond))
+	defer mgr.Shutdown()
+	shell, err := mgr.Start(StartOptions{
+		Command: "/bin/sh", Args: []string{"-i"},
+		Env: map[string]string{"PS1": "FOREGROUND_PROMPT> "}, DisableMirror: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("terminal output: %q", shell.ring.Bytes())
+		}
+	})
+	input := func(data string) {
+		t.Helper()
+		if _, err := shell.WriteInput([]byte(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitOutput := func(marker string) {
+		t.Helper()
+		waitUntil(t, 4*time.Second, marker, func() bool {
+			return strings.Contains(string(shell.ring.Bytes()), marker)
+		})
+	}
+	waitProvider := func(provider string, state protocol.AgentTabStatus) {
+		t.Helper()
+		waitUntil(t, 4*time.Second, "provider "+strconv.Quote(provider)+" in state "+string(state), func() bool {
+			activity := mgr.List()[0].Activity
+			return activity.ForegroundProvider == provider && activity.State == state && !activity.HookDriven
+		})
+	}
+	report := func(source, provider string, state protocol.AgentTabStatus, hookDriven bool) {
+		t.Helper()
+		activity, err := mgr.ReportActivity(shell.ID(), protocol.AgentTabWaiting, source+":PermissionRequest")
+		if err != nil || activity.ForegroundProvider != provider || activity.State != state || activity.HookDriven != hookDriven {
+			t.Fatalf("hook from %s changed activity to %+v (%v), want provider %s, state %s, hook driven %t",
+				source, activity, err, provider, state, hookDriven)
+		}
+	}
+
+	input("/bin/stty -echo; printf 'QUIET_%s\\n' READY\n")
+	waitOutput("QUIET_READY")
+	waitProvider("shell", protocol.AgentTabIdle)
+	input("printf 'CODEX_%s\\n' STARTED; " + strconv.Quote(codex) + " 6\n")
+	waitOutput("CODEX_STARTED")
+	waitProvider(protocol.AgentCodex, protocol.AgentTabIdle)
+	report(protocol.AgentAntigravity, protocol.AgentCodex, protocol.AgentTabIdle, false)
+	report(protocol.AgentCodex, protocol.AgentCodex, protocol.AgentTabWaiting, true)
+	input("\x03")
+	waitProvider("shell", protocol.AgentTabIdle)
+	report(protocol.AgentCodex, "shell", protocol.AgentTabIdle, false)
+
+	input("/bin/sh -c '/bin/sleep 1; :' " + strconv.Quote(codex) + "\n")
+	waitProvider("", protocol.AgentTabIdle)
+	waitProvider("shell", protocol.AgentTabIdle)
+
+	// Quote the assignment to keep interactive Bash from expanding "!".
+	input(strconv.Quote(codex) + " 6 & eval 'bg=$!'; kill -0 \"$bg\" && printf 'BACKGROUND_%s\\n' READY\n")
+	waitOutput("BACKGROUND_READY")
+	waitProvider("shell", protocol.AgentTabIdle)
+	report(protocol.AgentCodex, "shell", protocol.AgentTabIdle, false)
+	input("kill \"$bg\"\n")
 }

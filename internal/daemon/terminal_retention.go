@@ -148,15 +148,23 @@ func exitCodeChanged(a, b protocol.PTYSession) bool {
 
 func (s *Server) publishTerminalTab(ctx context.Context, id string) {
 	if tab, err := s.store.GetAgentTabByPTYSession(ctx, id); err == nil {
+		if tab.TerminalStatus == protocol.PTYExited {
+			s.recoveryErrors.Delete(tab.ID)
+		}
 		s.withRecoveryError(&tab)
 		s.coord.Events().PublishStream(protocol.StreamTabUpdated, tab.ActiveTaskID, tab)
 	}
 }
 
 func (s *Server) withRecoveryError(tab *protocol.AgentTab) {
-	if msg, ok := s.recoveryErrors.Load(tab.ID); ok {
+	if msg, ok := s.recoveryErrors.Load(tab.ID); ok && tab.TerminalStatus == protocol.PTYLost {
 		tab.RecoveryError = msg.(string)
 	}
+}
+
+func (s *Server) queueTerminalRecovery(tabID string) {
+	s.recoveryErrors.Delete(tabID)
+	s.wakeTerminals()
 }
 
 func (s *Server) reconcileMissingTerminals(ctx context.Context, current map[string]protocol.PTYSession) error {
@@ -204,7 +212,7 @@ func (s *Server) reconcileMissingTerminals(ctx context.Context, current map[stri
 				continue
 			}
 		}
-		if !tab.KeepAfterLoss || tab.TerminalStatus != protocol.PTYLost {
+		if tab.TerminalStatus != protocol.PTYLost || current[tab.PTYSessionID].Status == protocol.PTYRunning {
 			continue
 		}
 		if _, failed := s.recoveryErrors.Load(tab.ID); failed {
@@ -259,7 +267,7 @@ func (s *Server) restoreTerminal(ctx context.Context, tab protocol.AgentTab) err
 		return err
 	}
 	if err := s.store.SetTabPTY(ctx, tab.ID, old.ID, newID); err != nil {
-		// The preference or tab changed while the replacement was being created.
+		// The selected instance is no longer eligible for this replacement.
 		if endErr := host.EndSession(ctx, newID); endErr != nil {
 			return fmt.Errorf("%w (end replacement: %v)", err, endErr)
 		}

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 
@@ -69,22 +70,11 @@ func (w *Workbench) requestDeleteAgentTab(tab protocol.AgentTab) {
 	})
 }
 
-func (w *Workbench) setTerminalKeep(tabID string, keep bool) {
+func (w *Workbench) retryTerminalRecovery(tabID string) {
 	w.runAction(func(ctx context.Context) {
-		tab, err := w.client.UpdateAgentTab(ctx, tabID, protocol.UpdateAgentTabRequest{KeepAfterLoss: &keep})
-		if err != nil {
-			w.setNotice(fmt.Sprintf("更新终端恢复设置失败：%v", err))
-			return
+		if _, err := w.client.RetryAgentTabTerminal(ctx, tabID); err != nil {
+			w.setNotice(fmt.Sprintf("重试终端恢复失败：%v", err))
 		}
-		if tab.KeepAfterLoss != keep {
-			w.setNotice("当前守护进程不支持终端丢失后恢复设置")
-			return
-		}
-		w.mu.Lock()
-		w.store.upsertAgentTab(*tab)
-		w.store.bump()
-		w.mu.Unlock()
-		w.requestRedraw()
 	})
 }
 
@@ -106,51 +96,108 @@ func (w *Workbench) requestEndTerminal(tab protocol.AgentTab) {
 	})
 }
 
-func (w *Workbench) createQuickAgentTab(wsPath, provider string) {
-	wsPath = strings.TrimSpace(wsPath)
-	if wsPath == "" {
-		wsPath = w.activeWorkspacePath()
-	}
-	if wsPath == "" {
-		w.chooseTerminalDirectory()
-		return
-	}
-	wsPath, err := projectDirectory(wsPath)
+func (w *Workbench) openPlainTerminal(projectPath string) {
+	wsPath, err := w.plainTerminalDirectory(projectPath)
 	if err != nil {
-		w.setNotice(err.Error())
+		w.setNotice(fmt.Sprintf("打开终端失败：%v", err))
 		return
 	}
-	if provider == "" {
-		provider = "shell"
-	}
-	title := formatAgentName(provider)
-	count := 1
+	w.cmdPalette.open = false
+	w.policyPopoverOpen = false
+	w.page = pageWorkbench
+	w.requestRedraw()
+
 	w.mu.Lock()
+	start := len(w.pendingPlainTerminalDirs) == 0
+	w.pendingPlainTerminalDirs = append(w.pendingPlainTerminalDirs, wsPath)
+	w.mu.Unlock()
+	if start {
+		w.startNextPlainTerminal()
+	}
+}
+
+func (w *Workbench) plainTerminalDirectory(projectPath string) (string, error) {
+	if strings.TrimSpace(projectPath) != "" {
+		return projectDirectory(projectPath)
+	}
+	var candidates []string
+	if tab := w.activeAgentTab(); tab != nil {
+		candidates = append(candidates, tab.Cwd)
+		for _, workspace := range w.uiWorkspaces {
+			if workspace.ID == tab.WorkspaceID {
+				candidates = append(candidates, workspace.RootPath)
+				break
+			}
+		}
+	}
+	if w.uiSnap != nil {
+		candidates = append(candidates, w.uiSnap.Workspace.RootPath)
+	}
+	for _, candidate := range append(candidates, w.selectedWorkspace, w.workspaceDir) {
+		if dir, err := projectDirectory(candidate); err == nil {
+			return dir, nil
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("无法获取用户主目录：%w", err)
+	}
+	return projectDirectory(home)
+}
+
+// Process one queued open at a time so successive opens reserve distinct titles
+// and select their terminals in the order the user requested them.
+func (w *Workbench) startNextPlainTerminal() {
+	w.mu.Lock()
+	wsPath := w.pendingPlainTerminalDirs[0]
+	titles := make(map[string]bool)
 	for _, tab := range w.store.agentTabs {
-		if strings.EqualFold(tab.Provider, provider) && tab.Cwd == wsPath {
-			count++
+		if tab.Cwd == wsPath {
+			titles[tab.Title] = true
 		}
 	}
 	w.mu.Unlock()
-	if count > 1 {
-		title = fmt.Sprintf("%s %d", title, count)
+	baseTitle := formatAgentName("shell")
+	title := baseTitle
+	for number := 2; titles[title]; number++ {
+		title = fmt.Sprintf("%s %d", baseTitle, number)
 	}
+
 	w.runAction(func(ctx context.Context) {
 		tab, err := w.createAndOpenAgentTab(ctx, protocol.CreateAgentTabRequest{
 			WorkspacePath: wsPath,
 			Title:         title,
-			Provider:      provider,
+			Provider:      "shell",
 			Cwd:           wsPath,
 		}, nil)
-		if tab == nil {
-			w.setNotice(fmt.Sprintf("创建标签失败：%v", err))
-			return
-		}
 		if err != nil {
-			w.setNotice(fmt.Sprintf("已创建标签 %s，%v", tab.Title, err))
-			return
+			if tab == nil {
+				w.setNotice(fmt.Sprintf("打开终端失败：%v", err))
+			} else {
+				w.setNotice(fmt.Sprintf("已创建终端 %s，%v", tab.Title, err))
+			}
 		}
-		w.setNotice("已打开标签：" + tab.Title)
+		if tab != nil {
+			w.postUI(func() {
+				w.mu.Lock()
+				active := w.store.activeTabID == tab.ID
+				w.mu.Unlock()
+				if active {
+					w.selectedWorkspace = wsPath
+					w.resetTaskView()
+					w.focusTerminal = w.page == pageWorkbench && !w.cmdPalette.open
+				}
+			})
+		}
+
+		w.mu.Lock()
+		w.pendingPlainTerminalDirs[0] = ""
+		w.pendingPlainTerminalDirs = w.pendingPlainTerminalDirs[1:]
+		next := len(w.pendingPlainTerminalDirs) > 0
+		w.mu.Unlock()
+		if next {
+			w.startNextPlainTerminal()
+		}
 	})
 }
 

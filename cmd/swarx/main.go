@@ -321,7 +321,7 @@ Commands:
   complete       Complete a task after final review
   reopen         Reopen a completed task into a new collaboration round
   attach         Attach raw terminal to a daemon-hosted foreground PTY session
-  term           Start, find, attach, keep, or end hosted terminals
+  term           Start, find, attach, recover, or end hosted terminals
   session        Bind, clear, or manage hooks for external CLI sessions on a task
   setup          Connect Codex, Antigravity, or Claude Code to Swarx on demand
   open           Open the desktop workbench (optionally focused on --task)

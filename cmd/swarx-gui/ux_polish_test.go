@@ -14,6 +14,7 @@ import (
 	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/daemon"
 	"github.com/a1yamino/swarx/internal/protocol"
 	"github.com/a1yamino/swarx/internal/ptyhost"
@@ -167,7 +168,7 @@ func TestDestructiveConfirmationDialogsCancelAndConfirm(t *testing.T) {
 		return wb.uiTaskID == "task_bench"
 	})
 	if !wb.shouldShowInspector() {
-		if err := tt.Click("展开侧栏"); err != nil {
+		if err := tt.Click("协作"); err != nil {
 			t.Fatalf("show task_bench sidebar: %v", err)
 		}
 	}
@@ -215,9 +216,15 @@ func TestKeyboardShortcutsCommandPaletteAndPrefsPersistence(t *testing.T) {
 	daemon := startTestDaemonServer(t)
 	client := newDaemonClient(daemon.sockPath)
 	prefsPath := filepath.Join(t.TempDir(), "gui-prefs.json")
+	if err := os.WriteFile(prefsPath, []byte(`{"rail_width": 275, "split_width": 730}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	wb := NewWorkbench(client, "", "")
 	wb.EnablePrefs(prefsPath)
+	if wb.railW != 275 || wb.inspectorWidth != 300 {
+		t.Fatalf("migrating legacy preferences: rail=%v, inspector=%v, want 275 and 300", wb.railW, wb.inspectorWidth)
+	}
 	defer wb.DetachPTY()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -246,9 +253,9 @@ func TestKeyboardShortcutsCommandPaletteAndPrefsPersistence(t *testing.T) {
 	})
 
 	tt.Key(ui.Cmd, ui.KeyK)
-	tt.Type("新对话")
-	waitUI(t, tt, "new conversation command visible", func() bool {
-		return tt.HasText("执行 新对话")
+	tt.Type("新建对话")
+	waitUI(t, tt, "advanced conversation command visible", func() bool {
+		return tt.HasText("执行 新建对话…")
 	})
 	tt.Key(0, ui.KeyEnter)
 	waitUI(t, tt, "palette opens the conversation composer", func() bool {
@@ -302,17 +309,101 @@ func TestKeyboardShortcutsCommandPaletteAndPrefsPersistence(t *testing.T) {
 
 	// Mutate prefs & trigger frame; prefs file persists and reloads into a fresh Workbench.
 	wb.railW = 312
-	wb.splitW = 544
+	wb.inspectorWidth = 544
 	tt.Frame()
 	waitUI(t, tt, "prefs persisted on disk", func() bool {
 		b, err := os.ReadFile(prefsPath)
-		return err == nil && strings.Contains(string(b), "312") && strings.Contains(string(b), "544")
+		var p map[string]float32
+		if err != nil || json.Unmarshal(b, &p) != nil {
+			return false
+		}
+		_, legacy := p["split_width"]
+		return p["rail_width"] == 312 && p["inspector_width"] == 544 && !legacy
 	})
 
 	wb2 := NewWorkbench(client, "", "")
 	wb2.EnablePrefs(prefsPath)
-	if wb2.railW != 312 || wb2.splitW != 544 {
-		t.Fatalf("expected persisted prefs (312, 544), got (%v, %v)", wb2.railW, wb2.splitW)
+	if wb2.railW != 312 || wb2.inspectorWidth != 544 {
+		t.Fatalf("expected persisted prefs (312, 544), got (%v, %v)", wb2.railW, wb2.inspectorWidth)
+	}
+}
+
+func TestNewTerminalShortcutsOpenUnboundShellsInOrder(t *testing.T) {
+	ctx := context.Background()
+	home, project := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SHELL", "/bin/sh")
+	cli := startLeadTestDaemon(t)
+	wb := NewWorkbench(cli, "", "")
+	defer wb.DetachPTY()
+	if err := wb.RefreshAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	tt := ui.NewTester(wb.View, 1380, 800)
+	activeShell := func(dir, title string) bool {
+		tab := wb.activeAgentTab()
+		return wb.page == pageWorkbench && wb.uiTaskID == "" && wb.uiTerm != nil &&
+			tab != nil && tab.Provider == "shell" && tab.Cwd == dir && tab.Title == title
+	}
+	write := func(command string) {
+		t.Helper()
+		if _, err := wb.uiConn.Write([]byte(command + "\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tt.Key(ui.Cmd, ui.KeyN)
+	waitUI(t, tt, "Cmd+N opened the shell in the home directory", func() bool { return activeShell(home, "Shell") })
+	homeTab, homeSession := wb.uiActiveTabID, wb.uiSessionID
+	write("only_home=present; printf 'initialized-%s\\n' \"$only_home\"")
+	waitUI(t, tt, "the first shell accepted commands", func() bool {
+		return strings.Contains(wb.uiTerm.Text(), "initialized-present")
+	})
+
+	wb.openPlainTerminal(project)
+	waitUI(t, tt, "explicit project opened its own shell", func() bool { return activeShell(project, "Shell") })
+	wb.selectTab(homeTab)
+	waitUI(t, tt, "another project can be selected after the explicit open", func() bool { return activeShell(home, "Shell") })
+
+	tt.Key(ui.Cmd, ui.KeyK)
+	tt.Type("新建终端")
+	waitUI(t, tt, "new terminal command visible", func() bool { return tt.HasText("执行 新建终端") })
+	tt.Key(0, ui.KeyEnter)
+	tt.Key(ui.Cmd, ui.KeyN)
+	waitUI(t, tt, "successive requests opened distinct shells in the current tab's directory", func() bool {
+		return !wb.cmdPalette.open && activeShell(home, "Shell 3")
+	})
+
+	wb.selectTab(homeTab)
+	waitUI(t, tt, "the first terminal reattached to its original PTY", func() bool {
+		return wb.uiSessionID == homeSession && activeShell(home, "Shell")
+	})
+	write("printf 'reattached-%s\\n' \"$only_home\"")
+	waitUI(t, tt, "fresh input reached the original shell state", func() bool {
+		return strings.Contains(wb.uiTerm.Text(), "reattached-present")
+	})
+
+	tabs, err := cli.ListAgentTabs(ctx, "", false)
+	if err != nil || len(tabs.Tabs) != 4 {
+		t.Fatalf("expected one persisted tab per request, got %+v (%v)", tabs, err)
+	}
+	sessions, err := cli.ListPTYSessions(ctx, client.ListPTYFilter{})
+	if err != nil || len(sessions.Sessions) != len(tabs.Tabs) {
+		t.Fatalf("expected one PTY per tab, got %+v (%v)", sessions, err)
+	}
+	sessionByTab := make(map[string]protocol.PTYSession)
+	for _, session := range sessions.Sessions {
+		sessionByTab[session.TabID] = session
+	}
+	for _, tab := range tabs.Tabs {
+		session := sessionByTab[tab.ID]
+		if tab.ActiveTaskID != "" || session.TaskID != "" || session.ID == "" || tab.PTYSessionID != session.ID ||
+			session.Cwd != tab.Cwd || session.Status != protocol.PTYRunning || !strings.HasPrefix(session.Command, "/bin/sh") {
+			t.Fatalf("expected a running shell in the tab directory, got tab=%+v session=%+v", tab, session)
+		}
+	}
+	if tasks, err := cli.ListTasks(ctx, client.ListTasksFilter{}); err != nil || len(tasks.Tasks) != 0 {
+		t.Fatalf("opening terminals created collaboration tasks: %+v (%v)", tasks, err)
 	}
 }
 
@@ -498,7 +589,7 @@ func TestPerFileDiffCollapsibleAndStickyHeader(t *testing.T) {
 	}
 	tt := ui.NewTester(wb.View, 1380, 800)
 
-	if err := tt.Click("Diff"); err != nil {
+	if err := tt.Click("改动"); err != nil {
 		t.Fatalf("open Diff tab: %v", err)
 	}
 	waitUI(t, tt, "per-file diff cards and chips rendered", func() bool {

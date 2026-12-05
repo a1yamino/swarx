@@ -16,6 +16,7 @@ from pathlib import Path
 import select
 import signal
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -122,6 +123,7 @@ class Rig:
         self.cwd = self.root / "work"
         self.socket = self.root / "d.sock"
         self.holder = self.root / "state" / "pty" / "host.sock"
+        self.db_uri = (self.root / "state" / "state.db").as_uri() + "?mode=ro"
         self.env = {
             "HOME": str(self.root / "home"),
             "PATH": f"{self.root / 'tools'}:/usr/bin:/bin:/usr/sbin:/sbin",
@@ -196,24 +198,32 @@ class Rig:
         os.kill(expected["pid"], signal.SIGKILL)
         self.event("holder-stop", **expected)
 
-    def cli(self, *args, json_output=True, stdin=None):
+    def cli(self, *args, json_output=True, stdin=None, cwd=None):
         flags = ["--no-auto-start"] + (["--json"] if json_output else [])
-        cmd = subprocess.run([self.binary, *flags, *args], cwd=self.cwd, env=self.env,
+        cmd = subprocess.run([self.binary, *flags, *args], cwd=cwd or self.cwd, env=self.env,
                              input=stdin, capture_output=True, text=True, timeout=15)
         require(cmd.returncode == 0, f"{cmd.args} exited {cmd.returncode}: {cmd.stdout} {cmd.stderr}")
-        if json_output:
-            payload = json.loads(cmd.stdout)
-            require(payload["ok"], f"{cmd.args} failed: {payload}")
-            return payload["data"]
+        if not json_output:
+            return cmd.stdout
+        payload = json.loads(cmd.stdout)
+        require(payload["ok"], f"{cmd.args} failed: {payload}")
+        return payload["data"]
 
-    def run(self, *argv):
-        tab = self.cli("term", "run", "--detach", "--", *argv)
+    def run(self, *argv, cwd=None):
+        args = ("--", *argv) if argv else ()
+        tab = self.cli("term", "run", "--detach", *args, cwd=cwd)
         self.event("terminal-start", **tab)
         return tab
 
     def tab(self, terminal):
         tabs = self.cli("term", "ls")["tabs"]
         return next(tab for tab in tabs if tab["id"] == terminal["id"])
+
+    def persisted_cwd(self, terminal):
+        with contextlib.closing(sqlite3.connect(self.db_uri, uri=True, timeout=1.0)) as db:
+            row = db.execute("SELECT last_local_cwd FROM pty_sessions WHERE id = ?",
+                             (terminal["pty_session_id"],)).fetchone()
+        return row[0] if row else None
 
     def tab_when(self, terminal, check, description):
         def matching():
@@ -261,6 +271,11 @@ while :; do sleep 0.1; done
     fake.chmod(0o700)
 
     first = rig.start_daemon()
+    shell = rig.run()
+    started = rig.tab(shell)
+    fields(started, pty_session_id=shell["pty_session_id"], provider="shell", terminal_status="running")
+    require(not get_json(rig.socket, "/v1/tasks").get("tasks"), "Opening a Shell created a collaboration task")
+    rig.event("ordinary-shell", **started)
     live = rig.run("/bin/sh", "live.sh")
     exit_job = rig.run("/bin/sh", "job.sh", "exit-starts", "argument with spaces")
     holder = rig.holder_identity()
@@ -319,51 +334,86 @@ while :; do sleep 0.1; done
     require(pid_file.read_text().splitlines() == [live_pid], "Live shell started more than once")
     fields(rig.tab(live), pty_session_id=live["pty_session_id"], terminal_status="running")
 
-    drafts = [rig.run("/bin/sh", "job.sh", f"{name}-starts", "original") for name in ("keep", "off", "ended")]
-    kept, disabled, ended = drafts
+    job = rig.run("/bin/sh", "job.sh", "job-starts", "original")
+    ended = rig.run("/bin/sh", "job.sh", "ended-starts", "original")
+    ended_starts = rig.cwd / "ended-starts"
+    ended_launch = await_result("explicit-end process PID", lambda: ended_starts.read_text().strip() if ended_starts.exists() else "")
+    ended_pid = int(ended_launch.split("|", 1)[0])
+    require(process_exists(ended_pid), "The explicit-end fixture already stopped")
+
+    missing_dir = rig.cwd / "missing"
+    missing_dir.mkdir()
+    missing = rig.run(cwd=missing_dir)
     native = rig.run("codex", "initial")
     rig.cli("session", "hook", "codex", "--tab", native["id"], "--pty", native["pty_session_id"], json_output=False,
             stdin=json.dumps({"session_id": FIXTURE_SESSION, "cwd": str(rig.cwd)}))
     fields(rig.tab(native), external_session_id=FIXTURE_SESSION, resume_argv=["codex", "resume", FIXTURE_SESSION])
-    for tab in [*drafts, native, live]:
-        fields(rig.cli("term", "keep", tab["id"]), keep_after_loss=True, pty_session_id=tab["pty_session_id"])
-    fields(rig.cli("term", "keep", disabled["id"], "--off"), keep_after_loss=False)
-    fields(rig.cli("term", "end", ended["id"]), terminal_status="exited")
-    fields(rig.tab(kept), terminal_status="running", pty_session_id=kept["pty_session_id"])
+    fields(rig.cli("term", "end", ended["id"]), pty_session_id=ended["pty_session_id"], terminal_status="exited")
+    await_result("explicitly ended process to exit", lambda: not process_exists(ended_pid))
+    rig.event("explicit-end", id=ended["id"], pty_session_id=ended["pty_session_id"], pid=ended_pid)
     with rig.attach(live, "natural-exit") as viewer:
         viewer.expect(b"PROGRESS:offline\r\n")
         viewer.send(b"exit 0\n")
         viewer.finish()
-    rig.tab_when(live, lambda tab: tab.get("exit_code") == 0, "natural exit with keep")
-    fields(rig.tab(kept), terminal_status="running", pty_session_id=kept["pty_session_id"])
+    rig.tab_when(live, lambda tab: tab.get("exit_code") == 0, "natural exit")
+    fields(rig.tab(job), terminal_status="running", pty_session_id=job["pty_session_id"])
+
+    moved_dir = rig.cwd / "moved"
+    moved_dir.mkdir()
+    with rig.attach(shell, "neighbor-after-exit") as viewer:
+        viewer.send(b"cd moved && printf 'NEIGHBOR:%s\\n' \"$PWD\"\n")
+        viewer.expect(f"NEIGHBOR:{moved_dir}\r\n".encode())
+        viewer.detach()
+    await_result("daemon to record the local Shell directory", lambda: rig.persisted_cwd(shell) == str(moved_dir))
+    rig.event("local-cwd-recorded", id=shell["id"], pty_session_id=shell["pty_session_id"], cwd=str(moved_dir))
 
     rig.stop_daemon(signal.SIGTERM)
+    missing_dir.rmdir()
     rig.stop_holder(holder)
     rig.start_daemon()
-    recovered = []
-    for tab in (kept, native):
-        def is_replacement(state):
-            return state.get("pty_session_id") != tab["pty_session_id"] and state.get("terminal_status") == "running"
 
-        recovered.append(rig.tab_when(tab, is_replacement, f"cold recovery of {tab['id']}"))
-    fields(rig.tab(disabled), pty_session_id=disabled["pty_session_id"], terminal_status="lost", keep_after_loss=False)
-    fields(rig.tab(ended), pty_session_id=ended["pty_session_id"], terminal_status="exited")
-    fields(rig.tab(live), pty_session_id=live["pty_session_id"], terminal_status="exited", exit_code=0)
+    def replacement(tab, description):
+        return rig.tab_when(tab, lambda state: state["terminal_status"] == "running" and
+                            state["pty_session_id"] != tab["pty_session_id"], description)
+
+    restored_shell = replacement(shell, "cold recovery of default Shell")
+    restored_job = replacement(job, "cold recovery of arbitrary command as Shell")
+    restored_native = replacement(native, "cold recovery of verified native session")
+    for tab, exit_code in ((ended, None), (live, 0), (exit_job, 7)):
+        status = rig.tab(tab)
+        fields(status, pty_session_id=tab["pty_session_id"], terminal_status="exited")
+        if exit_code is not None:
+            fields(status, exit_code=exit_code)
+        rig.event("still-exited-after-loss", **status)
     replacement_holder = rig.holder_identity()
     require(replacement_holder["id"] != holder["id"] and replacement_holder["pid"] != holder["pid"], "Expected a replacement holder")
     rig.event("replacement-holder", **replacement_holder)
-    with rig.attach(recovered[0], "cold-shell") as viewer:
-        viewer.send(b"printf 'COLD:%s\\n' \"$PWD\"\n")
-        viewer.expect(f"COLD:{rig.cwd}\r\n".encode())
-        viewer.detach()
+    failed = rig.tab_when(missing, lambda tab: tab["terminal_status"] == "lost" and tab.get("recovery_error"),
+                          "cold recovery reports missing directory")
+    fields(failed, pty_session_id=missing["pty_session_id"])
+    require(str(missing_dir) in failed["recovery_error"], f"Recovery error omitted missing directory: {failed}")
+    missing_dir.mkdir()
+    rig.cli("term", "retry", missing["id"])
+    retried = replacement(missing, "retry after recreating directory")
+    require(not retried.get("recovery_error"), f"Recovery error remained after retry: {retried}")
+
+    for tab, name, cwd in ((restored_shell, "cold-shell", moved_dir), (restored_job, "cold-job", rig.cwd),
+                           (retried, "retried-shell", missing_dir)):
+        with rig.attach(tab, name) as viewer:
+            viewer.send(f"printf '{name}:%s\\n' \"$PWD\"\n".encode())
+            viewer.expect(f"{name}:{cwd}\r\n".encode())
+            viewer.detach()
     native_starts = rig.root / "home" / "native-starts"
     await_result("fake native resume", lambda: "resume|" + FIXTURE_SESSION in native_starts.read_text())
     require(native_starts.read_text().splitlines() == ["initial|", f"resume|{FIXTURE_SESSION}"], "Fake CLI ran unexpected argv or launched again")
-    for name in ("keep", "off", "ended", "exit"):
+    fields(rig.tab(native), pty_session_id=restored_native["pty_session_id"], terminal_status="running")
+    for name in ("job", "ended", "exit"):
         starts = (rig.cwd / f"{name}-starts").read_text().splitlines()
         require(len(starts) == 1, f"The {name} command was replayed: {starts}")
+    help_text = rig.cli("term", "--help", json_output=False)
+    require("term keep" not in help_text and "--keep" not in help_text, "Terminal help still exposes a recovery switch")
     rig.event("passed", live_pid=int(live_pid), offline_exit=7,
-              old_instance=kept["pty_session_id"], replacement_instance=recovered[0]["pty_session_id"])
+              old_instance=job["pty_session_id"], replacement_instance=restored_job["pty_session_id"])
 
 
 def main():

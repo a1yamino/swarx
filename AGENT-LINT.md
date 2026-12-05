@@ -2,7 +2,27 @@
 
 | Change | Check |
 | --- | --- |
+| A basic action also has a more advanced workflow | [L1](#l1-default-entry-points) |
 | A client reconnects or a logical record acquires a new process | [L3](#l3-reconnection-and-instance-identity) |
+
+## L1 Default entry points
+
+**Mistaken judgment.** A familiar label makes an advanced setup flow an appropriate default for a simpler action.
+
+**Red flags.** The first click asks for an optional choice, creates a second kind of record, or shows controls for a workflow the user has not started.
+
+**Prevention.** Match each action to the scope where it appears. A container-level action should not implicitly create a child. Keep advanced setup explicitly selectable. Gate individual features on their prerequisites while keeping access to shared controls wherever they have a use. When a guarantee applies to every item, enforce it at the shared lifecycle boundary and account for existing items saved with older defaults.
+
+**Falsification.** Start with empty storage, use the ordinary entry point, interact with the result, and inspect which records were created. Exercise the advanced path separately. For an unconditional guarantee, repeat the ordinary flow with a record created under the old default and with one the user explicitly ended.
+
+### Cases
+
+- A terminal created without options used to lose automatic recovery when its host disappeared. The [process test](scripts/verify-terminal-retention.py) checks recovery from the ordinary launch path and verifies that ended terminals stay ended.
+- Hiding collaboration controls also hid the only way to open the right sidebar from an ordinary terminal. The [workbench test](cmd/swarx-gui/gui_test.go) checks that Files and Changes can each open and close the inspector with no task attached.
+- A scrollable view can expose more items than fit on screen. The [graph test](cmd/swarx-gui/graph_view_test.go) checks node reachability by scrolling at normal zoom, then checks simultaneous visibility after fitting the graph.
+- When a narrower default panel shares an edge with notifications, visibility alone does not prove an action is reachable. The [Diff lifecycle test](cmd/swarx-gui/gui_test.go) clicks the merge action while the previous notification is still visible and checks the request.
+- Adding a project from the sidebar registers an empty workspace. Only the project row’s add button starts a terminal. The [workbench test](cmd/swarx-gui/gui_test.go) inspects tasks, tabs and PTYs before clicking the project row.
+- Opening a terminal from the [workbench](cmd/swarx-gui/gui_test.go) or [keyboard](cmd/swarx-gui/ux_polish_test.go) creates a hosted Shell without a collaboration task. The [conversation form](cmd/swarx-gui/task_forms_test.go) still creates a task when requested.
 
 ## L3 Reconnection and instance identity
 
@@ -10,11 +30,13 @@
 
 **Red flags.** A test searches replayed text for an old marker. A new process inherits permission or recovery information solely because it occupies an old address. A delayed event changes the currently selected item.
 
-**Prevention.** Keep the logical address distinct from the instance that owns live state. Bind authority and automatic recovery evidence to the intended instance. Handle explicit exit, deletion and transfer as well as reconnect.
+**Prevention.** Keep the logical address distinct from the instance that owns live state. Bind authority and automatic recovery evidence to the intended instance. Handle explicit exit, deletion and transfer as well as reconnect. A live label or icon should follow the foreground process, even when the containing session keeps its original name. Verify each visible location independently. Once the current instance is known, wait for its metadata instead of falling back to a previous instance at the same address.
 
 **Falsification.** Send a new, uniquely identifiable input *after* reconnecting. Verify its effect, the number of launches, and the resulting data. Switch the selection or owner first and confirm that the old instance can still do its own work but cannot act for its replacement.
 
 ### Cases
 
+- The [project file browser](cmd/swarx-gui/file_browser_test.go) receives reads asynchronously. Switching to another workspace must discard old results even when the same relative path exists in both projects.
 - A restored terminal can replay a convincing screen. The [process test](scripts/verify-terminal-retention.py) checks unexported shell state, fresh input, a single launch, offline exits and cold recovery. The [terminal selection test](cmd/swarx-gui/sidebar_interaction_test.go) switches from an existing tab to a new conversation.
 - A saved native conversation may outlive its program. The [tab store](internal/store/agent_tabs.go) ties automatic recovery to the current PTY, the [state tests](internal/store/terminal_retention_test.go) cover late events and replacements, and the [binding regression](internal/daemon/terminal_binding_test.go) clears or replaces one binding while preserving its neighbor.
+- A Shell can run Codex without changing the tab or creating a task. [PTY tests](internal/ptyhost/foreground_test.go) exercise foreground changes, and [workbench tests](cmd/swarx-gui/agent_tab_status_test.go) check how live activity affects a tab.

@@ -109,8 +109,8 @@ func TestPureAgentTabRailAttachmentAndDecoupledSwarmSwitcher(t *testing.T) {
 	origSession := wb.uiSessionID
 
 	// Expanding the right Swarm inspector on an unbound tab displays the project switcher.
-	if err := tt.Click("展开侧栏"); err != nil {
-		t.Fatalf("click 展开侧栏: %v", err)
+	if err := tt.Click("协作"); err != nil {
+		t.Fatalf("open collaboration: %v", err)
 	}
 	waitUI(t, tt, "decoupled swarm switcher rendered", func() bool {
 		return wb.shouldShowInspector() && tt.HasText("项目协作切换") && tt.HasText("历史协作 Beta")
@@ -126,6 +126,9 @@ func TestPureAgentTabRailAttachmentAndDecoupledSwarmSwitcher(t *testing.T) {
 			wb.uiSessionID == origSession &&
 			wb.uiTerm != nil
 	})
+	if _, ok := tt.AccessByRole(ui.RoleButton, "终端操作"); ok {
+		t.Fatal("opening a project's Swarm inspector should not expose task terminal actions on an unbound tab")
+	}
 }
 
 func TestCreatingConversationFromStandaloneTabKeepsExactSelection(t *testing.T) {
@@ -168,9 +171,7 @@ func TestCreatingConversationFromStandaloneTabKeepsExactSelection(t *testing.T) 
 	waitUI(t, view, "the standalone tab is selected and attached", func() bool {
 		return wb.uiActiveTabID == standalone.ID && wb.uiTaskID == "" && wb.uiSessionID == standalonePTY
 	})
-	if err := view.Click("新对话"); err != nil {
-		t.Fatal(err)
-	}
+	wb.openConversationComposer("")
 	waitUI(t, view, "the conversation form is ready", func() bool {
 		return wb.page == pageNewTask && view.HasText("开始对话")
 	})
@@ -388,15 +389,11 @@ func TestWorktreeProjectRailActions(t *testing.T) {
 	})
 	checkTerminalDir(historyPath)
 
-	click("在项目新建对话 " + mainPath)
-	waitUI(t, tester, "project plus opens the main checkout in the composer", func() bool {
-		path, ok := tester.Access("项目目录路径")
-		return ok && path.Value == mainPath
+	click("在项目新建终端 " + mainPath)
+	waitUI(t, tester, "project plus selects a new standalone shell in the main checkout", func() bool {
+		active := wb.activeAgentTab()
+		return wb.page == pageWorkbench && wb.uiTaskID == "" && active != nil && active.Title == "Shell" && active.Cwd == mainPath
 	})
-	click("返回")
-	waitUI(t, tester, "composer closed", func() bool { return wb.page == pageWorkbench })
-	click("在项目新建标签 " + mainPath)
-	waitUI(t, tester, "new Shell tab selected", func() bool { return wb.activeAgentTab() != nil && wb.activeAgentTab().Title == "Shell" })
 	checkTerminalDir(mainPath)
 	click("折叠项目 " + mainPath)
 	waitUI(t, tester, "new tab is already part of the existing group", func() bool {

@@ -336,6 +336,11 @@ ALTER TABLE agent_tabs ADD COLUMN recovery_task_id TEXT NOT NULL DEFAULT '';
 		name:    "terminal_local_working_directory",
 		sql:     `ALTER TABLE pty_sessions ADD COLUMN last_local_cwd TEXT NOT NULL DEFAULT '';`,
 	},
+	{
+		version: 18,
+		name:    "automatic_terminal_recovery",
+		sql:     `ALTER TABLE agent_tabs DROP COLUMN keep_after_loss;`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

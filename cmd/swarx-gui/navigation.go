@@ -3,11 +3,9 @@ package main
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/ui"
 
 	"github.com/a1yamino/swarx/internal/protocol"
 )
@@ -115,7 +113,7 @@ func (w *Workbench) pickProjectDir(current string, complete func(string, error))
 	w.projectPickerOpen = true
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-			Parent: parent, Title: "选择项目目录", DefaultPath: current, ButtonLabel: "选择项目", Directory: true,
+			Parent: parent, Title: "选择项目目录", DefaultPath: current, ButtonLabel: "选择项目", Directory: true, CreateDirectories: true,
 		})
 		w.postUI(func() {
 			w.projectPickerOpen = false
@@ -131,69 +129,30 @@ func (w *Workbench) pickProjectDir(current string, complete func(string, error))
 	}()
 }
 
-func (w *Workbench) chooseTerminalDirectory() {
+func (w *Workbench) chooseProject() {
 	w.pickProjectDir(w.activeWorkspacePath(), func(path string, err error) {
 		if err != nil {
-			w.setNotice(fmt.Sprintf("选择终端目录失败：%v", err))
+			w.setNotice(fmt.Sprintf("选择项目目录失败：%v", err))
 			return
 		}
-		w.createQuickAgentTab(path, "shell")
+		w.addProject(path)
 	})
 }
 
-func (w *Workbench) renderWelcome(c *ui.Context) {
-	t := c.Theme()
-	p := swarxPaletteOf(c)
-	bar := c.TitleBar()
-	ui.Column(c).Fill().Children(func() {
-		ui.Box(c).Height(max(bar.Height, swarxHeaderHeight)).FillWidth().DragWindow()
-		hero := ui.Column(c.Key("welcome-hero")).Grow(1).FillWidth().Padding(32).AlignItems(ui.Center).Justify(ui.Center).Gap(16)
-		swarxApplyEnterPose(c, hero, ui.Pose{Y: 10, Fade: 1}, swarxSpringSmooth)
-		hero.Children(func() {
-			squircle := ui.Box(c.Key("welcome-mark")).Size(68, 68).Radius(18).
-				AlignItems(ui.Center).Justify(ui.Center)
-			swarxGlassSurface(c, squircle, p, 18)
-			swarxApplyTilePose(c, squircle, true)
-			squircle.Children(func() {
-				ui.Icon(c, iconSwarxHive).FontSize(30).TextColor(t.Text)
-			})
-			ui.Column(c).AlignItems(ui.Center).Gap(5).Children(func() {
-				ui.Text(c, "Swarx").FontSize(24).FontWeight(700).TextColor(t.Text)
-				ui.Text(c, "本地多智能体协同工作台").FontSize(13).TextColor(t.TextMuted)
-			})
-			if len(w.uiRecentWorkspaces) > 0 {
-				ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center).Justify(ui.Center).Children(func() {
-					limit := min(len(w.uiRecentWorkspaces), 4)
-					for i := 0; i < limit; i++ {
-						dir := w.uiRecentWorkspaces[i]
-						chip, fg := swarxInteractiveChip(c.Key(fmt.Sprintf("welcome-ws-%d", i)), p, "打开目录 "+dir, false)
-						chip.Padding(4, 10)
-						chip.Children(func() {
-							ui.Icon(c, iconFolder).FontSize(11).TextColor(t.TextMuted)
-							ui.Text(c, filepath.Base(dir)).FontSize(11).SingleLine().TextColor(fg)
-						})
-						if chip.Clicked() {
-							w.openConversationComposer(dir)
-						}
-					}
-				})
-			}
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				if swarxPrimaryButton(c.Key("start"), p, "新对话").Padding(8, 24).Radius(9).Clicked() {
-					w.openConversationComposer("")
-				}
-				if swarxSecondaryButton(c.Key("start-terminal"), p, "新建终端", w.projectPickerOpen).Padding(8, 24).Radius(9).Clicked() {
-					w.chooseTerminalDirectory()
-				}
-			})
-			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-				swarxKeycap(c, p, "⌘N")
-				ui.Text(c, "新对话").FontSize(11).TextColor(t.TextMuted)
-				swarxKeycap(c, p, "⌘K")
-				ui.Text(c, "命令面板").FontSize(11).TextColor(t.TextMuted)
-				swarxKeycap(c, p, "⌘,")
-				ui.Text(c, "设置").FontSize(11).TextColor(t.TextMuted)
-			})
+func (w *Workbench) addProject(path string) {
+	w.runAction(func(ctx context.Context) {
+		ws, err := w.client.EnsureWorkspace(ctx, path)
+		if err != nil {
+			w.setNotice(fmt.Sprintf("新建项目失败：%v", err))
+			return
+		}
+		if _, _, _, err := w.refreshTaskList(ctx); err != nil {
+			w.setNotice(fmt.Sprintf("项目已添加，刷新侧栏失败：%v", err))
+			return
+		}
+		w.postUI(func() {
+			w.selectedWorkspace = ws.RootPath
+			delete(w.collapsedProjects, railProjectKey(ws.ID, ws.RootPath, ws.ProjectPath))
 		})
 	})
 }

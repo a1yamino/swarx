@@ -364,7 +364,27 @@ func TestSwarmGraphLargeWorkerCountNoOverlapAndControls(t *testing.T) {
 		t.Fatalf("unexpected @monitor rendered without monitor posts")
 	}
 
-	// All 21 nodes rendered in MyGo layout tree must be strictly disjoint.
+	// At 100% a narrow inspector needs scrolling. Compare each node's
+	// visible bounds in the same coordinate space across both scroll positions.
+	topRects := collectRenderedNodeRects(t, tt, allNodeIDs)
+	lead := topRects[protocol.MemberLead]
+	tt.Scroll(lead.X+lead.W/2, lead.Y+lead.H/2, 0, wb.graphScroll.MaxY)
+	if wb.graphScroll.Y <= 0 {
+		t.Fatal("expected a wheel event over the graph to scroll the narrow inspector")
+	}
+	for id, r := range collectRenderedNodeRects(t, tt, allNodeIDs) {
+		if r.H > topRects[id].H {
+			r.Y += wb.graphScroll.Y
+			topRects[id] = r
+		}
+	}
+	assertNodeRectsDisjoint(t, "sidebar 100% across scroll positions", topRects)
+
+	// Fit brings every node into one viewport for comparison across replay steps.
+	if err := tt.Click("适应画布"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(time.Second)
 	sidebarRects := collectRenderedNodeRects(t, tt, allNodeIDs)
 	assertNodeRectsDisjoint(t, "sidebar 20-worker", sidebarRects)
 
@@ -406,10 +426,6 @@ func TestSwarmGraphLargeWorkerCountNoOverlapAndControls(t *testing.T) {
 	})
 
 	// Zoom & fit round-trip.
-	if err := tt.Click("适应画布"); err != nil {
-		t.Fatalf("click 适应画布: %v", err)
-	}
-	waitUI(t, tt, "fit mode enabled", func() bool { return wb.graphFitMode })
 	fitRects := collectRenderedNodeRects(t, tt, allNodeIDs)
 	assertNodeRectsDisjoint(t, "sidebar fit 20-worker", fitRects)
 

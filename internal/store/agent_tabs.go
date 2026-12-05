@@ -14,7 +14,7 @@ import (
 const agentTabSelect = `
 SELECT tab.id, tab.workspace_id, tab.title, tab.provider, tab.cwd, tab.pty_session_id,
 	tab.external_session_id, tab.resume_argv_json, tab.active_task_id, tab.pinned, tab.archived,
-	tab.keep_after_loss, tab.recovery_pty_id, COALESCE(pty.status, ''), pty.exit_code, tab.created_at, tab.updated_at
+	tab.recovery_pty_id, COALESCE(pty.status, ''), pty.exit_code, tab.created_at, tab.updated_at
 FROM agent_tabs AS tab LEFT JOIN pty_sessions AS pty ON pty.id = tab.pty_session_id`
 
 func (s *Store) CreateAgentTab(ctx context.Context, tab protocol.AgentTab) (protocol.AgentTab, error) {
@@ -54,11 +54,11 @@ func (s *Store) CreateAgentTab(ctx context.Context, tab protocol.AgentTab) (prot
 		_, err := conn.ExecContext(ctx, `
 INSERT INTO agent_tabs(
 	id, workspace_id, title, provider, cwd, pty_session_id,
-	external_session_id, resume_argv_json, active_task_id, pinned, archived, keep_after_loss, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	external_session_id, resume_argv_json, active_task_id, pinned, archived, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			tab.ID, tab.WorkspaceID, tab.Title, tab.Provider, tab.Cwd, tab.PTYSessionID,
 			tab.ExternalSessionID, argvJSON, activeTaskID, boolToInt(tab.Pinned), boolToInt(tab.Archived),
-			boolToInt(tab.KeepAfterLoss), formatTime(tab.CreatedAt), formatTime(tab.UpdatedAt),
+			formatTime(tab.CreatedAt), formatTime(tab.UpdatedAt),
 		)
 		return err
 	})
@@ -155,10 +155,6 @@ func (s *Store) UpdateAgentTab(ctx context.Context, id string, req protocol.Upda
 			sets = append(sets, "archived = ?")
 			args = append(args, boolToInt(*req.Archived))
 		}
-		if req.KeepAfterLoss != nil {
-			sets = append(sets, "keep_after_loss = ?")
-			args = append(args, boolToInt(*req.KeepAfterLoss))
-		}
 		args = append(args, id)
 		res, err := conn.ExecContext(ctx, "UPDATE agent_tabs SET "+strings.Join(sets, ", ")+" WHERE id = ?", args...)
 		if err != nil {
@@ -204,8 +200,8 @@ func (s *Store) SetStartedTabPTY(ctx context.Context, tabID string, meta protoco
 	return s.GetAgentTab(ctx, tabID)
 }
 
-// SetTabPTY installs a cold replacement for the observed lost instance while
-// the tab is still configured to recover. It does not change task ownership.
+// SetTabPTY installs a cold replacement while the observed instance is still
+// lost and selected by the tab. Task ownership stays with the original instance.
 func (s *Store) SetTabPTY(ctx context.Context, tabID, expectedOldID, newID string) error {
 	if expectedOldID == "" || newID == "" || expectedOldID == newID {
 		return protocol.NewError(protocol.ErrInvalidArgument, "cold recovery needs distinct old and new PTY ids")
@@ -214,7 +210,7 @@ func (s *Store) SetTabPTY(ctx context.Context, tabID, expectedOldID, newID strin
 		res, err := conn.ExecContext(ctx, `
 UPDATE agent_tabs SET pty_session_id = ?,
 	recovery_pty_id = CASE WHEN recovery_pty_id = pty_session_id THEN ? ELSE '' END, updated_at = ?
-WHERE id = ? AND pty_session_id = ? AND keep_after_loss = 1
+WHERE id = ? AND pty_session_id = ?
 	AND EXISTS (
 		SELECT 1 FROM pty_sessions AS previous
 		JOIN pty_sessions AS replacement ON replacement.id = ? AND replacement.workspace_id = previous.workspace_id
@@ -382,11 +378,11 @@ func scanAgentTab(sc scanner) (protocol.AgentTab, error) {
 	var tab protocol.AgentTab
 	var argvRaw, createdRaw, updatedRaw string
 	var activeTask sql.NullString
-	var pinned, archived, keepAfterLoss int
+	var pinned, archived int
 	if err := sc.Scan(
 		&tab.ID, &tab.WorkspaceID, &tab.Title, &tab.Provider, &tab.Cwd,
 		&tab.PTYSessionID, &tab.ExternalSessionID, &argvRaw, &activeTask,
-		&pinned, &archived, &keepAfterLoss, &tab.RecoveryPTYID, &tab.TerminalStatus, &tab.ExitCode, &createdRaw, &updatedRaw,
+		&pinned, &archived, &tab.RecoveryPTYID, &tab.TerminalStatus, &tab.ExitCode, &createdRaw, &updatedRaw,
 	); err != nil {
 		return protocol.AgentTab{}, err
 	}
@@ -395,7 +391,7 @@ func scanAgentTab(sc scanner) (protocol.AgentTab, error) {
 	}
 	tab.Pinned = pinned != 0
 	tab.Archived = archived != 0
-	tab.KeepAfterLoss = keepAfterLoss != 0
+	tab.KeepAfterLoss = true
 	if strings.TrimSpace(argvRaw) != "" {
 		_ = json.Unmarshal([]byte(argvRaw), &tab.ResumeArgv)
 	}

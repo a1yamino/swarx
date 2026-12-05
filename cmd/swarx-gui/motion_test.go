@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -639,7 +640,7 @@ func TestSwarxInspectorPanelSlidesInOnOpenAndRespectsReduceMotion(t *testing.T) 
 	})
 	tt.Advance(900 * time.Millisecond)
 
-	if err := tt.Click("收起侧栏"); err != nil {
+	if err := tt.Click("协作"); err != nil {
 		t.Fatalf("click collapse inspector: %v", err)
 	}
 	waitUI(t, tt, "inspector collapsed", func() bool {
@@ -647,7 +648,7 @@ func TestSwarxInspectorPanelSlidesInOnOpenAndRespectsReduceMotion(t *testing.T) 
 	})
 	tt.Advance(400 * time.Millisecond)
 
-	if err := tt.Click("展开侧栏"); err != nil {
+	if err := tt.Click("协作"); err != nil {
 		t.Fatalf("click expand inspector: %v", err)
 	}
 	tt.Advance(24 * time.Millisecond)
@@ -674,11 +675,11 @@ func TestSwarxInspectorPanelSlidesInOnOpenAndRespectsReduceMotion(t *testing.T) 
 	waitUI(t, ttReduced, "reduced workbench loaded", func() bool {
 		return wb.uiTaskID == "task_csv" && wb.shouldShowInspector()
 	})
-	if err := ttReduced.Click("收起侧栏"); err != nil {
+	if err := ttReduced.Click("协作"); err != nil {
 		t.Fatalf("reduced click collapse: %v", err)
 	}
 	waitUI(t, ttReduced, "reduced collapsed", func() bool { return !wb.shouldShowInspector() })
-	if err := ttReduced.Click("展开侧栏"); err != nil {
+	if err := ttReduced.Click("协作"); err != nil {
 		t.Fatalf("reduced click expand: %v", err)
 	}
 	midReduced, ok3 := ttReduced.Find("Board")
@@ -940,7 +941,7 @@ func TestSwarxInspectorCloseAnimatesOutAndPreservesWorkerConsole(t *testing.T) {
 	}
 
 	// Collapse inspector: must animate out smoothly AND must NOT reparent / re-slide Worker Console.
-	if err := tt.Click("收起侧栏"); err != nil {
+	if err := tt.Click("协作"); err != nil {
 		t.Fatalf("click collapse inspector: %v", err)
 	}
 	if wb.shouldShowInspector() || tt.HasText("Board") {
@@ -959,7 +960,7 @@ func TestSwarxInspectorCloseAnimatesOutAndPreservesWorkerConsole(t *testing.T) {
 	}
 
 	// Mid-flight reopen while inspector is still exiting should smoothly reverse and settle.
-	if err := tt.Click("展开侧栏"); err != nil {
+	if err := tt.Click("协作"); err != nil {
 		t.Fatalf("click reopen inspector mid-exit: %v", err)
 	}
 	tt.Advance(30 * time.Millisecond)
@@ -1060,6 +1061,8 @@ func TestSwarxWorkspaceSplitDividerDragAndDoubleClickReset(t *testing.T) {
 	daemon := startTestDaemonServer(t)
 	cli := newDaemonClient(daemon.sockPath)
 	wb := NewWorkbench(cli, "", "")
+	prefsPath := filepath.Join(t.TempDir(), "gui-prefs.json")
+	wb.EnablePrefs(prefsPath)
 	defer wb.DetachPTY()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1068,37 +1071,72 @@ func TestSwarxWorkspaceSplitDividerDragAndDoubleClickReset(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tt := ui.NewTester(wb.View, 1380, 820)
+	windowWidth := 1380
+	tt := ui.NewTester(wb.View, windowWidth, 820)
 	waitUI(t, tt, "workbench loaded", func() bool {
 		return wb.uiTaskID == "task_csv" && wb.shouldShowInspector() && tt.HasText("Board")
 	})
 	tt.Advance(600 * time.Millisecond)
 
-	divRect, ok := tt.Find("调整侧栏宽度")
-	if !ok {
-		t.Fatal("could not locate workspace split divider '调整侧栏宽度'")
+	divider := func() ui.Rect {
+		t.Helper()
+		rect, ok := tt.Find("调整侧栏宽度")
+		if !ok {
+			t.Fatal("could not locate workspace split divider")
+		}
+		return rect
 	}
-	origW := wb.splitW
-	divX := divRect.X + divRect.W/2
-	divY := divRect.Y + divRect.H/2
+	visibleWidth := func() float32 {
+		rect := divider()
+		return float32(windowWidth) - rect.X - rect.W - 8 // 6 pt outer inset and 2 pt from handle to panel
+	}
+	assertWidth := func(want float32) {
+		t.Helper()
+		if width := visibleWidth(); width < want-1 || width > want+1 {
+			t.Fatalf("rendered inspector width at %d pt window = %.1f, want %.1f", windowWidth, width, want)
+		}
+	}
+	drag := func(dx float32) {
+		rect := divider()
+		x, y := rect.X+rect.W/2, rect.Y+rect.H/2
+		tt.Press(x, y)
+		tt.Move(x+dx, y)
+		tt.Release(x+dx, y)
+	}
+	resize := func(width int) {
+		windowWidth = width
+		tt.SetSize(width, 820)
+	}
 
-	// Drag the divider 80px to the right and verify wb.splitW increases immediately.
-	tt.Press(divX, divY)
-	tt.Move(divX+80, divY)
-	tt.Release(divX+80, divY)
-	if wb.splitW < origW+70 || wb.splitW > origW+90 {
-		t.Fatalf("after dragging divider +80px: splitW=%.1f, want ~%.1f", wb.splitW, origW+80)
+	assertWidth(300)
+	resize(1180)
+	assertWidth(300)
+
+	drag(-80)
+	assertWidth(380)
+	reopened := NewWorkbench(cli, "", "")
+	reopened.EnablePrefs(prefsPath)
+	if reopened.inspectorWidth != 380 {
+		t.Fatalf("reopening after drag: inspector width=%.1f, want 380", reopened.inspectorWidth)
 	}
 
-	// Double-clicking the divider resets wb.splitW back to defaultSplitWidth.
-	newDiv, ok := tt.Find("调整侧栏宽度")
-	if !ok {
-		t.Fatal("could not locate divider after drag")
+	resize(1380)
+	drag(-420)
+	assertWidth(800)
+	resize(980)
+	if visibleWidth() >= 800 || wb.inspectorWidth != 800 {
+		t.Fatalf("narrow window squeezed inspector to %.1f and retained %.1f, want a reduced width with 800 retained", visibleWidth(), wb.inspectorWidth)
 	}
-	nx, ny := newDiv.X+newDiv.W/2, newDiv.Y+newDiv.H/2
-	tt.ClickAt(nx, ny)
-	tt.ClickAt(nx, ny)
-	if wb.splitW != defaultSplitWidth {
-		t.Fatalf("after double-clicking divider: splitW=%.1f, want %.1f", wb.splitW, float32(defaultSplitWidth))
+	resize(1380)
+	assertWidth(800)
+
+	rect := divider()
+	x, y := rect.X+rect.W/2, rect.Y+rect.H/2
+	tt.ClickAt(x, y)
+	tt.ClickAt(x, y)
+	assertWidth(300)
+	reopened.EnablePrefs(prefsPath)
+	if reopened.inspectorWidth != 300 {
+		t.Fatalf("reopening after double-click reset: inspector width=%.1f, want 300", reopened.inspectorWidth)
 	}
 }

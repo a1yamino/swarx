@@ -1331,7 +1331,7 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 	})
 
 	// 8. Diff preview tab rendered via ui/markdown.
-	if err := tt.Click("Diff"); err != nil {
+	if err := tt.Click("改动"); err != nil {
 		t.Fatalf("click Diff tab: %v", err)
 	}
 	waitUI(t, tt, "markdown diff preview visible", func() bool {
@@ -1339,7 +1339,7 @@ func TestWorkbenchEndToEndUIAndPTYFlow(t *testing.T) {
 	})
 
 	// 9. Board triage: Allow once, Reject, and always_allow switch.
-	if err := tt.Click("Board"); err != nil {
+	if err := tt.Click("协作"); err != nil {
 		t.Fatalf("return to Board: %v", err)
 	}
 	waitUI(t, tt, "permission cards rendered", func() bool {
@@ -2220,7 +2220,8 @@ func TestSwarmBoardMemberDiffAndLifecycle(t *testing.T) {
 		last := daemon.boardPosts[len(daemon.boardPosts)-1]
 		return last.RefSHA == "9f1c2ab0000001" &&
 			len(last.Recipients) == 1 && last.Recipients[0] == "fixer" &&
-			strings.Contains(last.Body, "补充空slice边界测试")
+			strings.Contains(last.Body, "补充空slice边界测试") &&
+			wb.sideTab == sideTabDiff && tt.HasText("已打回 @fixer 修改")
 	})
 
 	if err := tt.Click("Diff 合入并开启持续代合入 swarm/task_csv/fixer"); err != nil {
@@ -2236,7 +2237,7 @@ func TestSwarmBoardMemberDiffAndLifecycle(t *testing.T) {
 	})
 
 	// 5. Complete task_csv and verify its history is still accessible, then cancel task_bench.
-	if err := tt.Click("Board"); err != nil {
+	if err := tt.Click("协作"); err != nil {
 		t.Fatalf("return to Board: %v", err)
 	}
 	if err := tt.Click("审批与合入策略"); err != nil {
@@ -2286,7 +2287,7 @@ func TestSwarmBoardMemberDiffAndLifecycle(t *testing.T) {
 	waitUI(t, tt, "task_bench active", func() bool {
 		return wb.uiSnap != nil && wb.uiSnap.Task.ID == "task_bench"
 	})
-	if err := tt.Click("展开侧栏"); err != nil {
+	if err := tt.Click("协作"); err != nil {
 		t.Fatalf("open Swarm for task_bench: %v", err)
 	}
 	if err := tt.Click("Board"); err != nil {
@@ -2312,159 +2313,210 @@ func TestSwarmBoardMemberDiffAndLifecycle(t *testing.T) {
 	})
 }
 
-// TestConversationLaunchProjectGroupingAndWorkerConsole exercises both launch
-// entries, switching independent terminals, and opening the member console.
-func TestConversationLaunchProjectGroupingAndWorkerConsole(t *testing.T) {
+func TestTerminalLaunchProjectGrouping(t *testing.T) {
+	workspace := t.TempDir()
+	t.Setenv("SHELL", "/bin/sh")
+	cli := startLeadTestDaemon(t)
+	ctx := context.Background()
+	wb := NewWorkbench(cli, workspace, "")
+	defer wb.DetachPTY()
+	if err := wb.RefreshAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	tt := ui.NewTester(wb.View, 1380, 800)
+	visible := func(label string) bool {
+		_, ok := tt.AccessByRole(ui.RoleButton, label)
+		return ok
+	}
+	click := func(label string) {
+		t.Helper()
+		if err := tt.Click(label); err != nil {
+			t.Fatalf("click %q: %v (visible %q)", label, err, tt.Texts())
+		}
+	}
+	waitUI(t, tt, "the empty workbench shows the terminal sidebar", func() bool {
+		return visible("文件") && visible("新建项目") && visible("打开命令面板") && wb.uiActiveTabID == "" && wb.uiTaskID == "" && wb.uiTerm == nil
+	})
+	if visible("新建终端") || visible("在指定目录打开终端") || tt.HasText("本地多智能体协同工作台") || visible("新对话") || visible("终端操作") || tt.HasText("Swarm") {
+		t.Fatalf("unexpected controls on the empty workbench: %q", tt.Texts())
+	}
+
+	// Both controls stay at the top right while the panel switches in place.
+	openButton, ok := tt.Find("文件")
+	if !ok {
+		t.Fatal("missing Files toolbar button")
+	}
+	click("文件")
+	tt.Advance(time.Second)
+	waitUI(t, tt, "Files opens from the empty toolbar", func() bool {
+		fileButton, ok := tt.Find("文件")
+		_, split := tt.Find("调整侧栏宽度")
+		return ok && split && wb.sideTab == sideTabFiles && wb.shouldShowInspector() &&
+			fileButton.X > openButton.X-2 && fileButton.X < openButton.X+2
+	})
+	click("改动")
+	waitUI(t, tt, "directly switch to changes", func() bool { return wb.shouldShowInspector() && wb.sideTab == sideTabDiff })
+	click("改动")
+	waitUI(t, tt, "clicking the selected control closes its pane", func() bool {
+		return visible("文件") && visible("改动") && !wb.shouldShowInspector()
+	})
+
+	checkShell := func(previousID string) (protocol.AgentTab, string) {
+		t.Helper()
+		waitUI(t, tt, "new standalone terminal selected and attached", func() bool {
+			active := wb.activeAgentTab()
+			return wb.page == pageWorkbench && active != nil && active.ID != previousID &&
+				wb.uiTaskID == "" && wb.uiSessionID != "" && wb.uiSessionID == active.PTYSessionID && wb.uiTerm != nil
+		})
+		if visible("终端操作") || !visible("文件") || tt.HasText("Swarm") || tt.HasText("开始对话") {
+			t.Fatalf("standalone shell displayed unexpected controls: %q", tt.Texts())
+		}
+		sessionID := wb.uiSessionID
+		tab, err := cli.GetAgentTab(ctx, wb.uiActiveTabID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		session, err := cli.GetPTYSession(ctx, sessionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tab.Provider != "shell" || tab.ActiveTaskID != "" || tab.Cwd != workspace || tab.PTYSessionID != sessionID ||
+			session.TabID != tab.ID || session.TaskID != "" || session.Cwd != workspace || session.Status != protocol.PTYRunning ||
+			!strings.HasPrefix(session.Command, "/bin/sh") {
+			t.Fatalf("expected a standalone shell with a persisted PTY in %q, got %+v and %+v", workspace, tab, session)
+		}
+		return *tab, sessionID
+	}
+
+	wb.addProject(workspace)
+	waitUI(t, tt, "registered project is visible before any terminal is opened", func() bool {
+		return visible("在项目新建终端 " + workspace)
+	})
+	projectList, err := cli.ListTasks(ctx, client.ListTasksFilter{IncludeWorkspaces: true})
+	if err != nil || len(projectList.Workspaces) != 1 || len(projectList.Tasks) != 0 {
+		t.Fatalf("adding a project should only register its workspace: %+v, %v", projectList, err)
+	}
+	if tabs, err := cli.ListAgentTabs(ctx, "", true); err != nil || len(tabs.Tabs) != 0 {
+		t.Fatalf("adding a project created a terminal tab: %+v, %v", tabs, err)
+	}
+	if ptys, err := cli.ListPTYSessions(ctx, client.ListPTYFilter{}); err != nil || len(ptys.Sessions) != 0 {
+		t.Fatalf("adding a project started a PTY: %+v, %v", ptys, err)
+	}
+	click("在项目新建终端 " + workspace)
+	first, firstSession := checkShell("")
+	tt.Type("shell_tab_mark=42; printf 'initial-%s\\n' \"$shell_tab_mark\"")
+	tt.Key(0, ui.KeyEnter)
+	waitUI(t, tt, "the original shell accepted input before switching", func() bool {
+		return wb.uiTerm != nil && strings.Contains(wb.uiTerm.Text(), "initial-42")
+	})
+
+	click("在项目新建终端 " + workspace)
+	second, secondSession := checkShell(first.ID)
+	if second.WorkspaceID != first.WorkspaceID || second.Title == first.Title || secondSession == firstSession {
+		t.Fatalf("expected distinct terminals grouped under one project, got %+v and %+v", first, second)
+	}
+	if tasks, err := cli.ListTasks(ctx, client.ListTasksFilter{}); err != nil || len(tasks.Tasks) != 0 {
+		t.Fatalf("opening ordinary terminals created a task: %+v, %v", tasks, err)
+	}
+	other, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: t.TempDir(), Title: "其他项目的任务", LeadAgent: "shell",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wb.RefreshAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitUI(t, tt, "an unrelated project's task is visible", func() bool { return visible(other.Task.Title) })
+	if wb.uiActiveTabID != second.ID || !visible("文件") || tt.HasText("Swarm") {
+		t.Fatalf("the unrelated task changed terminal selection or exposed Swarm: %q", tt.Texts())
+	}
+
+	click("折叠项目 " + workspace)
+	waitUI(t, tt, "collapsing the project hides both terminals and keeps the selected instance", func() bool {
+		return visible("展开项目 "+workspace) && !visible(first.Title) && !visible(second.Title) &&
+			wb.uiActiveTabID == second.ID && wb.uiSessionID == secondSession
+	})
+	tabButton, found := tt.AccessByRole(ui.RoleTab, first.Title)
+	if !found {
+		t.Fatal("collapsed project lost its toolbar terminal tab")
+	}
+	bounds := tabButton.Bounds
+	tt.ClickAt(bounds.X+bounds.W/2, bounds.Y+bounds.H/2)
+	waitUI(t, tt, "the first terminal reattaches to its original PTY", func() bool {
+		return wb.uiActiveTabID == first.ID && wb.uiTaskID == "" && wb.uiSessionID == firstSession && wb.uiTerm != nil
+	})
+	tt.Type("printf 'launch-%s\\n' \"$shell_tab_mark\"")
+	tt.Key(0, ui.KeyEnter)
+	waitUI(t, tt, "new input reaches the original shell and reads its unexported state", func() bool {
+		return wb.uiSessionID == firstSession && wb.uiTerm != nil && strings.Contains(wb.uiTerm.Text(), "launch-42")
+	})
+	if sessions, err := cli.ListPTYSessions(ctx, client.ListPTYFilter{}); err != nil || len(sessions.Sessions) != 2 {
+		t.Fatalf("expected one PTY per launch after switching terminals: %+v, %v", sessions, err)
+	}
+}
+
+func TestConversationInspectorAndWorkerConsole(t *testing.T) {
 	daemon := startTestDaemonServer(t)
 	wsDir := t.TempDir()
 	now := time.Now().UTC()
-
+	soloTask := protocol.Task{
+		ID: "task_solo", WorkspaceID: "ws_created", Title: "独立任务",
+		LeadAgent: "shell", Status: protocol.TaskActive, CreatedAt: now, UpdatedAt: now,
+	}
 	daemon.mu.Lock()
-	daemon.tasks = nil
-	daemon.snapshots = make(map[string]protocol.TaskSnapshot)
+	daemon.tasks = []protocol.Task{soloTask}
+	daemon.snapshots = map[string]protocol.TaskSnapshot{
+		soloTask.ID: {Task: soloTask, Workspace: protocol.Workspace{ID: "ws_created", RootPath: wsDir, CreatedAt: now}},
+	}
 	daemon.boards = make(map[string][]protocol.BoardPost)
 	daemon.inboxes = make(map[string]protocol.InboxResponse)
-	daemon.diffs = make(map[string][]protocol.BranchDiff)
+	daemon.diffs = map[string][]protocol.BranchDiff{
+		soloTask.ID: {{
+			BranchName: "main",
+			Stat:       " dirty.go | 1 +",
+			Patch:      "--- a/dirty.go\n+++ b/dirty.go\n@@ -1 +1,2 @@\n existing line\n+dirty line\n",
+		}},
+	}
 	daemon.mu.Unlock()
 
-	client := newDaemonClient(daemon.sockPath)
-	wb := NewWorkbench(client, wsDir, "/bin/sh")
+	cli := newDaemonClient(daemon.sockPath)
+	wb := NewWorkbench(cli, wsDir, "/bin/sh")
 	defer wb.DetachPTY()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := context.Background()
 	if err := wb.RefreshAll(ctx); err != nil {
 		t.Fatalf("RefreshAll failed: %v", err)
 	}
 
 	tt := ui.NewTester(wb.View, 1380, 800)
-
-	// 1. Start a shell-first conversation from the welcome screen.
-	if err := tt.Click("新对话"); err != nil {
-		t.Fatalf("open the welcome conversation composer: %v", err)
-	}
-	waitUI(t, tt, "welcome opens a project and optional startup command composer", func() bool {
-		project, hasProject := tt.Access("项目目录路径")
-		_, hasStartupCmd := tt.Access("自定义启动命令")
-		_, hasAgentDropdown := tt.Access("选择 Agent")
-		return hasProject && project.Value == wsDir && hasStartupCmd && !hasAgentDropdown
+	waitUI(t, tt, "solo task shows the sidebar toggle with the inspector collapsed", func() bool {
+		_, canExpand := tt.Access("协作")
+		return wb.uiTaskID == soloTask.ID && canExpand &&
+			!wb.shouldShowInspector() && !tt.HasText("Members") && !tt.HasText("dirty.go")
 	})
-
-	if err := tt.Click("开始对话"); err != nil {
-		t.Fatalf("start the welcome conversation: %v", err)
-	}
-	waitUI(t, tt, "solo shell session launched with collapsed inspector", func() bool {
-		_, canExpand := tt.Access("展开侧栏")
-		return wb.uiSnap != nil &&
-			wb.uiSnap.Task.LeadAgent == "shell" &&
-			wb.uiSnap.Task.Goal == "" &&
-			wb.uiSnap.Task.LeadApprovalMode == protocol.ApprovalLeadDelegated &&
-			!wb.uiSnap.Task.AllowLeadMerge &&
-			wb.uiTerm != nil &&
-			!wb.shouldShowInspector() &&
-			canExpand &&
-			tt.HasText("Swarm") &&
-			!tt.HasText("Members")
-	})
-
-	// Shared workspace changes stay available on demand for a solo conversation.
-	soloTaskID := wb.uiSnap.Task.ID
-	daemon.mu.Lock()
-	daemon.diffs[soloTaskID] = []protocol.BranchDiff{{
-		BranchName: "main",
-		Stat:       " dirty.go | 1 +",
-		Patch:      "--- a/dirty.go\n+++ b/dirty.go\n@@ -1 +1,2 @@\n existing line\n+dirty line\n",
-	}}
-	daemon.mu.Unlock()
-	if err := wb.RefreshTask(ctx, soloTaskID); err != nil {
-		t.Fatalf("RefreshTask solo failed: %v", err)
-	}
-	tt.Frame()
-	if wb.shouldShowInspector() || tt.HasText("dirty.go") {
-		t.Fatal("a workspace change opened Swarm for a solo conversation")
-	}
-	soloSessionID, soloTitle := wb.uiSessionID, wb.uiSnap.Task.Title
-
-	// 2. Manual expand / collapse toggles for the right inspector.
-	if err := tt.Click("展开侧栏"); err != nil {
-		t.Fatalf("click 展开侧栏: %v", err)
+	if err := tt.Click("协作"); err != nil {
+		t.Fatalf("open collaboration: %v", err)
 	}
 	waitUI(t, tt, "inspector expanded manually", func() bool {
-		_, canCollapse := tt.Access("收起侧栏")
-		return wb.shouldShowInspector() && tt.HasText("Board") && tt.HasText("Members") && tt.HasText("Diff") && canCollapse
+		_, canCollapse := tt.Access("协作")
+		return wb.shouldShowInspector() && tt.HasText("Board") && tt.HasText("Members") && tt.HasText("改动") && canCollapse
 	})
-	if err := tt.Click("Diff"); err != nil {
+	if err := tt.Click("改动"); err != nil {
 		t.Fatalf("open the shared workspace Diff: %v", err)
 	}
-	waitUI(t, tt, "solo conversation shows the workspace patch on demand", func() bool {
+	waitUI(t, tt, "solo task shows the workspace patch on demand", func() bool {
 		return tt.HasText("dirty.go") && tt.HasText("+dirty line")
 	})
-	if err := tt.Click("收起侧栏"); err != nil {
-		t.Fatalf("click 收起侧栏: %v", err)
+	if err := tt.Click("改动"); err != nil {
+		t.Fatalf("close changes: %v", err)
 	}
 	waitUI(t, tt, "inspector collapsed manually", func() bool {
-		_, canExpand := tt.Access("展开侧栏")
+		_, canExpand := tt.Access("协作")
 		return !wb.shouldShowInspector() && !tt.HasText("Members") && canExpand
 	})
 
-	// 3. Both left-rail launch entries open the same shell-first composer.
-	if err := tt.Click("新对话"); err != nil {
-		t.Fatalf("open the global conversation composer: %v", err)
-	}
-	waitUI(t, tt, "global entry offers project and optional startup command", func() bool {
-		_, hasProject := tt.Access("项目目录路径")
-		_, hasStartupCmd := tt.Access("自定义启动命令")
-		return hasProject && hasStartupCmd
-	})
-	if err := tt.Click("返回"); err != nil {
-		t.Fatalf("dismiss the global conversation composer: %v", err)
-	}
-	if err := tt.Click("在项目新建对话 " + wsDir); err != nil {
-		t.Fatalf("open new conversation from its project: %v", err)
-	}
-	waitUI(t, tt, "project uses the same conversation composer", func() bool {
-		project, hasProject := tt.Access("项目目录路径")
-		_, hasStartupCmd := tt.Access("自定义启动命令")
-		_, canStart := tt.Access("开始对话")
-		return len(wb.uiTasks) == 1 && hasProject && project.Value == wsDir && hasStartupCmd && canStart
-	})
-	if err := tt.Click("自定义启动命令"); err != nil {
-		t.Fatalf("focus optional startup command: %v", err)
-	}
-	tt.Type("agy")
-	if err := tt.Click("开始对话"); err != nil {
-		t.Fatalf("start the project's second conversation: %v", err)
-	}
-	waitUI(t, tt, "second parallel session visible under workspace group", func() bool {
-		_, hasProject := tt.AccessByRole(ui.RoleButton, "折叠项目 "+wsDir)
-		_, hasFirst := tt.AccessByRole(ui.RoleButton, soloTitle)
-		_, hasAgy := tt.AccessByRole(ui.RoleButton, "Antigravity")
-		return len(wb.uiTasks) == 2 &&
-			wb.uiSnap != nil &&
-			wb.uiSnap.Task.LeadAgent == protocol.AgentAntigravity &&
-			wb.uiSessionID != "" && wb.uiSessionID != soloSessionID &&
-			hasProject && hasFirst && hasAgy
-	})
-	secondSessionID, secondTitle := wb.uiSessionID, wb.uiSnap.Task.Title
-	if err := tt.Click("折叠项目 " + wsDir); err != nil {
-		t.Fatalf("collapse the project: %v", err)
-	}
-	waitUI(t, tt, "collapsing the project hides its rows and keeps the selected terminal", func() bool {
-		_, hasCodex := tt.AccessByRole(ui.RoleButton, soloTitle)
-		_, hasAgy := tt.AccessByRole(ui.RoleButton, secondTitle)
-		return !hasCodex && !hasAgy && wb.uiSessionID == secondSessionID
-	})
-	if err := tt.Click("展开项目 " + wsDir); err != nil {
-		t.Fatalf("expand the project: %v", err)
-	}
-	if err := tt.Click(soloTitle); err != nil {
-		t.Fatalf("switch to the first conversation: %v", err)
-	}
-	waitUI(t, tt, "first conversation reattached to its original terminal", func() bool {
-		return wb.uiTaskID == soloTaskID && wb.uiSessionID == soloSessionID && wb.uiTerm != nil
-	})
-
-	// 4. Open the member console from a collaborative conversation's Members tab.
+	// Open the member console from a collaborative conversation's Members tab.
 	coopTask := protocol.Task{
 		ID: "task_coop", WorkspaceID: "ws_created", Title: "协同重构认证",
 		Goal: "拆分模块并验证", LeadAgent: protocol.AgentAntigravity, LeadProfile: "self",
@@ -2813,7 +2865,7 @@ func TestBoardSeqRenderingAndDiffVerificationJump(t *testing.T) {
 	})
 
 	// Switch to Diff tab, select fixer branch, and jump to submit post #2.
-	if err := tt.Click("Diff"); err != nil {
+	if err := tt.Click("改动"); err != nil {
 		t.Fatalf("open Diff tab: %v", err)
 	}
 	if err := tt.Click("切换分支 Diff swarm/task_csv/fixer"); err != nil {
@@ -2830,7 +2882,7 @@ func TestBoardSeqRenderingAndDiffVerificationJump(t *testing.T) {
 	})
 
 	// Jump from Diff tab to verification pass post #13.
-	if err := tt.Click("Diff"); err != nil {
+	if err := tt.Click("改动"); err != nil {
 		t.Fatalf("reopen Diff tab: %v", err)
 	}
 	if err := tt.Click("查看验收 #13"); err != nil {
@@ -2841,7 +2893,7 @@ func TestBoardSeqRenderingAndDiffVerificationJump(t *testing.T) {
 	})
 
 	// Switch to other branch where submit_post_seq is omitted and verify fallback jump to #14.
-	if err := tt.Click("Diff"); err != nil {
+	if err := tt.Click("改动"); err != nil {
 		t.Fatalf("reopen Diff tab for fallback branch: %v", err)
 	}
 	if err := tt.Click("切换分支 Diff swarm/task_csv/other"); err != nil {

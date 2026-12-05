@@ -78,7 +78,7 @@ func parseUnifiedPatchByFile(d protocol.BranchDiff) []parsedFileDiff {
 		return files
 	}
 
-	lines := strings.Split(patch, "\n")
+	lines := strings.Split(strings.TrimSuffix(patch, "\n"), "\n")
 	var chunks [][]string
 	var cur []string
 	sawGitHeader := false
@@ -341,6 +341,8 @@ func (w *Workbench) renderDiffTab(c *ui.Context) {
 						swarxPill(c, fmt.Sprintf("-%d", stats.Deleted), p.DeletedColor, p.DangerTint)
 					}
 				}
+			})
+			ui.Row(c.Key("diff-actions")).Gap(6).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
 				if selectedBranch && swarxGhostButton(c.Key("diff-all"), p, "查看全部分支", false).Padding(2, 7).Clicked() {
 					w.review.branchDiff = nil
 					w.refreshOpenDiff(w.uiTaskID)
@@ -423,123 +425,7 @@ func (w *Workbench) renderDiffTab(c *ui.Context) {
 			return
 		}
 
-		// Scrollable per-file high-density unified Diff list with bottom scroll edge fade.
-		ui.Box(c).Grow(1).FillWidth().Clip().Children(func() {
-			ui.Scroll(c.Key("diff-scroll")).Fill().Padding(10, 12).Children(func() {
-				ui.Column(c).Gap(10).FillWidth().Children(func() {
-					for di, d := range diffs {
-						dc := c.Key(fmt.Sprintf("diff-branch-%d-%s", di, d.BranchName))
-						branchTitle := d.BranchName
-						if branchTitle == "" {
-							branchTitle = "工作区改动"
-						}
-						if d.WorkerName != "" {
-							branchTitle = fmt.Sprintf("@%s · %s", d.WorkerName, branchTitle)
-						}
-						files := w.parsedFilesForDiff(w.uiTaskID, d)
-
-						ui.Column(dc).Gap(6).FillWidth().Children(func() {
-							ui.Row(dc.Key("hdr")).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-								ui.Icon(dc, iconGitBranch).FontSize(11.5).TextColor(t.TextMuted)
-								ui.Text(dc, branchTitle).FontSize(11).FontWeight(600)
-								if d.BaseSHA != "" && d.HeadSHA != "" {
-									swarxPill(dc, fmt.Sprintf("%s → %s", shortSHA(d.BaseSHA), shortSHA(d.HeadSHA)), t.TextMuted, p.SurfaceSubtle)
-								}
-								if len(files) > 0 {
-									swarxPill(dc, fmt.Sprintf("%d 个文件", len(files)), t.TextMuted, p.SurfaceSubtle)
-								}
-								if len(diffs) > 1 {
-									w.renderFullDiffButton(dc, p, d.Patch)
-								}
-							})
-
-							revealFile := -1
-							if len(files) > 1 {
-								ui.Row(dc.Key("file-chips")).Gap(5).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
-									for fi, f := range files {
-										file := f
-										chipLabel := file.Path
-										if file.Markdown != "" {
-											chipLabel = fmt.Sprintf("%s (+%d/-%d)", file.Path, file.Added, file.Deleted)
-										}
-										chip := ui.ButtonBase(dc.Key(fmt.Sprintf("chip-%d", fi))).
-											Label(chipLabel).
-											Padding(2, 7).Radius(5)
-										chipBg := p.SurfaceSubtle
-										chipBorder := p.Hairline
-										if chip.Pressed() {
-											chipBg = t.SurfacePressed
-											chipBorder = p.BorderStrong
-										} else if chip.Hovered() {
-											chipBg = t.SurfaceHover
-											chipBorder = p.BorderStrong
-										}
-										chip.Background(swarxAnimateColor(dc, chip, "chip-bg", chipBg)).
-											Border(1, swarxAnimateColor(dc, chip, "chip-bd", chipBorder))
-										swarxApplyPressScale(dc, chip)
-										chip.Children(func() {
-											ui.Text(dc, chipLabel).Font("monospace").FontSize(10.5).SingleLine().TextColor(t.Text)
-										})
-										if chip.Clicked() {
-											revealFile = fi
-										}
-									}
-								})
-							}
-
-							if len(files) == 0 {
-								if strings.TrimSpace(d.Stat) != "" {
-									markdown.View(dc.Key("stat"), fmt.Sprintf("```text\n%s\n```", strings.TrimSpace(d.Stat)), &w.mdOpts)
-								} else {
-									ui.Text(dc, "暂无文件改动。").FontSize(11).TextColor(t.TextMuted)
-								}
-								return
-							}
-
-							for fi, f := range files {
-								file := f
-								fc := dc.Key(fmt.Sprintf("file-%d-%s", fi, file.Path))
-								card := ui.Column(fc).FillWidth().Radius(8).Background(p.CardBg).Padding(6, 8).Gap(4)
-								cardBorder := p.Hairline
-								if card.Hovered() {
-									cardBorder = p.BorderStrong
-								}
-								card.Border(1, swarxAnimateColor(fc, card, "file-bd", cardBorder))
-								if revealFile == fi {
-									card.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollStart})
-								}
-								card.Children(func() {
-									if file.Markdown == "" {
-										ui.Text(fc, file.Path).Font("monospace").FontSize(11).FontWeight(600).Wrap()
-										ui.Text(fc, "无文本差异可预览").FontSize(10.5).TextColor(t.TextMuted)
-										return
-									}
-									fkey := fmt.Sprintf("%s|%s|%d|%s", w.uiTaskID, d.BranchName, fi, file.Path)
-									openPtr := w.diffFileOpenPtr(fkey, fi, file.LineCount)
-									if revealFile == fi {
-										*openPtr = true
-									}
-									label := fmt.Sprintf("%s  (+%d / -%d · %d 行)", file.Path, file.Added, file.Deleted, file.LineCount)
-									ui.Collapsible(fc.Key("col"), label, openPtr, func() {
-										ui.Column(fc.Key("diff-body")).Gap(4).FillWidth().Children(func() {
-											ui.Row(fc.Key("file-bar")).AlignItems(ui.Center).FillWidth().Children(func() {
-												ui.Text(fc, file.Path).Font("monospace").FontSize(10.5).TextColor(t.TextMuted).SingleLine().TruncateMiddle().Grow(1)
-												if swarxGhostButton(fc.Key("copy-file"), p, "Copy", false).Padding(1, 6).Clicked() {
-													w.copyText(file.RawPatch, "文件 Diff")
-												}
-											})
-											renderUnifiedDiffLines(fc.Key("lines"), p, t, file.Lines)
-										})
-									})
-								})
-							}
-						})
-					}
-				})
-			})
-			ui.Box(c).Absolute().Bottom(0).Left(0).Right(0).Height(12).PassThrough().
-				Material(glass.ScrollEdge{Bottom: true, Background: p.InspectorBg})
-		})
+		w.renderDiffFileList(c, w.uiTaskID, diffs)
 
 		// Bottom docked Merge & Reject bar.
 		if w.uiSnap != nil && !w.uiSnap.Task.Status.Terminal() && isSingleScope && (matchedMerge != nil || targetWorker != "") {
@@ -615,6 +501,128 @@ func (w *Workbench) renderDiffTab(c *ui.Context) {
 		}
 	})
 	w.renderFullDiff(c)
+}
+
+func (w *Workbench) renderDiffFileList(c *ui.Context, scope string, diffs []protocol.BranchDiff) {
+	t := c.Theme()
+	p := swarxPaletteOf(c)
+	// Scrollable per-file high-density unified Diff list with bottom scroll edge fade.
+	ui.Box(c).Grow(1).FillWidth().Clip().Children(func() {
+		ui.Scroll(c.Key("diff-scroll")).Fill().Padding(10, 12).Children(func() {
+			ui.Column(c).Gap(10).FillWidth().Children(func() {
+				for di, d := range diffs {
+					dc := c.Key(fmt.Sprintf("diff-branch-%d-%s", di, d.BranchName))
+					branchTitle := d.BranchName
+					if branchTitle == "" {
+						branchTitle = "工作区改动"
+					}
+					if d.WorkerName != "" {
+						branchTitle = fmt.Sprintf("@%s · %s", d.WorkerName, branchTitle)
+					}
+					files := w.parsedFilesForDiff(scope, d)
+
+					ui.Column(dc).Gap(6).FillWidth().Children(func() {
+						ui.Row(dc.Key("hdr")).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+							ui.Icon(dc, iconGitBranch).FontSize(11.5).TextColor(t.TextMuted)
+							ui.Text(dc, branchTitle).FontSize(11).FontWeight(600)
+							if d.BaseSHA != "" && d.HeadSHA != "" {
+								swarxPill(dc, fmt.Sprintf("%s → %s", shortSHA(d.BaseSHA), shortSHA(d.HeadSHA)), t.TextMuted, p.SurfaceSubtle)
+							}
+							if len(files) > 0 {
+								swarxPill(dc, fmt.Sprintf("%d 个文件", len(files)), t.TextMuted, p.SurfaceSubtle)
+							}
+							if len(diffs) > 1 {
+								w.renderFullDiffButton(dc, p, d.Patch)
+							}
+						})
+
+						revealFile := -1
+						if len(files) > 1 {
+							ui.Row(dc.Key("file-chips")).Gap(5).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
+								for fi, f := range files {
+									file := f
+									chipLabel := file.Path
+									if file.Markdown != "" {
+										chipLabel = fmt.Sprintf("%s (+%d/-%d)", file.Path, file.Added, file.Deleted)
+									}
+									chip := ui.ButtonBase(dc.Key(fmt.Sprintf("chip-%d", fi))).
+										Label(chipLabel).
+										Padding(2, 7).Radius(5)
+									chipBg := p.SurfaceSubtle
+									chipBorder := p.Hairline
+									if chip.Pressed() {
+										chipBg = t.SurfacePressed
+										chipBorder = p.BorderStrong
+									} else if chip.Hovered() {
+										chipBg = t.SurfaceHover
+										chipBorder = p.BorderStrong
+									}
+									chip.Background(swarxAnimateColor(dc, chip, "chip-bg", chipBg)).
+										Border(1, swarxAnimateColor(dc, chip, "chip-bd", chipBorder))
+									swarxApplyPressScale(dc, chip)
+									chip.Children(func() {
+										ui.Text(dc, chipLabel).Font("monospace").FontSize(10.5).SingleLine().TextColor(t.Text)
+									})
+									if chip.Clicked() {
+										revealFile = fi
+									}
+								}
+							})
+						}
+
+						if len(files) == 0 {
+							if strings.TrimSpace(d.Stat) != "" {
+								markdown.View(dc.Key("stat"), fmt.Sprintf("```text\n%s\n```", strings.TrimSpace(d.Stat)), &w.mdOpts)
+							} else {
+								ui.Text(dc, "暂无文件改动。").FontSize(11).TextColor(t.TextMuted)
+							}
+							return
+						}
+
+						for fi, f := range files {
+							file := f
+							fc := dc.Key(fmt.Sprintf("file-%d-%s", fi, file.Path))
+							card := ui.Column(fc).FillWidth().Radius(8).Background(p.CardBg).Padding(6, 8).Gap(4)
+							cardBorder := p.Hairline
+							if card.Hovered() {
+								cardBorder = p.BorderStrong
+							}
+							card.Border(1, swarxAnimateColor(fc, card, "file-bd", cardBorder))
+							if revealFile == fi {
+								card.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollStart})
+							}
+							card.Children(func() {
+								if file.Markdown == "" {
+									ui.Text(fc, file.Path).Font("monospace").FontSize(11).FontWeight(600).Wrap()
+									ui.Text(fc, "无文本差异可预览").FontSize(10.5).TextColor(t.TextMuted)
+									return
+								}
+								fkey := fmt.Sprintf("%s|%s|%d|%s", scope, d.BranchName, fi, file.Path)
+								openPtr := w.diffFileOpenPtr(fkey, fi, file.LineCount)
+								if revealFile == fi {
+									*openPtr = true
+								}
+								label := fmt.Sprintf("%s  (+%d / -%d · %d 行)", file.Path, file.Added, file.Deleted, file.LineCount)
+								ui.Collapsible(fc.Key("col"), label, openPtr, func() {
+									ui.Column(fc.Key("diff-body")).Gap(4).FillWidth().Children(func() {
+										ui.Row(fc.Key("file-bar")).AlignItems(ui.Center).FillWidth().Children(func() {
+											ui.Text(fc, file.Path).Font("monospace").FontSize(10.5).TextColor(t.TextMuted).SingleLine().TruncateMiddle().Grow(1)
+											if swarxGhostButton(fc.Key("copy-file"), p, "Copy", false).Padding(1, 6).Clicked() {
+												w.copyText(file.RawPatch, "文件 Diff")
+											}
+										})
+										renderUnifiedDiffLines(fc.Key("lines"), p, t, file.Lines)
+									})
+								})
+							})
+						}
+					})
+				}
+			})
+		})
+		ui.Box(c).Absolute().Bottom(0).Left(0).Right(0).Height(12).PassThrough().
+			Material(glass.ScrollEdge{Bottom: true, Background: p.InspectorBg})
+	})
 }
 
 func renderUnifiedDiffLines(c *ui.Context, p swarxPalette, t *ui.Theme, lines []diffRenderLine) {

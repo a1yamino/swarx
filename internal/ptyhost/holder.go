@@ -26,9 +26,10 @@ const holderIdentityHeader = "X-Swarx-PTY-Holder"
 const holderGrace = 30 * time.Second
 
 type holderIdentity struct {
-	Version int    `json:"version"`
-	ID      string `json:"id"`
-	PID     int    `json:"pid"`
+	Version         int    `json:"version"`
+	ID              string `json:"id"`
+	PID             int    `json:"pid"`
+	CodexForeground bool   `json:"codex_foreground,omitempty"`
 }
 
 type holderCommand struct {
@@ -151,7 +152,7 @@ func ServeHolder(ctx context.Context, socketPath string) error {
 	defer ln.Close()
 
 	h := &holder{
-		identity: holderIdentity{Version: holderVersion, ID: NewSessionID(), PID: os.Getpid()},
+		identity: holderIdentity{Version: holderVersion, ID: NewSessionID(), PID: os.Getpid(), CodexForeground: true},
 		manager:  NewManager(), acked: make(map[string]time.Time), idleSince: time.Now(),
 	}
 	defer h.manager.Shutdown()

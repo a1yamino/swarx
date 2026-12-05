@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,9 +25,12 @@ const (
 	sideTabGraph
 	sideTabMembers
 	sideTabDiff
+	sideTabFiles
 
-	defaultRailWidth  = 244
-	defaultSplitWidth = 480
+	defaultRailWidth      = 244
+	defaultInspectorWidth = 300
+	minInspectorWidth     = 200
+	maxInspectorWidth     = 900
 
 	maxActivityEntries = 200
 )
@@ -58,6 +62,28 @@ func (vm railTaskVM) displayTitle() string {
 		return vm.Tab.Title
 	}
 	return vm.Task.Title
+}
+
+func (vm railTaskVM) foregroundCodexTitle() string {
+	if vm.ForegroundProvider != protocol.AgentCodex || vm.Tab == nil || vm.Tab.ActiveTaskID != "" ||
+		!strings.EqualFold(strings.TrimSpace(vm.Tab.Provider), "shell") {
+		return ""
+	}
+	title := strings.TrimSpace(vm.Tab.Title)
+	label := formatAgentName(protocol.AgentCodex)
+	shell := formatAgentName("shell")
+	if title == "" || strings.EqualFold(title, shell) {
+		return label
+	}
+	if strings.EqualFold(title, label) {
+		return title
+	}
+	if suffix, ok := strings.CutPrefix(title, shell+" "); ok {
+		if number, err := strconv.Atoi(suffix); err == nil && number >= 2 && strconv.Itoa(number) == suffix {
+			return label + " " + suffix
+		}
+	}
+	return title + " · " + label
 }
 
 func (vm railTaskVM) workspaceID() string {
@@ -168,10 +194,16 @@ func (s *workbenchStore) bump() {
 // Workbench holds the state and MyGo UI rendering tree for the Swarx
 // native desktop workbench.
 type Workbench struct {
-	visibleDiffTask string
-	client          *client.Client
-	workspaceDir    string
-	defaultCmd      string
+	fileBrowser           *fileBrowserState
+	fileBrowserLocations  map[fileBrowserWorkspace]fileBrowserLocation
+	terminalTabsSelection string
+	projectDiff           *projectDiffState
+	visibleDiffTask       string
+	client                *client.Client
+	workspaceDir          string
+	defaultCmd            string
+
+	pendingPlainTerminalDirs []string // queued terminal launches, protected by mu
 
 	mu                  sync.Mutex
 	listMu              sync.Mutex
@@ -199,7 +231,8 @@ type Workbench struct {
 	openArchivedProjects map[string]bool
 	focusTerminal        bool
 	railW                float32
-	splitW               float32
+	inspectorWidth       float32
+	inspectorResizing    bool
 	sideTab              int
 	prevSideTab          int
 	sideTabDir           float32
@@ -260,11 +293,10 @@ type Workbench struct {
 	workerDetailsOpen   map[string]*bool
 	review              reviewActions
 
-	prefsPath       string
-	prefsLoaded     bool
-	prefsSaveAt     time.Time
-	lastSavedRailW  float32
-	lastSavedSplitW float32
+	prefsPath               string
+	prefsSaveAt             time.Time
+	lastSavedRailW          float32
+	lastSavedInspectorWidth float32
 
 	autoHooksEnabled bool
 	autoHooksBinary  string
@@ -317,7 +349,7 @@ func NewWorkbench(cli *client.Client, workspaceDir, defaultCmd string) *Workbenc
 		workspaceDir:         workspaceDir,
 		defaultCmd:           defaultCmd,
 		railW:                defaultRailWidth,
-		splitW:               defaultSplitWidth,
+		inspectorWidth:       defaultInspectorWidth,
 		mdOpts:               markdown.Options{WrapCode: true},
 		inspectorOverride:    make(map[string]bool),
 		inspectTaskChoice:    make(map[string]string),
@@ -1231,8 +1263,7 @@ func (w *Workbench) syncUIState() {
 						sCopy := s
 						ptyPtr = &sCopy
 					}
-				}
-				if ptyPtr == nil {
+				} else {
 					if s, ok := ptyByTabID[tab.ID]; ok {
 						sCopy := s
 						ptyPtr = &sCopy
@@ -1430,6 +1461,10 @@ func (w *Workbench) selectRailEntry(vm railTaskVM) {
 	if vm.Tab != nil && vm.Tab.ID != "" {
 		w.selectTab(vm.Tab.ID)
 		return
+	}
+	// Selecting a different collaboration from the rail opens its overview.
+	if vm.Task.ID != w.uiTaskID {
+		w.sideTab = sideTabBoard
 	}
 	w.selectTask(vm.Task.ID)
 }
@@ -1630,25 +1665,21 @@ func (w *Workbench) activeAgentTab() *protocol.AgentTab {
 }
 
 func (w *Workbench) inspectorKey() string {
+	if tab := w.activeAgentTab(); tab != nil && tab.ActiveTaskID == "" {
+		return "tab:" + tab.ID
+	}
 	if w.uiTaskID != "" {
 		return w.uiTaskID
 	}
-	if w.uiActiveTabID != "" {
-		return "tab:" + w.uiActiveTabID
-	}
-	return ""
+	return "workbench"
 }
 
 func (w *Workbench) shouldShowInspector() bool {
-	if tabKey := w.uiActiveTabID; tabKey != "" {
-		if ov, ok := w.inspectorOverride["tab:"+tabKey]; ok {
-			return ov
-		}
+	if shown, ok := w.inspectorOverride[w.inspectorKey()]; ok {
+		return shown
 	}
-	if w.uiTaskID != "" {
-		if ov, ok := w.inspectorOverride[w.uiTaskID]; ok {
-			return ov
-		}
+	if w.uiTaskID == "" {
+		return false
 	}
 	if w.uiSnap != nil && len(w.uiSnap.Workers) > 0 {
 		return true
@@ -1674,7 +1705,10 @@ func attentionTextColor(t *ui.Theme, sev AttentionSeverity) ui.Color {
 func (w *Workbench) View(c *ui.Context) {
 	w.applyUIActions()
 	w.syncUIState()
-	if w.page == pageWorkbench && w.shouldShowInspector() && w.sideTab == sideTabDiff {
+	inspecting := w.page == pageWorkbench && w.shouldShowInspector()
+	w.syncFileBrowser(inspecting && w.sideTab == sideTabFiles, w.inspectorWorkspace())
+	w.syncProjectDiff(inspecting && w.sideTab != sideTabFiles && w.uiTaskID == "")
+	if inspecting && w.uiSnap != nil && w.sideTab == sideTabDiff {
 		if w.visibleDiffTask != w.uiTaskID {
 			w.visibleDiffTask = w.uiTaskID
 			w.refreshOpenDiff(w.uiTaskID)
@@ -1703,16 +1737,17 @@ func (w *Workbench) View(c *ui.Context) {
 	}
 
 	rootCol := ui.Column(c).Fill()
-	if !c.Vibrancy() || !w.hasWorkspaceView() {
+	if !c.Vibrancy() {
 		rootCol.Background(t.Background)
 	}
 	rootCol.Children(func() {
+		var toastInset float32
 
 		if !w.uiConnected {
 			w.renderReconnectBanner(c)
 		}
 
-		if !w.hasWorkspaceView() {
+		if !w.hasWorkspaceView() && w.page != pageWorkbench {
 			switch w.page {
 			case pageNewTask:
 				w.renderConversationComposer(c)
@@ -1720,21 +1755,24 @@ func (w *Workbench) View(c *ui.Context) {
 				w.renderMemberComposer(c)
 			case pageProfiles:
 				w.renderProfileEditor(c)
-			default:
-				w.renderWelcome(c)
 			}
 		} else {
 			ui.Split(c, &w.railW, func() {
 				w.renderLeftRail(c)
 			}, func() {
-				w.renderWorkspaceSplit(c, p, func() {
-					if w.uiTaskID == "" && w.uiActiveTabID == "" {
-						w.renderWelcome(c)
-					} else if focused := w.focusedWorker(); focused != nil && w.page == pageWorkbench {
-						w.renderWorkerConsolePane(c, *focused)
-					} else {
-						w.renderTerminalPane(c)
-					}
+				ui.Column(c.Key("workspace-main")).Fill().Background(t.Background).Children(func() {
+					w.renderWorkspaceBar(c, p)
+					ui.Box(c.Key("workspace-content")).Grow(1).MinHeight(0).FillWidth().Children(func() {
+						toastInset = w.renderWorkspaceSplit(c, p, func() {
+							if w.uiTaskID == "" && w.uiActiveTabID == "" {
+								ui.Box(c.Key("empty-workbench")).Fill().DragWindow()
+							} else if focused := w.focusedWorker(); focused != nil && w.page == pageWorkbench {
+								w.renderWorkerConsolePane(c, *focused)
+							} else {
+								w.renderTerminalPane(c)
+							}
+						})
+					})
 				})
 			}).SplitReset(defaultRailWidth).Grow(1).FillWidth()
 
@@ -1768,94 +1806,107 @@ func (w *Workbench) View(c *ui.Context) {
 		w.renderCompletionDialog(c)
 		w.renderConfirmDialog(c)
 		w.renderUpdateDialog(c)
-		w.renderToastViewport(c)
+		w.renderToastViewport(c, toastInset)
 	})
 }
 
-func (w *Workbench) renderWorkspaceSplit(c *ui.Context, p swarxPalette, renderCenter func()) {
+func (w *Workbench) renderWorkspaceSplit(c *ui.Context, p swarxPalette, renderCenter func()) float32 {
 	t := c.Theme()
-	showInspector := w.shouldShowInspector()
-	const minPane = float32(40)
+	const (
+		minCenterWidth = 40
+		splitInset     = 6
+		splitGap       = 2
+		dividerWidth   = 1
+	)
 
-	splitRow := ui.Row(c.Key("workspace-split")).Fill().AlignItems(ui.Stretch).Clip()
+	wasResizing := w.inspectorResizing
+	w.inspectorResizing = false
+	previousWidth := w.inspectorWidth
+	splitRow := ui.Row(c.Key("workspace-split")).Fill().AlignItems(ui.Stretch).
+		Padding(splitInset).Gap(splitGap).Clip()
+	var toastInset float32
 	splitRow.Children(func() {
-		center := ui.Column(c.Key("center-pane")).FillHeight().Background(t.Background).Clip()
-		if showInspector {
-			center.Width(w.splitW).Shrink(1).MinWidth(min(w.splitW, minPane))
-		} else {
-			center.Grow(1).Shrink(1).MinWidth(0)
+		center := ui.Column(c.Key("center-pane")).FillHeight().Basis(0).Grow(1).MinWidth(minCenterWidth).
+			Background(t.Background).Radius(8).Border(1, p.Hairline).Clip()
+		if center.FocusWithin() {
+			center.BorderColor(t.Accent.Alpha(0.55))
 		}
 		center.Children(renderCenter)
 
-		if showInspector {
-			totalW := splitRow.LayoutBounds().W
-			clampSplit := func(v float32) float32 {
-				if totalW > 0 {
-					v = min(v, totalW-1-minPane)
-				}
-				return max(v, minPane)
-			}
-			div := ui.Box(c.Key("workspace-split-div")).
-				Width(1).FillHeight().Shrink(0).
-				Focusable().Role(ui.RoleSplitter).Label("调整侧栏宽度").
-				ZIndex(2)
-			var handleHovered, handleHeld bool
-			div.Children(func() {
-				handle := ui.Box(c.Key("workspace-split-handle")).
-					Absolute().Top(0).Bottom(0).Left(-3).Width(7).
-					Cursor(ui.CursorResizeEW)
-				dx, _, held := handle.Dragged()
-				handleHeld = held
-				handleHovered = handle.Hovered()
-				if handle.DoubleClicked() {
-					if w.splitW != defaultSplitWidth {
-						w.splitW = defaultSplitWidth
-						center.Width(w.splitW).MinWidth(min(w.splitW, minPane))
-						w.requestRedraw()
-					}
-				} else if held && dx != 0 {
-					cur := w.splitW
-					if totalW > 0 && cur > minPane {
-						cur = clampSplit(cur)
-					}
-					next := clampSplit(cur + dx)
-					if next != w.splitW {
-						w.splitW = next
-						center.Width(w.splitW).MinWidth(min(w.splitW, minPane))
-						w.requestRedraw()
-					}
-				}
-			})
-			if div.Focused() {
-				if div.Shortcut(0, ui.KeyLeft) {
-					w.splitW = clampSplit(w.splitW - 10)
-					center.Width(w.splitW).MinWidth(min(w.splitW, minPane))
-					w.requestRedraw()
-				}
-				if div.Shortcut(0, ui.KeyRight) {
-					w.splitW = clampSplit(w.splitW + 10)
-					center.Width(w.splitW).MinWidth(min(w.splitW, minPane))
-					w.requestRedraw()
-				}
-			}
-			divCol := p.Hairline
-			if handleHeld || handleHovered || div.Focused() {
-				divCol = t.Accent
-			}
-			div.Background(swarxAnimateColor(c, div, "split-div-col", divCol))
-
-			ui.Column(c.Key("side-panel-slot")).
-				Grow(1).Shrink(1).MinWidth(minPane).FillHeight().Clip().
-				ZIndex(1).
-				Transition(swarxInspectorSlideTransition()).
-				Children(func() {
-					w.renderSidePanel(c)
-				})
+		if !w.shouldShowInspector() {
+			return
 		}
+
+		div := ui.Box(c.Key("workspace-split-div")).
+			Width(dividerWidth).FillHeight().Shrink(0).
+			Focusable().Role(ui.RoleSplitter).Label("调整侧栏宽度").
+			ZIndex(2)
+		var handleHovered, reset bool
+		var resize float32
+		div.Children(func() {
+			handle := ui.Box(c.Key("workspace-split-handle")).
+				Absolute().Top(0).Bottom(0).Left(-3).Width(7).
+				Cursor(ui.CursorResizeEW)
+			dx, _, held := handle.Dragged()
+			w.inspectorResizing = held
+			handleHovered = handle.Hovered()
+			reset = handle.DoubleClicked()
+			if held {
+				resize = -dx
+			}
+		})
+		if div.Focused() {
+			if div.Shortcut(0, ui.KeyLeft) {
+				resize += 10
+			}
+			if div.Shortcut(0, ui.KeyRight) {
+				resize -= 10
+			}
+		}
+
+		totalWidth := splitRow.LayoutBounds().W
+		if reset {
+			w.inspectorWidth = defaultInspectorWidth
+		} else if resize != 0 {
+			maxWidth := float32(maxInspectorWidth)
+			if totalWidth > 0 {
+				maxWidth = min(maxWidth, totalWidth-2*splitInset-2*splitGap-dividerWidth-minCenterWidth)
+			}
+			if maxWidth >= minInspectorWidth {
+				shownWidth := min(w.inspectorWidth, maxWidth)
+				newWidth := max(minInspectorWidth, min(maxWidth, shownWidth+resize))
+				if newWidth != shownWidth {
+					w.inspectorWidth = newWidth
+				}
+			}
+		}
+
+		divCol := ui.Transparent
+		if w.inspectorResizing || handleHovered || div.Focused() {
+			divCol = t.Accent
+		}
+		div.Background(swarxAnimateColor(c, div, "split-div-col", divCol))
+
+		// Keep notifications over the terminal so the inspector's dock stays interactive.
+		toastInset = splitInset + 2*splitGap + dividerWidth + w.inspectorWidth
+		if totalWidth > 0 {
+			toastInset = min(toastInset, totalWidth-splitInset-minCenterWidth)
+		}
+		ui.Column(c.Key("side-panel-slot")).
+			Width(w.inspectorWidth).Shrink(1).FillHeight().Radius(8).Border(1, p.Hairline).Clip().
+			ZIndex(1).Transition(swarxInspectorSlideTransition()).
+			Children(func() {
+				w.renderSidePanel(c)
+			})
 	})
+	if previousWidth != w.inspectorWidth || wasResizing && !w.inspectorResizing {
+		w.maybeSavePrefs()
+		w.requestRedraw()
+	}
+	return toastInset
 }
 
-func (w *Workbench) renderToastViewport(c *ui.Context) {
+func (w *Workbench) renderToastViewport(c *ui.Context, rightInset float32) {
 	t := c.Theme()
 	p := swarxPaletteOf(c)
 	shadowAlpha := float32(0.14)
@@ -1863,7 +1914,7 @@ func (w *Workbench) renderToastViewport(c *ui.Context) {
 		shadowAlpha = 0.28
 	}
 	ui.ToastViewportBase(c, func(viewport ui.Element, toasts []ui.Toast) {
-		viewport.Padding(12, 16, 36, 16).AlignItems(ui.End).Gap(8)
+		viewport.Right(max(0, rightInset)).Padding(12, 16, 36, 16).AlignItems(ui.End).Gap(8)
 		for _, ts := range toasts {
 			tp := ui.ToastBase(c, ts)
 			box := tp.Root.Row().AlignItems(ui.Center).Gap(10).Padding(10, 14).Radius(10).
@@ -2012,7 +2063,7 @@ func groupRailTasks(tasks []railTaskVM, workspaces []protocol.Workspace) []railW
 }
 
 func liveForegroundProvider(pty *protocol.PTYSession, activity *protocol.PTYActivity) string {
-	if pty == nil || pty.Status != protocol.PTYRunning || activity == nil {
+	if pty == nil || pty.Status != protocol.PTYRunning || activity == nil || activity.ExitCode != nil {
 		return ""
 	}
 	return activity.ForegroundProvider
@@ -2091,17 +2142,15 @@ func (w *Workbench) railEntryVisual(vm railTaskVM) AgentTabVisualState {
 func (w *Workbench) renderLeftRail(c *ui.Context) {
 	t := c.Theme()
 	p := swarxPaletteOf(c)
-	ui.Column(c).Fill().Background(p.RailBg).Children(func() {
+	ui.Column(c).Fill().Background(t.Background).BorderWidth(0, 1, 0, 0).BorderColor(p.Hairline).Children(func() {
 		hdr := swarxHeaderBar(c, p, func() {
+			ui.Text(c, "项目").FontSize(11.5).FontWeight(600).TextColor(t.TextMuted).SingleLine()
 			ui.Spacer(c)
 			if swarxIconButton(c.Key("palette"), p, iconSearch, 22, "打开命令面板", w.cmdPalette.open).Clicked() {
 				w.toggleCommandPalette()
 			}
-			if swarxIconButton(c.Key("new"), p, iconPlus, 22, "新对话", false).Clicked() {
-				w.openConversationComposer(w.activeWorkspacePath())
-			}
-			if swarxIconButton(c.Key("new-terminal"), p, iconTerminal, 22, "新建终端", false).Clicked() {
-				w.chooseTerminalDirectory()
+			if swarxIconButton(c.Key("new-project"), p, iconPlus, 22, "新建项目", false).Clicked() {
+				w.chooseProject()
 			}
 		})
 		if bar := c.TitleBar(); bar.Left > 10 {
@@ -2188,13 +2237,14 @@ func (w *Workbench) renderLeftRail(c *ui.Context) {
 							})
 							if folder.Clicked() {
 								w.collapsedProjects[g.Key] = !collapsed
+								if w.uiActiveTabID == "" && w.uiTaskID == "" {
+									w.selectedWorkspace = g.WorkspacePath
+									w.requestRedraw()
+								}
 							}
 							if path != "" {
-								if swarxIconButton(c.Key("add-tab"), p, iconTerminal, 20, "在项目新建标签 "+path, false).Clicked() {
-									w.createQuickAgentTab(path, "shell")
-								}
-								if swarxIconButton(c.Key("add"), p, iconPlus, 20, "在项目新建对话 "+path, false).Clicked() {
-									w.openConversationComposer(path)
+								if swarxIconButton(c.Key("add-tab"), p, iconPlus, 20, "在项目新建终端 "+path, false).Clicked() {
+									w.openPlainTerminal(path)
 								}
 							}
 							if g.WorkspaceID != "" {
@@ -2318,6 +2368,9 @@ func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm rail
 	t := c.Theme()
 	rowKey := vm.railID()
 	title := vm.displayTitle()
+	if foregroundTitle := vm.foregroundCodexTitle(); foregroundTitle != "" {
+		title = foregroundTitle
+	}
 	selected := vm.isSelected(w)
 	agentIcon := w.railEntryIcon(vm)
 	vis := w.railEntryVisual(vm)
@@ -2457,80 +2510,78 @@ func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm rail
 	})
 }
 
-func (w *Workbench) renderInspectorToggleButton(c *ui.Context, p swarxPalette, key, inspectKey string) {
+// The workspace bar remains in place when the inspector opens or closes.
+func (w *Workbench) renderWorkspaceBar(c *ui.Context, p swarxPalette) {
 	t := c.Theme()
-	shown := w.shouldShowInspector()
-	toggleLabel := "展开侧栏"
-	if shown {
-		toggleLabel = "收起侧栏"
-	}
-	triageTotal := w.collectTriageData(nil).total
-	hasAttn := !shown && triageTotal > 0
-	if shown {
-		btn := swarxIconButton(c.Key(key), p, iconPanelRight, 22, toggleLabel, true)
-		if btn.Clicked() && inspectKey != "" {
-			w.inspectorOverride[inspectKey] = false
-			w.requestRedraw()
-		}
-		return
-	}
-	btn := ui.ButtonBase(c.Key(key)).
-		Label(toggleLabel).
-		Tooltip("展开 Swarm 侧栏 (⌘\\ / ⌘.)").
-		Padding(3, 8).
-		Gap(5).
-		Radius(999).
-		Shrink(0)
-	fg := t.TextMuted
-	bg := p.SurfaceSubtle
-	border := p.Hairline
-	if btn.Pressed() {
-		bg = t.SurfacePressed
-		fg = t.Text
-		border = p.BorderStrong
-	} else if btn.Hovered() {
-		bg = t.SurfaceHover
-		fg = t.Text
-		border = p.BorderStrong
-	}
-	bg = swarxAnimateColor(c, btn, "insp-bg", bg)
-	fg = swarxAnimateColor(c, btn, "insp-fg", fg)
-	border = swarxAnimateColor(c, btn, "insp-border", border)
-	btn.Background(bg).Border(1, border).TextColor(fg)
-	swarxApplyPressScale(c, btn)
-	btn.Children(func() {
-		ui.Icon(c, iconPanelRight).FontSize(12.5).TextColor(fg)
-		if hasAttn {
-			swarxLED(c, p, ledAttention)
-		} else if w.uiSnap != nil && len(w.uiSnap.Workers) > 0 {
-			swarxLED(c, p, ledRunning)
-		}
-		ui.Text(c, "Swarm").FontSize(10.5).FontWeight(500).SingleLine().TextColor(fg)
-		if hasAttn {
-			ui.Text(c, fmt.Sprintf("%d", triageTotal)).Font("monospace").FontSize(10.5).FontWeight(600).SingleLine().TextColor(p.LEDAttention).
-				ContentTransition(swarxNumericTransition())
-		} else if w.uiSnap != nil && len(w.uiSnap.Workers) > 0 {
-			ui.Text(c, fmt.Sprintf("%d", len(w.uiSnap.Workers))).Font("monospace").FontSize(10.5).SingleLine().TextColor(t.TextMuted).
-				ContentTransition(swarxNumericTransition())
-		}
-	})
-	if btn.Clicked() && inspectKey != "" {
-		w.inspectorOverride[inspectKey] = true
-		if w.uiTaskID == "" {
-			if tab := w.activeAgentTab(); tab != nil {
-				for _, task := range w.uiTasks {
-					if !task.Archived && task.WorkspaceID == tab.WorkspaceID {
-						w.inspectTaskChoice[tab.WorkspaceID] = task.ID
-						w.mu.Lock()
-						w.store.bump()
-						w.mu.Unlock()
-						break
-					}
-				}
+	swarxHeaderBar(c.Key("workspace-bar"), p, func() {
+		w.renderTerminalTabs(c, p)
+		button := func(tab int, label string, icon *ui.SVG) {
+			active := w.shouldShowInspector() && w.toolbarPanel() == tab
+			btn := ui.ButtonBase(c.Key(label)).Label(label).Expanded(active).Shrink(0).Padding(3, 8).Gap(4).Radius(6).AlignItems(ui.Center)
+			fg := t.TextMuted
+			switch {
+			case active:
+				btn.Background(p.SelectionBg)
+				fg = t.Text
+			case btn.Hovered():
+				btn.Background(t.SurfaceHover)
+				fg = t.Text
+			}
+			btn.Children(func() {
+				ui.Icon(c, icon).FontSize(12).TextColor(fg)
+				ui.Text(c, label).FontSize(11.5).FontWeight(500).TextColor(fg).SingleLine()
+			})
+			if btn.Clicked() {
+				w.toggleToolbarPanel(tab)
 			}
 		}
-		w.requestRedraw()
+		if w.uiTaskID != "" || w.workspaceCollaboration() != "" {
+			button(sideTabBoard, "协作", iconTabBoard)
+		}
+		button(sideTabFiles, "文件", iconBrowserFile)
+		button(sideTabDiff, "改动", iconTabDiff)
+	}).BorderWidth(0, 0, 1, 0).BorderColor(p.Hairline)
+}
+
+func (w *Workbench) toolbarPanel() int {
+	if w.sideTab == sideTabFiles {
+		return sideTabFiles
 	}
+	if w.sideTab == sideTabDiff || w.uiTaskID == "" {
+		return sideTabDiff
+	}
+	return sideTabBoard
+}
+
+func (w *Workbench) workspaceCollaboration() string {
+	if tab := w.activeAgentTab(); tab != nil {
+		for _, task := range w.uiTasks {
+			if !task.Archived && task.WorkspaceID == tab.WorkspaceID {
+				return task.ID
+			}
+		}
+	}
+	return ""
+}
+
+func (w *Workbench) toggleToolbarPanel(tab int) {
+	key := w.inspectorKey()
+	if w.shouldShowInspector() && w.toolbarPanel() == tab {
+		w.inspectorOverride[key] = false
+	} else {
+		if tab == sideTabBoard && w.uiTaskID == "" {
+			if taskID := w.workspaceCollaboration(); taskID != "" {
+				w.inspectTaskChoice[w.activeAgentTab().WorkspaceID] = taskID
+				w.mu.Lock()
+				w.store.bump()
+				w.mu.Unlock()
+				w.runAction(func(ctx context.Context) { _ = w.RefreshTask(ctx, taskID) })
+			}
+		}
+		w.sideTab = tab
+		w.inspectorOverride[key] = true
+	}
+	w.requestRedraw()
 }
 
 func (w *Workbench) workerDetailsOpenPtr(wk protocol.Worker) *bool {
@@ -2551,7 +2602,6 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 	taskID := w.uiTaskID
 	activeTab := w.activeAgentTab()
 	terminalStatus, exitCode := terminalTabState(activeTab, taskID, w.uiSessions)
-	inspectKey := w.inspectorKey()
 	leadAction, leadLabel := w.leadLaunchAction()
 	var launchLead func()
 	if w.uiSnap != nil && leadLabel != "" && (activeTab == nil || activeTab.ActiveTaskID == taskID) {
@@ -2593,6 +2643,14 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 				} else if strings.EqualFold(title, agentLabel) {
 					agentLabel = ""
 				}
+				for _, row := range w.uiRailTasks {
+					if row.Tab != nil && row.Tab.ID == activeTab.ID {
+						if foregroundTitle := row.foregroundCodexTitle(); foregroundTitle != "" {
+							title, agentLabel, leadIcon = foregroundTitle, "", w.railEntryIcon(row)
+						}
+						break
+					}
+				}
 			} else if w.uiSnap != nil {
 				title = strings.TrimSpace(w.uiSnap.Task.Title)
 				agentID := w.uiSnap.Task.LeadAgent
@@ -2633,8 +2691,8 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 				}
 			})
 			ui.Spacer(c)
-			if inspectKey != "" {
-				w.renderInspectorToggleButton(c, p, "toggle-inspector", inspectKey)
+			if taskID == "" || (activeTab != nil && activeTab.ActiveTaskID != taskID) {
+				return
 			}
 			moreBtn := swarxIconButton(c.Key("terminal-tools"), p, iconMore, 22, "终端操作", false)
 			moreBtn.PopoverMenuButton(func(m *ui.Menu) {
@@ -2668,22 +2726,11 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 						}
 					})
 				}
-				if activeTab != nil {
-					w.renderTerminalLifecycleMenu(m, activeTab)
-				}
 				if w.uiTerm != nil && launchLead != nil && m.Item(leadLabel).Chosen() {
 					launchLead()
 				}
-				if m.Item("清除会话绑定").Disabled(w.uiSnap == nil || w.uiSnap.SessionBinding == nil).Chosen() {
+				if w.uiSnap != nil && w.uiSnap.SessionBinding != nil && m.Item("清除会话绑定").Chosen() {
 					w.clearSessionBinding(taskID)
-				}
-				if m.Item("查看 Diff").Disabled(taskID == "").Chosen() {
-					w.inspectorOverride[inspectKey] = true
-					w.sideTab = sideTabDiff
-					w.requestRedraw()
-				}
-				if m.Item("成员配置").Chosen() {
-					w.openWorkspaceProfiles()
 				}
 			}, ui.PopoverMenuButtonOptions{
 				At:   ui.AnchorBottomEnd,
@@ -2827,14 +2874,12 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 }
 
 func (w *Workbench) renderTerminalLifecycleMenu(m *ui.Menu, tab *protocol.AgentTab) {
-	if m.Item("丢失后恢复").Checked(tab.KeepAfterLoss).Disabled(!w.uiTerminalRetentionSupported).Chosen() {
-		w.setTerminalKeep(tab.ID, !tab.KeepAfterLoss)
-	}
-	if tab.KeepAfterLoss && tab.RecoveryError != "" && m.Item("重试终端恢复").Chosen() {
-		w.setTerminalKeep(tab.ID, true)
-	}
 	status, _ := terminalTabState(tab, tab.ActiveTaskID, w.uiSessions)
-	canEnd := status == protocol.PTYRunning || (status == protocol.PTYLost && tab.KeepAfterLoss)
+	if status == protocol.PTYLost && tab.RecoveryError != "" &&
+		m.Item("重试终端恢复").Disabled(!w.uiTerminalRetentionSupported).Chosen() {
+		w.retryTerminalRecovery(tab.ID)
+	}
+	canEnd := status == protocol.PTYRunning || status == protocol.PTYLost
 	if m.Item("结束终端").Disabled(!canEnd || !w.uiTerminalRetentionSupported).Chosen() {
 		w.requestEndTerminal(*tab)
 	}
@@ -2921,7 +2966,6 @@ func (w *Workbench) renderWorkerConsolePane(c *ui.Context, wk protocol.Worker) {
 						ContentTransition(swarxNumericTransition())
 				})
 			}
-			w.renderInspectorToggleButton(c, p, "console-toggle-insp", taskID)
 		})
 
 		// Full chronological execution transcript for this worker.

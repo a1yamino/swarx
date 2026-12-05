@@ -15,7 +15,7 @@ import (
 	"github.com/a1yamino/swarx/internal/protocol"
 )
 
-func TestWelcomeQuickLaunchTilesDefaultShellAndExplicitSelect(t *testing.T) {
+func TestConversationComposerQuickLaunchTilesDefaultShellAndExplicitSelect(t *testing.T) {
 	daemon := startTestDaemonServer(t)
 	daemon.mu.Lock()
 	daemon.tasks = nil
@@ -29,13 +29,7 @@ func TestWelcomeQuickLaunchTilesDefaultShellAndExplicitSelect(t *testing.T) {
 	_ = wb.RefreshAll(ctx)
 
 	tt := ui.NewTester(wb.View, 1280, 800)
-	waitUI(t, tt, "welcome screen shown", func() bool {
-		return tt.HasText("本地多智能体协同工作台") && tt.HasText("新对话")
-	})
-
-	if err := tt.Click("新对话"); err != nil {
-		t.Fatalf("click 新对话: %v", err)
-	}
+	wb.openConversationComposer("")
 	waitUI(t, tt, "composer opened", func() bool {
 		return wb.page == pageNewTask && tt.HasText("快速启动（默认 Shell）")
 	})

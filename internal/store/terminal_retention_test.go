@@ -10,8 +10,18 @@ import (
 )
 
 func TestTerminalRetentionMigratesLegacyPTYAndNativeBinding(t *testing.T) {
+	t.Run("before independent host", func(t *testing.T) {
+		testTerminalRetentionMigration(t, 14)
+	})
+	t.Run("prior opt-in schema", func(t *testing.T) {
+		testTerminalRetentionMigration(t, 17)
+	})
+}
+
+func testTerminalRetentionMigration(t *testing.T, version int) {
+	t.Helper()
 	ctx := t.Context()
-	path := filepath.Join(t.TempDir(), "v14.db")
+	path := filepath.Join(t.TempDir(), "legacy.db")
 	legacy, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
@@ -22,7 +32,7 @@ func TestTerminalRetentionMigratesLegacyPTYAndNativeBinding(t *testing.T) {
 	}
 	const now = "2026-12-03T08:00:00Z"
 	for _, m := range migrations {
-		if m.version > 14 {
+		if m.version > version {
 			break
 		}
 		if _, err := legacy.ExecContext(ctx, m.sql); err != nil {
@@ -46,6 +56,15 @@ VALUES ('tab-old', 'ws', 'Tab', 'pty-old', 'native', 'task', 1, '2026-12-03T08:0
 `); err != nil {
 		t.Fatal(err)
 	}
+	if version == 17 {
+		if _, err := legacy.ExecContext(ctx, `
+UPDATE pty_sessions SET status = 'lost', last_local_cwd = '/repo/subdir' WHERE id = 'pty-old';
+UPDATE agent_tabs SET keep_after_loss = 0 WHERE id = 'tab-old';
+UPDATE agent_tabs SET keep_after_loss = 1 WHERE id = 'tab-ended';
+`); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := legacy.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -56,12 +75,12 @@ VALUES ('tab-old', 'ws', 'Tab', 'pty-old', 'native', 'task', 1, '2026-12-03T08:0
 	defer store.Close()
 
 	tab, err := store.GetAgentTab(ctx, "tab-old")
-	if err != nil || tab.KeepAfterLoss || tab.TerminalStatus != protocol.PTYLost || tab.ExitCode != nil ||
-		tab.ActiveTaskID != "task" || tab.ExternalSessionID != "native" || !tab.Pinned {
+	if err != nil || !tab.KeepAfterLoss || tab.TerminalStatus != protocol.PTYLost || tab.ExitCode != nil ||
+		tab.ActiveTaskID != "task" || tab.ExternalSessionID != "native" || tab.RecoveryPTYID != "" || !tab.Pinned {
 		t.Fatalf("migrated running terminal = %+v, %v", tab, err)
 	}
 	history, err := store.GetAgentTab(ctx, "tab-native")
-	if err != nil || history.KeepAfterLoss || history.TerminalStatus != "" || history.ExitCode != nil || history.ExternalSessionID != "history" {
+	if err != nil || !history.KeepAfterLoss || history.TerminalStatus != "" || history.ExitCode != nil || history.ExternalSessionID != "history" {
 		t.Fatalf("migrated native history = %+v, %v", history, err)
 	}
 	ended, err := store.GetAgentTab(ctx, "tab-ended")
@@ -72,6 +91,19 @@ VALUES ('tab-old', 'ws', 'Tab', 'pty-old', 'native', 'task', 1, '2026-12-03T08:0
 	if err != nil || len(tracked) != 1 || tracked[0].ID != "pty-old" || tracked[0].Status != protocol.PTYLost ||
 		tracked[0].TaskID != "task" || tracked[0].TabID != "tab-old" || tracked[0].Command != "/bin/sh /repo/run.sh" {
 		t.Fatalf("tracked PTYs after migration = %+v, %v", tracked, err)
+	}
+	if version == 17 && tracked[0].LastLocalCwd != "/repo/subdir" {
+		t.Fatalf("migration changed terminal directory = %q", tracked[0].LastLocalCwd)
+	}
+	replacement, err := store.CreatePTYSession(ctx, protocol.PTYSession{WorkspaceID: tab.WorkspaceID, Cwd: "/repo", Command: "/bin/sh"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetTabPTY(ctx, tab.ID, tab.PTYSessionID, replacement.ID); err != nil {
+		t.Fatalf("replace migrated lost terminal = %v", err)
+	}
+	if err := store.SetTabPTY(ctx, ended.ID, ended.PTYSessionID, replacement.ID); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("replace migrated exited terminal = %v", err)
 	}
 }
 
@@ -88,7 +120,7 @@ func TestTerminalRetentionPersistsCurrentInstanceExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	tab, err := store.CreateAgentTab(ctx, protocol.AgentTab{WorkspaceID: ws.ID, PTYSessionID: oldPTY.ID})
-	if err != nil || tab.KeepAfterLoss || tab.TerminalStatus != protocol.PTYRunning {
+	if err != nil || !tab.KeepAfterLoss || tab.TerminalStatus != protocol.PTYRunning {
 		t.Fatalf("new tab = %+v, %v", tab, err)
 	}
 	on, off := true, false
@@ -99,8 +131,8 @@ func TestTerminalRetentionPersistsCurrentInstanceExit(t *testing.T) {
 		}
 	}
 	tab, err = store.UpdateAgentTab(ctx, tab.ID, protocol.UpdateAgentTabRequest{KeepAfterLoss: &off, Pinned: &off})
-	if err != nil || tab.KeepAfterLoss || tab.PTYSessionID != oldPTY.ID || tab.TerminalStatus != protocol.PTYRunning {
-		t.Fatalf("disable retention = %+v, %v", tab, err)
+	if err != nil || !tab.KeepAfterLoss || tab.Pinned || tab.PTYSessionID != oldPTY.ID || tab.TerminalStatus != protocol.PTYRunning {
+		t.Fatalf("legacy retention request and metadata update = %+v, %v", tab, err)
 	}
 	newPTY, err := store.CreatePTYSession(ctx, protocol.PTYSession{WorkspaceID: ws.ID, Command: "/bin/sh", Cwd: ws.RootPath, CreatedAt: start.Add(time.Nanosecond)})
 	if err != nil {
@@ -146,8 +178,11 @@ func TestTerminalRetentionPersistsCurrentInstanceExit(t *testing.T) {
 		t.Fatalf("durable new PTY state = %+v, %v", got, err)
 	}
 	tab, err = store.GetAgentTabByPTYSession(ctx, newPTY.ID)
-	if err != nil || tab.TerminalStatus != protocol.PTYExited || tab.ExitCode == nil || *tab.ExitCode != 7 || tab.KeepAfterLoss {
+	if err != nil || tab.TerminalStatus != protocol.PTYExited || tab.ExitCode == nil || *tab.ExitCode != 7 || !tab.KeepAfterLoss {
 		t.Fatalf("durable tab state = %+v, %v", tab, err)
+	}
+	if err := store.SetTabPTY(ctx, tab.ID, newPTY.ID, oldPTY.ID); !protocol.IsCode(err, protocol.ErrConflict) {
+		t.Fatalf("replace ended instance = %v", err)
 	}
 	recent, err := store.ListRecentPTYs(ctx, "", "", 1)
 	if err != nil || len(recent) != 1 || recent[0].ID != newPTY.ID || recent[0].TabID != tab.ID {
@@ -178,7 +213,7 @@ func TestTerminalRetentionColdReplacementCAS(t *testing.T) {
 	if err := store.ChangeLeadOwner(ctx, task.ID, "", "pty:old"); err != nil {
 		t.Fatal(err)
 	}
-	tab, err := store.CreateAgentTab(ctx, protocol.AgentTab{WorkspaceID: ws.ID, PTYSessionID: "old", ActiveTaskID: task.ID, KeepAfterLoss: true, Archived: true})
+	tab, err := store.CreateAgentTab(ctx, protocol.AgentTab{WorkspaceID: ws.ID, PTYSessionID: "old", ActiveTaskID: task.ID, Archived: true})
 	if err != nil || !tab.KeepAfterLoss {
 		t.Fatalf("new retained tab = %+v, %v", tab, err)
 	}
@@ -190,13 +225,6 @@ func TestTerminalRetentionColdReplacementCAS(t *testing.T) {
 	}
 	off := false
 	if _, err := store.UpdateAgentTab(ctx, tab.ID, protocol.UpdateAgentTabRequest{KeepAfterLoss: &off}); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.SetTabPTY(ctx, tab.ID, "old", "first"); !protocol.IsCode(err, protocol.ErrConflict) {
-		t.Fatalf("replace after keep was disabled = %v", err)
-	}
-	on := true
-	if _, err := store.UpdateAgentTab(ctx, tab.ID, protocol.UpdateAgentTabRequest{KeepAfterLoss: &on}); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.SetTabPTY(ctx, tab.ID, "old", "unregistered"); !protocol.IsCode(err, protocol.ErrConflict) {

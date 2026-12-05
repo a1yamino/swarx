@@ -6,7 +6,7 @@ Swarx 让多个编码智能体在本机协作。你可以从常用的客户端�
 
 桌面包要求 macOS 13 或更新版本。从发布页下载与 Mac 芯片对应的 ZIP。Apple 芯片选 `Swarx-macos-arm64.zip`，Intel 芯片选 `Swarx-macos-amd64.zip`。如果发布页还没有稳定版，可以先使用下方的源码安装方式。[GitHub Releases](https://github.com/a1yamino/swarx/releases)
 
-解压后，将 **Swarx.app** 拖入「应用程序」再打开。选择「新对话」和项目目录，即可使用普通终端。工作台自带 CLI、技能文件和终端库。要在终端使用同一份 CLI，可运行以下命令。
+解压后，将 **Swarx.app** 拖入「应用程序」再打开。首次打开会看到空工作台。点击侧栏顶部的「＋」选择目录，新项目会显示在侧栏。点项目名称旁的「＋」即可在该目录打开普通 Shell。在 Shell 里输入 `codex`，工作台会自动显示 Codex，回到提示符后恢复原标签。工作台自带 CLI、技能文件和终端库。要在终端使用同一份 CLI，可运行以下命令。
 
 ```sh
 export PATH="/Applications/Swarx.app/Contents/MacOS:$PATH"
@@ -34,9 +34,9 @@ swarx_installer=$(mktemp) &&
 
 ## 保留本机终端
 
-在任意工作目录执行 `swarx term run` 打开 Shell，或执行 `swarx term run -- vim notes.txt` 打开编辑器。按 `Ctrl-]` 暂时离开。稍后用 `swarx term ls` 找到终端 ID，用 `swarx term attach <ID>` 接回。macOS 工作台的“新建终端”和侧栏使用同一批终端。关掉所有窗口或重启 `swarxd` 时，独立宿主仍持有原进程和屏幕。
+在任意工作目录执行 `swarx term run` 打开 Shell，或执行 `swarx term run -- vim notes.txt` 打开编辑器。按 `Ctrl-]` 暂时离开。稍后用 `swarx term ls` 找到终端 ID，用 `swarx term attach <ID>` 接回。macOS 工作台的“新建终端”和侧栏使用同一批终端。关掉所有窗口或重启 `swarxd` 时，独立宿主仍持有原进程和屏幕。在顶部标签间切换同一项目的终端。点右上角「文件」浏览当前项目，点「改动」查看 Git Diff，再点已选中的按钮收起面板。右栏默认宽 300 点，拖动分隔线可调整，双击可恢复默认宽度。文件浏览也适用于普通目录。
 
-如果还希望在电脑重启或宿主丢失后自动开回终端，可在工作台菜单勾选“丢失后恢复”，或执行 `swarx term keep <ID>`。用 `swarx term keep <ID> --off` 关闭。原进程已丢失时，Swarx 在已记录的目录开一个新 Shell，或恢复绑定到该实例的原生会话。普通命令只执行一次。自然退出或 `swarx term end <ID>` 会结束这次运行。[恢复行为与验收](docs/terminal-retention.md)
+每个终端都会自动保留，包括升级前创建的终端。电脑重启或终端宿主丢失后，Swarx 在原标签恢复已绑定且通过核验的原生会话，或在记录的工作目录打开新 Shell。先前运行的普通命令只执行一次。程序自行退出或执行 `swarx term end <ID>` 后，终端保持已结束。[恢复行为与验收](docs/terminal-retention.md)
 
 ## 接入智能体
 

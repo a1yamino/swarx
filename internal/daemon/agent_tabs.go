@@ -61,7 +61,6 @@ func (s *Server) handleAgentTabs(w http.ResponseWriter, r *http.Request) {
 				ResumeArgv:        req.ResumeArgv,
 				ActiveTaskID:      req.ActiveTaskID,
 				Pinned:            req.Pinned,
-				KeepAfterLoss:     req.KeepAfterLoss,
 			})
 			if err != nil {
 				writeError(w, err)
@@ -112,10 +111,10 @@ func (s *Server) handleAgentTabs(w http.ResponseWriter, r *http.Request) {
 				writeError(w, err)
 				return
 			}
-			if req.KeepAfterLoss != nil || req.PTYSessionID != nil {
-				s.recoveryErrors.Delete(tab.ID)
-				s.wakeTerminals()
+			if req.PTYSessionID != nil || (req.KeepAfterLoss != nil && *req.KeepAfterLoss && tab.TerminalStatus == protocol.PTYLost) {
+				s.queueTerminalRecovery(tab.ID)
 			}
+			s.withRecoveryError(&tab)
 			s.coord.Events().PublishStream(protocol.StreamTabUpdated, tab.ActiveTaskID, tab)
 			writeJSON(w, http.StatusOK, tab)
 		case http.MethodDelete:
@@ -158,7 +157,7 @@ func (s *Server) handleAgentTabs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if action == "end" {
+	if action == "end" || action == "retry" {
 		if r.Method != http.MethodPost {
 			writeMethodNotAllowed(w, http.MethodPost)
 			return
@@ -170,11 +169,24 @@ func (s *Server) handleAgentTabs(w http.ResponseWriter, r *http.Request) {
 			writeError(w, err)
 			return
 		}
+		if action == "retry" {
+			if tab.TerminalStatus != protocol.PTYLost {
+				writeError(w, protocol.NewError(protocol.ErrConflict, "only a lost terminal can be recovered"))
+				return
+			}
+			if s.holder == nil {
+				writeError(w, protocol.NewError(protocol.ErrDriverUnavailable, "terminal recovery requires an independent host"))
+				return
+			}
+			s.queueTerminalRecovery(tab.ID)
+			s.coord.Events().PublishStream(protocol.StreamTabUpdated, tab.ActiveTaskID, tab)
+			writeJSON(w, http.StatusOK, tab)
+			return
+		}
 		if tab.PTYSessionID == "" {
 			writeError(w, protocol.NewError(protocol.ErrConflict, "terminal has not started"))
 			return
 		}
-		s.recoveryErrors.Delete(tabID)
 		if err := s.endTerminal(r.Context(), tab.PTYSessionID); err != nil {
 			writeError(w, err)
 			return

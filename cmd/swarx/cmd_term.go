@@ -17,15 +17,16 @@ import (
 func (a *App) cmdTerm(ctx context.Context, g *globalOpts, args []string) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
 		fmt.Fprint(a.Stdout, `Usage:
-  swarx term run [--detach] [--keep] [--] [program args...]
+  swarx term run [--detach] [--] [program args...]
   swarx term ls
   swarx term attach <id>
-  swarx term keep <id> [--off]
+  swarx term retry <id>
   swarx term end <id>
 
 Run starts in the current directory and defaults to the user's shell.
 Use Ctrl-] to detach and leave the terminal running.
-Use --json with run --detach, ls, keep, or end for structured output.
+Retry requests recovery of a lost terminal.
+Use --json with run --detach, ls, retry, or end for structured output.
 `)
 		return 0
 	}
@@ -34,7 +35,7 @@ Use --json with run --detach, ls, keep, or end for structured output.
 		return a.cmdTermRun(ctx, g, args[1:])
 	case "ls":
 		return a.cmdTermList(ctx, g, args[1:])
-	case "attach", "keep", "end":
+	case "attach", "retry", "end":
 		return a.cmdTermByID(ctx, g, sub, args[1:])
 	default:
 		return a.fail(*g, protocol.Errorf(protocol.ErrInvalidArgument, "unknown term subcommand %q (run 'swarx term --help' for usage)", sub))
@@ -44,7 +45,6 @@ Use --json with run --detach, ls, keep, or end for structured output.
 func (a *App) cmdTermRun(ctx context.Context, g *globalOpts, args []string) int {
 	fs := a.newFlagSet("term run", g)
 	detach := fs.Bool("detach", false, "Print the terminal ID and leave the process running")
-	keep := fs.Bool("keep", false, "Start a new shell or restore a bound session if the terminal host is lost")
 	if code, ok := a.parseFlags(fs, args, g); !ok {
 		return code
 	}
@@ -84,7 +84,6 @@ func (a *App) cmdTermRun(ctx context.Context, g *globalOpts, args []string) int 
 		Cwd:           cwd,
 		Title:         title,
 		Provider:      "shell",
-		KeepAfterLoss: *keep,
 	})
 	if err != nil {
 		return a.fail(*g, err)
@@ -165,7 +164,7 @@ func (a *App) cmdTermList(ctx context.Context, g *globalOpts, args []string) int
 	}
 	return a.succeed(*g, list, func(w io.Writer) {
 		table := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(table, "ID\tSTATUS\tKEEP\tDIRECTORY\tTITLE")
+		fmt.Fprintln(table, "ID\tSTATUS\tDIRECTORY\tTITLE")
 		for _, tab := range list.Tabs {
 			status := string(tab.TerminalStatus)
 			if status == "" {
@@ -174,13 +173,9 @@ func (a *App) cmdTermList(ctx context.Context, g *globalOpts, args []string) int
 			if tab.ExitCode != nil {
 				status = fmt.Sprintf("%s (%d)", status, *tab.ExitCode)
 			}
-			keep := "off"
-			if tab.KeepAfterLoss {
-				keep = "on"
-			}
-			fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\n", tab.ID, status, keep, tab.Cwd, tab.Title)
+			fmt.Fprintf(table, "%s\t%s\t%s\t%s\n", tab.ID, status, tab.Cwd, tab.Title)
 			if tab.RecoveryError != "" {
-				fmt.Fprintf(table, "\t\t\t%s\n", tab.RecoveryError)
+				fmt.Fprintf(table, "\t\t%s\n", tab.RecoveryError)
 			}
 		}
 		_ = table.Flush()
@@ -189,12 +184,7 @@ func (a *App) cmdTermList(ctx context.Context, g *globalOpts, args []string) int
 
 func (a *App) cmdTermByID(ctx context.Context, g *globalOpts, sub string, args []string) int {
 	fs := a.newFlagSet("term "+sub, g)
-	var off bool
-	if sub == "keep" {
-		fs.BoolVar(&off, "off", false, "Disable recovery after terminal host loss")
-	}
-	// Permit the documented `term keep ID --off` order alongside Go's
-	// usual flag-first order. This parser never sees a program's argv.
+	// Global flags can follow the ID on these commands.
 	if len(args) > 1 && !strings.HasPrefix(args[0], "-") {
 		args = append(append([]string(nil), args[1:]...), args[0])
 	}
@@ -227,9 +217,8 @@ func (a *App) cmdTermByID(ctx context.Context, g *globalOpts, sub string, args [
 			return a.fail(*g, protocol.Errorf(protocol.ErrConflict, "terminal %s has no running process", terminalID))
 		}
 		return a.attachPTY(ctx, *g, cli, tab.PTYSessionID, 0, 0, 0x1d, true, true)
-	case "keep":
-		keep := !off
-		tab, err = cli.UpdateAgentTab(ctx, terminalID, protocol.UpdateAgentTabRequest{KeepAfterLoss: &keep})
+	case "retry":
+		tab, err = cli.RetryAgentTabTerminal(ctx, terminalID)
 	case "end":
 		tab, err = cli.EndAgentTab(ctx, terminalID)
 	}
@@ -237,8 +226,8 @@ func (a *App) cmdTermByID(ctx context.Context, g *globalOpts, sub string, args [
 		return a.fail(*g, err)
 	}
 	return a.succeed(*g, tab, func(w io.Writer) {
-		if sub == "keep" {
-			fmt.Fprintf(w, "%s\tkeep=%t\n", tab.ID, tab.KeepAfterLoss)
+		if sub == "retry" {
+			fmt.Fprintf(w, "%s\trecovery requested\n", tab.ID)
 			return
 		}
 		fmt.Fprintf(w, "%s\t%s\n", tab.ID, tab.TerminalStatus)

@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/draw"
 	"testing"
 	"time"
 
@@ -269,6 +272,115 @@ func TestShellRailFollowsForegroundActivity(t *testing.T) {
 			other.UpdatedAt = time.Unix(4, 0)
 			send(other)
 			check(iconAgentShell, protocol.AgentTabWorking)
+		})
+	}
+}
+
+func TestStandaloneShellShowsLiveCodexInRailAndHeader(t *testing.T) {
+	for _, test := range []struct{ shell, codex string }{
+		{"Shell", "Codex"},
+		{"Shell 2", "Codex 2"},
+		{"发布日志", "发布日志 · Codex"},
+		{"Codex", "Codex"},
+	} {
+		t.Run(test.shell, func(t *testing.T) {
+			w := NewWorkbench(nil, "", "")
+			workspace := protocol.Workspace{ID: "ws", RootPath: t.TempDir()}
+			tab := protocol.AgentTab{ID: "tab", WorkspaceID: workspace.ID, Title: test.shell, Provider: "shell", PTYSessionID: "pty"}
+			shell := protocol.PTYActivity{SessionID: tab.PTYSessionID, TabID: tab.ID, State: protocol.AgentTabIdle,
+				ForegroundProvider: "shell", UpdatedAt: time.Unix(1, 0)}
+			codex := shell
+			codex.ForegroundProvider, codex.UpdatedAt = protocol.AgentCodex, time.Unix(2, 0)
+			session := protocol.PTYSession{ID: tab.PTYSessionID, TabID: tab.ID, Status: protocol.PTYRunning}
+			w.store.workspaces = []protocol.Workspace{workspace}
+			w.store.agentTabs = []protocol.AgentTab{tab}
+			w.store.activeTabID = tab.ID
+			refresh := func(activity protocol.PTYActivity) {
+				session.Activity = &activity
+				w.store.setPTYSessions([]protocol.PTYSession{session})
+				w.store.bump()
+			}
+			send := func(eventType protocol.StreamEventType, value any) {
+				t.Helper()
+				payload, err := json.Marshal(value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				w.HandleStreamEvent(context.Background(), protocol.StreamEvent{Type: eventType, Payload: payload})
+			}
+			refresh(shell)
+			tt := ui.NewTester(w.View, 1280, 780)
+			var shellGlyph []byte
+			check := func(title, gone string, icon *ui.SVG) {
+				t.Helper()
+				tt.Frame()
+				topTab, ok := tt.AccessByRole(ui.RoleTab, test.shell)
+				if !ok || topTab.Offscreen || !topTab.Selected {
+					t.Fatalf("top tab should retain the selected terminal's persisted title %q: %+v", test.shell, topTab)
+				}
+				// Sample only the leading glyph: a stable tab name can otherwise hide a stale icon.
+				r := topTab.Bounds
+				point := image.Pt(int(r.X)+8, int(r.Y+r.H/2)-7)
+				glyph := image.NewRGBA(image.Rect(0, 0, 12, 14))
+				draw.Draw(glyph, glyph.Bounds(), tt.Image(), point, draw.Src)
+				if shellGlyph == nil {
+					shellGlyph = glyph.Pix
+				}
+				if bytes.Equal(shellGlyph, glyph.Pix) != (icon == iconAgentShell) {
+					t.Fatalf("top tab glyph did not follow foreground change to %q", title)
+				}
+
+				rail, ok := tt.AccessByRole(ui.RoleButton, title)
+				if !ok || rail.Offscreen {
+					t.Fatalf("sidebar should show the foreground title %q: %+v", title, rail)
+				}
+				header, ok := tt.AccessByRole(ui.RoleText, title)
+				if !ok || header.Offscreen || header.Bounds.Y < topTab.Bounds.Y+topTab.Bounds.H {
+					t.Fatalf("terminal pane header below the top tab should show the foreground title %q: %+v", title, header)
+				}
+				if gone != title {
+					if _, ok := tt.AccessByRole(ui.RoleButton, gone); ok {
+						t.Fatalf("outdated foreground title %q remains in the sidebar", gone)
+					}
+					if _, ok := tt.AccessByRole(ui.RoleText, gone); ok {
+						t.Fatalf("outdated foreground title %q remains in the terminal pane", gone)
+					}
+				}
+				if len(w.uiRailTasks) != 1 || w.railEntryIcon(w.uiRailTasks[0]) != icon {
+					t.Fatalf("wrong rail icon for %q: %+v", title, w.uiRailTasks)
+				}
+				if active := w.activeAgentTab(); active == nil || active.Title != test.shell || active.Provider != "shell" ||
+					active.ActiveTaskID != "" || active.ExternalSessionID != "" || len(active.ResumeArgv) != 0 {
+					t.Fatalf("live presentation changed the underlying tab: %+v", active)
+				}
+			}
+			check(test.shell, test.codex, iconAgentShell)
+			send(protocol.StreamPTYActivity, codex)
+			check(test.codex, test.shell, iconAgentCodex)
+			shell.UpdatedAt = time.Unix(3, 0)
+			send(protocol.StreamPTYActivity, shell)
+			check(test.shell, test.codex, iconAgentShell)
+			refresh(codex)
+			send(protocol.StreamPTYActivity, codex)
+			check(test.shell, test.codex, iconAgentShell)
+			codex.UpdatedAt = time.Unix(4, 0)
+			refresh(codex)
+			check(test.codex, test.shell, iconAgentCodex)
+			tab.PTYSessionID = "replacement"
+			send(protocol.StreamTabUpdated, tab)
+			codex.UpdatedAt = time.Unix(5, 0)
+			send(protocol.StreamPTYActivity, codex)
+			check(test.shell, test.codex, iconAgentShell)
+			session.ID, codex.SessionID, codex.UpdatedAt = tab.PTYSessionID, tab.PTYSessionID, time.Unix(6, 0)
+			refresh(codex)
+			check(test.codex, test.shell, iconAgentCodex)
+			// The exit activity can arrive before the inventory refresh.
+			exit := codex
+			exit.ExitCode, exit.UpdatedAt = intPtr(0), time.Unix(7, 0)
+			send(protocol.StreamPTYActivity, exit)
+			check(test.shell, test.codex, iconAgentShell)
+			refresh(codex)
+			check(test.shell, test.codex, iconAgentShell)
 		})
 	}
 }

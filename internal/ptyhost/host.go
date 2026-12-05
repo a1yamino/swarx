@@ -292,8 +292,8 @@ func (m *Manager) Start(opts StartOptions) (*Session, error) {
 	}
 	if s.shellSession {
 		s.refreshForegroundLocked()
-	} else if isAGYProgram(argv) {
-		s.foregroundProvider = protocol.AgentAntigravity
+	} else {
+		s.foregroundProvider = foregroundAgent(argv)
 	}
 
 	if recovery != nil {
@@ -653,7 +653,14 @@ func (s *Session) ReportHookActivity(state protocol.AgentTabStatus, source strin
 		changed = s.refreshForegroundLocked()
 	}
 	provider, _, _ := strings.Cut(source, ":")
-	if !s.shellSession || !isAGYName(provider) || s.foregroundProvider == protocol.AgentAntigravity {
+	provider = strings.ToLower(provider)
+	switch {
+	case isAGYName(provider):
+		provider = protocol.AgentAntigravity
+	case provider != protocol.AgentCodex:
+		provider = ""
+	}
+	if !s.shellSession || provider == "" || s.foregroundProvider == provider {
 		if s.silenceTimer != nil {
 			s.silenceTimer.Stop()
 			s.silenceTimer = nil
@@ -716,7 +723,7 @@ func (s *Session) handleSilenceTimeout(gen uint64) {
 	}
 	hasOtherForegroundJob := s.shellSession &&
 		s.foregroundGroup > 0 && s.foregroundGroup != s.cmd.Process.Pid &&
-		s.foregroundProvider != protocol.AgentAntigravity
+		!isForegroundAgent(s.foregroundProvider)
 	if hasOtherForegroundJob {
 		s.silenceTimer = time.AfterFunc(s.silenceDuration, func() {
 			s.handleSilenceTimeout(gen)

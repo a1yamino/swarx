@@ -194,6 +194,28 @@ func (c *Client) Health(ctx context.Context) (*protocol.HealthResponse, error) {
 	return &resp, nil
 }
 
+// EnsureWorkspace registers an existing directory and returns its workspace.
+func (c *Client) EnsureWorkspace(ctx context.Context, path string) (*protocol.Workspace, error) {
+	var ws protocol.Workspace
+	if err := c.doJSON(ctx, http.MethodPost, protocol.PathWorkspaces, nil, protocol.EnsureWorkspaceRequest{WorkspacePath: path}, &ws); err != nil {
+		return nil, err
+	}
+	return &ws, nil
+}
+
+// WorkspaceDiff fetches the working-tree diff for a registered workspace.
+func (c *Client) WorkspaceDiff(ctx context.Context, workspaceID string) (*protocol.WorkspaceDiffResponse, error) {
+	if err := requireID("workspace_id", workspaceID); err != nil {
+		return nil, err
+	}
+	var resp protocol.WorkspaceDiffResponse
+	path := protocol.PathWorkspaces + "/" + url.PathEscape(workspaceID) + "/diff"
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 // --- Profiles ---
 
 // ListProfiles returns authorized profiles (and optionally detected local CLI
@@ -861,6 +883,8 @@ func (c *Client) ListAgentTabs(ctx context.Context, workspaceID string, includeA
 }
 
 func (c *Client) CreateAgentTab(ctx context.Context, req protocol.CreateAgentTabRequest) (*protocol.AgentTab, error) {
+	// Older daemons require an explicit opt-in for newly created terminals.
+	req.KeepAfterLoss = true
 	var resp protocol.AgentTab
 	if err := c.doJSON(ctx, http.MethodPost, protocol.PathAgentTabs, nil, req, &resp); err != nil {
 		return nil, err
@@ -904,6 +928,32 @@ func (c *Client) EndAgentTab(ctx context.Context, tabID string) (*protocol.Agent
 	var resp protocol.AgentTab
 	if err := c.doJSON(ctx, http.MethodPost, tabPath(tabID, "end"), nil, nil, &resp); err != nil {
 		return nil, err
+	}
+	return &resp, nil
+}
+
+// RetryAgentTabTerminal requests recovery of a lost terminal.
+func (c *Client) RetryAgentTabTerminal(ctx context.Context, tabID string) (*protocol.AgentTab, error) {
+	if err := requireID("tab_id", tabID); err != nil {
+		return nil, err
+	}
+	var resp protocol.AgentTab
+	if err := c.doJSON(ctx, http.MethodPost, tabPath(tabID, "retry"), nil, nil, &resp); err != nil {
+		var pe *protocol.Error
+		if !errors.As(err, &pe) || pe.Code != protocol.ErrNotFound || pe.Message != "404 page not found" {
+			return nil, err
+		}
+		// Daemons without this route answered with http.NotFound and accepted
+		// an explicit keep request to retry recovery.
+		tab, err := c.GetAgentTab(ctx, tabID)
+		if err != nil {
+			return nil, err
+		}
+		if tab.TerminalStatus != protocol.PTYLost {
+			return nil, protocol.NewError(protocol.ErrConflict, "only a lost terminal can be retried")
+		}
+		keep := true
+		return c.UpdateAgentTab(ctx, tabID, protocol.UpdateAgentTabRequest{KeepAfterLoss: &keep})
 	}
 	return &resp, nil
 }
