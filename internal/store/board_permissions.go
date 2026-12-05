@@ -242,10 +242,11 @@ func (s *Store) RevokeWorkerVerification(ctx context.Context, taskID, workerID s
 	})
 }
 
+const boardPostSelect = `SELECT id, task_id, seq, author_id, kind, recipients_json, ref_sha, body, metadata_json, created_at
+FROM board_posts`
+
 func (s *Store) GetBoardPost(ctx context.Context, taskID string, seq int64) (protocol.BoardPost, error) {
-	row := s.db.QueryRowContext(ctx, `
-SELECT id, task_id, seq, author_id, kind, recipients_json, ref_sha, body, metadata_json, created_at
-FROM board_posts WHERE task_id = ? AND seq = ?`, taskID, seq)
+	row := s.db.QueryRowContext(ctx, boardPostSelect+" WHERE task_id = ? AND seq = ?", taskID, seq)
 	post, err := scanBoardPost(row)
 	if err != nil {
 		return protocol.BoardPost{}, mapNotFound(err, "board_post", fmt.Sprintf("%s#%d", taskID, seq))
@@ -260,15 +261,12 @@ func (s *Store) ListBoardPosts(ctx context.Context, taskID string, sinceSeq int6
 }
 
 func listBoardPosts(ctx context.Context, db rowQuerier, taskID string, sinceSeq int64, limit int) ([]protocol.BoardPost, error) {
-	q := `
-SELECT id, task_id, seq, author_id, kind, recipients_json, ref_sha, body, metadata_json, created_at
-FROM board_posts
-WHERE task_id = ? AND seq > ?
+	q := boardPostSelect + ` WHERE task_id = ? AND seq > ?
 ORDER BY seq ASC`
 	if limit > 0 {
 		q += fmt.Sprintf(" LIMIT %d", limit)
 	}
-	return queryBoardPosts(ctx, db, q, taskID, sinceSeq)
+	return queryRows(ctx, db, scanBoardPost, q, taskID, sinceSeq)
 }
 
 // ListBoardPostsBySeqs returns board posts matching the deduplicated, strictly
@@ -281,63 +279,28 @@ func (s *Store) ListBoardPostsBySeqs(ctx context.Context, taskID string, seqs []
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "seqs must not be empty")
 	}
 	seen := make(map[int64]bool, len(seqs))
-	unique := make([]int64, 0, len(seqs))
+	args := []any{taskID}
+	var placeholders []string
 	for _, seq := range seqs {
 		if seq <= 0 {
 			return nil, protocol.Errorf(protocol.ErrInvalidArgument, "board post seq must be positive, got %d", seq)
 		}
-		if seen[seq] {
-			continue
+		if !seen[seq] {
+			seen[seq] = true
+			args = append(args, seq)
+			placeholders = append(placeholders, "?")
 		}
-		seen[seq] = true
-		unique = append(unique, seq)
 	}
-
-	placeholders := make([]string, len(unique))
-	args := make([]any, 0, 1+len(unique))
-	args = append(args, taskID)
-	for i, seq := range unique {
-		placeholders[i] = "?"
-		args = append(args, seq)
-	}
-	q := fmt.Sprintf(`
-SELECT id, task_id, seq, author_id, kind, recipients_json, ref_sha, body, metadata_json, created_at
-FROM board_posts
-WHERE task_id = ? AND seq IN (%s)
+	q := fmt.Sprintf(boardPostSelect+` WHERE task_id = ? AND seq IN (%s)
 ORDER BY seq ASC`, strings.Join(placeholders, ", "))
-	return s.queryBoardPosts(ctx, q, args...)
+	return queryRows(ctx, s.db, scanBoardPost, q, args...)
 }
 
 // ListClarificationHistory returns the questions and replies needed to derive
 // pending clarifications independently of each member's read cursor.
 func (s *Store) ListClarificationHistory(ctx context.Context, taskID string) ([]protocol.BoardPost, error) {
-	return s.queryBoardPosts(ctx, `
-SELECT id, task_id, seq, author_id, kind, recipients_json, ref_sha, body, metadata_json, created_at
-FROM board_posts
-WHERE task_id = ? AND kind IN (?, ?, ?, ?)
+	return queryRows(ctx, s.db, scanBoardPost, boardPostSelect+` WHERE task_id = ? AND kind IN (?, ?, ?, ?)
 ORDER BY seq ASC`, taskID, protocol.PostClarification, protocol.PostReply, protocol.PostTaskCompleted, protocol.PostTaskReopened)
-}
-
-func (s *Store) queryBoardPosts(ctx context.Context, query string, args ...any) ([]protocol.BoardPost, error) {
-	return queryBoardPosts(ctx, s.db, query, args...)
-}
-
-func queryBoardPosts(ctx context.Context, db rowQuerier, query string, args ...any) ([]protocol.BoardPost, error) {
-	rows, err := db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []protocol.BoardPost
-	for rows.Next() {
-		p, err := scanBoardPost(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, p)
-	}
-	return out, rows.Err()
 }
 
 // LatestBoardSeq returns the highest seq on taskID's board, or 0 if empty.
@@ -378,47 +341,30 @@ func scanBoardPost(sc scanner) (protocol.BoardPost, error) {
 // GetMemberCursor returns a member's cursor, returning zero sequences if no row
 // exists yet for (taskID, memberID).
 func (s *Store) GetMemberCursor(ctx context.Context, taskID, memberID string) (protocol.MemberCursor, error) {
-	var c protocol.MemberCursor
-	var updatedRaw string
-	err := s.db.QueryRowContext(ctx, `
-SELECT task_id, member_id, last_read_seq, last_processed_seq, updated_at
-FROM member_cursors WHERE task_id = ? AND member_id = ?`, taskID, memberID).
-		Scan(&c.TaskID, &c.MemberID, &c.LastReadSeq, &c.LastProcessedSeq, &updatedRaw)
+	c, err := scanMemberCursor(s.db.QueryRowContext(ctx, memberCursorSelect+" WHERE task_id = ? AND member_id = ?", taskID, memberID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return protocol.MemberCursor{TaskID: taskID, MemberID: memberID}, nil
 	}
-	if err != nil {
+	return c, err
+}
+
+const memberCursorColumns = "task_id, member_id, last_read_seq, last_processed_seq, updated_at"
+const memberCursorSelect = "SELECT " + memberCursorColumns + " FROM member_cursors"
+
+func scanMemberCursor(sc scanner) (protocol.MemberCursor, error) {
+	var c protocol.MemberCursor
+	var updatedRaw string
+	if err := sc.Scan(&c.TaskID, &c.MemberID, &c.LastReadSeq, &c.LastProcessedSeq, &updatedRaw); err != nil {
 		return protocol.MemberCursor{}, err
 	}
+	var err error
 	c.UpdatedAt, err = parseTime(updatedRaw)
 	return c, err
 }
 
 // ListMemberCursors returns all persisted board cursors for taskID ordered by member_id.
 func (s *Store) ListMemberCursors(ctx context.Context, taskID string) ([]protocol.MemberCursor, error) {
-	rows, err := s.db.QueryContext(ctx, `
-SELECT task_id, member_id, last_read_seq, last_processed_seq, updated_at
-FROM member_cursors
-WHERE task_id = ?
-ORDER BY member_id ASC`, taskID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []protocol.MemberCursor
-	for rows.Next() {
-		var c protocol.MemberCursor
-		var updatedRaw string
-		if err := rows.Scan(&c.TaskID, &c.MemberID, &c.LastReadSeq, &c.LastProcessedSeq, &updatedRaw); err != nil {
-			return nil, err
-		}
-		if c.UpdatedAt, err = parseTime(updatedRaw); err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
+	return queryRows(ctx, s.db, scanMemberCursor, memberCursorSelect+" WHERE task_id = ? ORDER BY member_id ASC", taskID)
 }
 
 // MarkRead monotonically advances last_read_seq for (taskID, memberID).
@@ -442,27 +388,16 @@ func (s *Store) advanceCursor(ctx context.Context, taskID, memberID string, read
 
 	var out protocol.MemberCursor
 	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		now := time.Now().UTC()
-		_, err := conn.ExecContext(ctx, `
+		row := conn.QueryRowContext(ctx, `
 INSERT INTO member_cursors(task_id, member_id, last_read_seq, last_processed_seq, updated_at)
 VALUES (?, ?, ?, ?, ?)
 ON CONFLICT(task_id, member_id) DO UPDATE SET
 	last_read_seq = MAX(member_cursors.last_read_seq, excluded.last_read_seq),
 	last_processed_seq = MAX(member_cursors.last_processed_seq, excluded.last_processed_seq),
-	updated_at = excluded.updated_at`,
-			taskID, memberID, readSeq, processedSeq, formatTime(now),
-		)
-		if err != nil {
-			return err
-		}
-		var updatedRaw string
-		if err := conn.QueryRowContext(ctx, `
-SELECT task_id, member_id, last_read_seq, last_processed_seq, updated_at
-FROM member_cursors WHERE task_id = ? AND member_id = ?`, taskID, memberID).
-			Scan(&out.TaskID, &out.MemberID, &out.LastReadSeq, &out.LastProcessedSeq, &updatedRaw); err != nil {
-			return err
-		}
-		out.UpdatedAt, err = parseTime(updatedRaw)
+	updated_at = excluded.updated_at
+RETURNING `+memberCursorColumns, taskID, memberID, readSeq, processedSeq, formatTime(time.Now().UTC()))
+		var err error
+		out, err = scanMemberCursor(row)
 		return err
 	})
 	return out, err
@@ -612,21 +547,7 @@ FROM permission_requests WHERE task_id = ?`
 	}
 	q += " ORDER BY created_at ASC, id ASC"
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []protocol.PermissionRequest
-	for rows.Next() {
-		r, err := scanPermissionRequest(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	return queryRows(ctx, s.db, scanPermissionRequest, q, args...)
 }
 
 // ResolvePermissionRequest atomically transitions a pending permission request
@@ -770,30 +691,23 @@ func (s *Store) DeleteTaskWaitingMerges(ctx context.Context, taskID string) erro
 
 // ListWaitingMerges returns all persisted merge pause records for taskID.
 func (s *Store) ListWaitingMerges(ctx context.Context, taskID string) ([]protocol.MergeConflictInfo, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	return queryRows(ctx, s.db, scanWaitingMerge, `
 SELECT worker_id, worker_name, branch_name, base_sha, head_sha, reason, conflicted_json, message
 FROM waiting_merges
 WHERE task_id = ?
 ORDER BY updated_at ASC, worker_id ASC`, taskID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+}
 
-	var out []protocol.MergeConflictInfo
-	for rows.Next() {
-		var info protocol.MergeConflictInfo
-		var conflictedRaw string
-		if err := rows.Scan(
-			&info.WorkerID, &info.WorkerName, &info.BranchName, &info.BaseSHA, &info.HeadSHA,
-			&info.Reason, &conflictedRaw, &info.Message,
-		); err != nil {
-			return nil, err
-		}
-		if info.ConflictedFiles, err = unmarshalStringSlice(conflictedRaw); err != nil {
-			return nil, err
-		}
-		out = append(out, info)
+func scanWaitingMerge(sc scanner) (protocol.MergeConflictInfo, error) {
+	var info protocol.MergeConflictInfo
+	var conflictedRaw string
+	if err := sc.Scan(
+		&info.WorkerID, &info.WorkerName, &info.BranchName, &info.BaseSHA, &info.HeadSHA,
+		&info.Reason, &conflictedRaw, &info.Message,
+	); err != nil {
+		return protocol.MergeConflictInfo{}, err
 	}
-	return out, rows.Err()
+	var err error
+	info.ConflictedFiles, err = unmarshalStringSlice(conflictedRaw)
+	return info, err
 }

@@ -28,11 +28,11 @@
 
 **Mistaken judgment.** Seeing the old output or finding the same logical ID proves that the original process, selection, or authority survived.
 
-**Red flags.** A test searches replayed text for an old marker. A new process inherits permission or recovery information solely because it occupies an old address. A delayed event changes the currently selected item.
+**Red flags.** A test searches replayed text for an old marker. A new process inherits permission or recovery information solely because it occupies an old address. A delayed event changes the currently selected item. A raw state comparison treats transient operating system flags as persistent settings.
 
 **Prevention.** Keep the logical address distinct from the instance that owns live state. Bind authority and automatic recovery evidence to the intended instance. Handle explicit exit, deletion and transfer as well as reconnect. A live label or icon should follow the foreground process, even when the containing session keeps its original name. Verify each visible location independently. Once the current instance is known, wait for its metadata instead of falling back to a previous instance at the same address.
 
-**Falsification.** Send a new, uniquely identifiable input *after* reconnecting. Verify its effect, the number of launches, and the resulting data. Switch the selection or owner first and confirm that the old instance can still do its own work but cannot act for its replacement.
+**Falsification.** Send a new, uniquely identifiable input *after* reconnecting. Verify its effect, the number of launches, and the resulting data. Switch the selection or owner first and confirm that the old instance can still do its own work but cannot act for its replacement. When checking restoration, exercise a fresh input and use a platform-native control to identify any transient status flags.
 
 ### Cases
 
@@ -40,3 +40,4 @@
 - A restored terminal can replay a convincing screen. The [process test](scripts/verify-terminal-retention.py) checks unexported shell state, fresh input, a single launch, offline exits and cold recovery. The [terminal selection test](cmd/swarx-gui/sidebar_interaction_test.go) switches from an existing tab to a new conversation.
 - A saved native conversation may outlive its program. The [tab store](internal/store/agent_tabs.go) ties automatic recovery to the current PTY, the [state tests](internal/store/terminal_retention_test.go) cover late events and replacements, and the [binding regression](internal/daemon/terminal_binding_test.go) clears or replaces one binding while preserving its neighbor.
 - A Shell can run Codex without changing the tab or creating a task. [PTY tests](internal/ptyhost/foreground_test.go) exercise foreground changes, and [workbench tests](cmd/swarx-gui/agent_tab_status_test.go) check how live activity affects a tab.
+- After [terminal detach](cmd/swarx/cmd_attach.go), macOS can set `PENDIN` even when [terminal attributes](cmd/swarx/term_unix.go) are restored. Fresh input confirmed that the flag clears and that canonical input and echo work. A direct `tcsetattr` control reproduced the transition.

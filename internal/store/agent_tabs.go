@@ -104,21 +104,7 @@ func (s *Store) ListAgentTabs(ctx context.Context, workspaceID string, includeAr
 		q += " WHERE " + strings.Join(conds, " AND ")
 	}
 	q += " ORDER BY tab.pinned DESC, tab.updated_at DESC, tab.created_at DESC"
-	rows, err := s.db.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []protocol.AgentTab
-	for rows.Next() {
-		tab, err := scanAgentTab(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, tab)
-	}
-	return out, rows.Err()
+	return queryRows(ctx, s.db, scanAgentTab, q, args...)
 }
 
 func (s *Store) UpdateAgentTab(ctx context.Context, id string, req protocol.UpdateAgentTabRequest) (protocol.AgentTab, error) {
@@ -156,15 +142,7 @@ func (s *Store) UpdateAgentTab(ctx context.Context, id string, req protocol.Upda
 			args = append(args, boolToInt(*req.Archived))
 		}
 		args = append(args, id)
-		res, err := conn.ExecContext(ctx, "UPDATE agent_tabs SET "+strings.Join(sets, ", ")+" WHERE id = ?", args...)
-		if err != nil {
-			return err
-		}
-		n, _ := res.RowsAffected()
-		if n == 0 {
-			return protocol.Errorf(protocol.ErrNotFound, "agent_tab %q not found", id)
-		}
-		return nil
+		return execExisting(ctx, conn, "agent_tab", id, "UPDATE agent_tabs SET "+strings.Join(sets, ", ")+" WHERE id = ?", args...)
 	})
 	if err != nil {
 		return protocol.AgentTab{}, err
@@ -362,15 +340,7 @@ func (s *Store) SyncManagedTab(ctx context.Context, tabID string, b protocol.Ses
 
 func (s *Store) DeleteAgentTab(ctx context.Context, id string) error {
 	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		res, err := conn.ExecContext(ctx, "DELETE FROM agent_tabs WHERE id = ?", id)
-		if err != nil {
-			return err
-		}
-		n, _ := res.RowsAffected()
-		if n == 0 {
-			return protocol.Errorf(protocol.ErrNotFound, "agent_tab %q not found", id)
-		}
-		return nil
+		return execExisting(ctx, conn, "agent_tab", id, "DELETE FROM agent_tabs WHERE id = ?", id)
 	})
 }
 

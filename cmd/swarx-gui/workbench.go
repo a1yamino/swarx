@@ -485,10 +485,6 @@ func (w *Workbench) requestRedraw() {
 	}
 }
 
-func (w *Workbench) sendNotification(id, title, subtitle, body string) {
-	w.sendNotificationDedup(id, id, title, subtitle, body)
-}
-
 func (w *Workbench) sendNotificationDedup(id, dedupKey, title, subtitle, body string) {
 	w.mu.Lock()
 	if dedupKey != "" {
@@ -1685,20 +1681,6 @@ func (w *Workbench) shouldShowInspector() bool {
 		return true
 	}
 	return w.collectTriageData(nil).total > 0
-}
-
-func attentionColor(t *ui.Theme, sev AttentionSeverity) ui.Color {
-	if sev == SeverityDanger {
-		return t.Danger
-	}
-	return t.Warning
-}
-
-func attentionTextColor(t *ui.Theme, sev AttentionSeverity) ui.Color {
-	if sev == SeverityDanger {
-		return t.AccentText
-	}
-	return t.Background
 }
 
 // View renders project conversations, the selected terminal, and its optional Swarm panel.
@@ -3211,10 +3193,6 @@ func (w *Workbench) removePendingPermissionLocal(taskID, permID string) {
 
 func (w *Workbench) pendingPermissions() []protocol.PermissionRequest {
 	return collectPendingPerms(w.uiSnap, w.uiInbox)
-}
-
-func (w *Workbench) pendingPermissionCount() int {
-	return len(w.pendingPermissions())
 }
 
 func (w *Workbench) clarificationPosts() []protocol.BoardPost {

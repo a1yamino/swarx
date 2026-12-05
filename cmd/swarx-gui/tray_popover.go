@@ -377,15 +377,15 @@ func (w *Workbench) renderTrayPermCard(c *ui.Context, p swarxPalette, item trayP
 			})
 			ui.Row(c).Gap(6).Wrap().Justify(ui.End).FillWidth().Children(func() {
 				if swarxSecondaryButton(c.Key("deny"), p, "拒绝").Padding(3, 9).Clicked() {
-					w.denyPermission(item.TaskID, item.Perm)
+					w.decidePermission(item.TaskID, item.Perm, denyRequest)
 				}
 				if !item.Perm.NonDelegable && item.ApprovalMode != protocol.ApprovalAlwaysAllow {
 					if swarxSecondaryButton(c.Key("allow-always"), p, "允许并持续同意").Padding(3, 8).Clicked() {
-						w.approvePermissionAndAlwaysAllow(item.TaskID, item.Perm)
+						w.decidePermission(item.TaskID, item.Perm, allowContinuously)
 					}
 				}
 				if swarxPrimaryButton(c.Key("allow"), p, "允许一次").Padding(3, 9).Clicked() {
-					w.approvePermissionOnce(item.TaskID, item.Perm)
+					w.decidePermission(item.TaskID, item.Perm, allowOnce)
 				}
 			})
 		})

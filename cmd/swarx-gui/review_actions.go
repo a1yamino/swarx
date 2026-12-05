@@ -111,45 +111,25 @@ func (w *Workbench) showMergeDiff(taskID string, item protocol.MergeConflictInfo
 		workerName: item.WorkerName,
 		branch:     item.BranchName,
 		expected:   item.HeadSHA,
-		loading:    true,
 	}
-	w.review.branchDiff = preview
-	w.sideTab = sideTabDiff
-	if taskID != "" {
-		w.inspectorOverride[taskID] = true
-	}
-	w.runAction(func(ctx context.Context) {
-		resp, err := w.client.Diff(ctx, taskID, client.DiffOptions{
-			WorkerID:   item.WorkerID,
-			WorkerName: item.WorkerName,
-		})
-		w.postUI(func() {
-			if w.review.branchDiff != preview {
+	w.openDiffPreview(preview, func(resp *protocol.DiffResponse) {
+		for _, diff := range resp.Diffs {
+			matchesWorker := item.WorkerID != "" && diff.WorkerID == item.WorkerID || item.WorkerID == "" && diff.WorkerName == item.WorkerName
+			if resp.TaskID != taskID || diff.BranchName != item.BranchName || !matchesWorker {
+				continue
+			}
+			if diff.HeadSHA == "" {
+				preview.problem = "无法确认分支提交，请刷新后重新查看。"
 				return
 			}
-			preview.loading = false
-			if err != nil {
-				preview.problem = fmt.Sprintf("读取分支 Diff 失败: %v", err)
+			if item.HeadSHA != "" && diff.HeadSHA != item.HeadSHA {
+				preview.problem = fmt.Sprintf("分支版本已变化，请刷新后重新查看。\n待合入提交 %s\n当前提交 %s", item.HeadSHA, diff.HeadSHA)
 				return
 			}
-			for _, diff := range resp.Diffs {
-				matchesWorker := item.WorkerID != "" && diff.WorkerID == item.WorkerID || item.WorkerID == "" && diff.WorkerName == item.WorkerName
-				if resp.TaskID != taskID || diff.BranchName != item.BranchName || !matchesWorker {
-					continue
-				}
-				if diff.HeadSHA == "" {
-					preview.problem = "无法确认分支提交，请刷新后重新查看。"
-					return
-				}
-				if item.HeadSHA != "" && diff.HeadSHA != item.HeadSHA {
-					preview.problem = fmt.Sprintf("分支版本已变化，请刷新后重新查看。\n待合入提交 %s\n当前提交 %s", item.HeadSHA, diff.HeadSHA)
-					return
-				}
-				preview.diffs = []protocol.BranchDiff{diff}
-				return
-			}
-			preview.problem = "所选分支的 Diff 已不可用。"
-		})
+			preview.diffs = []protocol.BranchDiff{diff}
+			return
+		}
+		preview.problem = "所选分支的 Diff 已不可用。"
 	})
 }
 
@@ -163,17 +143,37 @@ func (w *Workbench) showWorkerDiff(taskID string, worker protocol.Worker) {
 		workerID:   worker.ID,
 		workerName: worker.Name,
 		branch:     branch,
-		loading:    true,
 	}
+	w.openDiffPreview(preview, func(resp *protocol.DiffResponse) {
+		var matched []protocol.BranchDiff
+		for _, diff := range resp.Diffs {
+			if (worker.ID != "" && diff.WorkerID == worker.ID) ||
+				(worker.Name != "" && diff.WorkerName == worker.Name) ||
+				(worker.BranchName != "" && diff.BranchName == worker.BranchName) {
+				matched = append(matched, diff)
+			}
+		}
+		if len(matched) == 0 {
+			preview.problem = "所选成员暂无代码变更 Diff。"
+			return
+		}
+		if matched[0].BranchName != "" {
+			preview.branch = matched[0].BranchName
+		}
+		preview.diffs = matched
+	})
+}
+
+func (w *Workbench) openDiffPreview(preview *mergeDiffPreview, apply func(*protocol.DiffResponse)) {
+	preview.loading = true
 	w.review.branchDiff = preview
 	w.sideTab = sideTabDiff
-	if taskID != "" {
-		w.inspectorOverride[taskID] = true
+	if preview.taskID != "" {
+		w.inspectorOverride[preview.taskID] = true
 	}
 	w.runAction(func(ctx context.Context) {
-		resp, err := w.client.Diff(ctx, taskID, client.DiffOptions{
-			WorkerID:   worker.ID,
-			WorkerName: worker.Name,
+		resp, err := w.client.Diff(ctx, preview.taskID, client.DiffOptions{
+			WorkerID: preview.workerID, WorkerName: preview.workerName,
 		})
 		w.postUI(func() {
 			if w.review.branchDiff != preview {
@@ -184,22 +184,7 @@ func (w *Workbench) showWorkerDiff(taskID string, worker protocol.Worker) {
 				preview.problem = fmt.Sprintf("读取分支 Diff 失败: %v", err)
 				return
 			}
-			var matched []protocol.BranchDiff
-			for _, diff := range resp.Diffs {
-				if (worker.ID != "" && diff.WorkerID == worker.ID) ||
-					(worker.Name != "" && diff.WorkerName == worker.Name) ||
-					(worker.BranchName != "" && diff.BranchName == worker.BranchName) {
-					matched = append(matched, diff)
-				}
-			}
-			if len(matched) == 0 {
-				preview.problem = "所选成员暂无代码变更 Diff。"
-				return
-			}
-			if matched[0].BranchName != "" {
-				preview.branch = matched[0].BranchName
-			}
-			preview.diffs = matched
+			apply(resp)
 		})
 	})
 }
@@ -337,18 +322,22 @@ func (w *Workbench) completeTaskAction(taskID string, req protocol.CompleteTaskR
 			w.setNotice(fmt.Sprintf("标记完工失败: %v", err))
 			return
 		}
-		w.mu.Lock()
-		w.store.rememberTask(*task)
-		if snap, ok := w.store.snapshots[taskID]; ok {
-			snap.Task = *task
-			w.store.snapshots[taskID] = snap
-		}
-		delete(w.store.escalations, taskID)
-		w.store.bump()
-		w.mu.Unlock()
+		w.rememberFinishedTask(taskID, *task)
 		w.setNotice("协作已结束：" + task.Title)
 		_ = w.RefreshAll(ctx)
 	})
+}
+
+func (w *Workbench) rememberFinishedTask(taskID string, task protocol.Task) {
+	w.mu.Lock()
+	w.store.rememberTask(task)
+	if snap, ok := w.store.snapshots[taskID]; ok {
+		snap.Task = task
+		w.store.snapshots[taskID] = snap
+	}
+	delete(w.store.escalations, taskID)
+	w.store.bump()
+	w.mu.Unlock()
 }
 
 func (w *Workbench) cancelTaskAction(taskID string) {
@@ -370,15 +359,7 @@ func (w *Workbench) cancelTaskAction(taskID string) {
 			w.setNotice(fmt.Sprintf("取消协作失败: %v", err))
 			return
 		}
-		w.mu.Lock()
-		w.store.rememberTask(*task)
-		if snap, ok := w.store.snapshots[taskID]; ok {
-			snap.Task = *task
-			w.store.snapshots[taskID] = snap
-		}
-		delete(w.store.escalations, taskID)
-		w.store.bump()
-		w.mu.Unlock()
+		w.rememberFinishedTask(taskID, *task)
 		w.setNotice("协作已取消：" + task.Title)
 		_ = w.RefreshAll(ctx)
 	})

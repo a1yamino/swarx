@@ -26,10 +26,10 @@ func (s *Server) buildHandler() http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc(protocol.PathHealth, s.handleHealth)
-	mux.HandleFunc(protocol.PathProfiles, s.handleProfiles)
-	mux.HandleFunc(protocol.PathProfilesSet, s.handleProfilesSet)
-	mux.HandleFunc(protocol.PathProfilesAllow, s.handleProfilesAllow)
-	mux.HandleFunc(protocol.PathProfilesValidate, s.handleProfilesValidate)
+	mux.HandleFunc(protocol.PathProfiles, userJSONPost(s, true, s.coord.ListProfiles))
+	mux.HandleFunc(protocol.PathProfilesSet, userJSONPost(s, false, s.coord.SetProfile))
+	mux.HandleFunc(protocol.PathProfilesAllow, userJSONPost(s, false, s.coord.AllowProfiles))
+	mux.HandleFunc(protocol.PathProfilesValidate, userJSONPost(s, true, s.coord.ValidateProfiles))
 	mux.HandleFunc(protocol.PathPolicyDefaults, s.handlePolicyDefaults)
 	mux.HandleFunc(protocol.PathTasks, s.handleTasksRoot)
 	mux.HandleFunc(protocol.PathTasks+"/", s.handleTasksSubroutes)
@@ -49,8 +49,7 @@ func (s *Server) buildHandler() http.Handler {
 // --- Health ---
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeMethodNotAllowed(w, http.MethodGet)
+	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
 	writeJSON(w, http.StatusOK, protocol.HealthResponse{
@@ -77,111 +76,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 // --- Profiles ---
 
-func (s *Server) handleProfiles(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeMethodNotAllowed(w, http.MethodPost)
-		return
-	}
-	if err := s.rejectIfWorkerRequest(r); err != nil {
-		writeError(w, err)
-		return
-	}
-	var req protocol.ListProfilesRequest
-	if err := decodeJSONBody(r, &req, true); err != nil {
-		writeError(w, err)
-		return
-	}
-
-	resp, err := s.coord.ListProfiles(r.Context(), req)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-func (s *Server) handleProfilesSet(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeMethodNotAllowed(w, http.MethodPost)
-		return
-	}
-	if err := s.rejectIfWorkerRequest(r); err != nil {
-		writeError(w, err)
-		return
-	}
-	var req protocol.SetProfileRequest
-	if err := decodeJSONBody(r, &req, false); err != nil {
-		writeError(w, err)
-		return
-	}
-	view, err := s.coord.SetProfile(r.Context(), req)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, view)
-}
-
-func (s *Server) handleProfilesAllow(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeMethodNotAllowed(w, http.MethodPost)
-		return
-	}
-	if err := s.rejectIfWorkerRequest(r); err != nil {
-		writeError(w, err)
-		return
-	}
-	var req protocol.AllowProfilesRequest
-	if err := decodeJSONBody(r, &req, false); err != nil {
-		writeError(w, err)
-		return
-	}
-	resp, err := s.coord.AllowProfiles(r.Context(), req)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-func (s *Server) handleProfilesValidate(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeMethodNotAllowed(w, http.MethodPost)
-		return
-	}
-	if err := s.rejectIfWorkerRequest(r); err != nil {
-		writeError(w, err)
-		return
-	}
-	var req protocol.ValidateProfilesRequest
-	if err := decodeJSONBody(r, &req, true); err != nil {
-		writeError(w, err)
-		return
-	}
-	resp, err := s.coord.ValidateProfiles(r.Context(), req)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
 func (s *Server) handlePolicyDefaults(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeMethodNotAllowed(w, http.MethodGet)
-		return
-	}
-	if err := s.rejectIfWorkerRequest(r); err != nil {
-		writeError(w, err)
+	if !s.requireUserMethod(w, r, http.MethodGet) {
 		return
 	}
 	wsPath := strings.TrimSpace(r.URL.Query().Get("workspace_path"))
 	resp, err := s.coord.GetPolicyDefaults(r.Context(), wsPath)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
+	writeJSONResult(w, http.StatusOK, resp, err)
 }
 
 // --- Tasks & Sub-routes ---
@@ -211,11 +112,7 @@ func (s *Server) handleTasksRoot(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		resp, err := s.coord.ListTasks(r.Context(), wsID, wsPath, status)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, resp)
+		writeJSONResult(w, http.StatusOK, resp, err)
 	case http.MethodPost:
 		var req protocol.CreateTaskRequest
 		if err := decodeJSONBody(r, &req, false); err != nil {
@@ -314,11 +211,7 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
 			snap, err := s.coord.GetTaskSnapshot(r.Context(), taskID)
-			if err != nil {
-				writeError(w, err)
-				return
-			}
-			writeJSON(w, http.StatusOK, snap)
+			writeJSONResult(w, http.StatusOK, snap, err)
 		case http.MethodPatch:
 			var req protocol.UpdateTaskRequest
 			if err := decodeJSONBody(r, &req, false); err != nil {
@@ -326,11 +219,7 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			task, err := s.coord.RenameTask(r.Context(), taskID, req.Title)
-			if err != nil {
-				writeError(w, err)
-				return
-			}
-			writeJSON(w, http.StatusOK, task)
+			writeJSONResult(w, http.StatusOK, task, err)
 		default:
 			writeMethodNotAllowed(w, http.MethodGet, http.MethodPatch, http.MethodDelete)
 		}
@@ -339,86 +228,34 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 
 	action := segs[1]
 	switch action {
-	case "complete":
-		if len(segs) != 2 {
-			http.NotFound(w, r)
-			return
-		}
-		if r.Method != http.MethodPost {
-			writeMethodNotAllowed(w, http.MethodPost)
-			return
-		}
+	case "workers", "permissions":
 		if err := s.rejectIfWorkerRequest(r); err != nil {
 			writeError(w, err)
 			return
 		}
-		var req protocol.CompleteTaskRequest
-		if err := decodeJSONBody(r, &req, true); err != nil {
-			writeError(w, err)
-			return
+		if action == "workers" {
+			s.handleTaskWorkers(w, r, taskID, segs[2:])
+		} else {
+			s.handleTaskPermissions(w, r, taskID, segs[2:])
 		}
-		task, err := s.coord.CompleteTask(r.Context(), taskID, req)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, task)
+		return
+	}
+	if len(segs) != 2 {
+		http.NotFound(w, r)
+		return
+	}
+
+	switch action {
+	case "complete":
+		serveUserTaskPost(s, w, r, taskID, true, s.coord.CompleteTask)
 
 	case "reopen":
-		if len(segs) != 2 {
-			http.NotFound(w, r)
-			return
-		}
-		if r.Method != http.MethodPost {
-			writeMethodNotAllowed(w, http.MethodPost)
-			return
-		}
-		if err := s.rejectIfWorkerRequest(r); err != nil {
-			writeError(w, err)
-			return
-		}
-		var req protocol.ReopenTaskRequest
-		if err := decodeJSONBody(r, &req, true); err != nil {
-			writeError(w, err)
-			return
-		}
-		snap, err := s.coord.ReopenTask(r.Context(), taskID, req)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, snap)
+		serveUserTaskPost(s, w, r, taskID, true, s.coord.ReopenTask)
 
 	case "cancel":
-		if len(segs) != 2 {
-			http.NotFound(w, r)
-			return
-		}
-		if r.Method != http.MethodPost {
-			writeMethodNotAllowed(w, http.MethodPost)
-			return
-		}
-		if err := s.rejectIfWorkerRequest(r); err != nil {
-			writeError(w, err)
-			return
-		}
-		var req protocol.CancelTaskRequest
-		if err := decodeJSONBody(r, &req, true); err != nil {
-			writeError(w, err)
-			return
-		}
-		task, err := s.coord.CancelTask(r.Context(), taskID, req)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, task)
+		serveUserTaskPost(s, w, r, taskID, true, s.coord.CancelTask)
 
 	case "session-binding":
-		if len(segs) != 2 {
-			http.NotFound(w, r)
-			return
-		}
 		if err := s.rejectIfWorkerRequest(r); err != nil {
 			writeError(w, err)
 			return
@@ -440,11 +277,7 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			resp, err := s.coord.BindTaskSession(r.Context(), taskID, req)
-			if err != nil {
-				writeError(w, err)
-				return
-			}
-			writeJSON(w, http.StatusOK, resp)
+			writeJSONResult(w, http.StatusOK, resp, err)
 		case http.MethodDelete:
 			if err := s.coord.ClearTaskSessionBinding(r.Context(), taskID); err != nil {
 				writeError(w, err)
@@ -455,73 +288,22 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 			writeMethodNotAllowed(w, http.MethodPut, http.MethodDelete)
 		}
 
-	case "workers":
-		if err := s.rejectIfWorkerRequest(r); err != nil {
-			writeError(w, err)
-			return
-		}
-		s.handleTaskWorkers(w, r, taskID, segs[2:])
-
 	case "board":
-		if len(segs) != 2 {
-			http.NotFound(w, r)
-			return
-		}
 		s.handleTaskBoard(w, r, taskID)
 
 	case "inbox":
-		if len(segs) != 2 {
-			http.NotFound(w, r)
-			return
-		}
-		if r.Method != http.MethodGet {
-			writeMethodNotAllowed(w, http.MethodGet)
-			return
-		}
-		if err := s.rejectIfWorkerRequest(r); err != nil {
-			writeError(w, err)
+		if !s.requireUserMethod(w, r, http.MethodGet) {
 			return
 		}
 		memberID := strings.TrimSpace(r.URL.Query().Get("member_id"))
 		resp, err := s.coord.Inbox(r.Context(), taskID, memberID)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, resp)
+		writeJSONResult(w, http.StatusOK, resp, err)
 
 	case "reply":
-		if len(segs) != 2 {
-			http.NotFound(w, r)
-			return
-		}
-		if r.Method != http.MethodPost {
-			writeMethodNotAllowed(w, http.MethodPost)
-			return
-		}
-		if err := s.rejectIfWorkerRequest(r); err != nil {
-			writeError(w, err)
-			return
-		}
-		var req protocol.ReplyRequest
-		if err := decodeJSONBody(r, &req, false); err != nil {
-			writeError(w, err)
-			return
-		}
-		resp, err := s.coord.ReplyClarification(r.Context(), taskID, req)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, resp)
+		serveUserTaskPost(s, w, r, taskID, false, s.coord.ReplyClarification)
 
 	case "submit-verify":
-		if len(segs) != 2 {
-			http.NotFound(w, r)
-			return
-		}
-		if r.Method != http.MethodPost {
-			writeMethodNotAllowed(w, http.MethodPost)
+		if !requireMethod(w, r, http.MethodPost) {
 			return
 		}
 		var req protocol.SubmitVerifyRequest
@@ -539,19 +321,10 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		resp, err := s.coord.SubmitVerify(r.Context(), taskID, req)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, resp)
+		writeJSONResult(w, http.StatusOK, resp, err)
 
 	case "integration-snapshot":
-		if len(segs) != 2 {
-			http.NotFound(w, r)
-			return
-		}
-		if r.Method != http.MethodPost {
-			writeMethodNotAllowed(w, http.MethodPost)
+		if !requireMethod(w, r, http.MethodPost) {
 			return
 		}
 		workerID, isWorker, err := s.authenticateWorkerRequest(r, taskID)
@@ -569,19 +342,10 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		resp, err := s.coord.IntegrationSnapshot(r.Context(), taskID, workerID, req)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, resp)
+		writeJSONResult(w, http.StatusOK, resp, err)
 
 	case "report-verify":
-		if len(segs) != 2 {
-			http.NotFound(w, r)
-			return
-		}
-		if r.Method != http.MethodPost {
-			writeMethodNotAllowed(w, http.MethodPost)
+		if !requireMethod(w, r, http.MethodPost) {
 			return
 		}
 		var req protocol.ReportVerifyRequest
@@ -599,19 +363,10 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		resp, err := s.coord.ReportVerify(r.Context(), taskID, req)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, resp)
+		writeJSONResult(w, http.StatusOK, resp, err)
 
 	case "ask-lead":
-		if len(segs) != 2 {
-			http.NotFound(w, r)
-			return
-		}
-		if r.Method != http.MethodPost {
-			writeMethodNotAllowed(w, http.MethodPost)
+		if !requireMethod(w, r, http.MethodPost) {
 			return
 		}
 		var req protocol.AskLeadRequest
@@ -626,23 +381,10 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 			req.WorkerID = workerID
 		}
 		resp, err := s.coord.AskLead(r.Context(), taskID, req)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, resp)
+		writeJSONResult(w, http.StatusOK, resp, err)
 
 	case "wait":
-		if len(segs) != 2 {
-			http.NotFound(w, r)
-			return
-		}
-		if r.Method != http.MethodPost {
-			writeMethodNotAllowed(w, http.MethodPost)
-			return
-		}
-		if err := s.rejectIfWorkerRequest(r); err != nil {
-			writeError(w, err)
+		if !s.requireUserMethod(w, r, http.MethodPost) {
 			return
 		}
 		var req protocol.WaitRequest
@@ -663,49 +405,11 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, protocol.WaitResponse{Event: ev})
 
-	case "permissions":
-		if err := s.rejectIfWorkerRequest(r); err != nil {
-			writeError(w, err)
-			return
-		}
-		s.handleTaskPermissions(w, r, taskID, segs[2:])
-
 	case "approval-mode":
-		if len(segs) != 2 {
-			http.NotFound(w, r)
-			return
-		}
-		if r.Method != http.MethodPost {
-			writeMethodNotAllowed(w, http.MethodPost)
-			return
-		}
-		if err := s.rejectIfWorkerRequest(r); err != nil {
-			writeError(w, err)
-			return
-		}
-		var req protocol.SetApprovalModeRequest
-		if err := decodeJSONBody(r, &req, false); err != nil {
-			writeError(w, err)
-			return
-		}
-		resp, err := s.coord.SetApprovalMode(r.Context(), taskID, req)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, resp)
+		serveUserTaskPost(s, w, r, taskID, false, s.coord.SetApprovalMode)
 
 	case "merge-authorization":
-		if len(segs) != 2 {
-			http.NotFound(w, r)
-			return
-		}
-		if r.Method != http.MethodPost {
-			writeMethodNotAllowed(w, http.MethodPost)
-			return
-		}
-		if err := s.rejectIfWorkerRequest(r); err != nil {
-			writeError(w, err)
+		if !s.requireUserMethod(w, r, http.MethodPost) {
 			return
 		}
 		var req struct {
@@ -720,44 +424,13 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		task, err := s.coord.SetLeadMergeAuthorization(r.Context(), taskID, *req.AllowLeadMerge)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, task)
+		writeJSONResult(w, http.StatusOK, task, err)
 
 	case "merge":
-		if len(segs) != 2 {
-			http.NotFound(w, r)
-			return
-		}
-		if r.Method != http.MethodPost {
-			writeMethodNotAllowed(w, http.MethodPost)
-			return
-		}
-		if err := s.rejectIfWorkerRequest(r); err != nil {
-			writeError(w, err)
-			return
-		}
-		var req protocol.MergeRequest
-		if err := decodeJSONBody(r, &req, true); err != nil {
-			writeError(w, err)
-			return
-		}
-		resp, err := s.coord.MergeWorker(r.Context(), taskID, req)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, resp)
+		serveUserTaskPost(s, w, r, taskID, true, s.coord.MergeWorker)
 
 	case "diff":
-		if len(segs) != 2 {
-			http.NotFound(w, r)
-			return
-		}
-		if r.Method != http.MethodGet {
-			writeMethodNotAllowed(w, http.MethodGet)
+		if !requireMethod(w, r, http.MethodGet) {
 			return
 		}
 		if _, _, err := s.authenticateWorkerRequest(r, taskID); err != nil {
@@ -766,11 +439,7 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 		}
 		q := r.URL.Query()
 		resp, err := s.coord.GetDiff(r.Context(), taskID, strings.TrimSpace(q.Get("worker_id")), strings.TrimSpace(q.Get("worker_name")))
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, resp)
+		writeJSONResult(w, http.StatusOK, resp, err)
 
 	default:
 		http.NotFound(w, r)
@@ -780,8 +449,7 @@ func (s *Server) handleTasksSubroutes(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleTaskWorkers(w http.ResponseWriter, r *http.Request, taskID string, rest []string) {
 	// POST /v1/tasks/{id}/workers (spawn)
 	if len(rest) == 0 {
-		if r.Method != http.MethodPost {
-			writeMethodNotAllowed(w, http.MethodPost)
+		if !requireMethod(w, r, http.MethodPost) {
 			return
 		}
 		var req protocol.SpawnWorkerRequest
@@ -790,11 +458,7 @@ func (s *Server) handleTaskWorkers(w http.ResponseWriter, r *http.Request, taskI
 			return
 		}
 		resp, err := s.coord.SpawnWorker(r.Context(), taskID, req)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusCreated, resp)
+		writeJSONResult(w, http.StatusCreated, resp, err)
 		return
 	}
 
@@ -802,8 +466,7 @@ func (s *Server) handleTaskWorkers(w http.ResponseWriter, r *http.Request, taskI
 		http.NotFound(w, r)
 		return
 	}
-	if r.Method != http.MethodPost {
-		writeMethodNotAllowed(w, http.MethodPost)
+	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
 	workerID := strings.TrimSpace(rest[0])
@@ -817,11 +480,7 @@ func (s *Server) handleTaskWorkers(w http.ResponseWriter, r *http.Request, taskI
 			return
 		}
 		resp, err := s.coord.StopWorker(r.Context(), taskID, workerID, req)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, resp)
+		writeJSONResult(w, http.StatusOK, resp, err)
 
 	case "retry":
 		var req protocol.RetryWorkerRequest
@@ -830,11 +489,7 @@ func (s *Server) handleTaskWorkers(w http.ResponseWriter, r *http.Request, taskI
 			return
 		}
 		resp, err := s.coord.RetryWorker(r.Context(), taskID, workerID, req)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, resp)
+		writeJSONResult(w, http.StatusOK, resp, err)
 
 	case "switch-profile":
 		var req protocol.SwitchProfileRequest
@@ -843,11 +498,7 @@ func (s *Server) handleTaskWorkers(w http.ResponseWriter, r *http.Request, taskI
 			return
 		}
 		resp, err := s.coord.SwitchWorkerProfile(r.Context(), taskID, workerID, req)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, resp)
+		writeJSONResult(w, http.StatusOK, resp, err)
 
 	default:
 		http.NotFound(w, r)
@@ -952,11 +603,7 @@ func (s *Server) handleTaskBoard(w http.ResponseWriter, r *http.Request, taskID 
 			return
 		}
 		resp, err := s.coord.PostMessage(r.Context(), taskID, req)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusCreated, resp)
+		writeJSONResult(w, http.StatusCreated, resp, err)
 
 	default:
 		writeMethodNotAllowed(w, http.MethodGet, http.MethodPost)
@@ -966,24 +613,18 @@ func (s *Server) handleTaskBoard(w http.ResponseWriter, r *http.Request, taskID 
 func (s *Server) handleTaskPermissions(w http.ResponseWriter, r *http.Request, taskID string, rest []string) {
 	// GET /v1/tasks/{id}/permissions
 	if len(rest) == 0 {
-		if r.Method != http.MethodGet {
-			writeMethodNotAllowed(w, http.MethodGet)
+		if !requireMethod(w, r, http.MethodGet) {
 			return
 		}
 		pendingOnly := parseBoolQuery(r.URL.Query().Get("pending_only"))
 		resp, err := s.coord.ListPermissions(r.Context(), taskID, pendingOnly)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, resp)
+		writeJSONResult(w, http.StatusOK, resp, err)
 		return
 	}
 
 	// POST /v1/tasks/{id}/permissions/{pid}/approve
 	if len(rest) == 2 && rest[1] == "approve" {
-		if r.Method != http.MethodPost {
-			writeMethodNotAllowed(w, http.MethodPost)
+		if !requireMethod(w, r, http.MethodPost) {
 			return
 		}
 		permID := strings.TrimSpace(rest[0])
@@ -993,11 +634,7 @@ func (s *Server) handleTaskPermissions(w http.ResponseWriter, r *http.Request, t
 			return
 		}
 		resp, err := s.coord.ApprovePermission(r.Context(), taskID, permID, req)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, resp)
+		writeJSONResult(w, http.StatusOK, resp, err)
 		return
 	}
 
@@ -1007,12 +644,7 @@ func (s *Server) handleTaskPermissions(w http.ResponseWriter, r *http.Request, t
 // --- Real-Time SSE Stream (GET /v1/events) ---
 
 func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeMethodNotAllowed(w, http.MethodGet)
-		return
-	}
-	if err := s.rejectIfWorkerRequest(r); err != nil {
-		writeError(w, err)
+	if !s.requireUserMethod(w, r, http.MethodGet) {
 		return
 	}
 
@@ -1244,6 +876,59 @@ func (s *Server) withShutdownCancel(ctx context.Context) (context.Context, conte
 }
 
 // --- JSON Helpers ---
+
+func requireMethod(w http.ResponseWriter, r *http.Request, method string) bool {
+	if r.Method == method {
+		return true
+	}
+	writeMethodNotAllowed(w, method)
+	return false
+}
+
+func (s *Server) requireUserMethod(w http.ResponseWriter, r *http.Request, method string) bool {
+	if !requireMethod(w, r, method) {
+		return false
+	}
+	if err := s.rejectIfWorkerRequest(r); err != nil {
+		writeError(w, err)
+		return false
+	}
+	return true
+}
+
+func userJSONPost[Req, Resp any](s *Server, allowEmpty bool, action func(context.Context, Req) (Resp, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.requireUserMethod(w, r, http.MethodPost) {
+			serveJSON(w, r, allowEmpty, action)
+		}
+	}
+}
+
+func serveUserTaskPost[Req, Resp any](s *Server, w http.ResponseWriter, r *http.Request, taskID string, allowEmpty bool, action func(context.Context, string, Req) (Resp, error)) {
+	if s.requireUserMethod(w, r, http.MethodPost) {
+		serveJSON(w, r, allowEmpty, func(ctx context.Context, req Req) (Resp, error) {
+			return action(ctx, taskID, req)
+		})
+	}
+}
+
+func serveJSON[Req, Resp any](w http.ResponseWriter, r *http.Request, allowEmpty bool, action func(context.Context, Req) (Resp, error)) {
+	var req Req
+	if err := decodeJSONBody(r, &req, allowEmpty); err != nil {
+		writeError(w, err)
+		return
+	}
+	resp, err := action(r.Context(), req)
+	writeJSONResult(w, http.StatusOK, resp, err)
+}
+
+func writeJSONResult(w http.ResponseWriter, status int, result any, err error) {
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, status, result)
+}
 
 func decodeJSONBody(r *http.Request, dst any, allowEmpty bool) error {
 	if r.Body == nil {

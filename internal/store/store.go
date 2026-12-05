@@ -142,6 +142,44 @@ func (s *Store) SchemaVersion(ctx context.Context) (int, error) {
 	return v, nil
 }
 
+type scanner interface {
+	Scan(dest ...any) error
+}
+
+type rowQuerier interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func queryRows[T any](ctx context.Context, db rowQuerier, scan func(scanner) (T, error), query string, args ...any) ([]T, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var items []T
+	for rows.Next() {
+		item, err := scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+func execExisting(ctx context.Context, conn *sql.Conn, entity, id, query string, args ...any) error {
+	result, err := conn.ExecContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	n, _ := result.RowsAffected()
+	if n == 0 {
+		return protocol.Errorf(protocol.ErrNotFound, "%s %q not found", entity, id)
+	}
+	return nil
+}
+
 // withWriteTx executes fn inside a BEGIN IMMEDIATE transaction with brief
 // bounded retry on SQLITE_BUSY / SQLITE_LOCKED so concurrent writers never
 // fail spuriously under heavy contention.

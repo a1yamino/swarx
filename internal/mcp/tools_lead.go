@@ -17,6 +17,25 @@ func resolveMCPTaskID(taskID string) string {
 	return strings.TrimSpace(os.Getenv("SWARX_TASK_ID"))
 }
 
+type leadTaskArgs struct {
+	TaskID string `json:"task_id"`
+}
+
+func (args *leadTaskArgs) resolveTask() error {
+	args.TaskID = resolveMCPTaskID(args.TaskID)
+	if args.TaskID == "" {
+		return protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
+	}
+	return nil
+}
+
+func decodeLeadTaskArgs(raw json.RawMessage, args interface{ resolveTask() error }) error {
+	if err := decodeArgs(raw, args); err != nil {
+		return err
+	}
+	return args.resolveTask()
+}
+
 // LeadToolNames returns the names exposed by the lead MCP server.
 func LeadToolNames() []string {
 	s := &Server{tools: make(map[string]registeredTool)}
@@ -266,29 +285,15 @@ func (s *Server) handleSwarmCreateTask(ctx context.Context, raw json.RawMessage)
 
 func (s *Server) handleSwarmSpawn(ctx context.Context, raw json.RawMessage) (any, error) {
 	var args struct {
-		TaskID          string                `json:"task_id"`
-		Name            string                `json:"name"`
-		Role            protocol.WorkerRole   `json:"role"`
-		ProfileID       string                `json:"profile_id"`
-		VerifyPaths     []string              `json:"verify_paths"`
-		Profile         string                `json:"profile"` // ergonomic alias
-		Agent           string                `json:"agent"`
-		Model           string                `json:"model"`
-		Thinking        string                `json:"thinking"`
-		ForegroundModel string                `json:"foreground_model"`
-		Brief           string                `json:"brief"`
-		Worktree        protocol.WorktreeMode `json:"worktree"`
-		Verifier        string                `json:"verifier"`
+		leadTaskArgs
+		protocol.SpawnWorkerRequest
+		Profile string `json:"profile"` // ergonomic alias
 	}
-	if err := decodeArgs(raw, &args); err != nil {
+	if err := decodeLeadTaskArgs(raw, &args); err != nil {
 		return nil, err
 	}
-	args.TaskID = resolveMCPTaskID(args.TaskID)
 	if args.ProfileID == "" {
 		args.ProfileID = args.Profile
-	}
-	if args.TaskID == "" {
-		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
 	}
 	if strings.TrimSpace(args.Name) == "" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "name is required")
@@ -305,67 +310,39 @@ func (s *Server) handleSwarmSpawn(ctx context.Context, raw json.RawMessage) (any
 	if args.Worktree != "" && !args.Worktree.Valid() {
 		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "invalid worktree mode %q", args.Worktree)
 	}
-	return s.backend.SpawnWorker(ctx, args.TaskID, protocol.SpawnWorkerRequest{
-		Name:            args.Name,
-		VerifyPaths:     args.VerifyPaths,
-		Role:            args.Role,
-		ProfileID:       args.ProfileID,
-		Agent:           args.Agent,
-		Model:           args.Model,
-		Thinking:        args.Thinking,
-		ForegroundModel: strings.TrimSpace(args.ForegroundModel),
-		Brief:           args.Brief,
-		Worktree:        args.Worktree,
-		Verifier:        strings.TrimSpace(args.Verifier),
-	})
+	args.ForegroundModel = strings.TrimSpace(args.ForegroundModel)
+	args.Verifier = strings.TrimSpace(args.Verifier)
+	return s.backend.SpawnWorker(ctx, args.TaskID, args.SpawnWorkerRequest)
 }
 
 func (s *Server) handleSwarmWait(ctx context.Context, raw json.RawMessage) (any, error) {
 	var args struct {
-		TaskID         string `json:"task_id"`
-		SinceSeq       int64  `json:"since_seq"`
-		TimeoutSeconds int    `json:"timeout_seconds"`
+		leadTaskArgs
+		protocol.WaitRequest
 	}
-	if err := decodeArgs(raw, &args); err != nil {
+	if err := decodeLeadTaskArgs(raw, &args); err != nil {
 		return nil, err
 	}
-	args.TaskID = resolveMCPTaskID(args.TaskID)
-	if args.TaskID == "" {
-		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
-	}
-	return s.backend.Wait(ctx, args.TaskID, protocol.WaitRequest{
-		SinceSeq:       args.SinceSeq,
-		TimeoutSeconds: args.TimeoutSeconds,
-	})
+	return s.backend.Wait(ctx, args.TaskID, args.WaitRequest)
 }
 
 func (s *Server) handleSwarmStatus(ctx context.Context, raw json.RawMessage) (any, error) {
-	var args struct {
-		TaskID string `json:"task_id"`
-	}
-	if err := decodeArgs(raw, &args); err != nil {
+	var args leadTaskArgs
+	if err := decodeLeadTaskArgs(raw, &args); err != nil {
 		return nil, err
-	}
-	args.TaskID = resolveMCPTaskID(args.TaskID)
-	if args.TaskID == "" {
-		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
 	}
 	return s.backend.GetTask(ctx, args.TaskID)
 }
 
 func (s *Server) handleSwarmBoard(ctx context.Context, raw json.RawMessage) (any, error) {
 	var args struct {
-		TaskID   string  `json:"task_id"`
+		leadTaskArgs
 		SinceSeq int64   `json:"since_seq"`
 		Seqs     []int64 `json:"seqs"`
 		Limit    int     `json:"limit"`
 	}
-	if err := decodeArgs(raw, &args); err != nil {
+	if err := decodeLeadTaskArgs(raw, &args); err != nil {
 		return nil, err
-	}
-	args.TaskID = resolveMCPTaskID(args.TaskID)
-	if args.TaskID == "" {
-		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
 	}
 	if err := validateBoardSeqs(args.Seqs, args.SinceSeq); err != nil {
 		return nil, err
@@ -379,15 +356,11 @@ func (s *Server) handleSwarmBoard(ctx context.Context, raw json.RawMessage) (any
 
 func (s *Server) handleSwarmInbox(ctx context.Context, raw json.RawMessage) (any, error) {
 	var args struct {
-		TaskID   string `json:"task_id"`
+		leadTaskArgs
 		MemberID string `json:"member_id"`
 	}
-	if err := decodeArgs(raw, &args); err != nil {
+	if err := decodeLeadTaskArgs(raw, &args); err != nil {
 		return nil, err
-	}
-	args.TaskID = resolveMCPTaskID(args.TaskID)
-	if args.TaskID == "" {
-		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
 	}
 	if args.MemberID == "" {
 		args.MemberID = protocol.MemberLead
@@ -397,18 +370,14 @@ func (s *Server) handleSwarmInbox(ctx context.Context, raw json.RawMessage) (any
 
 func (s *Server) handleSwarmAssign(ctx context.Context, raw json.RawMessage) (any, error) {
 	var args struct {
-		TaskID         string                  `json:"task_id"`
+		leadTaskArgs
 		Member         string                  `json:"member"`
 		AssignmentType protocol.AssignmentType `json:"assignment_type"`
 		Body           string                  `json:"body"`
 		RefSHA         string                  `json:"ref_sha"`
 	}
-	if err := decodeArgs(raw, &args); err != nil {
+	if err := decodeLeadTaskArgs(raw, &args); err != nil {
 		return nil, err
-	}
-	args.TaskID = resolveMCPTaskID(args.TaskID)
-	if args.TaskID == "" {
-		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
 	}
 	if strings.TrimSpace(args.Member) == "" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "member is required")
@@ -431,7 +400,7 @@ func (s *Server) handleSwarmAssign(ctx context.Context, raw json.RawMessage) (an
 
 func (s *Server) handleSwarmPost(ctx context.Context, raw json.RawMessage) (any, error) {
 	var args struct {
-		TaskID         string                  `json:"task_id"`
+		leadTaskArgs
 		Kind           protocol.PostKind       `json:"kind"`
 		AssignmentType protocol.AssignmentType `json:"assignment_type"`
 		Recipients     []string                `json:"recipients"`
@@ -439,12 +408,8 @@ func (s *Server) handleSwarmPost(ctx context.Context, raw json.RawMessage) (any,
 		Body           string                  `json:"body"`
 		Metadata       map[string]any          `json:"metadata"`
 	}
-	if err := decodeArgs(raw, &args); err != nil {
+	if err := decodeLeadTaskArgs(raw, &args); err != nil {
 		return nil, err
-	}
-	args.TaskID = resolveMCPTaskID(args.TaskID)
-	if args.TaskID == "" {
-		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
 	}
 	if strings.TrimSpace(args.Body) == "" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "body is required")
@@ -469,18 +434,14 @@ func (s *Server) handleSwarmPost(ctx context.Context, raw json.RawMessage) (any,
 
 func (s *Server) handleSwarmReply(ctx context.Context, raw json.RawMessage) (any, error) {
 	var args struct {
-		TaskID     string `json:"task_id"`
+		leadTaskArgs
 		WorkerID   string `json:"worker_id"`
 		WorkerName string `json:"worker_name"`
 		ReplyToSeq int64  `json:"reply_to_seq"`
 		Body       string `json:"body"`
 	}
-	if err := decodeArgs(raw, &args); err != nil {
+	if err := decodeLeadTaskArgs(raw, &args); err != nil {
 		return nil, err
-	}
-	args.TaskID = resolveMCPTaskID(args.TaskID)
-	if args.TaskID == "" {
-		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
 	}
 	if strings.TrimSpace(args.Body) == "" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "body is required")
@@ -496,17 +457,13 @@ func (s *Server) handleSwarmReply(ctx context.Context, raw json.RawMessage) (any
 
 func (s *Server) handleSwarmApprove(ctx context.Context, raw json.RawMessage) (any, error) {
 	var args struct {
-		TaskID       string            `json:"task_id"`
+		leadTaskArgs
 		PermissionID string            `json:"permission_id"`
 		Decision     protocol.Decision `json:"decision"`
 		Reason       string            `json:"reason"`
 	}
-	if err := decodeArgs(raw, &args); err != nil {
+	if err := decodeLeadTaskArgs(raw, &args); err != nil {
 		return nil, err
-	}
-	args.TaskID = resolveMCPTaskID(args.TaskID)
-	if args.TaskID == "" {
-		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
 	}
 	if strings.TrimSpace(args.PermissionID) == "" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "permission_id is required")
@@ -525,18 +482,14 @@ func (s *Server) handleSwarmApprove(ctx context.Context, raw json.RawMessage) (a
 
 func (s *Server) handleSwarmMerge(ctx context.Context, raw json.RawMessage) (any, error) {
 	var args struct {
-		TaskID       string `json:"task_id"`
+		leadTaskArgs
 		WorkerID     string `json:"worker_id"`
 		WorkerName   string `json:"worker_name"`
 		ExpectedSHA  string `json:"expected_sha"`
 		CleanupAfter bool   `json:"cleanup_after"`
 	}
-	if err := decodeArgs(raw, &args); err != nil {
+	if err := decodeLeadTaskArgs(raw, &args); err != nil {
 		return nil, err
-	}
-	args.TaskID = resolveMCPTaskID(args.TaskID)
-	if args.TaskID == "" {
-		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
 	}
 	// Always stamp Actor=lead (and never AllowLeadFlag) so daemon enforces
 	// explicit user authorization (task.AllowLeadMerge).
@@ -551,19 +504,15 @@ func (s *Server) handleSwarmMerge(ctx context.Context, raw json.RawMessage) (any
 
 func (s *Server) handleSwarmWorker(ctx context.Context, raw json.RawMessage) (any, error) {
 	var args struct {
-		TaskID    string `json:"task_id"`
+		leadTaskArgs
 		WorkerID  string `json:"worker_id"`
 		Action    string `json:"action"`
 		ProfileID string `json:"profile_id"`
 		Reason    string `json:"reason"`
 		Prompt    string `json:"prompt"`
 	}
-	if err := decodeArgs(raw, &args); err != nil {
+	if err := decodeLeadTaskArgs(raw, &args); err != nil {
 		return nil, err
-	}
-	args.TaskID = resolveMCPTaskID(args.TaskID)
-	if args.TaskID == "" {
-		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
 	}
 	if strings.TrimSpace(args.WorkerID) == "" {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, "worker_id is required")
@@ -592,50 +541,24 @@ func (s *Server) handleSwarmWorker(ctx context.Context, raw json.RawMessage) (an
 
 func (s *Server) handleSwarmComplete(ctx context.Context, raw json.RawMessage) (any, error) {
 	var args struct {
-		TaskID        string  `json:"task_id"`
-		Summary       string  `json:"summary"`
-		AcceptSubmits []int64 `json:"accept_submits"`
-		Interrupt     bool    `json:"interrupt"`
-		Reason        string  `json:"reason"`
-		CleanupForced bool    `json:"cleanup_forced"`
+		leadTaskArgs
+		protocol.CompleteTaskRequest
 	}
-	if err := decodeArgs(raw, &args); err != nil {
+	if err := decodeLeadTaskArgs(raw, &args); err != nil {
 		return nil, err
 	}
-	args.TaskID = resolveMCPTaskID(args.TaskID)
-	if args.TaskID == "" {
-		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
-	}
-	return s.backend.CompleteTask(ctx, args.TaskID, protocol.CompleteTaskRequest{
-		Summary:       args.Summary,
-		AcceptSubmits: args.AcceptSubmits,
-		Interrupt:     args.Interrupt,
-		Reason:        args.Reason,
-		CleanupForced: args.CleanupForced,
-	})
+	return s.backend.CompleteTask(ctx, args.TaskID, args.CompleteTaskRequest)
 }
 
 func (s *Server) handleSwarmReopen(ctx context.Context, raw json.RawMessage) (any, error) {
 	var args struct {
-		TaskID      string   `json:"task_id"`
-		Reason      string   `json:"reason"`
-		Title       string   `json:"title"`
-		Goal        string   `json:"goal"`
-		Conventions []string `json:"conventions"`
+		leadTaskArgs
+		protocol.ReopenTaskRequest
 	}
-	if err := decodeArgs(raw, &args); err != nil {
+	if err := decodeLeadTaskArgs(raw, &args); err != nil {
 		return nil, err
 	}
-	args.TaskID = resolveMCPTaskID(args.TaskID)
-	if args.TaskID == "" {
-		return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
-	}
-	return s.backend.ReopenTask(ctx, args.TaskID, protocol.ReopenTaskRequest{
-		Title:       args.Title,
-		Goal:        args.Goal,
-		Conventions: args.Conventions,
-		Reason:      args.Reason,
-	})
+	return s.backend.ReopenTask(ctx, args.TaskID, args.ReopenTaskRequest)
 }
 
 // --- JSON Schema Helpers ---

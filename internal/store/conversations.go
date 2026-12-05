@@ -35,21 +35,7 @@ func (s *Store) ListTasksAndWorkspaces(ctx context.Context) ([]protocol.Task, []
 }
 
 func listWorkspaces(ctx context.Context, db rowQuerier) ([]protocol.Workspace, error) {
-	rows, err := db.QueryContext(ctx, "SELECT "+workspaceSelectCols+" FROM workspaces ORDER BY created_at DESC, id")
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var workspaces []protocol.Workspace
-	for rows.Next() {
-		ws, err := scanWorkspace(rows)
-		if err != nil {
-			return nil, err
-		}
-		workspaces = append(workspaces, ws)
-	}
-	return workspaces, rows.Err()
+	return queryRows(ctx, db, scanWorkspace, "SELECT "+workspaceSelectCols+" FROM workspaces ORDER BY created_at DESC, id")
 }
 
 // SetTaskArchived changes only the display flag, keeping the task's activity
@@ -71,9 +57,7 @@ type TaskDeletionState struct {
 
 func (s *Store) DeleteTask(ctx context.Context, taskID string, check func(TaskDeletionState) error) error {
 	return s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		var task TaskDeletionState
-		err := conn.QueryRowContext(ctx, "SELECT id, title, status FROM tasks WHERE id = ?", taskID).
-			Scan(&task.ID, &task.Title, &task.Status)
+		task, err := scanDeletionTask(conn.QueryRowContext(ctx, "SELECT id, title, status FROM tasks WHERE id = ?", taskID))
 		if errors.Is(err, sql.ErrNoRows) {
 			return protocol.NewError(protocol.ErrNotFound, "对话已不存在，请刷新列表")
 		}
@@ -142,39 +126,17 @@ func workspaceDeletionTargets(ctx context.Context, conn *sql.Conn, workspaceID s
 		query += " OR project_path = (SELECT NULLIF(project_path, '') FROM workspaces WHERE id = ?)"
 		args = append(args, workspaceID)
 	}
-	rows, err := conn.QueryContext(ctx, query+" ORDER BY id", args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var workspaces []protocol.Workspace
-	for rows.Next() {
-		ws, err := scanWorkspace(rows)
-		if err != nil {
-			return nil, err
-		}
-		workspaces = append(workspaces, ws)
-	}
-	return workspaces, rows.Err()
+	return queryRows(ctx, conn, scanWorkspace, query+" ORDER BY id", args...)
 }
 
 func workspaceDeletionTasks(ctx context.Context, conn *sql.Conn, workspaceID string) ([]TaskDeletionState, error) {
-	rows, err := conn.QueryContext(ctx, "SELECT id, title, status FROM tasks WHERE workspace_id = ? ORDER BY created_at, id", workspaceID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+	return queryRows(ctx, conn, scanDeletionTask, "SELECT id, title, status FROM tasks WHERE workspace_id = ? ORDER BY created_at, id", workspaceID)
+}
 
-	var tasks []TaskDeletionState
-	for rows.Next() {
-		var task TaskDeletionState
-		if err := rows.Scan(&task.ID, &task.Title, &task.Status); err != nil {
-			return nil, err
-		}
-		tasks = append(tasks, task)
-	}
-	return tasks, rows.Err()
+func scanDeletionTask(sc scanner) (TaskDeletionState, error) {
+	var task TaskDeletionState
+	err := sc.Scan(&task.ID, &task.Title, &task.Status)
+	return task, err
 }
 
 func checkTaskDeletion(ctx context.Context, conn *sql.Conn, task TaskDeletionState, check func(TaskDeletionState) error) error {

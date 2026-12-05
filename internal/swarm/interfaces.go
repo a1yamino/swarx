@@ -17,6 +17,7 @@ import (
 	"github.com/a1yamino/swarx/internal/profile"
 	"github.com/a1yamino/swarx/internal/protocol"
 	"github.com/a1yamino/swarx/internal/store"
+	"github.com/a1yamino/swarx/internal/worktree"
 )
 
 // MCPServerConfig describes a stdio MCP server injected into a worker session.
@@ -91,67 +92,13 @@ type Runtime interface {
 	OpenSession(ctx context.Context, cfg SessionConfig) (WorkerSession, error)
 }
 
-// WorktreePrepareOptions describes how to prepare a worker's working copy.
-type WorktreePrepareOptions struct {
-	TaskID                string
-	WorkerID              string
-	WorkerName            string
-	Mode                  protocol.WorktreeMode
-	ExistingActiveWriters int
-	BaseRef               string
-}
-
-// WorktreeHandle identifies a worker's prepared working directory (shared
-// workspace or isolated git worktree on an independent branch).
-type WorktreeHandle struct {
-	VerifyPaths     []string
-	TaskID          string                   `json:"task_id"`
-	WorkerID        string                   `json:"worker_id,omitempty"`
-	WorkerName      string                   `json:"worker_name"`
-	Mode            protocol.WorktreeMode    `json:"mode"`
-	Shared          bool                     `json:"shared"`
-	FallbackReason  protocol.WorktreeReason  `json:"fallback_reason,omitempty"`
-	Path            string                   `json:"path"`
-	BranchName      string                   `json:"branch_name,omitempty"`
-	TaskRootGitKind protocol.TaskRootGitKind `json:"task_root_git_kind,omitempty"`
-	TaskRootBranch  string                   `json:"task_root_branch,omitempty"`
-	BaseSHA         string                   `json:"base_sha,omitempty"`
-	HeadSHA         string                   `json:"head_sha,omitempty"`
-}
-
-// WorktreeAnchor is the immutable commit snapshot created at submit_verify.
-type WorktreeAnchor struct {
-	BranchName   string   `json:"branch_name,omitempty"`
-	BaseSHA      string   `json:"base_sha,omitempty"`
-	HeadSHA      string   `json:"head_sha"`
-	Committed    bool     `json:"committed"`
-	HasChanges   bool     `json:"has_changes"`
-	ChangedFiles []string `json:"changed_files,omitempty"`
-	Stat         string   `json:"stat,omitempty"`
-	PatchSummary string   `json:"patch_summary,omitempty"`
-}
-
-// WorktreeMergeOptions configures merging a verified worker branch into main.
-type WorktreeMergeOptions struct {
-	Handle         WorktreeHandle
-	ExpectedSHA    string
-	AllowLeadMerge bool
-	Actor          string // "user" or "lead"
-	CleanupAfter   bool
-	CommitMessage  string
-}
-
-// WorktreeMergeResult describes the outcome of a merge attempt.
-type WorktreeMergeResult struct {
-	Merged          bool                        `json:"merged"`
-	BranchName      string                      `json:"branch_name,omitempty"`
-	MergedSHA       string                      `json:"merged_sha,omitempty"`
-	FastForward     bool                        `json:"fast_forward,omitempty"`
-	CleanedUp       bool                        `json:"cleaned_up,omitempty"`
-	Conflict        *protocol.MergeConflictInfo `json:"conflict,omitempty"`
-	ConflictedFiles []string                    `json:"conflicted_files,omitempty"`
-	Message         string                      `json:"message,omitempty"`
-}
+type (
+	WorktreePrepareOptions = worktree.PrepareOptions
+	WorktreeHandle         = worktree.Handle
+	WorktreeAnchor         = worktree.Anchor
+	WorktreeMergeOptions   = worktree.MergeOptions
+	WorktreeMergeResult    = worktree.MergeResult
+)
 
 // WorktreeManager abstracts shared-workspace vs isolated git worktree
 // operations (wired to internal/worktree in Phase 3).

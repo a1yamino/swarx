@@ -343,15 +343,8 @@ func swarxHeaderBar(c *ui.Context, _ swarxPalette, children func()) ui.Element {
 	return row
 }
 
-func swarxGhostButton(c *ui.Context, p swarxPalette, label string, active bool, disabled ...bool) ui.Element {
+func swarxGhostButtonColors(c *ui.Context, p swarxPalette, b ui.Element, active bool) ui.Color {
 	t := c.Theme()
-	b := ui.ButtonBase(c).Padding(4, 9).Gap(5).Radius(6)
-	if len(disabled) > 0 && disabled[0] {
-		b.Disabled(true)
-	}
-	if label != "" {
-		b.Label(label)
-	}
 	bg := ui.Transparent
 	fg := t.TextMuted
 	switch {
@@ -369,6 +362,18 @@ func swarxGhostButton(c *ui.Context, p swarxPalette, label string, active bool, 
 	fg = swarxAnimateColor(c, b, "fg", fg)
 	b.Background(bg).TextColor(fg)
 	swarxApplyPressScale(c, b)
+	return fg
+}
+
+func swarxGhostButton(c *ui.Context, p swarxPalette, label string, active bool, disabled ...bool) ui.Element {
+	b := ui.ButtonBase(c).Padding(4, 9).Gap(5).Radius(6)
+	if len(disabled) > 0 && disabled[0] {
+		b.Disabled(true)
+	}
+	if label != "" {
+		b.Label(label)
+	}
+	fg := swarxGhostButtonColors(c, p, b, active)
 	if label != "" {
 		b.Children(func() {
 			ui.Text(c, label).FontSize(11).FontWeight(500).SingleLine().TextColor(fg)
@@ -378,67 +383,40 @@ func swarxGhostButton(c *ui.Context, p swarxPalette, label string, active bool, 
 }
 
 func swarxPrimaryButton(c *ui.Context, p swarxPalette, label string, disabled ...bool) ui.Element {
-	b := ui.ButtonBase(c).Padding(5, 11).Gap(5).Radius(7).Shrink(0)
-	if len(disabled) > 0 && disabled[0] {
-		b.Disabled(true)
+	shadowAlpha := float32(0.16)
+	if p.Dark {
+		shadowAlpha = 0.34
 	}
-	if label != "" {
-		b.Label(label)
-	}
-	bg := p.PrimaryBtnBg
-	if b.Pressed() {
-		bg = p.PrimaryBtnBg.Alpha(0.84)
-	} else if b.Hovered() {
-		bg = p.PrimaryBtnHover
-	}
-	bg = swarxAnimateColor(c, b, "bg", bg)
-	b.Background(bg).TextColor(p.PrimaryBtnFg)
-	shadowCol := ui.Transparent
-	if b.Hovered() && !b.Pressed() {
-		shadowAlpha := float32(0.16)
-		if p.Dark {
-			shadowAlpha = 0.34
-		}
-		shadowCol = ui.RGBA(0, 0, 0, shadowAlpha)
-	}
-	if sh := swarxAnimateColor(c, b, "shadow", shadowCol); sh.A > 0 {
-		b.Shadow(0, 3, 10, 0, sh)
-	}
-	swarxApplyPressScale(c, b)
-	if label != "" {
-		b.Children(func() {
-			ui.Text(c, label).FontSize(11).FontWeight(600).SingleLine().TextColor(p.PrimaryBtnFg)
-		})
-	}
-	return b
+	return swarxFilledButton(c, label, p.PrimaryBtnFg, p.PrimaryBtnBg, p.PrimaryBtnHover, ui.RGBA(0, 0, 0, shadowAlpha), disabled)
 }
 
 func swarxDangerButton(c *ui.Context, p swarxPalette, label string, disabled ...bool) ui.Element {
-	t := c.Theme()
-	b := ui.ButtonBase(c).Padding(5, 11).Gap(5).Radius(7).Shrink(0)
-	if len(disabled) > 0 && disabled[0] {
-		b.Disabled(true)
-	}
-	if label != "" {
-		b.Label(label)
-	}
-	bg := t.Danger
-	if b.Pressed() {
-		bg = t.Danger.Alpha(0.84)
-	} else if b.Hovered() {
-		bg = t.Danger.Alpha(0.92)
-	}
-	bg = swarxAnimateColor(c, b, "bg", bg)
+	danger := c.Theme().Danger
 	fg := ui.Hex("#FFFFFF")
 	if p.Dark {
 		fg = ui.Hex("#0D0F12")
 	}
-	b.Background(bg).TextColor(fg)
-	shadowCol := ui.Transparent
-	if b.Hovered() && !b.Pressed() {
-		shadowCol = t.Danger.Alpha(0.28)
+	return swarxFilledButton(c, label, fg, danger, danger.Alpha(0.92), danger.Alpha(0.28), disabled)
+}
+
+func swarxFilledButton(c *ui.Context, label string, fg, bg, hover, shadow ui.Color, disabled []bool) ui.Element {
+	b := ui.ButtonBase(c).Padding(5, 11).Gap(5).Radius(7).Shrink(0)
+	if len(disabled) > 0 && disabled[0] {
+		b.Disabled(true)
 	}
-	if sh := swarxAnimateColor(c, b, "shadow", shadowCol); sh.A > 0 {
+	if label != "" {
+		b.Label(label)
+	}
+	if b.Pressed() {
+		bg = bg.Alpha(0.84)
+	} else if b.Hovered() {
+		bg = hover
+	}
+	b.Background(swarxAnimateColor(c, b, "bg", bg)).TextColor(fg)
+	if !b.Hovered() || b.Pressed() {
+		shadow = ui.Transparent
+	}
+	if sh := swarxAnimateColor(c, b, "shadow", shadow); sh.A > 0 {
 		b.Shadow(0, 3, 10, 0, sh)
 	}
 	swarxApplyPressScale(c, b)
@@ -481,7 +459,6 @@ func swarxSecondaryButton(c *ui.Context, p swarxPalette, label string, disabled 
 }
 
 func swarxIconButton(c *ui.Context, p swarxPalette, icon *ui.SVG, size float32, tooltipOrLabel string, active bool, disabled ...bool) ui.Element {
-	t := c.Theme()
 	if size <= 0 {
 		size = 24
 	}
@@ -492,23 +469,7 @@ func swarxIconButton(c *ui.Context, p swarxPalette, icon *ui.SVG, size float32, 
 	if tooltipOrLabel != "" {
 		b.Label(tooltipOrLabel).Tooltip(tooltipOrLabel)
 	}
-	bg := ui.Transparent
-	fg := t.TextMuted
-	switch {
-	case active:
-		bg = p.SelectionBg
-		fg = t.Text
-	case b.Pressed():
-		bg = t.SurfacePressed
-		fg = t.Text
-	case b.Hovered():
-		bg = t.SurfaceHover
-		fg = t.Text
-	}
-	bg = swarxAnimateColor(c, b, "bg", bg)
-	fg = swarxAnimateColor(c, b, "fg", fg)
-	b.Background(bg).TextColor(fg)
-	swarxApplyPressScale(c, b)
+	fg := swarxGhostButtonColors(c, p, b, active)
 	if icon != nil {
 		iconSize := float32(14)
 		if size < 24 {
@@ -762,7 +723,7 @@ func swarxGlassModal(c *ui.Context, key string, p swarxPalette, open *bool, widt
 		dimAlpha = 0.28
 	}
 	ui.Overlay(c, func() {
-		ui.Box(c.Key(key+"-scrim")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
+		ui.Box(c.Key(key + "-scrim")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
 			Background(ui.RGBA(0, 0, 0, dimAlpha)).
 			PassThrough().
 			Transition(swarxModalBackdropTransition())
@@ -803,17 +764,17 @@ func swarxGlassAlertDialog(c *ui.Context, key string, p swarxPalette, open *bool
 	chosen := -1
 	dismissed := false
 	ui.Overlay(c, func() {
-		ui.Box(c.Key(key+"-scrim")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
+		ui.Box(c.Key(key + "-scrim")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
 			Background(ui.RGBA(0, 0, 0, dimAlpha)).
 			PassThrough().
 			Transition(swarxModalBackdropTransition())
-		back := ui.Box(c.Key(key+"-wrap")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
+		back := ui.Box(c.Key(key + "-wrap")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
 			Center().Modal().Background(ui.Transparent).
 			Transition(swarxModalPanelTransition(c))
 		dismissed = back.OverlayShortcut(0, ui.KeyEscape)
 		back.Children(func() {
 			cw, ch := c.Size()
-			panel := ui.Column(c.Key(key+"-panel")).
+			panel := ui.Column(c.Key(key + "-panel")).
 				Width(400).
 				MaxWidth(cw - 40).
 				MaxHeight(ch - 40).

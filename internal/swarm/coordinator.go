@@ -2307,18 +2307,8 @@ func findReviewSubmits(posts []protocol.BoardPost, workers []protocol.Worker, in
 	}
 
 	latestSubmit := make(map[submissionKey]protocol.BoardPost)
-	acceptedSubmits := make(map[int64]bool)
 	var submitOrder []submissionKey
 	for _, p := range posts {
-		if p.Kind == protocol.PostTaskCompleted {
-			if entries, ok := p.Metadata["accepted_submit_seqs"].([]any); ok {
-				for _, entry := range entries {
-					if number, ok := entry.(float64); ok {
-						acceptedSubmits[int64(number)] = true
-					}
-				}
-			}
-		}
 		if p.Kind != protocol.PostSubmitVerify {
 			continue
 		}
@@ -2336,9 +2326,6 @@ func findReviewSubmits(posts []protocol.BoardPost, workers []protocol.Worker, in
 	for _, key := range submitOrder {
 		sub := latestSubmit[key]
 		authorKey := nonEmpty(metaString(sub.Metadata, "author_worker_name"), sub.AuthorID)
-		if acceptedSubmits[sub.Seq] {
-			continue
-		}
 		subWorkerID := metaString(sub.Metadata, "author_worker_id")
 		if subWorkerID == "" {
 			if w, ok := workersByName[authorKey]; ok {

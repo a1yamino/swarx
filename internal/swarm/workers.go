@@ -305,65 +305,29 @@ func (c *Coordinator) StopWorker(ctx context.Context, taskID, workerID string, r
 }
 
 func (c *Coordinator) RetryWorker(ctx context.Context, taskID, workerID string, req protocol.RetryWorkerRequest) (protocol.WorkerActionResponse, error) {
-	defer c.trackConversationWork(taskID)()
-	task, err := c.store.GetTask(ctx, taskID)
-	if err != nil {
-		return protocol.WorkerActionResponse{}, err
-	}
-	if task.Status.Terminal() {
-		return protocol.WorkerActionResponse{}, protocol.Errorf(protocol.ErrConflict, "cannot retry worker on %s task %q", task.Status, taskID)
-	}
-	wasCompleted := task.Status == protocol.TaskCompleted
-	if wasCompleted {
-		snap, rerr := c.ReopenTask(ctx, taskID, protocol.ReopenTaskRequest{Reason: "retry_worker"})
-		if rerr != nil {
-			return protocol.WorkerActionResponse{}, rerr
-		}
-		task = snap.Task
-	}
-	ws, err := c.store.GetWorkspace(ctx, task.WorkspaceID)
-	if err != nil {
-		return protocol.WorkerActionResponse{}, err
-	}
-	worker, err := c.resolveTargetWorker(ctx, taskID, workerID, "")
-	if err != nil {
-		return protocol.WorkerActionResponse{}, err
-	}
-	if wasCompleted && task.Round > 0 && worker.Round < task.Round {
-		if uerr := c.store.UpdateWorkerRound(ctx, worker.ID, task.Round); uerr != nil {
-			return protocol.WorkerActionResponse{}, uerr
-		}
-		worker.Round = task.Round
-	}
-
-	opts, err := c.resolveProfileOptions(ctx, ws.RootPath, taskID, task.LeadAgent, task.AllowedProfiles)
-	if err != nil {
-		return protocol.WorkerActionResponse{}, err
-	}
-	resolved, err := profile.Resolve(opts)
-	if err != nil {
-		return protocol.WorkerActionResponse{}, err
-	}
-	prof, err := c.storedSelection(ctx, ws.RootPath, resolved, worker)
-	if err != nil {
-		return protocol.WorkerActionResponse{}, err
-	}
-
-	return c.resumeOrSwitchWorker(ctx, task, ws, worker, prof, strings.TrimSpace(req.Prompt), "retry")
+	return c.restartWorker(ctx, taskID, workerID, req.Prompt, nil)
 }
 
 func (c *Coordinator) SwitchWorkerProfile(ctx context.Context, taskID, workerID string, req protocol.SwitchProfileRequest) (protocol.WorkerActionResponse, error) {
+	return c.restartWorker(ctx, taskID, workerID, "", &req)
+}
+
+func (c *Coordinator) restartWorker(ctx context.Context, taskID, workerID, prompt string, switchProfile *protocol.SwitchProfileRequest) (protocol.WorkerActionResponse, error) {
 	defer c.trackConversationWork(taskID)()
+	action, reopenReason, reason := "retry worker", "retry_worker", "retry"
+	if switchProfile != nil {
+		action, reopenReason, reason = "switch worker profile", "switch_profile", strings.TrimSpace(switchProfile.Reason)
+	}
 	task, err := c.store.GetTask(ctx, taskID)
 	if err != nil {
 		return protocol.WorkerActionResponse{}, err
 	}
 	if task.Status.Terminal() {
-		return protocol.WorkerActionResponse{}, protocol.Errorf(protocol.ErrConflict, "cannot switch worker profile on %s task %q", task.Status, taskID)
+		return protocol.WorkerActionResponse{}, protocol.Errorf(protocol.ErrConflict, "cannot %s on %s task %q", action, task.Status, taskID)
 	}
 	wasCompleted := task.Status == protocol.TaskCompleted
 	if wasCompleted {
-		snap, rerr := c.ReopenTask(ctx, taskID, protocol.ReopenTaskRequest{Reason: "switch_profile"})
+		snap, rerr := c.ReopenTask(ctx, taskID, protocol.ReopenTaskRequest{Reason: reopenReason})
 		if rerr != nil {
 			return protocol.WorkerActionResponse{}, rerr
 		}
@@ -392,12 +356,17 @@ func (c *Coordinator) SwitchWorkerProfile(ctx context.Context, taskID, workerID 
 	if err != nil {
 		return protocol.WorkerActionResponse{}, err
 	}
-	newProf, err := getAuthorizedProfile(resolved, req.ProfileID)
+	var prof profile.Profile
+	if switchProfile == nil {
+		prof, err = c.storedSelection(ctx, ws.RootPath, resolved, worker)
+	} else {
+		prof, err = getAuthorizedProfile(resolved, switchProfile.ProfileID)
+	}
 	if err != nil {
 		return protocol.WorkerActionResponse{}, err
 	}
 
-	return c.resumeOrSwitchWorker(ctx, task, ws, worker, newProf, "", strings.TrimSpace(req.Reason))
+	return c.resumeOrSwitchWorker(ctx, task, ws, worker, prof, strings.TrimSpace(prompt), reason)
 }
 
 func (c *Coordinator) resumeOrSwitchWorker(

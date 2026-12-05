@@ -188,7 +188,7 @@ func (c *Client) Close() error {
 // Health checks swarxd health without triggering daemon lazy-start.
 func (c *Client) Health(ctx context.Context) (*protocol.HealthResponse, error) {
 	var resp protocol.HealthResponse
-	if err := c.doJSONNoAutoStart(ctx, http.MethodGet, protocol.PathHealth, nil, nil, &resp); err != nil {
+	if err := c.doJSONWithTimeout(ctx, http.MethodGet, protocol.PathHealth, nil, nil, &resp, false); err != nil {
 		return nil, err
 	}
 	return &resp, nil
@@ -196,11 +196,7 @@ func (c *Client) Health(ctx context.Context) (*protocol.HealthResponse, error) {
 
 // EnsureWorkspace registers an existing directory and returns its workspace.
 func (c *Client) EnsureWorkspace(ctx context.Context, path string) (*protocol.Workspace, error) {
-	var ws protocol.Workspace
-	if err := c.doJSON(ctx, http.MethodPost, protocol.PathWorkspaces, nil, protocol.EnsureWorkspaceRequest{WorkspacePath: path}, &ws); err != nil {
-		return nil, err
-	}
-	return &ws, nil
+	return requestJSON[protocol.Workspace](ctx, c, http.MethodPost, protocol.PathWorkspaces, nil, protocol.EnsureWorkspaceRequest{WorkspacePath: path})
 }
 
 // WorkspaceDiff fetches the working-tree diff for a registered workspace.
@@ -208,12 +204,8 @@ func (c *Client) WorkspaceDiff(ctx context.Context, workspaceID string) (*protoc
 	if err := requireID("workspace_id", workspaceID); err != nil {
 		return nil, err
 	}
-	var resp protocol.WorkspaceDiffResponse
 	path := protocol.PathWorkspaces + "/" + url.PathEscape(workspaceID) + "/diff"
-	if err := c.doJSON(ctx, http.MethodGet, path, nil, nil, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.WorkspaceDiffResponse](ctx, c, http.MethodGet, path, nil, nil)
 }
 
 // --- Profiles ---
@@ -221,39 +213,23 @@ func (c *Client) WorkspaceDiff(ctx context.Context, workspaceID string) (*protoc
 // ListProfiles returns authorized profiles (and optionally detected local CLI
 // candidates) for a workspace or task context.
 func (c *Client) ListProfiles(ctx context.Context, req protocol.ListProfilesRequest) (*protocol.ListProfilesResponse, error) {
-	var resp protocol.ListProfilesResponse
-	if err := c.doJSON(ctx, http.MethodPost, protocol.PathProfiles, nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.ListProfilesResponse](ctx, c, http.MethodPost, protocol.PathProfiles, nil, req)
 }
 
 // SetProfile adds or updates a profile entry in global or repo profiles.yaml.
 func (c *Client) SetProfile(ctx context.Context, req protocol.SetProfileRequest) (*protocol.ProfileView, error) {
-	var resp protocol.ProfileView
-	if err := c.doJSON(ctx, http.MethodPost, protocol.PathProfilesSet, nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.ProfileView](ctx, c, http.MethodPost, protocol.PathProfilesSet, nil, req)
 }
 
 // AllowProfiles narrows the repo-level allow_profiles list.
 func (c *Client) AllowProfiles(ctx context.Context, req protocol.AllowProfilesRequest) (*protocol.ListProfilesResponse, error) {
-	var resp protocol.ListProfilesResponse
-	if err := c.doJSON(ctx, http.MethodPost, protocol.PathProfilesAllow, nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.ListProfilesResponse](ctx, c, http.MethodPost, protocol.PathProfilesAllow, nil, req)
 }
 
 // ValidateProfiles validates profiles.yaml schema, driver availability, and
 // thinking-level compatibility.
 func (c *Client) ValidateProfiles(ctx context.Context, req protocol.ValidateProfilesRequest) (*protocol.ValidateProfilesResponse, error) {
-	var resp protocol.ValidateProfilesResponse
-	if err := c.doJSON(ctx, http.MethodPost, protocol.PathProfilesValidate, nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.ValidateProfilesResponse](ctx, c, http.MethodPost, protocol.PathProfilesValidate, nil, req)
 }
 
 // --- Tasks ---
@@ -281,11 +257,7 @@ func (c *Client) ListTasks(ctx context.Context, filter ListTasksFilter) (*protoc
 	if filter.IncludeWorkspaces {
 		q.Set("include_workspaces", "true")
 	}
-	var resp protocol.ListTasksResponse
-	if err := c.doJSON(ctx, http.MethodGet, protocol.PathTasks, q, nil, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.ListTasksResponse](ctx, c, http.MethodGet, protocol.PathTasks, q, nil)
 }
 
 // CreateTask creates a new swarm task in a workspace.
@@ -295,11 +267,7 @@ func (c *Client) CreateTask(ctx context.Context, req protocol.CreateTaskRequest)
 			return nil, err
 		}
 	}
-	var resp protocol.CreateTaskResponse
-	if err := c.doJSON(ctx, http.MethodPost, protocol.PathTasks, nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.CreateTaskResponse](ctx, c, http.MethodPost, protocol.PathTasks, nil, req)
 }
 
 // GetPolicyDefaults returns the effective default approval and merge settings
@@ -309,11 +277,7 @@ func (c *Client) GetPolicyDefaults(ctx context.Context, workspacePath string) (*
 	if ws := strings.TrimSpace(workspacePath); ws != "" {
 		q = url.Values{"workspace_path": []string{ws}}
 	}
-	var resp protocol.PolicyDefaultsResponse
-	if err := c.doJSON(ctx, http.MethodGet, protocol.PathPolicyDefaults, q, nil, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.PolicyDefaultsResponse](ctx, c, http.MethodGet, protocol.PathPolicyDefaults, q, nil)
 }
 
 // GetTask fetches the aggregated TaskSnapshot for a task.
@@ -321,11 +285,7 @@ func (c *Client) GetTask(ctx context.Context, taskID string) (*protocol.TaskSnap
 	if err := requireID("task_id", taskID); err != nil {
 		return nil, err
 	}
-	var resp protocol.TaskSnapshot
-	if err := c.doJSON(ctx, http.MethodGet, taskPath(taskID), nil, nil, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.TaskSnapshot](ctx, c, http.MethodGet, taskPath(taskID), nil, nil)
 }
 
 // RenameTask updates a task's display title.
@@ -333,11 +293,7 @@ func (c *Client) RenameTask(ctx context.Context, taskID, title string) (*protoco
 	if err := requireID("task_id", taskID); err != nil {
 		return nil, err
 	}
-	var resp protocol.Task
-	if err := c.doJSON(ctx, http.MethodPatch, taskPath(taskID), nil, protocol.UpdateTaskRequest{Title: title}, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.Task](ctx, c, http.MethodPatch, taskPath(taskID), nil, protocol.UpdateTaskRequest{Title: title})
 }
 
 // ReopenTask transitions a completed task back into active state for a new
@@ -349,11 +305,7 @@ func (c *Client) ReopenTask(ctx context.Context, taskID string, req protocol.Reo
 	if err := c.requireLeadOwnership(ctx); err != nil {
 		return nil, err
 	}
-	var resp protocol.TaskSnapshot
-	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "reopen"), nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.TaskSnapshot](ctx, c, http.MethodPost, taskPath(taskID, "reopen"), nil, req)
 }
 
 // SetTaskArchived archives or restores a conversation in the task list.
@@ -395,11 +347,7 @@ func (c *Client) BindTaskSession(ctx context.Context, taskID string, req protoco
 	if err := requireID("task_id", taskID); err != nil {
 		return nil, err
 	}
-	var resp protocol.BindSessionResponse
-	if err := c.doJSON(ctx, http.MethodPut, taskPath(taskID, "session-binding"), nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.BindSessionResponse](ctx, c, http.MethodPut, taskPath(taskID, "session-binding"), nil, req)
 }
 
 // ClearTaskSessionBinding removes any stored external CLI session binding for a task.
@@ -415,11 +363,7 @@ func (c *Client) CompleteTask(ctx context.Context, taskID string, req protocol.C
 	if err := requireID("task_id", taskID); err != nil {
 		return nil, err
 	}
-	var resp protocol.Task
-	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "complete"), nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.Task](ctx, c, http.MethodPost, taskPath(taskID, "complete"), nil, req)
 }
 
 // CancelTask cancels a task and optionally discards unmerged worktrees.
@@ -427,11 +371,7 @@ func (c *Client) CancelTask(ctx context.Context, taskID string, req protocol.Can
 	if err := requireID("task_id", taskID); err != nil {
 		return nil, err
 	}
-	var resp protocol.Task
-	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "cancel"), nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.Task](ctx, c, http.MethodPost, taskPath(taskID, "cancel"), nil, req)
 }
 
 // --- Workers ---
@@ -461,56 +401,32 @@ func (c *Client) SpawnWorker(ctx context.Context, taskID string, req protocol.Sp
 			return nil, protocol.NewError(protocol.ErrConflict, "the running swarxd cannot inherit the foreground model; restart it with the updated swarx after its active sessions finish")
 		}
 	}
-	var resp protocol.SpawnWorkerResponse
-	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "workers"), nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.SpawnWorkerResponse](ctx, c, http.MethodPost, taskPath(taskID, "workers"), nil, req)
 }
 
 // StopWorker stops a running or waiting worker.
 func (c *Client) StopWorker(ctx context.Context, taskID, workerID string, req protocol.StopWorkerRequest) (*protocol.WorkerActionResponse, error) {
-	if err := requireID("task_id", taskID); err != nil {
-		return nil, err
-	}
-	if err := requireID("worker_id", workerID); err != nil {
-		return nil, err
-	}
-	var resp protocol.WorkerActionResponse
-	if err := c.doJSON(ctx, http.MethodPost, workerPath(taskID, workerID, "stop"), nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return c.workerAction(ctx, taskID, workerID, "stop", req)
 }
 
 // RetryWorker retries a failed, stopped, or quota-exhausted worker.
 func (c *Client) RetryWorker(ctx context.Context, taskID, workerID string, req protocol.RetryWorkerRequest) (*protocol.WorkerActionResponse, error) {
-	if err := requireID("task_id", taskID); err != nil {
-		return nil, err
-	}
-	if err := requireID("worker_id", workerID); err != nil {
-		return nil, err
-	}
-	var resp protocol.WorkerActionResponse
-	if err := c.doJSON(ctx, http.MethodPost, workerPath(taskID, workerID, "retry"), nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return c.workerAction(ctx, taskID, workerID, "retry", req)
 }
 
 // SwitchProfile switches a worker to a new profile while preserving task context.
 func (c *Client) SwitchProfile(ctx context.Context, taskID, workerID string, req protocol.SwitchProfileRequest) (*protocol.WorkerActionResponse, error) {
+	return c.workerAction(ctx, taskID, workerID, "switch-profile", req)
+}
+
+func (c *Client) workerAction(ctx context.Context, taskID, workerID, action string, req any) (*protocol.WorkerActionResponse, error) {
 	if err := requireID("task_id", taskID); err != nil {
 		return nil, err
 	}
 	if err := requireID("worker_id", workerID); err != nil {
 		return nil, err
 	}
-	var resp protocol.WorkerActionResponse
-	if err := c.doJSON(ctx, http.MethodPost, workerPath(taskID, workerID, "switch-profile"), nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.WorkerActionResponse](ctx, c, http.MethodPost, taskPath(taskID, "workers", workerID, action), nil, req)
 }
 
 // --- Board, Inbox, Verification, Clarifications & Wait ---
@@ -545,11 +461,7 @@ func (c *Client) ListBoard(ctx context.Context, taskID string, opts ListBoardOpt
 		}
 		q.Set("seqs", strings.Join(parts, ","))
 	}
-	var resp protocol.ListBoardResponse
-	if err := c.doJSON(ctx, http.MethodGet, taskPath(taskID, "board"), q, nil, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.ListBoardResponse](ctx, c, http.MethodGet, taskPath(taskID, "board"), q, nil)
 }
 
 // PostMessage appends a new message to a task's board.
@@ -564,11 +476,7 @@ func (c *Client) PostMessage(ctx context.Context, taskID string, req protocol.Po
 			return nil, err
 		}
 	}
-	var resp protocol.PostMessageResponse
-	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "board"), nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.PostMessageResponse](ctx, c, http.MethodPost, taskPath(taskID, "board"), nil, req)
 }
 
 // Inbox fetches unread/actionable posts, pending permissions, and waiting merges
@@ -581,11 +489,7 @@ func (c *Client) Inbox(ctx context.Context, taskID, memberID string) (*protocol.
 	if memberID != "" {
 		q.Set("member_id", memberID)
 	}
-	var resp protocol.InboxResponse
-	if err := c.doJSON(ctx, http.MethodGet, taskPath(taskID, "inbox"), q, nil, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.InboxResponse](ctx, c, http.MethodGet, taskPath(taskID, "inbox"), q, nil)
 }
 
 // Reply answers a worker's clarification question and resumes the worker.
@@ -593,11 +497,7 @@ func (c *Client) Reply(ctx context.Context, taskID string, req protocol.ReplyReq
 	if err := requireID("task_id", taskID); err != nil {
 		return nil, err
 	}
-	var resp protocol.PostMessageResponse
-	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "reply"), nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.PostMessageResponse](ctx, c, http.MethodPost, taskPath(taskID, "reply"), nil, req)
 }
 
 // SubmitVerify commits a worker's worktree branch, anchors HEAD SHA, and
@@ -611,11 +511,7 @@ func (c *Client) SubmitVerify(ctx context.Context, taskID string, req protocol.S
 			return nil, err
 		}
 	}
-	var resp protocol.SubmitVerifyResponse
-	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "submit-verify"), nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.SubmitVerifyResponse](ctx, c, http.MethodPost, taskPath(taskID, "submit-verify"), nil, req)
 }
 
 // IntegrationSnapshot records the workspace state the verifier is about to test.
@@ -623,11 +519,7 @@ func (c *Client) IntegrationSnapshot(ctx context.Context, taskID string, req pro
 	if err := requireID("task_id", taskID); err != nil {
 		return nil, err
 	}
-	var resp protocol.PostMessageResponse
-	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "integration-snapshot"), nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.PostMessageResponse](ctx, c, http.MethodPost, taskPath(taskID, "integration-snapshot"), nil, req)
 }
 
 // ReportVerify records a verifier's pass/fail report against a submission or an integration snapshot.
@@ -635,11 +527,7 @@ func (c *Client) ReportVerify(ctx context.Context, taskID string, req protocol.R
 	if err := requireID("task_id", taskID); err != nil {
 		return nil, err
 	}
-	var resp protocol.ReportVerifyResponse
-	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "report-verify"), nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.ReportVerifyResponse](ctx, c, http.MethodPost, taskPath(taskID, "report-verify"), nil, req)
 }
 
 // AskLead raises a design/requirements clarification question from a worker.
@@ -647,11 +535,7 @@ func (c *Client) AskLead(ctx context.Context, taskID string, req protocol.AskLea
 	if err := requireID("task_id", taskID); err != nil {
 		return nil, err
 	}
-	var resp protocol.PostMessageResponse
-	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "ask-lead"), nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.PostMessageResponse](ctx, c, http.MethodPost, taskPath(taskID, "ask-lead"), nil, req)
 }
 
 // Wait blocks until the next actionable WaitEvent or timeout heartbeat.
@@ -688,11 +572,7 @@ func (c *Client) ListPermissions(ctx context.Context, taskID string, pendingOnly
 	if pendingOnly {
 		q.Set("pending_only", "true")
 	}
-	var resp protocol.ListPermissionsResponse
-	if err := c.doJSON(ctx, http.MethodGet, taskPath(taskID, "permissions"), q, nil, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.ListPermissionsResponse](ctx, c, http.MethodGet, taskPath(taskID, "permissions"), q, nil)
 }
 
 // ApprovePermission resolves a pending permission request.
@@ -703,12 +583,8 @@ func (c *Client) ApprovePermission(ctx context.Context, taskID, permID string, r
 	if err := requireID("permission_id", permID); err != nil {
 		return nil, err
 	}
-	var resp protocol.ApprovePermissionResponse
 	path := taskPath(taskID, "permissions", permID, "approve")
-	if err := c.doJSON(ctx, http.MethodPost, path, nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.ApprovePermissionResponse](ctx, c, http.MethodPost, path, nil, req)
 }
 
 // SetApprovalMode dynamically toggles a task's lead_approval_mode.
@@ -716,11 +592,7 @@ func (c *Client) SetApprovalMode(ctx context.Context, taskID string, req protoco
 	if err := requireID("task_id", taskID); err != nil {
 		return nil, err
 	}
-	var resp protocol.SetApprovalModeResponse
-	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "approval-mode"), nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.SetApprovalModeResponse](ctx, c, http.MethodPost, taskPath(taskID, "approval-mode"), nil, req)
 }
 
 // SetLeadMergeAuthorization updates whether the foreground lead is authorized
@@ -734,11 +606,7 @@ func (c *Client) SetLeadMergeAuthorization(ctx context.Context, taskID string, a
 	}{
 		AllowLeadMerge: allow,
 	}
-	var resp protocol.Task
-	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "merge-authorization"), nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.Task](ctx, c, http.MethodPost, taskPath(taskID, "merge-authorization"), nil, req)
 }
 
 // Merge merges a verified worktree branch into the main branch/workspace.
@@ -746,11 +614,7 @@ func (c *Client) Merge(ctx context.Context, taskID string, req protocol.MergeReq
 	if err := requireID("task_id", taskID); err != nil {
 		return nil, err
 	}
-	var resp protocol.MergeResponse
-	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "merge"), nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.MergeResponse](ctx, c, http.MethodPost, taskPath(taskID, "merge"), nil, req)
 }
 
 // DiffOptions filters diffs returned by Diff.
@@ -771,11 +635,7 @@ func (c *Client) Diff(ctx context.Context, taskID string, opts DiffOptions) (*pr
 	if opts.WorkerName != "" {
 		q.Set("worker_name", opts.WorkerName)
 	}
-	var resp protocol.DiffResponse
-	if err := c.doJSON(ctx, http.MethodGet, taskPath(taskID, "diff"), q, nil, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.DiffResponse](ctx, c, http.MethodGet, taskPath(taskID, "diff"), q, nil)
 }
 
 // --- PTY Session Control ---
@@ -795,11 +655,7 @@ func (c *Client) ListPTYSessions(ctx context.Context, filter ListPTYFilter) (*pr
 	if filter.TaskID != "" {
 		q.Set("task_id", filter.TaskID)
 	}
-	var resp protocol.ListPTYResponse
-	if err := c.doJSON(ctx, http.MethodGet, protocol.PathPTYSessions, q, nil, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.ListPTYResponse](ctx, c, http.MethodGet, protocol.PathPTYSessions, q, nil)
 }
 
 // CreatePTYSession starts a daemon-hosted foreground CLI PTY session.
@@ -809,11 +665,7 @@ func (c *Client) CreatePTYSession(ctx context.Context, req protocol.CreatePTYReq
 			return nil, err
 		}
 	}
-	var resp protocol.CreatePTYResponse
-	if err := c.doJSON(ctx, http.MethodPost, protocol.PathPTYSessions, nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.CreatePTYResponse](ctx, c, http.MethodPost, protocol.PathPTYSessions, nil, req)
 }
 
 // GetPTYSession retrieves metadata for a single PTY session.
@@ -821,11 +673,7 @@ func (c *Client) GetPTYSession(ctx context.Context, sessionID string) (*protocol
 	if err := requireID("session_id", sessionID); err != nil {
 		return nil, err
 	}
-	var resp protocol.PTYSession
-	if err := c.doJSON(ctx, http.MethodGet, ptyPath(sessionID), nil, nil, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.PTYSession](ctx, c, http.MethodGet, ptyPath(sessionID), nil, nil)
 }
 
 // ResizePTYSession resizes a daemon-hosted PTY session via REST.
@@ -849,22 +697,13 @@ func (c *Client) ReportPTYActivity(ctx context.Context, sessionID string, req pr
 	if err := requireID("session_id", sessionID); err != nil {
 		return nil, err
 	}
-	var resp protocol.PTYActivity
-	if err := c.doJSON(ctx, http.MethodPost, ptyPath(sessionID, "activity"), nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.PTYActivity](ctx, c, http.MethodPost, ptyPath(sessionID, "activity"), nil, req)
 }
 
 // --- Agent Tabs ---
 
 func tabPath(tabID string, parts ...string) string {
-	segs := make([]string, 0, 2+len(parts))
-	segs = append(segs, protocol.PathAgentTabs, url.PathEscape(tabID))
-	for _, p := range parts {
-		segs = append(segs, url.PathEscape(p))
-	}
-	return strings.Join(segs, "/")
+	return resourcePath(protocol.PathAgentTabs, tabID, parts...)
 }
 
 func (c *Client) ListAgentTabs(ctx context.Context, workspaceID string, includeArchived bool) (*protocol.ListAgentTabsResponse, error) {
@@ -875,43 +714,27 @@ func (c *Client) ListAgentTabs(ctx context.Context, workspaceID string, includeA
 	if includeArchived {
 		q.Set("include_archived", "true")
 	}
-	var resp protocol.ListAgentTabsResponse
-	if err := c.doJSON(ctx, http.MethodGet, protocol.PathAgentTabs, q, nil, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.ListAgentTabsResponse](ctx, c, http.MethodGet, protocol.PathAgentTabs, q, nil)
 }
 
 func (c *Client) CreateAgentTab(ctx context.Context, req protocol.CreateAgentTabRequest) (*protocol.AgentTab, error) {
 	// Older daemons require an explicit opt-in for newly created terminals.
 	req.KeepAfterLoss = true
-	var resp protocol.AgentTab
-	if err := c.doJSON(ctx, http.MethodPost, protocol.PathAgentTabs, nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.AgentTab](ctx, c, http.MethodPost, protocol.PathAgentTabs, nil, req)
 }
 
 func (c *Client) GetAgentTab(ctx context.Context, tabID string) (*protocol.AgentTab, error) {
 	if err := requireID("tab_id", tabID); err != nil {
 		return nil, err
 	}
-	var resp protocol.AgentTab
-	if err := c.doJSON(ctx, http.MethodGet, tabPath(tabID), nil, nil, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.AgentTab](ctx, c, http.MethodGet, tabPath(tabID), nil, nil)
 }
 
 func (c *Client) UpdateAgentTab(ctx context.Context, tabID string, req protocol.UpdateAgentTabRequest) (*protocol.AgentTab, error) {
 	if err := requireID("tab_id", tabID); err != nil {
 		return nil, err
 	}
-	var resp protocol.AgentTab
-	if err := c.doJSON(ctx, http.MethodPatch, tabPath(tabID), nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.AgentTab](ctx, c, http.MethodPatch, tabPath(tabID), nil, req)
 }
 
 func (c *Client) DeleteAgentTab(ctx context.Context, tabID string) error {
@@ -925,11 +748,7 @@ func (c *Client) EndAgentTab(ctx context.Context, tabID string) (*protocol.Agent
 	if err := requireID("tab_id", tabID); err != nil {
 		return nil, err
 	}
-	var resp protocol.AgentTab
-	if err := c.doJSON(ctx, http.MethodPost, tabPath(tabID, "end"), nil, nil, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.AgentTab](ctx, c, http.MethodPost, tabPath(tabID, "end"), nil, nil)
 }
 
 // RetryAgentTabTerminal requests recovery of a lost terminal.
@@ -937,8 +756,8 @@ func (c *Client) RetryAgentTabTerminal(ctx context.Context, tabID string) (*prot
 	if err := requireID("tab_id", tabID); err != nil {
 		return nil, err
 	}
-	var resp protocol.AgentTab
-	if err := c.doJSON(ctx, http.MethodPost, tabPath(tabID, "retry"), nil, nil, &resp); err != nil {
+	tab, err := requestJSON[protocol.AgentTab](ctx, c, http.MethodPost, tabPath(tabID, "retry"), nil, nil)
+	if err != nil {
 		var pe *protocol.Error
 		if !errors.As(err, &pe) || pe.Code != protocol.ErrNotFound || pe.Message != "404 page not found" {
 			return nil, err
@@ -955,18 +774,14 @@ func (c *Client) RetryAgentTabTerminal(ctx context.Context, tabID string) (*prot
 		keep := true
 		return c.UpdateAgentTab(ctx, tabID, protocol.UpdateAgentTabRequest{KeepAfterLoss: &keep})
 	}
-	return &resp, nil
+	return tab, nil
 }
 
 func (c *Client) BindAgentTabSession(ctx context.Context, tabID string, req protocol.BindTabSessionRequest) (*protocol.AgentTab, error) {
 	if err := requireID("tab_id", tabID); err != nil {
 		return nil, err
 	}
-	var resp protocol.AgentTab
-	if err := c.doJSON(ctx, http.MethodPost, tabPath(tabID, "session"), nil, req, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	return requestJSON[protocol.AgentTab](ctx, c, http.MethodPost, tabPath(tabID, "session"), nil, req)
 }
 
 // DeletePTYSession terminates a daemon-hosted PTY session.
@@ -979,24 +794,25 @@ func (c *Client) DeletePTYSession(ctx context.Context, sessionID string) error {
 
 // --- Internal HTTP Helpers ---
 
-func (c *Client) doJSON(ctx context.Context, method, path string, query url.Values, reqBody, out any) error {
-	reqCtx := ctx
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		reqCtx, cancel = context.WithTimeout(ctx, c.requestTimeout)
-		defer cancel()
+func requestJSON[T any](ctx context.Context, c *Client, method, path string, query url.Values, reqBody any) (*T, error) {
+	var resp T
+	if err := c.doJSON(ctx, method, path, query, reqBody, &resp); err != nil {
+		return nil, err
 	}
-	return c.doJSONWithContext(reqCtx, method, path, query, reqBody, out, c.autoStart)
+	return &resp, nil
 }
 
-func (c *Client) doJSONNoAutoStart(ctx context.Context, method, path string, query url.Values, reqBody, out any) error {
-	reqCtx := ctx
-	var cancel context.CancelFunc
+func (c *Client) doJSON(ctx context.Context, method, path string, query url.Values, reqBody, out any) error {
+	return c.doJSONWithTimeout(ctx, method, path, query, reqBody, out, c.autoStart)
+}
+
+func (c *Client) doJSONWithTimeout(ctx context.Context, method, path string, query url.Values, reqBody, out any, allowAutoStart bool) error {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		reqCtx, cancel = context.WithTimeout(ctx, c.requestTimeout)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.requestTimeout)
 		defer cancel()
 	}
-	return c.doJSONWithContext(reqCtx, method, path, query, reqBody, out, false)
+	return c.doJSONWithContext(ctx, method, path, query, reqBody, out, allowAutoStart)
 }
 
 func (c *Client) doJSONWithContext(ctx context.Context, method, path string, query url.Values, reqBody, out any, allowAutoStart bool) error {
@@ -1108,26 +924,16 @@ func buildURL(path string, query url.Values) string {
 }
 
 func taskPath(taskID string, parts ...string) string {
-	segs := make([]string, 0, 2+len(parts))
-	segs = append(segs, protocol.PathTasks, url.PathEscape(taskID))
-	for _, p := range parts {
-		segs = append(segs, url.PathEscape(p))
-	}
-	return strings.Join(segs, "/")
-}
-
-func workerPath(taskID, workerID string, parts ...string) string {
-	segs := make([]string, 0, 4+len(parts))
-	segs = append(segs, protocol.PathTasks, url.PathEscape(taskID), "workers", url.PathEscape(workerID))
-	for _, p := range parts {
-		segs = append(segs, url.PathEscape(p))
-	}
-	return strings.Join(segs, "/")
+	return resourcePath(protocol.PathTasks, taskID, parts...)
 }
 
 func ptyPath(sessionID string, parts ...string) string {
+	return resourcePath(protocol.PathPTYSessions, sessionID, parts...)
+}
+
+func resourcePath(prefix, id string, parts ...string) string {
 	segs := make([]string, 0, 2+len(parts))
-	segs = append(segs, protocol.PathPTYSessions, url.PathEscape(sessionID))
+	segs = append(segs, prefix, url.PathEscape(id))
 	for _, p := range parts {
 		segs = append(segs, url.PathEscape(p))
 	}
@@ -1230,9 +1036,5 @@ func (c *Client) Takeover(ctx context.Context, taskID, from string) (*protocol.T
 	if err := requireID("task_id", taskID); err != nil {
 		return nil, err
 	}
-	var task protocol.Task
-	if err := c.doJSON(ctx, http.MethodPost, taskPath(taskID, "takeover"), nil, protocol.TakeoverRequest{ExpectedOwner: &from}, &task); err != nil {
-		return nil, err
-	}
-	return &task, nil
+	return requestJSON[protocol.Task](ctx, c, http.MethodPost, taskPath(taskID, "takeover"), nil, protocol.TakeoverRequest{ExpectedOwner: &from})
 }

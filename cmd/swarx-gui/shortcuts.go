@@ -181,7 +181,7 @@ func (w *Workbench) quickConfirmOnActiveTab() bool {
 		return true
 	}
 	if perms := w.pendingPermissions(); len(perms) > 0 {
-		w.approvePermissionOnce(w.uiTaskID, perms[0])
+		w.decidePermission(w.uiTaskID, perms[0], allowOnce)
 		return true
 	}
 	return false
@@ -314,20 +314,16 @@ func (w *Workbench) handleAppShortcut(mods ui.Modifiers, key ui.Key) bool {
 }
 
 func (w *Workbench) registerWindowShortcuts(c *ui.Context) {
-	c.OnWindowShortcut(ui.Cmd, ui.KeyK, func() { w.handleAppShortcut(ui.Cmd, ui.KeyK) })
-	c.OnWindowShortcut(ui.Cmd, ui.KeyJ, func() { w.handleAppShortcut(ui.Cmd, ui.KeyJ) })
-	c.OnWindowShortcut(ui.Cmd, ui.KeyBackslash, func() { w.handleAppShortcut(ui.Cmd, ui.KeyBackslash) })
-	c.OnWindowShortcut(ui.Cmd, ui.KeyPeriod, func() { w.handleAppShortcut(ui.Cmd, ui.KeyPeriod) })
-	c.OnWindowShortcut(ui.Cmd, ui.KeyN, func() { w.handleAppShortcut(ui.Cmd, ui.KeyN) })
-	c.OnWindowShortcut(ui.Cmd|ui.Shift, ui.KeyD, func() { w.handleAppShortcut(ui.Cmd|ui.Shift, ui.KeyD) })
-	c.OnWindowShortcut(ui.Cmd|ui.Shift, ui.KeyG, func() { w.handleAppShortcut(ui.Cmd|ui.Shift, ui.KeyG) })
-	c.OnWindowShortcut(ui.Cmd, ui.KeyEnter, func() { w.handleAppShortcut(ui.Cmd, ui.KeyEnter) })
-	c.OnWindowShortcut(ui.Cmd, ui.KeyF, func() { w.handleAppShortcut(ui.Cmd, ui.KeyF) })
-	c.OnWindowShortcut(ui.Cmd, ui.KeyComma, func() { w.handleAppShortcut(ui.Cmd, ui.KeyComma) })
-	c.OnWindowShortcut(ui.Cmd, ui.KeyR, func() { w.handleAppShortcut(ui.Cmd, ui.KeyR) })
-	for i := 0; i < 9; i++ {
-		k := ui.Key1 + ui.Key(i)
-		c.OnWindowShortcut(ui.Cmd, k, func() { w.handleAppShortcut(ui.Cmd, k) })
+	register := func(mods ui.Modifiers, key ui.Key) {
+		c.OnWindowShortcut(mods, key, func() { w.handleAppShortcut(mods, key) })
+	}
+	for _, key := range []ui.Key{ui.KeyK, ui.KeyJ, ui.KeyBackslash, ui.KeyPeriod, ui.KeyN, ui.KeyEnter, ui.KeyF, ui.KeyComma, ui.KeyR} {
+		register(ui.Cmd, key)
+	}
+	register(ui.Cmd|ui.Shift, ui.KeyD)
+	register(ui.Cmd|ui.Shift, ui.KeyG)
+	for key := ui.Key1; key <= ui.Key9; key++ {
+		register(ui.Cmd, key)
 	}
 	w.registerWindowEscape(c)
 }
@@ -750,9 +746,14 @@ func (w *Workbench) renderCommandPalette(c *ui.Context) {
 }
 
 func buildAppMenu(wb *Workbench, onOpenWindow func(), onQuit func()) *mygo.Menu {
-	dispatch := func(mods ui.Modifiers, key ui.Key) {
-		onOpenWindow()
-		wb.handleAppShortcut(mods, key)
+	shortcutItem := func(label, accelerator string, mods ui.Modifiers, key ui.Key) *mygo.MenuItem {
+		return &mygo.MenuItem{
+			Label: label, Accelerator: accelerator,
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				onOpenWindow()
+				wb.handleAppShortcut(mods, key)
+			},
+		}
 	}
 	return mygo.NewMenu([]*mygo.MenuItem{
 		{
@@ -769,11 +770,7 @@ func buildAppMenu(wb *Workbench, onOpenWindow func(), onQuit func()) *mygo.Menu 
 					},
 				},
 				mygo.Separator(),
-				{
-					Label:       "设置…",
-					Accelerator: "CmdOrCtrl+,",
-					Click:       func(*mygo.MenuItem, *mygo.Window) { dispatch(ui.Cmd, ui.KeyComma) },
-				},
+				shortcutItem("设置…", "CmdOrCtrl+,", ui.Cmd, ui.KeyComma),
 				mygo.Separator(),
 				{Role: mygo.RoleServices},
 				mygo.Separator(),
@@ -791,54 +788,22 @@ func buildAppMenu(wb *Workbench, onOpenWindow func(), onQuit func()) *mygo.Menu 
 		{
 			Label: "终端",
 			Submenu: []*mygo.MenuItem{
-				{
-					Label:       "新建终端",
-					Accelerator: "CmdOrCtrl+N",
-					Click:       func(*mygo.MenuItem, *mygo.Window) { dispatch(ui.Cmd, ui.KeyN) },
-				},
+				shortcutItem("新建终端", "CmdOrCtrl+N", ui.Cmd, ui.KeyN),
 				mygo.Separator(),
-				{
-					Label:       "命令面板",
-					Accelerator: "CmdOrCtrl+K",
-					Click:       func(*mygo.MenuItem, *mygo.Window) { dispatch(ui.Cmd, ui.KeyK) },
-				},
-				{
-					Label:       "跳至下一个阻塞项",
-					Accelerator: "CmdOrCtrl+J",
-					Click:       func(*mygo.MenuItem, *mygo.Window) { dispatch(ui.Cmd, ui.KeyJ) },
-				},
+				shortcutItem("命令面板", "CmdOrCtrl+K", ui.Cmd, ui.KeyK),
+				shortcutItem("跳至下一个阻塞项", "CmdOrCtrl+J", ui.Cmd, ui.KeyJ),
 				mygo.Separator(),
-				{
-					Label:       "刷新全部状态",
-					Accelerator: "CmdOrCtrl+R",
-					Click:       func(*mygo.MenuItem, *mygo.Window) { dispatch(ui.Cmd, ui.KeyR) },
-				},
+				shortcutItem("刷新全部状态", "CmdOrCtrl+R", ui.Cmd, ui.KeyR),
 			},
 		},
 		{Role: mygo.RoleEditMenu},
 		{
 			Label: "视图",
 			Submenu: []*mygo.MenuItem{
-				{
-					Label:       "展开 / 收起侧栏",
-					Accelerator: "CmdOrCtrl+\\",
-					Click:       func(*mygo.MenuItem, *mygo.Window) { dispatch(ui.Cmd, ui.KeyBackslash) },
-				},
-				{
-					Label:       "查看协作拓扑图",
-					Accelerator: "CmdOrCtrl+Shift+G",
-					Click:       func(*mygo.MenuItem, *mygo.Window) { dispatch(ui.Cmd|ui.Shift, ui.KeyG) },
-				},
-				{
-					Label:       "查看代码差异",
-					Accelerator: "CmdOrCtrl+Shift+D",
-					Click:       func(*mygo.MenuItem, *mygo.Window) { dispatch(ui.Cmd|ui.Shift, ui.KeyD) },
-				},
-				{
-					Label:       "终端内搜索",
-					Accelerator: "CmdOrCtrl+F",
-					Click:       func(*mygo.MenuItem, *mygo.Window) { dispatch(ui.Cmd, ui.KeyF) },
-				},
+				shortcutItem("展开 / 收起侧栏", "CmdOrCtrl+\\", ui.Cmd, ui.KeyBackslash),
+				shortcutItem("查看协作拓扑图", "CmdOrCtrl+Shift+G", ui.Cmd|ui.Shift, ui.KeyG),
+				shortcutItem("查看代码差异", "CmdOrCtrl+Shift+D", ui.Cmd|ui.Shift, ui.KeyD),
+				shortcutItem("终端内搜索", "CmdOrCtrl+F", ui.Cmd, ui.KeyF),
 				mygo.Separator(),
 				{Role: mygo.RoleToggleFullScreen},
 			},

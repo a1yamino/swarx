@@ -205,191 +205,151 @@ func Status(opts Options) ([]ProviderStatus, error) {
 			ConfigDirExists: dirErr == nil && dirInfo.IsDir(),
 			ConfigPath:      cfgPath,
 		}
-		if raw, err := os.ReadFile(cfgPath); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
-			var doc map[string]any
-			if json.Unmarshal(raw, &doc) == nil {
-				if cmd, ok := findMarkedHookCommand(doc, a.HookEventKey); ok {
-					st.HookInstalled = true
-					st.RegisteredBinary = cmd
-				}
-			}
+		if doc, err := readJSONObject(cfgPath); err == nil {
+			st.RegisteredBinary, st.HookInstalled = findMarkedHookCommand(doc, a.HookEventKey)
 		}
 		out = append(out, st)
 	}
 	return out, nil
 }
 
-// Install registers or updates Swarx's SessionStart hook for provider (or "all").
-// Existing hooks and unrelated configuration keys are strictly preserved.
+// Install registers or updates Swarx's lifecycle hooks for provider (or "all").
+// Existing hooks and unrelated configuration keys are preserved.
 func Install(opts Options, provider string) ([]Result, error) {
-	target := strings.ToLower(strings.TrimSpace(provider))
-	if target == "" {
-		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "provider is required (%s, or all)", strings.Join(SupportedProviders(), ", "))
-	}
-	var list []Adapter
-	if target == "all" {
-		list = adapters
-	} else {
-		a, ok := findAdapter(target)
-		if !ok {
-			return nil, protocol.Errorf(protocol.ErrInvalidArgument, "unsupported hook provider %q (supported: %s, all)", provider, strings.Join(SupportedProviders(), ", "))
-		}
-		list = []Adapter{a}
-	}
-
-	home, getenv, _, err := opts.resolve()
-	if err != nil {
-		return nil, err
-	}
-	binPath, err := resolveBinary(opts)
-	if err != nil {
-		return nil, err
-	}
-
-	results := make([]Result, 0, len(list))
-	for _, a := range list {
-		cfgPath := filepath.Join(a.ConfigDir(home, getenv), a.ConfigFile)
-		action := "unchanged"
-		for _, eventKey := range lifecycleHookEvents {
-			evAction, err := upsertHookFile(cfgPath, eventKey, BuildCommandForEvent(binPath, a.Provider, eventKey), a.TimeoutSec)
-			if err != nil {
-				return results, err
-			}
-			if eventKey == a.HookEventKey || (action == "unchanged" && evAction != "unchanged") {
-				action = evAction
-			}
-		}
-		results = append(results, Result{
-			Provider:   a.Provider,
-			ConfigPath: cfgPath,
-			Action:     action,
-		})
-	}
-	return results, nil
+	return editHooks(opts, provider, installHooks)
 }
 
-// Uninstall removes Swarx's SessionStart hook for provider (or "all"), leaving
+// Uninstall removes Swarx's lifecycle hooks for provider (or "all"), leaving
 // all other hooks and unrelated settings intact.
 func Uninstall(opts Options, provider string) ([]Result, error) {
-	target := strings.ToLower(strings.TrimSpace(provider))
-	if target == "" {
-		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "provider is required (%s, or all)", strings.Join(SupportedProviders(), ", "))
-	}
-	var list []Adapter
-	if target == "all" {
-		list = adapters
-	} else {
-		a, ok := findAdapter(target)
-		if !ok {
-			return nil, protocol.Errorf(protocol.ErrInvalidArgument, "unsupported hook provider %q (supported: %s, all)", provider, strings.Join(SupportedProviders(), ", "))
-		}
-		list = []Adapter{a}
-	}
-
-	home, getenv, _, err := opts.resolve()
-	if err != nil {
-		return nil, err
-	}
-
-	results := make([]Result, 0, len(list))
-	for _, a := range list {
-		cfgPath := filepath.Join(a.ConfigDir(home, getenv), a.ConfigFile)
-		action := "not_installed"
-		for _, eventKey := range lifecycleHookEvents {
-			evAction, err := removeHookFile(cfgPath, eventKey)
-			if err != nil {
-				return results, err
-			}
-			if eventKey == a.HookEventKey || (action == "not_installed" && evAction == "removed") {
-				action = evAction
-			}
-		}
-		results = append(results, Result{
-			Provider:   a.Provider,
-			ConfigPath: cfgPath,
-			Action:     action,
-		})
-	}
-	return results, nil
+	return editHooks(opts, provider, uninstallHooks)
 }
 
-// EnsureDetectedOnce lazily registers Swarx's hook for supported CLIs that are
-// already installed on the machine AND already have their configuration
-// directory present on disk. It never creates config directories for unused
-// tools, and is completely idempotent.
+// EnsureDetectedOnce lazily registers Swarx's hooks for installed CLIs with
+// an existing configuration directory. It never creates those directories.
 func EnsureDetectedOnce(opts Options) ([]Result, error) {
+	return editHooks(opts, "", installDetectedHooks)
+}
+
+type hookEdit uint8
+
+const (
+	installHooks hookEdit = iota
+	uninstallHooks
+	installDetectedHooks
+)
+
+func editHooks(opts Options, provider string, edit hookEdit) ([]Result, error) {
+	targets := adapters
+	detectedOnly := edit == installDetectedHooks
+	if !detectedOnly {
+		target, err := selectHookAdapters(provider)
+		if err != nil {
+			return nil, err
+		}
+		targets = target
+	}
+
 	home, getenv, lookPath, err := opts.resolve()
 	if err != nil {
 		return nil, err
 	}
-	binPath, err := resolveBinary(opts)
-	if err != nil {
-		return nil, err
+	noChange := "not_installed"
+	var binaryPath string
+	if edit != uninstallHooks {
+		binaryPath, err = resolveBinary(opts)
+		if err != nil {
+			return nil, err
+		}
+		noChange = "unchanged"
 	}
 
 	var results []Result
+	if !detectedOnly {
+		results = make([]Result, 0, len(targets))
+	}
 	var firstErr error
-	for _, a := range adapters {
-		if _, err := lookPath(a.Binary); err != nil {
-			continue
+	for _, a := range targets {
+		if detectedOnly {
+			if _, err := lookPath(a.Binary); err != nil {
+				continue
+			}
 		}
 		dir := a.ConfigDir(home, getenv)
-		info, err := os.Stat(dir)
-		if err != nil || !info.IsDir() {
-			continue
+		if detectedOnly {
+			if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+				continue
+			}
 		}
 		cfgPath := filepath.Join(dir, a.ConfigFile)
-		action := "unchanged"
-		for _, eventKey := range lifecycleHookEvents {
-			evAction, err := upsertHookFile(cfgPath, eventKey, BuildCommandForEvent(binPath, a.Provider, eventKey), a.TimeoutSec)
+		action := noChange
+		for _, event := range lifecycleHookEvents {
+			var outcome string
+			var err error
+			if edit == uninstallHooks {
+				outcome, err = removeHookFile(cfgPath, event)
+			} else {
+				outcome, err = upsertHookFile(cfgPath, event, BuildCommandForEvent(binaryPath, a.Provider, event), a.TimeoutSec)
+			}
 			if err != nil {
+				if !detectedOnly {
+					return results, err
+				}
 				if firstErr == nil {
 					firstErr = err
 				}
 				continue
 			}
-			if eventKey == a.HookEventKey || (action == "unchanged" && evAction != "unchanged") {
-				action = evAction
+			if event == a.HookEventKey || action == noChange {
+				action = outcome
 			}
 		}
-		results = append(results, Result{
-			Provider:   a.Provider,
-			ConfigPath: cfgPath,
-			Action:     action,
-		})
+		results = append(results, Result{Provider: a.Provider, ConfigPath: cfgPath, Action: action})
 	}
 	return results, firstErr
 }
 
+func selectHookAdapters(provider string) ([]Adapter, error) {
+	target := strings.ToLower(strings.TrimSpace(provider))
+	switch target {
+	case "":
+		return nil, protocol.Errorf(protocol.ErrInvalidArgument, "provider is required (%s, or all)", strings.Join(SupportedProviders(), ", "))
+	case "all":
+		return adapters, nil
+	}
+	if a, ok := findAdapter(target); ok {
+		return []Adapter{a}, nil
+	}
+	return nil, protocol.Errorf(protocol.ErrInvalidArgument, "unsupported hook provider %q (supported: %s, all)", provider, strings.Join(SupportedProviders(), ", "))
+}
+
 func findMarkedHookCommand(doc map[string]any, eventKey string) (string, bool) {
-	hooks, ok := doc["hooks"].(map[string]any)
-	if !ok {
-		return "", false
-	}
-	groups, ok := hooks[eventKey].([]any)
-	if !ok {
-		return "", false
-	}
+	hooks, _ := doc["hooks"].(map[string]any)
+	groups, _ := hooks[eventKey].([]any)
+	_, _, command := findMarkedHookEntry(groups)
+	return command, command != ""
+}
+
+func findMarkedHookEntry(groups []any) (entries []any, index int, command string) {
 	for _, rawGroup := range groups {
-		group, ok := rawGroup.(map[string]any)
-		if !ok {
-			continue
-		}
-		entries, ok := group["hooks"].([]any)
-		if !ok {
-			continue
-		}
-		for _, rawEntry := range entries {
-			entry, ok := rawEntry.(map[string]any)
-			if !ok {
-				continue
-			}
-			if cmd, ok := entry["command"].(string); ok && strings.Contains(cmd, Marker) {
-				return cmd, true
+		group, _ := rawGroup.(map[string]any)
+		entries, _ := group["hooks"].([]any)
+		for i, rawEntry := range entries {
+			if command := markedHookCommand(rawEntry); command != "" {
+				return entries, i, command
 			}
 		}
 	}
-	return "", false
+	return nil, 0, ""
+}
+
+func markedHookCommand(rawEntry any) string {
+	entry, _ := rawEntry.(map[string]any)
+	command, _ := entry["command"].(string)
+	if strings.Contains(command, Marker) {
+		return command
+	}
+	return ""
 }
 
 func upsertHookFile(path, eventKey, command string, timeoutSec int) (string, error) {
@@ -398,25 +358,17 @@ func upsertHookFile(path, eventKey, command string, timeoutSec int) (string, err
 		return "", err
 	}
 
-	var hooks map[string]any
-	if raw, exists := doc["hooks"]; exists && raw != nil {
-		var ok bool
-		hooks, ok = raw.(map[string]any)
-		if !ok {
+	hooks, _ := doc["hooks"].(map[string]any)
+	if hooks == nil {
+		if doc["hooks"] != nil {
 			return "", fmt.Errorf("%s: hooks field is not a JSON object", path)
 		}
-	} else {
 		hooks = make(map[string]any)
 		doc["hooks"] = hooks
 	}
-
-	var groups []any
-	if raw, exists := hooks[eventKey]; exists && raw != nil {
-		var ok bool
-		groups, ok = raw.([]any)
-		if !ok {
-			return "", fmt.Errorf("%s: hooks.%s is not a JSON array", path, eventKey)
-		}
+	groups, _ := hooks[eventKey].([]any)
+	if groups == nil && hooks[eventKey] != nil {
+		return "", fmt.Errorf("%s: hooks.%s is not a JSON array", path, eventKey)
 	}
 
 	swarxEntry := map[string]any{
@@ -424,55 +376,16 @@ func upsertHookFile(path, eventKey, command string, timeoutSec int) (string, err
 		"command": command,
 		"timeout": timeoutSec,
 	}
-
-	found := false
-	changed := false
-	for _, rawGroup := range groups {
-		group, ok := rawGroup.(map[string]any)
-		if !ok {
-			continue
+	entries, index, existing := findMarkedHookEntry(groups)
+	action := "installed"
+	if entries == nil {
+		hooks[eventKey] = append(groups, map[string]any{"hooks": []any{swarxEntry}})
+	} else {
+		if existing == command && entries[index].(map[string]any)["type"] == "command" {
+			return "unchanged", nil
 		}
-		entries, ok := group["hooks"].([]any)
-		if !ok {
-			continue
-		}
-		for i, rawEntry := range entries {
-			entry, ok := rawEntry.(map[string]any)
-			if !ok {
-				continue
-			}
-			existingCmd, ok := entry["command"].(string)
-			if !ok || !strings.Contains(existingCmd, Marker) {
-				continue
-			}
-			found = true
-			if existingCmd != command || entry["type"] != "command" {
-				entries[i] = swarxEntry
-				group["hooks"] = entries
-				changed = true
-			}
-			break
-		}
-		if found {
-			break
-		}
-	}
-
-	action := "unchanged"
-	if !found {
-		groups = append(groups, map[string]any{
-			"hooks": []any{swarxEntry},
-		})
-		hooks[eventKey] = groups
-		changed = true
-		action = "installed"
-	} else if changed {
-		hooks[eventKey] = groups
+		entries[index] = swarxEntry
 		action = "updated"
-	}
-
-	if !changed {
-		return action, nil
 	}
 	if err := writeJSONObjectAtomic(path, doc); err != nil {
 		return "", err
@@ -488,45 +401,26 @@ func removeHookFile(path, eventKey string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	hooks, ok := doc["hooks"].(map[string]any)
-	if !ok {
-		return "not_installed", nil
-	}
-	groups, ok := hooks[eventKey].([]any)
-	if !ok {
-		return "not_installed", nil
-	}
+	hooks, _ := doc["hooks"].(map[string]any)
+	groups, _ := hooks[eventKey].([]any)
 
 	removed := false
 	keptGroups := make([]any, 0, len(groups))
 	for _, rawGroup := range groups {
-		group, ok := rawGroup.(map[string]any)
-		if !ok {
-			keptGroups = append(keptGroups, rawGroup)
-			continue
-		}
+		group, _ := rawGroup.(map[string]any)
 		entries, ok := group["hooks"].([]any)
-		if !ok {
-			keptGroups = append(keptGroups, rawGroup)
-			continue
-		}
-		keptEntries := make([]any, 0, len(entries))
-		for _, rawEntry := range entries {
-			entry, ok := rawEntry.(map[string]any)
-			if ok {
-				if cmd, ok := entry["command"].(string); ok && strings.Contains(cmd, Marker) {
-					removed = true
-					continue
-				}
+		if ok {
+			kept := slices.DeleteFunc(entries, func(rawEntry any) bool {
+				return markedHookCommand(rawEntry) != ""
+			})
+			removed = removed || len(kept) < len(entries)
+			if len(kept) == 0 && len(entries) > 0 {
+				// Drop the wrapper group only when it held solely Swarx's entry.
+				continue
 			}
-			keptEntries = append(keptEntries, rawEntry)
+			group["hooks"] = kept
 		}
-		if len(keptEntries) == 0 && len(entries) > 0 {
-			// Drop the wrapper group only when it held solely Swarx's entry.
-			continue
-		}
-		group["hooks"] = keptEntries
-		keptGroups = append(keptGroups, group)
+		keptGroups = append(keptGroups, rawGroup)
 	}
 
 	if !removed {
@@ -583,26 +477,20 @@ func writeJSONObjectAtomic(path string, doc map[string]any) error {
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(encoded); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
+	_, err = tmp.Write(encoded)
+	if err == nil {
+		err = tmp.Chmod(mode)
 	}
-	if err := tmp.Chmod(mode); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
 	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
+	if err == nil {
+		err = os.Rename(tmp.Name(), path)
 	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
-		return err
+	if err != nil {
+		_ = os.Remove(tmp.Name())
 	}
-	return nil
+	return err
 }
 
 // IsSupportedProvider reports whether provider is handled by a built-in adapter.

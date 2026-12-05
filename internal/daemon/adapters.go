@@ -254,18 +254,7 @@ func (w *worktreeManagerAdapter) Prepare(ctx context.Context, repoRoot string, o
 		return swarm.WorktreeHandle{}, err
 	}
 
-	h, err := m.Prepare(ctx, worktree.PrepareOptions{
-		TaskID:                opts.TaskID,
-		WorkerID:              opts.WorkerID,
-		WorkerName:            opts.WorkerName,
-		Mode:                  opts.Mode,
-		ExistingActiveWriters: opts.ExistingActiveWriters,
-		BaseRef:               opts.BaseRef,
-	})
-	if err != nil {
-		return swarm.WorktreeHandle{}, err
-	}
-	return toSwarmHandle(h), nil
+	return m.Prepare(ctx, opts)
 }
 
 func (w *worktreeManagerAdapter) CommitAndAnchor(ctx context.Context, repoRoot string, handle swarm.WorktreeHandle, commitMessage string) (swarm.WorktreeAnchor, error) {
@@ -284,34 +273,21 @@ func (w *worktreeManagerAdapter) CommitAndAnchor(ctx context.Context, repoRoot s
 		}
 		return swarm.WorktreeAnchor{}, err
 	}
-	a, err := m.CommitAnchor(ctx, fromSwarmHandle(handle), commitMessage)
-	if err != nil {
-		return swarm.WorktreeAnchor{}, err
-	}
-	return swarm.WorktreeAnchor{
-		BranchName:   a.BranchName,
-		BaseSHA:      a.BaseSHA,
-		HeadSHA:      a.HeadSHA,
-		Committed:    a.Committed,
-		HasChanges:   a.HasChanges,
-		ChangedFiles: a.ChangedFiles,
-		Stat:         a.Stat,
-		PatchSummary: a.PatchSummary,
-	}, nil
+	return m.CommitAnchor(ctx, handle, commitMessage)
 }
 
 func (w *worktreeManagerAdapter) VerifyAnchor(ctx context.Context, repoRoot string, handle swarm.WorktreeHandle, expectedSHA string) error {
 	m, err := w.managerFor(repoRoot)
 	if err != nil {
 		if handle.Shared && len(handle.VerifyPaths) > 0 {
-			return worktree.VerifySharedAnchor(ctx, fromSwarmHandle(handle), expectedSHA)
+			return worktree.VerifySharedAnchor(ctx, handle, expectedSHA)
 		}
 		if handle.Shared {
 			return nil
 		}
 		return err
 	}
-	return m.VerifyAnchor(ctx, fromSwarmHandle(handle), expectedSHA)
+	return m.VerifyAnchor(ctx, handle, expectedSHA)
 }
 
 func (w *worktreeManagerAdapter) Diff(ctx context.Context, repoRoot string, handle swarm.WorktreeHandle) (protocol.BranchDiff, error) {
@@ -325,7 +301,7 @@ func (w *worktreeManagerAdapter) Diff(ctx context.Context, repoRoot string, hand
 		}
 		return protocol.BranchDiff{}, err
 	}
-	return m.Diff(ctx, fromSwarmHandle(handle))
+	return m.Diff(ctx, handle)
 }
 
 func (w *worktreeManagerAdapter) Merge(ctx context.Context, repoRoot string, opts swarm.WorktreeMergeOptions) (swarm.WorktreeMergeResult, error) {
@@ -339,14 +315,7 @@ func (w *worktreeManagerAdapter) Merge(ctx context.Context, repoRoot string, opt
 		}
 		return swarm.WorktreeMergeResult{}, err
 	}
-	res, err := m.Merge(ctx, worktree.MergeOptions{
-		Handle:         fromSwarmHandle(opts.Handle),
-		ExpectedSHA:    opts.ExpectedSHA,
-		AllowLeadMerge: opts.AllowLeadMerge,
-		Actor:          opts.Actor,
-		CleanupAfter:   opts.CleanupAfter,
-		CommitMessage:  opts.CommitMessage,
-	})
+	res, err := m.Merge(ctx, opts)
 	// worktree.Manager.Merge returns BOTH a populated res.Conflict AND a
 	// typed error for all safe-pause states (unauthorized, sha_drift,
 	// dirty_worktree, merge_conflict). Preserve res.Conflict so Coordinator
@@ -354,16 +323,7 @@ func (w *worktreeManagerAdapter) Merge(ctx context.Context, repoRoot string, opt
 	if err != nil && res.Conflict == nil {
 		return swarm.WorktreeMergeResult{}, err
 	}
-	return swarm.WorktreeMergeResult{
-		Merged:          res.Merged,
-		BranchName:      res.BranchName,
-		MergedSHA:       res.MergedSHA,
-		FastForward:     res.FastForward,
-		CleanedUp:       res.CleanedUp,
-		Conflict:        res.Conflict,
-		ConflictedFiles: res.ConflictedFiles,
-		Message:         res.Message,
-	}, nil
+	return res, nil
 }
 
 func (w *worktreeManagerAdapter) Cleanup(ctx context.Context, repoRoot string, handle swarm.WorktreeHandle, confirmedMerged bool, explicitDiscard bool) error {
@@ -371,43 +331,10 @@ func (w *worktreeManagerAdapter) Cleanup(ctx context.Context, repoRoot string, h
 	if err != nil {
 		return nil
 	}
-	return m.Cleanup(ctx, fromSwarmHandle(handle), worktree.CleanupOptions{
+	return m.Cleanup(ctx, handle, worktree.CleanupOptions{
 		ConfirmedMerged: confirmedMerged,
 		ExplicitDiscard: explicitDiscard,
 	})
-}
-
-func toSwarmHandle(h worktree.Handle) swarm.WorktreeHandle {
-	return swarm.WorktreeHandle{
-		TaskID:          h.TaskID,
-		WorkerID:        h.WorkerID,
-		WorkerName:      h.WorkerName,
-		Mode:            h.Mode,
-		Shared:          h.Shared,
-		Path:            h.Path,
-		BranchName:      h.BranchName,
-		TaskRootGitKind: h.TaskRootGitKind,
-		TaskRootBranch:  h.TaskRootBranch,
-		BaseSHA:         h.BaseSHA,
-		HeadSHA:         h.HeadSHA,
-	}
-}
-
-func fromSwarmHandle(h swarm.WorktreeHandle) worktree.Handle {
-	return worktree.Handle{
-		VerifyPaths:     h.VerifyPaths,
-		TaskID:          h.TaskID,
-		WorkerID:        h.WorkerID,
-		WorkerName:      h.WorkerName,
-		Mode:            h.Mode,
-		Shared:          h.Shared,
-		Path:            h.Path,
-		BranchName:      h.BranchName,
-		TaskRootGitKind: h.TaskRootGitKind,
-		TaskRootBranch:  h.TaskRootBranch,
-		BaseSHA:         h.BaseSHA,
-		HeadSHA:         h.HeadSHA,
-	}
 }
 
 // DefaultWorkerMCPConfig builds the restricted worker MCP server configuration

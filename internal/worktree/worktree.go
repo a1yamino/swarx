@@ -106,6 +106,7 @@ type Handle struct {
 	WorkerName      string                   `json:"worker_name"`
 	Mode            protocol.WorktreeMode    `json:"mode"`
 	Shared          bool                     `json:"shared"`
+	FallbackReason  protocol.WorktreeReason  `json:"fallback_reason,omitempty"`
 	Path            string                   `json:"path"`
 	BranchName      string                   `json:"branch_name,omitempty"`
 	TaskRootGitKind protocol.TaskRootGitKind `json:"task_root_git_kind,omitempty"`

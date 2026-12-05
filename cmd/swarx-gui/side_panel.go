@@ -496,13 +496,13 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, triage tri
 							})
 						})
 						if allowBtn.Clicked() {
-							w.approvePermissionOnce(taskID, pr)
+							w.decidePermission(taskID, pr, allowOnce)
 						}
 						if !pr.NonDelegable && curMode != protocol.ApprovalAlwaysAllow {
 							alwaysBtn := swarxSecondaryButton(pc.Key("allow-always"), p, "允许并持续同意", permBusy).
 								Label("允许并持续同意 " + pr.ID)
 							if alwaysBtn.Clicked() {
-								w.approvePermissionAndAlwaysAllow(taskID, pr)
+								w.decidePermission(taskID, pr, allowContinuously)
 							}
 						}
 						denyBtn := swarxSecondaryButton(pc.Key("deny"), p, "", permBusy).
@@ -514,7 +514,7 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, triage tri
 							})
 						})
 						if denyBtn.Clicked() {
-							w.denyPermission(taskID, pr)
+							w.decidePermission(taskID, pr, denyRequest)
 						}
 					})
 				})
@@ -674,36 +674,31 @@ func (w *Workbench) renderTriageSection(c *ui.Context, taskID string, triage tri
 	})
 }
 
-func (w *Workbench) approvePermissionOnce(taskID string, pr protocol.PermissionRequest) {
-	if w.review.permsPending == nil {
-		w.review.permsPending = make(map[string]bool)
-	}
-	if w.review.permsPending[pr.ID] {
-		return
-	}
-	w.review.permsPending[pr.ID] = true
-	w.removePendingPermissionLocal(taskID, pr.ID)
-	w.runAction(func(ctx context.Context) {
-		_, err := w.client.ApprovePermission(ctx, taskID, pr.ID, protocol.ApprovePermissionRequest{
-			Decision:  protocol.DecisionAllow,
-			DecidedBy: protocol.DecidedByUser,
-			Reason:    "approved once in desktop workbench",
-		})
-		w.postUI(func() {
-			delete(w.review.permsPending, pr.ID)
-		})
-		if err != nil {
-			w.setNotice(fmt.Sprintf("放行权限失败: %v", err))
-			_ = w.RefreshTask(ctx, taskID)
+type permissionAction uint8
+
+const (
+	allowOnce permissionAction = iota
+	allowContinuously
+	denyRequest
+)
+
+func (w *Workbench) decidePermission(taskID string, pr protocol.PermissionRequest, action permissionAction) {
+	req := protocol.ApprovePermissionRequest{DecidedBy: protocol.DecidedByUser}
+	var success, failure string
+	switch action {
+	case allowOnce:
+		req.Decision, req.Reason = protocol.DecisionAllow, "approved once in desktop workbench"
+		success, failure = "已允许一次: %s", "放行权限失败: %v"
+	case allowContinuously:
+		if pr.NonDelegable {
 			return
 		}
-		w.setNotice(fmt.Sprintf("已允许一次: %s", pr.ToolName))
-		_ = w.RefreshTask(ctx, taskID)
-	})
-}
-
-func (w *Workbench) approvePermissionAndAlwaysAllow(taskID string, pr protocol.PermissionRequest) {
-	if pr.NonDelegable {
+		req.Decision, req.Reason = protocol.DecisionAllow, "approved and switched to always_allow in desktop workbench"
+		success, failure = "已允许 %s 并开启本次协作持续同意", "放行权限失败: %v"
+	case denyRequest:
+		req.Decision, req.Reason = protocol.DecisionDeny, "rejected in desktop workbench"
+		success, failure = "已拒绝: %s", "拒绝权限失败: %v"
+	default:
 		return
 	}
 	if w.review.permsPending == nil {
@@ -715,59 +710,19 @@ func (w *Workbench) approvePermissionAndAlwaysAllow(taskID string, pr protocol.P
 	w.review.permsPending[pr.ID] = true
 	w.removePendingPermissionLocal(taskID, pr.ID)
 	w.runAction(func(ctx context.Context) {
-		_, err := w.client.ApprovePermission(ctx, taskID, pr.ID, protocol.ApprovePermissionRequest{
-			Decision:  protocol.DecisionAllow,
-			DecidedBy: protocol.DecidedByUser,
-			Reason:    "approved and switched to always_allow in desktop workbench",
-		})
-		if err != nil {
-			w.postUI(func() {
-				delete(w.review.permsPending, pr.ID)
+		message := fmt.Sprintf(success, pr.ToolName)
+		if _, err := w.client.ApprovePermission(ctx, taskID, pr.ID, req); err != nil {
+			message = fmt.Sprintf(failure, err)
+		} else if action == allowContinuously {
+			_, err := w.client.SetApprovalMode(ctx, taskID, protocol.SetApprovalModeRequest{
+				Mode: protocol.ApprovalAlwaysAllow, UpdatedBy: protocol.MemberUser,
 			})
-			w.setNotice(fmt.Sprintf("放行权限失败: %v", err))
-			_ = w.RefreshTask(ctx, taskID)
-			return
+			if err != nil {
+				message = fmt.Sprintf("已允许 %s，但开启持续同意失败: %v", pr.ToolName, err)
+			}
 		}
-		_, modeErr := w.client.SetApprovalMode(ctx, taskID, protocol.SetApprovalModeRequest{
-			Mode:      protocol.ApprovalAlwaysAllow,
-			UpdatedBy: protocol.MemberUser,
-		})
-		w.postUI(func() {
-			delete(w.review.permsPending, pr.ID)
-		})
-		if modeErr != nil {
-			w.setNotice(fmt.Sprintf("已允许 %s，但开启持续同意失败: %v", pr.ToolName, modeErr))
-		} else {
-			w.setNotice(fmt.Sprintf("已允许 %s 并开启本次协作持续同意", pr.ToolName))
-		}
-		_ = w.RefreshTask(ctx, taskID)
-	})
-}
-
-func (w *Workbench) denyPermission(taskID string, pr protocol.PermissionRequest) {
-	if w.review.permsPending == nil {
-		w.review.permsPending = make(map[string]bool)
-	}
-	if w.review.permsPending[pr.ID] {
-		return
-	}
-	w.review.permsPending[pr.ID] = true
-	w.removePendingPermissionLocal(taskID, pr.ID)
-	w.runAction(func(ctx context.Context) {
-		_, err := w.client.ApprovePermission(ctx, taskID, pr.ID, protocol.ApprovePermissionRequest{
-			Decision:  protocol.DecisionDeny,
-			DecidedBy: protocol.DecidedByUser,
-			Reason:    "rejected in desktop workbench",
-		})
-		w.postUI(func() {
-			delete(w.review.permsPending, pr.ID)
-		})
-		if err != nil {
-			w.setNotice(fmt.Sprintf("拒绝权限失败: %v", err))
-			_ = w.RefreshTask(ctx, taskID)
-			return
-		}
-		w.setNotice(fmt.Sprintf("已拒绝: %s", pr.ToolName))
+		w.postUI(func() { delete(w.review.permsPending, pr.ID) })
+		w.setNotice(message)
 		_ = w.RefreshTask(ctx, taskID)
 	})
 }
@@ -949,19 +904,6 @@ func (w *Workbench) workerRuntimeState(wk protocol.Worker) *protocol.WorkerRunti
 		}
 	}
 	return nil
-}
-
-func memberStatusColor(t *ui.Theme, status protocol.WorkerStatus) ui.Color {
-	switch status {
-	case protocol.WorkerWaitingPermission, protocol.WorkerWaitingClarification:
-		return t.Warning
-	case protocol.WorkerFailed, protocol.WorkerQuotaExhausted:
-		return t.Danger
-	case protocol.WorkerRunning, protocol.WorkerStarting:
-		return t.Success
-	default:
-		return t.TextMuted
-	}
 }
 
 func memberStatusPillColors(t *ui.Theme, p swarxPalette, status protocol.WorkerStatus) (ui.Color, ui.Color) {
