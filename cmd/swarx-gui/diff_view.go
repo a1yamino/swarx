@@ -582,7 +582,7 @@ func renderUnifiedDiffLines(c *ui.Context, p swarxPalette, t *ui.Theme, lines []
 			switch ln.Kind {
 			case diffLineHunk:
 				row.Background(p.SurfaceSubtle)
-				fg = p.GraphActive
+				fg = t.Accent
 			case diffLineAdded:
 				row.Background(p.DiffAddedBg).BorderWidth(0, 0, 0, 2).BorderColor(p.AddedColor)
 				fg = p.AddedColor

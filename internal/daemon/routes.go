@@ -233,7 +233,15 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		writeJSON(w, http.StatusOK, protocol.ListTasksResponse{Tasks: tasks, Workspaces: workspaces})
+		bindings, err := s.store.ListTaskSessionBindings(r.Context())
+		if err != nil {
+			return err
+		}
+		writeJSON(w, http.StatusOK, protocol.ListTasksResponse{
+			Tasks:           tasks,
+			Workspaces:      workspaces,
+			SessionBindings: bindings,
+		})
 		return nil
 	}
 	resp, err := s.coord.ListTasks(r.Context(), wsID, wsPath, status)
@@ -263,6 +271,7 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) error 
 	}
 	s.bindTaskToCallerTab(r.Context(), r, req.TabID, resp.Task.ID)
 	s.maybeBindManagedSession(r, resp.Task.ID)
+	s.maybeBindExternalLeadSession(r.Context(), req.LeadSource, resp.Task.ID)
 	writeJSON(w, http.StatusCreated, resp)
 	return nil
 }

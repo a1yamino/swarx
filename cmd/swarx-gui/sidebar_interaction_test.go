@@ -62,6 +62,14 @@ func TestPureAgentTabRailAttachmentAndDecoupledSwarmSwitcher(t *testing.T) {
 	daemon.snapshots["task_hist_1"] = protocol.TaskSnapshot{
 		Task:      daemon.tasks[0],
 		Workspace: protocol.Workspace{ID: "ws_1", RootPath: wsDir},
+		SessionBinding: &protocol.SessionBinding{
+			TaskID:            "task_hist_1",
+			Provider:          protocol.AgentCodex,
+			ExternalSessionID: "codex-alpha-session",
+			Cwd:               wsDir,
+			ResumeArgv:        []string{"codex", "resume", "codex-alpha-session"},
+			UpdatedAt:         now,
+		},
 	}
 	daemon.snapshots["task_hist_2"] = protocol.TaskSnapshot{
 		Task:      daemon.tasks[1],
@@ -97,23 +105,32 @@ func TestPureAgentTabRailAttachmentAndDecoupledSwarmSwitcher(t *testing.T) {
 	})
 	origSession := wb.uiSessionID
 
-	// Expanding the right Swarm inspector on an unbound tab displays the project switcher.
-	clickUI(t, tt, "协作")
-	waitUI(t, tt, "decoupled swarm switcher rendered", func() bool {
-		return wb.shouldShowInspector() && tt.HasText("项目协作切换") && tt.HasText("历史协作 Beta")
-	})
+	// Unbound terminals do not expose unrelated project tasks in the sidebar or top bar.
+	if tt.HasText("历史协作 Alpha") || tt.HasText("历史协作 Beta") {
+		t.Fatalf("external tasks must not appear in the left sidebar: %q", tt.Texts())
+	}
+	if _, hasCollab := tt.Access("协作"); hasCollab {
+		t.Fatal("unbound terminal must not expose collaboration toggle")
+	}
 
-	// Switch inspector to Alpha while keeping the pure AgentTab PTY uninterrupted.
-	clickUI(t, tt, "查看协作 历史协作 Alpha")
+	// Once the foreground agent session matches task_hist_1, the right sidebar can expand to view it while keeping the PTY live.
+	daemon.mu.Lock()
+	daemon.agentTabs[0].ExternalSessionID = "codex-alpha-session"
+	daemon.mu.Unlock()
+	refreshWorkbenchUI(t, context.Background(), wb)
+	waitUI(t, tt, "session-linked terminal resolves task_hist_1", func() bool {
+		_, hasCollab := tt.Access("协作")
+		return wb.uiTaskID == "task_hist_1" && wb.uiActiveTabID == "tab_pure" && wb.uiSessionID == origSession && hasCollab
+	})
+	clickUI(t, tt, "协作")
 	waitUI(t, tt, "inspector displays Alpha while active tab and PTY stay unchanged", func() bool {
-		return wb.uiTaskID == "task_hist_1" &&
+		return wb.shouldShowInspector() &&
+			tt.HasText("Alpha 协作结论") &&
+			wb.uiTaskID == "task_hist_1" &&
 			wb.uiActiveTabID == "tab_pure" &&
 			wb.uiSessionID == origSession &&
 			wb.uiTerm != nil
 	})
-	if _, ok := tt.AccessByRole(ui.RoleButton, "终端操作"); ok {
-		t.Fatal("opening a project's Swarm inspector should not expose task terminal actions on an unbound tab")
-	}
 }
 
 func TestCreatingConversationFromStandaloneTabKeepsExactSelection(t *testing.T) {
@@ -222,6 +239,13 @@ func TestWorktreeProjectRailActions(t *testing.T) {
 	linked := createTask(worktreePath, "Linked shell task")
 	archived := createTask(secondPath, "Archived linked task")
 	testutil.NoError(t, cli.SetTaskArchived(ctx, archived.ID, true))
+	_, err = cli.BindTaskSession(ctx, archived.ID, protocol.BindSessionRequest{
+		Provider:          "shell",
+		ExternalSessionID: "archived-sess-1",
+		Cwd:               secondPath,
+		ResumeArgv:        []string{"/bin/sh"},
+	})
+	testutil.NoError(t, err)
 	tab, err := cli.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{
 		WorkspacePath: secondPath, Cwd: secondPath, Title: "Linked session tab", Provider: "shell", ResumeArgv: []string{"/bin/sh"},
 	})
@@ -246,20 +270,9 @@ func TestWorktreeProjectRailActions(t *testing.T) {
 		_, ok := tester.AccessByRole(ui.RoleButton, label)
 		return ok
 	}
-	waitUI(t, tester, "canonical project header with worktree rows", func() bool {
-		return visible("折叠项目 "+mainPath) && visible(linked.Title) && visible(tab.Title) && visible(other.Title) &&
-			!visible("折叠项目 "+worktreePath) && !visible("折叠项目 "+secondPath)
-	})
-	clickUI(t, tester, "折叠项目 "+mainPath)
-	waitUI(t, tester, "all linked rows hidden by the project header", func() bool {
-		return visible("展开项目 "+mainPath) && !visible(linked.Title) && !visible(tab.Title) && visible(other.Title)
-	})
-	tester.Key(ui.Cmd, ui.Key1)
-	waitUI(t, tester, "number shortcut skips the folded project", func() bool { return wb.uiTaskID == other.ID })
-	tester.Key(ui.Cmd, ui.KeyK)
-	clickUI(t, tester, "执行 "+archived.Title)
-	waitUI(t, tester, "command palette reveals the archived row in its project", func() bool {
-		return wb.uiTaskID == archived.ID && visible("折叠项目 "+mainPath) && visible(archived.Title)
+	waitUI(t, tester, "only workbench terminal tabs appear in left rail (not external tasks)", func() bool {
+		return visible(tab.Title) && !visible(linked.Title) && !visible(other.Title) && !visible(archived.Title) &&
+			tester.HasText("Idle") && !tester.HasText("折叠项目")
 	})
 
 	checkTerminalDir := func(want string) {
@@ -272,68 +285,35 @@ func TestWorktreeProjectRailActions(t *testing.T) {
 		}
 		testutil.NoError(t, cli.DeletePTYSession(ctx, session.ID))
 	}
-	clickUI(t, tester, linked.Title)
-	waitUI(t, tester, "worktree conversation selected", func() bool { return wb.uiTaskID == linked.ID })
-	clickUI(t, tester, "打开终端")
-	checkTerminalDir(worktreePath)
-	clickUI(t, tester, tab.Title)
-	waitUI(t, tester, "worktree tab selected", func() bool { return wb.uiActiveTabID == tab.ID })
-	clickUI(t, tester, "恢复会话")
+
+	// Cmd+K finds the historical task and opens a new terminal resuming its recorded session.
+	tester.Key(ui.Cmd, ui.KeyK)
+	waitUI(t, tester, "command palette lists historical task", func() bool { return wb.cmdPalette.open && tester.HasText(archived.Title) })
+	clickUI(t, tester, "执行 "+archived.Title)
+	waitUI(t, tester, "historical task opened a terminal and linked its task data", func() bool {
+		return wb.uiTaskID == archived.ID && wb.uiActiveTabID != "" && wb.uiActiveTabID != tab.ID && visible(archived.Title)
+	})
+	archivedTabID := wb.uiActiveTabID
 	checkTerminalDir(secondPath)
+
+	// Selecting the same historical task again in Cmd+K switches straight to the existing terminal without creating a duplicate.
+	clickUI(t, tester, tab.Title)
+	waitUI(t, tester, "switched away to tab", func() bool { return wb.uiActiveTabID == tab.ID })
+	tester.Key(ui.Cmd, ui.KeyK)
+	waitUI(t, tester, "palette shows already-open badge", func() bool { return wb.cmdPalette.open && tester.HasText("已打开") })
+	clickUI(t, tester, "执行 "+archived.Title)
+	waitUI(t, tester, "switched directly to existing terminal", func() bool { return wb.uiActiveTabID == archivedTabID })
+
 	tester.Key(ui.Cmd, ui.KeyK)
 	clickUI(t, tester, "执行 Historical worktree tab")
 	waitUI(t, tester, "history creates a tab in a previously unregistered checkout", func() bool {
-		return visible("Historical worktree tab") && wb.uiActiveTabID != "" && wb.uiActiveTabID != tab.ID
+		return visible("Historical worktree tab") && wb.uiActiveTabID != "" && wb.uiActiveTabID != tab.ID && wb.uiActiveTabID != archivedTabID
 	})
 	checkTerminalDir(historyPath)
 
-	clickUI(t, tester, "在项目新建终端 "+mainPath)
-	waitUI(t, tester, "project plus selects a new standalone shell in the main checkout", func() bool {
-		active := wb.activeAgentTab()
-		return wb.page == pageWorkbench && wb.uiTaskID == "" && active != nil && active.Title == "Shell" && active.Cwd == mainPath
-	})
-	checkTerminalDir(mainPath)
-	clickUI(t, tester, "折叠项目 "+mainPath)
-	waitUI(t, tester, "new tab is already part of the existing group", func() bool {
-		return visible("展开项目 "+mainPath) && !visible("Shell") && !visible(tab.Title) && !visible("Historical worktree tab") && visible(other.Title)
-	})
-	unrelatedTab, err := cli.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{
-		WorkspacePath: otherPath, Cwd: otherPath, Title: "Unrelated tab", Provider: "shell",
-	})
-	testutil.NoError(t, err)
-	observer := loadTestWorkbench(t, ctx, cli, otherPath, "/bin/sh")
-	observerUI := ui.NewTester(observer.View, 1380, 800)
-	testutil.NoError(t, observerUI.Click(tab.Title))
-	waitUI(t, observerUI, "observer selected a linked tab before project deletion", func() bool {
-		return observer.uiActiveTabID == tab.ID && observerUI.HasText(unrelatedTab.Title)
-	})
-	eventCtx, cancelEvents := context.WithCancel(ctx)
-	t.Cleanup(cancelEvents)
-	stream, err := cli.SubscribeEvents(eventCtx, client.SubscribeOptions{})
-	testutil.NoError(t, err)
-	go func() {
-		for ev := range stream.Events() {
-			observer.HandleStreamEvent(eventCtx, ev)
-		}
-	}()
-	testutil.NoError(t, tester.RightClick("展开项目 "+mainPath))
-	testutil.NoError(t, tester.ChooseMenuItem("删除项目"))
-	waitUI(t, tester, "group-wide deletion confirmation", func() bool {
-		return visible("删除项目") && strings.Contains(wb.confirmDialog.message, "关联工作树")
-	})
-	clickUI(t, tester, "删除项目")
-	waitUI(t, tester, "deleted project's tasks, workspaces and tabs removed without SSE", func() bool {
-		return !visible("展开项目 "+mainPath) && !visible("折叠项目 "+mainPath) && len(wb.uiWorkspaces) == 1 &&
-			len(wb.uiAgentTabs) == 0 && len(wb.uiTasks) == 1 && wb.uiTaskID == other.ID && visible(other.Title)
-	})
-	waitUI(t, observerUI, "observer removes deleted tabs and preserves unrelated tabs after SSE", func() bool {
-		_, groupVisible := observerUI.AccessByRole(ui.RoleButton, "折叠项目 "+mainPath)
-		return !groupVisible && len(observer.uiAgentTabs) == 1 && observer.uiAgentTabs[0].ID == unrelatedTab.ID &&
-			observer.uiActiveTabID == "" && observer.uiTaskID == other.ID && !observerUI.HasText(tab.Title) && observerUI.HasText(unrelatedTab.Title)
-	})
 	for _, path := range []string{mainPath, worktreePath, secondPath, historyPath, otherPath} {
 		if _, err := os.Stat(path); err != nil {
-			t.Fatalf("checkout %q after deleting desktop records: %v", path, err)
+			t.Fatalf("checkout %q after workbench operations: %v", path, err)
 		}
 	}
 }

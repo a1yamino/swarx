@@ -88,7 +88,6 @@ func (w *Workbench) renderProjectPanel(c *ui.Context, p swarxPalette) {
 	state := w.projectDiff
 	ui.Column(c.Key("project-panel")).Fill().Background(p.InspectorBg).Children(func() {
 		if w.sideTab == sideTabFiles {
-			w.renderWorkspaceSwarmSwitcher(c, p)
 			w.renderFileBrowser(c, p)
 			return
 		}
@@ -109,7 +108,6 @@ func (w *Workbench) renderProjectPanel(c *ui.Context, p swarxPalette) {
 				w.requestRedraw()
 			}
 		}).BorderWidth(0, 0, 1, 0).BorderColor(p.Hairline)
-		w.renderWorkspaceSwarmSwitcher(c, p)
 		switch {
 		case state == nil:
 			swarxEmptyState(c, p, iconFolder, "未选择项目", "选择一个项目目录，或打开该项目的终端。", nil)

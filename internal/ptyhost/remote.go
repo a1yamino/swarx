@@ -293,6 +293,10 @@ func (r *Remote) SetSessionTask(ctx context.Context, id, taskID string) error {
 	return r.command(ctx, "task", holderCommand{ID: id, TaskID: taskID}, nil)
 }
 
+func (r *Remote) SetForegroundSession(ctx context.Context, id, provider, sessionID string) error {
+	return r.command(ctx, "foreground-session", holderCommand{ID: id, Provider: provider, ExternalID: sessionID}, nil)
+}
+
 func (r *Remote) SkipsPermissions(ctx context.Context, id, taskID string) (bool, error) {
 	return commandResult[bool](r, ctx, "skips-permissions", holderCommand{ID: id, TaskID: taskID})
 }

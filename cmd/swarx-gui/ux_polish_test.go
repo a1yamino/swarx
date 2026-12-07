@@ -316,16 +316,18 @@ func TestTaskRenameAndContextMenu(t *testing.T) {
 		return tt.HasText("修复 CSV 导出")
 	})
 
-	// Open ContextMenu on rail task header -> verify copy command works without blocking UI.
+	// Open ContextMenu on terminal row -> verify terminal attach command copies without blocking UI.
 	rightClickUI(t, tt, "修复 CSV 导出")
 	chooseMenuItemUI(t, tt, "复制终端连接命令")
-	if len(copied) != 1 || copied[0] != "swarx attach --task task_csv" {
+	if len(copied) != 1 || copied[0] != "swarx term attach tab_csv" {
 		t.Fatalf("unexpected copied attach command: %v", copied)
 	}
 
-	// Open rename modal from context menu and submit new title via PATCH /v1/tasks/{id}.
-	rightClickUI(t, tt, "修复 CSV 导出")
-	chooseMenuItemUI(t, tt, "重命名对话")
+	// Open rename modal from command palette and submit new title via PATCH /v1/tasks/{id}.
+	tt.Key(ui.Cmd, ui.KeyK)
+	waitUI(t, tt, "palette open", func() bool { return wb.cmdPalette.open })
+	tt.Type("重命名当前对话")
+	tt.Key(0, ui.KeyEnter)
 	waitUI(t, tt, "rename modal open", func() bool {
 		return tt.HasText("保存名称") && tt.HasText("对话名称")
 	})
@@ -338,7 +340,6 @@ func TestTaskRenameAndContextMenu(t *testing.T) {
 		daemon.mu.Unlock()
 		return snapTitle == "新版 CSV 转义修复" &&
 			wb.uiSnap != nil && wb.uiSnap.Task.Title == "新版 CSV 转义修复" &&
-			tt.HasText("新版 CSV 转义修复") &&
 			!wb.renameDialog.open
 	})
 }
@@ -381,7 +382,7 @@ func TestNotificationClickRoutingAndRailCacheAndTerminalPool(t *testing.T) {
 
 	wb.mu.Lock()
 	poolLen := len(wb.store.termPool)
-	benchStillCached := wb.store.termPool["task_bench"] != nil && wb.store.termPool["task_bench"].term == benchTerm
+	benchStillCached := wb.store.termPool["tab:tab_bench"] != nil && wb.store.termPool["tab:tab_bench"].term == benchTerm
 	wb.mu.Unlock()
 	if poolLen != 2 || !benchStillCached {
 		t.Fatalf("expected 2 cached terminals in LRU pool with bench cached, got len=%d bench=%v", poolLen, benchStillCached)

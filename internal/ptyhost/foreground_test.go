@@ -5,6 +5,7 @@ package ptyhost
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -233,4 +234,42 @@ func TestShellForegroundCodexActivity(t *testing.T) {
 	waitProvider("shell", protocol.AgentTabIdle)
 	report(protocol.AgentCodex, "shell", protocol.AgentTabIdle, false)
 	writeInput(t, shell, "kill \"$bg\"\n")
+}
+
+func TestSetForegroundSessionUpdatesAgentNotShell(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("foreground process detection uses macOS proc_pidinfo")
+	}
+	dir := t.TempDir()
+	codex := filepath.Join(dir, "codex")
+	testutil.NoError(t, os.WriteFile(codex, []byte("#!/bin/sh\nexec /bin/sleep 6\n"), 0o755))
+
+	mgr := NewManager()
+	defer mgr.Shutdown()
+
+	// Directly launched resumed agent starts with launch-argv session A, then hook updates to B.
+	agent, err := mgr.Start(StartOptions{
+		ID: "agent-direct", Command: codex, Args: []string{"resume", "sess-a"}, Cwd: dir, DisableMirror: true,
+	})
+	testutil.NoError(t, err)
+	defer func() { _ = agent.Close() }()
+	if got := agent.Metadata().Activity.ForegroundSessionID; got != "sess-a" {
+		t.Fatalf("initial ForegroundSessionID = %q, want sess-a", got)
+	}
+	agent.SetForegroundSession(protocol.AgentCodex, "sess-b")
+	if got := agent.Metadata().Activity.ForegroundSessionID; got != "sess-b" {
+		t.Fatalf("after hook ForegroundSessionID = %q, want sess-b", got)
+	}
+
+	// Shell in foreground must ignore agent session updates so stale hooks cannot spoof foreground provider.
+	shell, err := mgr.Start(StartOptions{
+		ID: "shell-fg", Command: "/bin/sh", Args: []string{"-i"}, Cwd: dir, DisableMirror: true,
+	})
+	testutil.NoError(t, err)
+	defer func() { _ = shell.Close() }()
+	shell.SetForegroundSession(protocol.AgentCodex, "stale-sess")
+	meta := shell.Metadata()
+	if meta.Activity == nil || meta.Activity.ForegroundProvider != "shell" || meta.Activity.ForegroundSessionID != "" {
+		t.Fatalf("shell foreground spoofed by hook: %+v", meta.Activity)
+	}
 }

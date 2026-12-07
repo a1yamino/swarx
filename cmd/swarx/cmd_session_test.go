@@ -686,3 +686,24 @@ func TestAGYResumeRetainsExplicitPermissionFlag(t *testing.T) {
 		})
 	}
 }
+
+func TestForegroundSessionSourceReadsOfficialClaudeEnvVar(t *testing.T) {
+	t.Setenv("SWARX_LEAD_SOURCE", "")
+	t.Setenv("SWARX_PTY_SESSION_ID", "")
+	t.Setenv("CODEX_THREAD_ID", "")
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
+	t.Setenv("ANTIGRAVITY_SOURCE_METADATA", "")
+	t.Setenv("AGY_CONVERSATION_ID", "")
+	t.Setenv("CLAUDE_SESSION_ID", "")
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "claude-official-42")
+
+	if got := foregroundSessionSource(); got != "claude:claude-official-42" {
+		t.Fatalf("foregroundSessionSource() = %q, want %q", got, "claude:claude-official-42")
+	}
+
+	// Official CLAUDE_CODE_SESSION_ID takes precedence over legacy CLAUDE_SESSION_ID.
+	t.Setenv("CLAUDE_SESSION_ID", "claude-legacy-1")
+	if got := foregroundSessionSource(); got != "claude:claude-official-42" {
+		t.Fatalf("precedence foregroundSessionSource() = %q, want %q", got, "claude:claude-official-42")
+	}
+}

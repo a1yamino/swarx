@@ -469,6 +469,22 @@ func formatRelativeAge(ts, now time.Time) string {
 }
 
 func (w *Workbench) launchNativeHistoryEntry(entry nativeSessionEntry) {
+	// If this native session is already open in a workbench terminal, switch
+	// directly to it rather than launching a duplicate resume process.
+	w.mu.Lock()
+	existing := w.store.openTabForTaskOrSessionLocked("", &protocol.SessionBinding{
+		Provider:          entry.Source,
+		ExternalSessionID: entry.SessionID,
+	})
+	linkedTaskID := w.store.taskIDForSessionLocked(entry.Source, entry.SessionID)
+	w.mu.Unlock()
+	if existing != nil {
+		w.selectTab(existing.ID)
+		w.focusTerminal = true
+		w.closePage()
+		return
+	}
+
 	ws := strings.TrimSpace(entry.WorkspacePath)
 	if ws == "" {
 		ws = w.activeWorkspacePath()
@@ -493,6 +509,7 @@ func (w *Workbench) launchNativeHistoryEntry(entry nativeSessionEntry) {
 		Cwd:               ws,
 		ExternalSessionID: entry.SessionID,
 		ResumeArgv:        argv,
+		ActiveTaskID:      linkedTaskID,
 	}
 	w.runAction(func(ctx context.Context) {
 		tab, err := w.createAndOpenAgentTab(ctx, req, argv)
@@ -502,12 +519,15 @@ func (w *Workbench) launchNativeHistoryEntry(entry nativeSessionEntry) {
 			})
 			return
 		}
+		if tab.ActiveTaskID != "" {
+			_ = w.RefreshTask(ctx, tab.ActiveTaskID)
+		}
 		w.postUI(func() {
 			w.selectedWorkspace = ws
 			w.focusedWorkerID = ""
 			w.closePage()
 			if err != nil {
-				w.setNotice(fmt.Sprintf("已创建标签，%v", err))
+				w.setNotice(fmt.Sprintf("已创建终端，%v", err))
 			} else {
 				w.setNotice("已从原生历史载入：" + title)
 			}

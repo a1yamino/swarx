@@ -36,6 +36,8 @@ func (s *Store) CreateAgentTab(ctx context.Context, tab protocol.AgentTab) (prot
 	}
 	tab.Provider = strings.TrimSpace(tab.Provider)
 	tab.Cwd = strings.TrimSpace(tab.Cwd)
+	tab.ExternalSessionID = strings.TrimSpace(tab.ExternalSessionID)
+	tab.ActiveTaskID = strings.TrimSpace(tab.ActiveTaskID)
 	now := time.Now().UTC()
 	if tab.CreatedAt.IsZero() {
 		tab.CreatedAt = now
@@ -43,14 +45,22 @@ func (s *Store) CreateAgentTab(ctx context.Context, tab protocol.AgentTab) (prot
 	if tab.UpdatedAt.IsZero() {
 		tab.UpdatedAt = tab.CreatedAt
 	}
-	err := s.execWrite(ctx, `
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		if tab.ActiveTaskID == "" && tab.ExternalSessionID != "" {
+			if foundTaskID, err := findTaskIDBySession(ctx, conn, tab.Provider, tab.ExternalSessionID); err == nil && foundTaskID != "" {
+				tab.ActiveTaskID = foundTaskID
+			}
+		}
+		_, err := conn.ExecContext(ctx, `
 INSERT INTO agent_tabs(
 	id, workspace_id, title, provider, cwd, pty_session_id,
 	external_session_id, resume_argv_json, active_task_id, pinned, archived, created_at, updated_at
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		tab.ID, tab.WorkspaceID, tab.Title, tab.Provider, tab.Cwd, tab.PTYSessionID,
-		tab.ExternalSessionID, encodeStringSlice(tab.ResumeArgv), nullIfEmpty(strings.TrimSpace(tab.ActiveTaskID)),
-		tab.Pinned, tab.Archived, formatTime(tab.CreatedAt), formatTime(tab.UpdatedAt))
+			tab.ID, tab.WorkspaceID, tab.Title, tab.Provider, tab.Cwd, tab.PTYSessionID,
+			tab.ExternalSessionID, encodeStringSlice(tab.ResumeArgv), nullIfEmpty(tab.ActiveTaskID),
+			tab.Pinned, tab.Archived, formatTime(tab.CreatedAt), formatTime(tab.UpdatedAt))
+		return err
+	})
 	if err != nil {
 		if isSQLiteConstraint(err) {
 			return protocol.AgentTab{}, protocol.WrapError(protocol.ErrInvalidArgument, "create agent tab constraint failed", err)
@@ -143,10 +153,18 @@ func (s *Store) SetStartedTabPTY(ctx context.Context, tabID string, meta protoco
 		}
 		var proof string
 		argv := meta.NativeResumeArgv
-		if id := protocol.NativeResumeID(argv); id != "" && id == tab.ExternalSessionID && slices.Equal(tab.ResumeArgv, argv) {
+		resumeID := protocol.NativeResumeID(argv)
+		if resumeID != "" && resumeID == tab.ExternalSessionID && slices.Equal(tab.ResumeArgv, argv) {
 			proof = meta.ID
 		}
-		_, err = conn.ExecContext(ctx, `UPDATE agent_tabs SET pty_session_id=?, recovery_pty_id=?, recovery_task_id='',updated_at=? WHERE id=?`, meta.ID, proof, formatTime(time.Now().UTC()), tabID)
+		activeTask := tab.ActiveTaskID
+		if activeTask == "" && resumeID != "" {
+			if foundTaskID, err := findTaskIDBySession(ctx, conn, tab.Provider, resumeID); err == nil && foundTaskID != "" {
+				activeTask = foundTaskID
+			}
+		}
+		_, err = conn.ExecContext(ctx, `UPDATE agent_tabs SET pty_session_id=?, active_task_id=?, recovery_pty_id=?, recovery_task_id='',updated_at=? WHERE id=?`,
+			meta.ID, nullIfEmpty(activeTask), proof, formatTime(time.Now().UTC()), tabID)
 		return err
 	})
 	if err != nil {
@@ -258,7 +276,25 @@ func (s *Store) UpdateAgentTabSession(ctx context.Context, tabID string, req pro
 		}
 
 		nextTaskID := existingTaskID
-		if sameInstance && existingExt != "" && changedID && existingTaskID.Valid {
+		if nextExt != "" {
+			keepExisting := false
+			if existingTaskID.Valid && existingTaskID.String != "" {
+				if matched, err := taskMatchesSession(ctx, conn, existingTaskID.String, nextProv, nextExt); err == nil && matched {
+					keepExisting = true
+				}
+			}
+			if !keepExisting {
+				if foundTaskID, err := findTaskIDBySession(ctx, conn, nextProv, nextExt); err == nil && foundTaskID != "" {
+					if !existingTaskID.Valid || existingTaskID.String != foundTaskID {
+						nextTaskID = sql.NullString{String: foundTaskID, Valid: true}
+						unbound = true
+					}
+				} else if sameInstance && existingExt != "" && changedID && existingTaskID.Valid {
+					nextTaskID = sql.NullString{}
+					unbound = true
+				}
+			}
+		} else if sameInstance && existingExt != "" && changedID && existingTaskID.Valid {
 			nextTaskID = sql.NullString{}
 			unbound = true
 		}

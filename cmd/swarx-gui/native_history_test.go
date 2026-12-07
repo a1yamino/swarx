@@ -153,6 +153,7 @@ func TestCmdPaletteCrossAgentNativeHistoryReadOnly(t *testing.T) {
 	// Verify launching a native history entry creates an AgentTab + PTY without creating a fake Task.
 	daemon.mu.Lock()
 	daemon.tasks = nil
+	daemon.agentTabs = nil
 	daemon.snapshots = make(map[string]protocol.TaskSnapshot)
 	daemon.mu.Unlock()
 	refreshWorkbenchUI(t, ctx, wb)

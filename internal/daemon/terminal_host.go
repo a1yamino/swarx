@@ -22,6 +22,7 @@ type terminalHost interface {
 	EndSession(context.Context, string) error
 	IdleShell(context.Context, string) (bool, error)
 	SetSessionTask(context.Context, string, string) error
+	SetForegroundSession(context.Context, string, string, string) error
 	SkipsPermissions(context.Context, string, string) (bool, error)
 	ObserveManagedBinding(context.Context, string, string, protocol.ManagedSession, func(protocol.SessionBinding) (bool, error)) error
 }
@@ -53,6 +54,14 @@ func (h embeddedTerminals) IdleShell(ctx context.Context, id string) (bool, erro
 func (h embeddedTerminals) SetSessionTask(_ context.Context, id, taskID string) error {
 	if session, ok := h.Get(id); ok {
 		session.SetTaskID(taskID)
+		return nil
+	}
+	return protocol.Errorf(protocol.ErrNotFound, "terminal %q no longer exists", id)
+}
+
+func (h embeddedTerminals) SetForegroundSession(_ context.Context, id, provider, sessionID string) error {
+	if session, ok := h.Get(id); ok {
+		session.SetForegroundSession(provider, sessionID)
 		return nil
 	}
 	return protocol.Errorf(protocol.ErrNotFound, "terminal %q no longer exists", id)

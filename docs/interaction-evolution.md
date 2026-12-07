@@ -210,7 +210,7 @@
 
 1. **R1 同名成员策略（采用 `round` 轮次隔离）**：
    - 在 `tasks` 与 `workers` 表引入 `round` 字段（默认 `1`），将唯一约束迁移为 `UNIQUE(task_id, round, name)`。
-   - 重开任务后 `round` 递增，第二轮可直接 `spawn` 同名 `@fixer` / `@verifier` 并创建全新 `worker_id` 与 worktree，完全保留第一轮审计与消息板记录；`@all` 与按名解析默认限定当前轮次，阻止旧轮 `stopped` 成员被误唤醒；如需续用旧成员上下文仍可按 `worker_id` 显式 `retry`；Graph 与 Members 默认展示当前轮次并支持切换回看历史轮次。
+   - 重开任务后 `round` 递增，第二轮可直接 `spawn` 同名 `@fixer` / `@verifier` 并创建全新 `worker_id` 与 worktree，完全保留第一轮审计与消息板记录；`@all` 与按名解析默认限定当前轮次，阻止旧轮 `stopped` 成员被误唤醒；如需续用旧成员上下文仍可按 `worker_id` 显式 `retry`；Members 默认展示当前轮次并支持切换回看历史轮次（桌面端 Graph 视图已移除）。
 2. **四态灯对不可委托红线权限的归属**：
    - 统一归属 **黄色 `waiting`**，红线属性在审批卡内以红色「红线」胶囊标出；**红色 `error`** 严格保留给程序故障、非零退出、成员失败、配额耗尽、熔断与合入冲突。
 3. **R4 托盘伴侣拉起方式**：

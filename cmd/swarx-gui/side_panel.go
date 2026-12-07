@@ -137,7 +137,6 @@ func (w *Workbench) renderSidePanel(c *ui.Context) {
 					icon    *ui.SVG
 				}{
 					{"Board", "消息板 (Board)", iconTabBoard},
-					{"Graph", "协作拓扑 (Graph · ⌘⇧G)", iconTabGraph},
 					{"Members", "成员名册 (Members)", iconTabMembers},
 				}
 				seg := ui.SegmentedBase(c.Key("side-tab-picker"), &w.sideTab, len(tabs))
@@ -176,14 +175,6 @@ func (w *Workbench) renderSidePanel(c *ui.Context) {
 			ui.Spacer(c)
 
 			switch w.sideTab {
-			case sideTabGraph:
-				if swarxIconButton(c.Key("graph-fullscreen"), p, iconMaximize, 22, "全屏查看拓扑图", w.graphFullscreen).Clicked() {
-					w.graphFullscreen = !w.graphFullscreen
-					if w.graphFullscreen {
-						w.graphModalScroll = ui.ScrollState{}
-					}
-					w.requestRedraw()
-				}
 			case sideTabMembers:
 				if w.uiSnap != nil && !w.uiSnap.Task.Status.Terminal() {
 					if swarxIconButton(c.Key("add-member"), p, iconPlus, 22, "派出成员", false).Clicked() {
@@ -207,8 +198,6 @@ func (w *Workbench) renderSidePanel(c *ui.Context) {
 			}
 		})
 
-		w.renderWorkspaceSwarmSwitcher(c, p)
-
 		ui.Column(c).Grow(1).FillWidth().Clip().
 			ChildExit(ui.Motion{Opacity: 0, X: -w.sideTabDir * 10}).Children(func() {
 			if w.uiSnap == nil {
@@ -219,8 +208,6 @@ func (w *Workbench) renderSidePanel(c *ui.Context) {
 			ui.Column(c.Key(paneKey)).Fill().
 				Transition(swarxTabPaneTransition(w.sideTabDir)).Children(func() {
 				switch w.sideTab {
-				case sideTabGraph:
-					w.renderGraphTab(c)
 				case sideTabMembers:
 					w.renderMembersTab(c)
 				case sideTabDiff:
@@ -233,72 +220,11 @@ func (w *Workbench) renderSidePanel(c *ui.Context) {
 	})
 }
 
-func (w *Workbench) renderWorkspaceSwarmSwitcher(c *ui.Context, p swarxPalette) {
-	tab := w.activeAgentTab()
-	if tab == nil {
-		return
-	}
-	var wsTasks []protocol.Task
-	for _, tk := range w.uiTasks {
-		if tk.WorkspaceID == tab.WorkspaceID && !tk.Archived {
-			wsTasks = append(wsTasks, tk)
-		}
-	}
-	if len(wsTasks) == 0 || (tab.ActiveTaskID != "" && len(wsTasks) <= 1) {
-		return
-	}
-	ui.Column(c.Key("swarm-switcher")).
-		FillWidth().
-		Padding(6, 10).
-		Gap(4).
-		Background(p.SurfaceSubtle).
-		BorderWidth(0, 0, 1, 0).
-		BorderColor(p.Hairline).
-		Children(func() {
-			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-				swarxSectionLabel(c, "项目协作切换")
-				if tab.ActiveTaskID != "" {
-					swarxPill(c.Key("bound-tag"), "当前绑定", p.TabWorking, p.SuccessTint)
-				}
-			})
-			ui.Row(c.Key("swarm-switcher-pills")).Gap(4).Wrap().FillWidth().Children(func() {
-				if tab.ActiveTaskID == "" && w.uiTaskID != "" {
-					btn, fg := swarxInteractiveChip(c.Key("inspect-project-diff"), p, "查看项目 Diff", false)
-					btn.Padding(2, 8).Children(func() {
-						ui.Text(c, "项目 Diff").FontSize(10.5).FontWeight(500).SingleLine().TextColor(fg)
-					})
-					if btn.Clicked() {
-						delete(w.inspectTaskChoice, tab.WorkspaceID)
-						w.sideTab = sideTabDiff
-						w.requestRedraw()
-					}
-				}
-				for _, tk := range wsTasks {
-					task := tk
-					active := w.uiTaskID == task.ID
-					btn, fg := swarxInteractiveChip(c.Key("inspect-task-"+task.ID), p, "查看协作 "+task.Title, active)
-					btn.Padding(2, 8).Children(func() {
-						ui.Text(c, firstLineClipped(task.Title, 24)).FontSize(10.5).FontWeight(500).SingleLine().TextColor(fg)
-					})
-					if btn.Clicked() {
-						w.inspectTaskChoice[tab.WorkspaceID] = task.ID
-						w.sideTab = sideTabBoard
-						w.mu.Lock()
-						w.store.bump()
-						w.mu.Unlock()
-						w.runAction(func(ctx context.Context) {
-							_ = w.RefreshTask(ctx, task.ID)
-						})
-						w.requestRedraw()
-					}
-				}
-			})
-		})
-}
-
 func (w *Workbench) openBoardTriage() {
 	w.sideTab = sideTabBoard
 	w.boardScroll.Y = 0
+	w.boardScrollTaskID = w.uiTaskID
+	w.boardScrollCount = len(w.uiBoard)
 	w.highlightedBoardSeq = 0
 	w.jumpBoardSeq = 0
 	w.requestRedraw()
@@ -317,7 +243,7 @@ func (w *Workbench) renderBoardTab(c *ui.Context, triage triageBundle) {
 			ui.Scroll(c.Key("board-scroll-"+taskID)).TrackScroll(&w.boardScroll).Fill().Padding(10, 12).Children(func() {
 				ui.Column(c.Key("board-content")).Gap(12).FillWidth().Children(func() {
 					w.renderTriageSection(c, taskID, triage)
-					w.renderBoardPosts(c, triage.clarifications)
+					w.renderBoardPostsInternal(c, triage.clarifications, triage.total == 0)
 				})
 			})
 			ui.Box(c).Absolute().Top(0).Left(0).Right(0).Height(12).PassThrough().
@@ -934,7 +860,6 @@ func (w *Workbench) renderMemberActions(c *ui.Context, task protocol.Task, wk pr
 }
 
 func (w *Workbench) renderBoardComposer(c *ui.Context, taskID string) {
-	t := c.Theme()
 	p := swarxPaletteOf(c)
 	recipients := []string{protocol.MemberLead, protocol.MemberAll}
 	for _, wk := range activeRoundWorkers(w.uiSnap) {
@@ -945,27 +870,30 @@ func (w *Workbench) renderBoardComposer(c *ui.Context, taskID string) {
 	if !slices.Contains(recipients, w.boardRecipient) {
 		w.boardRecipient = protocol.MemberLead
 	}
-	ui.Row(c.Key("board-composer")).Padding(8, 10).Gap(6).AlignItems(ui.Center).FillWidth().
-		BorderWidth(1, 0, 0, 0).BorderColor(p.Hairline).Children(func() {
-		ui.Icon(c, iconTerminal).FontSize(12.5).TextColor(t.TextMuted).Shrink(0)
-		ui.Select(c.Key("board-to"), &w.boardRecipient, recipients).Label("消息板收件人")
-		draft := w.boardDrafts[taskID]
-		in := ui.TextInput(c.Key("board-input-"+taskID), &draft).
-			Placeholder("Message @" + w.boardRecipient + "…").
-			Label("填写消息板指令").
-			Radius(7).
-			Disabled(w.boardSending).
-			Grow(1)
-		w.boardDrafts[taskID] = draft
-		sendBtn := swarxPrimaryButton(c.Key("board-send"), p, "", w.boardSending || strings.TrimSpace(draft) == "").
-			Label("发送消息板指令").
-			Padding(5, 9)
-		sendBtn.Children(func() {
-			ui.Icon(c, iconSend).FontSize(12).TextColor(p.PrimaryBtnFg)
+	ui.Column(c.Key("board-composer-wrap")).Padding(8, 10).FillWidth().
+		BorderWidth(1, 0, 0, 0).BorderColor(p.Hairline).Background(p.InspectorBg).Children(func() {
+		ui.Row(c.Key("board-composer")).Padding(5, 7).Gap(6).AlignItems(ui.Center).FillWidth().
+			Radius(10).Background(p.CardBg).Border(1, p.Hairline).Children(func() {
+			ui.Select(c.Key("board-to"), &w.boardRecipient, recipients).Label("消息板收件人")
+			draft := w.boardDrafts[taskID]
+			in := ui.TextInput(c.Key("board-input-"+taskID), &draft).
+				Placeholder("发送给 @" + w.boardRecipient + "…").
+				Label("填写消息板指令").
+				Radius(7).
+				Disabled(w.boardSending).
+				Grow(1)
+			w.boardDrafts[taskID] = draft
+			sendBtn := swarxPrimaryButton(c.Key("board-send"), p, "", w.boardSending || strings.TrimSpace(draft) == "").
+				Label("发送消息板指令").
+				Padding(5, 9).
+				Radius(7)
+			sendBtn.Children(func() {
+				ui.Icon(c, iconSend).FontSize(12).TextColor(p.PrimaryBtnFg)
+			})
+			if sendBtn.Clicked() || in.Submitted() {
+				w.sendBoardInstruction(taskID, w.boardRecipient, draft, func() { delete(w.boardDrafts, taskID) })
+			}
 		})
-		if sendBtn.Clicked() || in.Submitted() {
-			w.sendBoardInstruction(taskID, w.boardRecipient, draft, func() { delete(w.boardDrafts, taskID) })
-		}
 	})
 }
 
@@ -984,87 +912,266 @@ func boardPostKindStyle(t *ui.Theme, p swarxPalette, kind protocol.PostKind) (ui
 	}
 }
 
+func boardPostIsOutgoing(authorID string) bool {
+	return authorID == protocol.MemberUser || authorID == protocol.MemberLead
+}
+
+func boardPostAuthorLabel(authorID string) string {
+	if authorID == protocol.MemberUser {
+		return "你"
+	}
+	return "@" + authorID
+}
+
+func boardPostNeedsKindBadge(kind protocol.PostKind) bool {
+	switch kind {
+	case "", protocol.PostProgress, protocol.PostReply:
+		return false
+	default:
+		return true
+	}
+}
+
 func (w *Workbench) renderBoardPosts(c *ui.Context, pending []protocol.BoardPost) {
+	w.renderBoardPostsInternal(c, pending, true)
+}
+
+func (w *Workbench) renderBoardPostsInternal(c *ui.Context, pending []protocol.BoardPost, autoScrollInitial bool) {
 	t := c.Theme()
 	p := swarxPaletteOf(c)
 	if len(w.uiBoard) == 0 {
-		swarxEmptyState(c, p, iconTabBoard, "暂无消息", "成员进展、送验与澄清会同步显示在这里。", nil)
+		swarxEmptyState(c, p, iconTabBoard, "暂无消息", "成员进展、送验与澄清会以聊天消息流同步显示在这里。", nil)
 		return
 	}
-	ui.Column(c.Key("board-timeline")).FillWidth().Gap(0).Children(func() {
-		for i := len(w.uiBoard) - 1; i >= 0; i-- {
-			post := w.uiBoard[i]
-			if slices.ContainsFunc(pending, func(p protocol.BoardPost) bool { return p.ID == post.ID }) {
-				continue
-			}
+	visible := make([]protocol.BoardPost, 0, len(w.uiBoard))
+	for _, post := range w.uiBoard {
+		if slices.ContainsFunc(pending, func(item protocol.BoardPost) bool { return item.ID == post.ID }) {
+			continue
+		}
+		visible = append(visible, post)
+	}
+	if len(visible) == 0 {
+		return
+	}
+
+	taskID := w.uiTaskID
+	if taskID == "" && w.uiSnap != nil {
+		taskID = w.uiSnap.Task.ID
+	}
+	isNewTask := taskID != "" && taskID != w.boardScrollTaskID
+	hasNewMsg := taskID != "" && taskID == w.boardScrollTaskID && len(visible) > w.boardScrollCount
+	nearBottom := w.boardScroll.MaxY <= 0 || w.boardScroll.Y >= w.boardScroll.MaxY-40
+	scrollToBottom := w.jumpBoardSeq == 0 && ((isNewTask && autoScrollInitial) || (hasNewMsg && nearBottom))
+	if taskID != "" {
+		w.boardScrollTaskID = taskID
+		w.boardScrollCount = len(visible)
+	}
+
+	ui.Column(c.Key("board-chat")).FillWidth().Gap(8).Children(func() {
+		var prevAuthor string
+		for idx, post := range visible {
+			isLast := idx == len(visible)-1
 			if post.Kind == protocol.PostTaskReopened {
+				prevAuthor = ""
 				roundNum := int(boardMetaInt64(&post, "round"))
 				divTitle := "开始新一轮协作"
 				if roundNum > 0 {
 					divTitle = fmt.Sprintf("第 %d 轮协作", roundNum)
 				}
-				ui.Row(c.Key(fmt.Sprintf("round-div-%d-%s", post.Seq, post.ID))).Gap(8).AlignItems(ui.Center).FillWidth().Padding(8, 4, 4, 4).Children(func() {
-					ui.Box(c).Height(1).Grow(1).Background(p.Hairline)
-					ui.Text(c, divTitle).FontSize(10.5).FontWeight(600).TextColor(t.Accent).SingleLine()
-					ui.Box(c).Height(1).Grow(1).Background(p.Hairline)
-				})
+				w.renderBoardSystemDivider(c, p, post, divTitle, t.Accent, p.AccentTint, isLast && scrollToBottom)
+				continue
 			}
+			if post.Kind == protocol.PostMonitorPing {
+				prevAuthor = ""
+				w.renderBoardSystemDivider(c, p, post, "巡检提醒", t.Warning, p.WarningTint, isLast && scrollToBottom)
+				continue
+			}
+
 			pc := c.Key(fmt.Sprintf("post-%d-%s", post.Seq, post.ID))
 			highlighted := post.Seq > 0 && post.Seq == w.highlightedBoardSeq
-			row := ui.Row(pc).FillWidth().Gap(8).Padding(6, 4).Radius(6).
+			outgoing := boardPostIsOutgoing(post.AuthorID)
+			grouped := prevAuthor != "" && prevAuthor == post.AuthorID && !highlighted && !boardPostNeedsKindBadge(post.Kind) && len(post.Recipients) == 0
+			prevAuthor = post.AuthorID
+
+			msgWrap := ui.Column(pc).FillWidth().Gap(3).
 				Transition(ui.ElementTransition{
 					Colors:    true,
 					Animation: &swarxSpringSmooth,
-					Enter:     &ui.Motion{Opacity: 0, Y: -6},
+					Enter:     &ui.Motion{Opacity: 0, Y: 6},
 				})
-			rowBg := ui.Transparent
-			if highlighted {
-				rowBg = p.AccentTint
-				row.BorderWidth(0, 0, 0, 2).BorderColor(p.GraphActive)
-			}
-			row.Background(rowBg)
 			if post.Seq > 0 && post.Seq == w.jumpBoardSeq {
-				row.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollStart})
+				msgWrap.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollStart})
 				w.jumpBoardSeq = 0
+			} else if isLast && scrollToBottom {
+				msgWrap.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollEnd})
 			}
-			row.Children(func() {
-				// Left timeline rail node + vertical hairline connector.
-				ui.Column(pc.Key("rail")).Width(12).AlignItems(ui.Center).AlignSelf(ui.Stretch).Padding(4, 0, 0, 0).Gap(4).Shrink(0).Children(func() {
-					swarxLED(c, p, boardPresentation[post.Kind].led)
-					ui.Box(c).Width(1).Grow(1).Background(p.Hairline)
-				})
-				ui.Column(pc.Key("body")).Gap(4).Grow(1).FillWidth().Children(func() {
-					ui.Row(pc.Key("hdr")).Gap(5).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
-						if post.Seq > 0 {
-							ui.Text(pc.Key("seq"), fmt.Sprintf("#%d", post.Seq)).Font("monospace").FontSize(10.5).FontWeight(600).TextColor(t.TextMuted)
-						}
-						ui.Icon(pc, agentIconFor(w.workerDriverByIDOrName("", post.AuthorID))).FontSize(11.5).TextColor(t.TextMuted).Shrink(0)
-						ui.Text(pc, "@"+post.AuthorID).FontSize(11).FontWeight(600).TextColor(t.Text)
-						fg, bg := boardPostKindStyle(t, p, post.Kind)
-						swarxPill(pc.Key("kind"), boardPostKindLabel(post.Kind), fg, bg)
-						if len(post.Recipients) > 0 {
-							ui.Text(pc, "→ @"+strings.Join(post.Recipients, ", @")).FontSize(10.5).TextColor(t.TextMuted)
-						}
-						if post.RefSHA != "" {
-							swarxPill(pc.Key("sha"), "SHA "+shortSHA(post.RefSHA), t.TextMuted, p.SurfaceSubtle)
-						}
-						if post.Kind == protocol.PostVerifyPass || post.Kind == protocol.PostVerifyFail {
-							if submitSeq := boardMetaInt64(&post, "submit_post_seq"); submitSeq > 0 {
-								if swarxGhostButton(pc.Key("jump-submit"), p, fmt.Sprintf("原送验 #%d", submitSeq), false).
-									Padding(1, 6).Clicked() {
-									w.jumpToBoardPost(submitSeq)
-								}
-							}
-						}
-					})
-					if post.Kind == protocol.PostSubmitVerify {
-						w.renderSubmitVerifyMeta(pc, post)
-					}
-					markdown.View(pc.Key("md"), post.Body, &w.boardMDOpts)
-				})
+			msgWrap.Children(func() {
+				if outgoing {
+					w.renderOutgoingChatBubble(pc, p, post, highlighted, grouped)
+				} else {
+					w.renderIncomingChatBubble(pc, p, post, highlighted, grouped)
+				}
 			})
 		}
 	})
+}
+
+func (w *Workbench) renderBoardSystemDivider(c *ui.Context, p swarxPalette, post protocol.BoardPost, label string, fg, bg ui.Color, scrollEnd bool) {
+	t := c.Theme()
+	pc := c.Key(fmt.Sprintf("sys-%d-%s", post.Seq, post.ID))
+	highlighted := post.Seq > 0 && post.Seq == w.highlightedBoardSeq
+	col := ui.Column(pc).FillWidth().Gap(4).Padding(6, 6).AlignItems(ui.Center)
+	if highlighted {
+		col.Radius(8).Background(p.AccentTint).Border(1.5, t.Accent)
+	}
+	if post.Seq > 0 && post.Seq == w.jumpBoardSeq {
+		col.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollStart})
+		w.jumpBoardSeq = 0
+	} else if scrollEnd {
+		col.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollEnd})
+	}
+	col.Children(func() {
+		ui.Row(pc.Key("line")).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
+			ui.Box(pc).Height(1).Grow(1).Background(p.Hairline)
+			swarxPill(pc.Key("pill"), label, fg, bg)
+			ui.Box(pc).Height(1).Grow(1).Background(p.Hairline)
+		})
+		if post.Seq > 0 || len(post.Recipients) > 0 || post.RefSHA != "" {
+			ui.Row(pc.Key("meta")).Gap(6).Wrap().Justify(ui.Center).AlignItems(ui.Center).FillWidth().Children(func() {
+				if post.Seq > 0 {
+					ui.Text(pc.Key("seq"), fmt.Sprintf("#%d", post.Seq)).Font("monospace").FontSize(10).TextColor(t.TextMuted)
+				}
+				if len(post.Recipients) > 0 {
+					ui.Text(pc.Key("to"), "→ @"+strings.Join(post.Recipients, ", @")).FontSize(10).TextColor(t.TextMuted)
+				}
+				if post.RefSHA != "" {
+					ui.Text(pc.Key("sha"), "SHA "+shortSHA(post.RefSHA)).Font("monospace").FontSize(10).TextColor(t.Accent)
+				}
+			})
+		}
+		if body := strings.TrimSpace(post.Body); body != "" {
+			ui.Text(pc.Key("body"), body).FontSize(11).TextColor(t.TextMuted).Wrap()
+		}
+	})
+}
+
+func (w *Workbench) renderOutgoingChatBubble(c *ui.Context, p swarxPalette, post protocol.BoardPost, highlighted, grouped bool) {
+	t := c.Theme()
+	bubbleBorder := t.Accent.Alpha(0.24)
+	if highlighted {
+		bubbleBorder = t.Accent
+	}
+	ui.Column(c.Key("out")).FillWidth().Padding(0, 0, 0, 26).AlignItems(ui.End).Gap(3).Children(func() {
+		if !grouped {
+			ui.Row(c.Key("hdr")).Gap(5).Wrap().Justify(ui.End).AlignItems(ui.Center).FillWidth().Children(func() {
+				if len(post.Recipients) > 0 {
+					ui.Text(c.Key("to"), "→ @"+strings.Join(post.Recipients, ", @")).FontSize(10).TextColor(t.TextMuted)
+				}
+				if boardPostNeedsKindBadge(post.Kind) {
+					fg, bg := boardPostKindStyle(t, p, post.Kind)
+					swarxPill(c.Key("kind"), boardPostKindLabel(post.Kind), fg, bg)
+				}
+				ui.Text(c.Key("author"), boardPostAuthorLabel(post.AuthorID)).FontSize(10.5).FontWeight(600).TextColor(t.TextMuted)
+				if !post.CreatedAt.IsZero() {
+					ui.Text(c.Key("time"), post.CreatedAt.Local().Format("15:04")).Font("monospace").FontSize(10).TextColor(t.TextMuted.Alpha(0.75))
+				}
+				if post.Seq > 0 {
+					ui.Text(c.Key("seq"), fmt.Sprintf("#%d", post.Seq)).Font("monospace").FontSize(10).TextColor(t.TextMuted.Alpha(0.75))
+				}
+			})
+		}
+		bubble := ui.Column(c.Key("bubble")).FillWidth().Padding(8, 11).Gap(6).
+			Radius(12).Background(p.AccentTint).Border(1, bubbleBorder)
+		if highlighted {
+			bubble.Border(1.5, t.Accent)
+		}
+		bubble.Children(func() {
+			w.renderChatBubbleContent(c, p, post)
+		})
+	})
+}
+
+func (w *Workbench) renderIncomingChatBubble(c *ui.Context, p swarxPalette, post protocol.BoardPost, highlighted, grouped bool) {
+	t := c.Theme()
+	kindFg, kindBg := boardPostKindStyle(t, p, post.Kind)
+	avatarBg := p.SurfaceSubtle
+	avatarFg := t.TextMuted
+	if boardPostNeedsKindBadge(post.Kind) {
+		avatarBg = kindBg
+		avatarFg = kindFg
+	}
+	bubbleBorder := p.Hairline
+	switch post.Kind {
+	case protocol.PostVerifyPass, protocol.PostReviewPass:
+		bubbleBorder = t.Success.Alpha(0.32)
+	case protocol.PostVerifyFail, protocol.PostReviewFail, protocol.PostEscalation:
+		bubbleBorder = t.Danger.Alpha(0.36)
+	case protocol.PostClarification:
+		bubbleBorder = t.Warning.Alpha(0.36)
+	}
+
+	ui.Row(c.Key("in")).FillWidth().Gap(8).AlignItems(ui.Start).Padding(0, 14, 0, 0).Children(func() {
+		if grouped {
+			ui.Box(c.Key("avatar-spacer")).Width(24).Shrink(0)
+		} else {
+			ui.Row(c.Key("avatar")).Size(24, 24).Radius(999).Background(avatarBg).Border(1, p.Hairline).
+				Justify(ui.Center).AlignItems(ui.Center).Shrink(0).Margin(2, 0, 0, 0).Children(func() {
+				ui.Icon(c, agentIconFor(w.workerDriverByIDOrName("", post.AuthorID))).FontSize(12).TextColor(avatarFg)
+			})
+		}
+		ui.Column(c.Key("col")).Grow(1).MinWidth(0).Gap(3).Children(func() {
+			if !grouped {
+				ui.Row(c.Key("hdr")).Gap(5).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
+					ui.Text(c.Key("author"), boardPostAuthorLabel(post.AuthorID)).FontSize(11).FontWeight(600).TextColor(t.Text)
+					if boardPostNeedsKindBadge(post.Kind) {
+						swarxPill(c.Key("kind"), boardPostKindLabel(post.Kind), kindFg, kindBg)
+					}
+					if len(post.Recipients) > 0 {
+						ui.Text(c.Key("to"), "→ @"+strings.Join(post.Recipients, ", @")).FontSize(10).TextColor(t.TextMuted)
+					}
+					if !post.CreatedAt.IsZero() {
+						ui.Text(c.Key("time"), post.CreatedAt.Local().Format("15:04")).Font("monospace").FontSize(10).TextColor(t.TextMuted.Alpha(0.75))
+					}
+					if post.Seq > 0 {
+						ui.Text(c.Key("seq"), fmt.Sprintf("#%d", post.Seq)).Font("monospace").FontSize(10).TextColor(t.TextMuted.Alpha(0.75))
+					}
+				})
+			}
+			bubble := ui.Column(c.Key("bubble")).FillWidth().Padding(8, 11).Gap(6).
+				Radius(12).Background(p.CardBg).Border(1, bubbleBorder)
+			if highlighted {
+				bubble.Background(p.AccentTint).Border(1.5, t.Accent)
+			}
+			bubble.Children(func() {
+				w.renderChatBubbleContent(c, p, post)
+			})
+		})
+	})
+}
+
+func (w *Workbench) renderChatBubbleContent(c *ui.Context, p swarxPalette, post protocol.BoardPost) {
+	t := c.Theme()
+	submitSeq := int64(0)
+	if post.Kind == protocol.PostVerifyPass || post.Kind == protocol.PostVerifyFail {
+		submitSeq = boardMetaInt64(&post, "submit_post_seq")
+	}
+	if post.RefSHA != "" || submitSeq > 0 {
+		ui.Row(c.Key("meta-row")).Gap(6).Wrap().AlignItems(ui.Center).FillWidth().Children(func() {
+			if post.RefSHA != "" {
+				swarxPill(c.Key("sha"), "SHA "+shortSHA(post.RefSHA), t.TextMuted, p.SurfaceSubtle)
+			}
+			if submitSeq > 0 {
+				if swarxGhostButton(c.Key("jump-submit"), p, fmt.Sprintf("原送验 #%d", submitSeq), false).
+					Padding(1, 6).Clicked() {
+					w.jumpToBoardPost(submitSeq)
+				}
+			}
+		})
+	}
+	if post.Kind == protocol.PostSubmitVerify {
+		w.renderSubmitVerifyMeta(c, post)
+	}
+	markdown.View(c.Key("md"), post.Body, &w.boardMDOpts)
 }
 
 func (w *Workbench) renderSubmitVerifyMeta(c *ui.Context, post protocol.BoardPost) {

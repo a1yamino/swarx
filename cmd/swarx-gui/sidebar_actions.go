@@ -11,59 +11,30 @@ import (
 	"github.com/a1yamino/swarx/internal/protocol"
 )
 
-func (w *Workbench) requestDeleteTask(vm railTaskVM) {
-	message := fmt.Sprintf("将永久删除「%s」在 Swarx 中的对话记录。此操作无法撤销。", vm.Task.Title)
-	w.openConfirmDialog("删除对话？", message, "取消", "删除对话", func() {
-		w.runSidebarAction("删除对话", func(ctx context.Context) error {
-			return w.client.DeleteTask(ctx, vm.Task.ID)
-		})
-	})
-}
-
-func (w *Workbench) requestDeleteRailProject(group railWorkspaceGroup) {
-	message := fmt.Sprintf("将永久删除「%s」在 Swarx 中的所有对话，包括已归档对话。磁盘上的项目文件和 Git 工作树会保留。此操作无法撤销。", group.locationLabel())
-	if group.ProjectPath != "" {
-		message = fmt.Sprintf("将永久删除「%s」及其关联工作树在 Swarx 中的所有对话和标签，包括已归档对话。磁盘上的项目文件和 Git 工作树会保留。此操作无法撤销。", group.ProjectPath)
-	}
-	w.openConfirmDialog("删除项目？", message, "取消", "删除项目", func() {
-		w.runSidebarAction("删除项目", func(ctx context.Context) error {
-			if group.ProjectPath != "" {
-				return w.client.DeleteProject(ctx, group.WorkspaceID)
-			}
-			return w.client.DeleteWorkspace(ctx, group.WorkspaceID)
-		})
-	})
-}
-
-func (w *Workbench) changeTaskArchive(vm railTaskVM, archived bool) {
-	action := "归档对话"
-	if !archived {
-		action = "恢复对话"
-	}
-	w.runSidebarAction(action, func(ctx context.Context) error {
-		return w.client.SetTaskArchived(ctx, vm.Task.ID, archived)
-	})
-}
-
 func (w *Workbench) requestDeleteAgentTab(tab protocol.AgentTab) {
-	message := fmt.Sprintf("将从侧栏永久移除「%s」，保留 Swarm 协作历史。若终端仍有活跃作业，请先选择「结束终端」。", tab.Title)
-	w.openConfirmDialog("移除标签？", message, "取消", "移除标签", func() {
+	message := fmt.Sprintf("将从侧栏永久移除终端「%s」，保留 Swarm 协作历史。若终端仍有活跃作业，请先选择「结束终端」。", tab.Title)
+	w.openConfirmDialog("移除终端？", message, "取消", "移除终端", func() {
 		w.runAction(func(ctx context.Context) {
 			if err := w.client.DeleteAgentTab(ctx, tab.ID); err != nil {
-				w.setNotice(fmt.Sprintf("移除标签失败：%v", err))
+				w.setNotice(fmt.Sprintf("移除终端失败：%v", err))
 				return
 			}
 			w.mutateStore(func() {
 				w.store.removeAgentTab(tab.ID)
 				if w.store.activeTabID == tab.ID {
 					w.store.activeTabID = ""
-					if len(w.store.agentTabs) > 0 {
-						w.store.activeTabID, w.store.activeTaskID = w.store.agentTabs[0].ID, w.store.agentTabs[0].ActiveTaskID
+					w.store.activeTaskID = ""
+					for _, remaining := range w.store.agentTabs {
+						if !remaining.Archived {
+							w.store.activeTabID = remaining.ID
+							w.store.activeTaskID = w.store.taskIDForTabLocked(remaining)
+							break
+						}
 					}
 				}
 			})
 			_ = w.RefreshAll(ctx)
-			w.setNotice("已移除标签 " + tab.Title)
+			w.setNotice("已移除终端 " + tab.Title)
 		})
 	})
 }
@@ -267,15 +238,7 @@ func (w *Workbench) refreshTaskList(ctx context.Context) (tasks []protocol.Task,
 		next[task.ID] = task
 	}
 	active := s.activeTaskID
-	target, keep := next[active]
-	var workspaceID string
 	for _, previous := range s.tasks {
-		if previous.ID == active {
-			workspaceID = previous.WorkspaceID
-			if !previous.Archived && target.Archived {
-				keep = false
-			}
-		}
 		if task, exists := next[previous.ID]; exists {
 			if snap, ok := s.snapshots[task.ID]; ok && snap.Task.Archived != task.Archived {
 				snap.Task.Archived = task.Archived
@@ -285,39 +248,34 @@ func (w *Workbench) refreshTaskList(ctx context.Context) (tasks []protocol.Task,
 			s.forgetTask(previous.ID)
 		}
 	}
-	selected = active
-	if !keep {
-		selected = ""
-		for _, task := range tasks {
-			if task.Archived {
-				continue
-			}
-			if selected == "" {
-				selected = task.ID
-			}
-			if task.WorkspaceID == workspaceID {
-				selected = task.ID
-				break
-			}
-		}
-	}
 	removedActiveTab := s.forgetTabsInDeletedWorkspaces(resp.Workspaces)
-	if removedActiveTab && selected == "" {
+	s.tasks = slices.Clone(tasks)
+	s.workspaces = resp.Workspaces
+	s.setSessionBindings(resp.SessionBindings)
+	if removedActiveTab {
+		s.activeTabID = ""
 		for _, tab := range s.agentTabs {
 			if !tab.Archived {
 				s.activeTabID = tab.ID
-				selected = tab.ActiveTaskID
 				break
 			}
 		}
 	}
-	if slices.ContainsFunc(s.agentTabs, func(tab protocol.AgentTab) bool {
-		return tab.ID == s.activeTabID && tab.ActiveTaskID == ""
-	}) {
-		selected = ""
+	selected = ""
+	if s.activeTabID != "" {
+		for _, tab := range s.agentTabs {
+			if tab.ID == s.activeTabID {
+				selected = s.taskIDForTabLocked(tab)
+				break
+			}
+		}
+	} else if s.reviewTaskID != "" {
+		if _, exists := next[s.reviewTaskID]; exists {
+			selected = s.reviewTaskID
+		} else {
+			s.reviewTaskID = ""
+		}
 	}
-	s.tasks = slices.Clone(tasks)
-	s.workspaces = resp.Workspaces
 	s.activeTaskID = selected
 	s.listRevision++
 	s.bump()
@@ -355,6 +313,7 @@ func (s *workbenchStore) forgetTabsInDeletedWorkspaces(workspaces []protocol.Wor
 
 func (s *workbenchStore) forgetTask(id string) {
 	delete(s.snapshots, id)
+	delete(s.sessionBindings, id)
 	delete(s.boards, id)
 	delete(s.inboxes, id)
 	delete(s.diffs, id)

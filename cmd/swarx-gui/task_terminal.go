@@ -172,6 +172,12 @@ func (w *Workbench) EnsureTabPTYAttached(ctx context.Context, tabID string) erro
 		}
 	}
 	if target == "" {
+		if tab.ActiveTaskID != "" && tab.PTYSessionID == "" && tab.TerminalStatus == "" {
+			w.ptyMu.Unlock()
+			err := w.connectTaskTerminal(ctx, tab.ActiveTaskID, findTerminal, nil)
+			w.ptyMu.Lock()
+			return err
+		}
 		w.requestRedraw()
 		return nil
 	}
@@ -226,6 +232,7 @@ func (w *Workbench) startTabPTY(ctx context.Context, tab protocol.AgentTab, cust
 		tab.ExitCode = created.Session.Activity.ExitCode
 	}
 	w.store.upsertAgentTab(tab)
+	w.store.reviewTaskID = ""
 	w.store.activeTabID = tab.ID
 	w.store.activeTaskID = tab.ActiveTaskID
 	w.store.ptySessions = append(w.store.ptySessions, created.Session)
@@ -452,6 +459,15 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 		w.mu.Lock()
 		if action == resumeTerminal && snap.SessionBinding != nil {
 			w.store.resumeAttempts[taskID] = terminalResumeAttempt{binding: snap.SessionBinding}
+		}
+		if tabID != "" {
+			for i := range w.store.agentTabs {
+				if w.store.agentTabs[i].ID == tabID {
+					w.store.agentTabs[i].PTYSessionID = created.Session.ID
+					w.store.agentTabs[i].TerminalStatus = created.Session.Status
+					break
+				}
+			}
 		}
 		w.store.ptySessions = append(w.store.ptySessions, created.Session)
 		w.store.bump()

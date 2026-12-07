@@ -22,12 +22,144 @@ ON CONFLICT(task_id) DO UPDATE SET
 	resume_argv_json = excluded.resume_argv_json,
 	updated_at = excluded.updated_at`
 
+func canonicalSessionProvider(provider string) string {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "antigravity":
+		return protocol.AgentAntigravity
+	default:
+		return strings.ToLower(strings.TrimSpace(provider))
+	}
+}
+
+// ExternalLeadSessionBinding parses an external lead owner (e.g. codex:<id>,
+// agy:<id>, claude:<id>) into a canonical native resume SessionBinding.
+func ExternalLeadSessionBinding(source, taskID string) (protocol.SessionBinding, bool) {
+	prefix, id, ok := strings.Cut(strings.TrimSpace(source), ":")
+	id = strings.TrimSpace(id)
+	if !ok || id == "" {
+		return protocol.SessionBinding{}, false
+	}
+	var provider string
+	var argv []string
+	switch strings.ToLower(strings.TrimSpace(prefix)) {
+	case protocol.AgentCodex:
+		provider = protocol.AgentCodex
+		argv = []string{"codex", "resume", id}
+	case protocol.AgentAntigravity, "antigravity":
+		provider = protocol.AgentAntigravity
+		argv = []string{"agy", "--conversation", id}
+	case protocol.AgentClaude:
+		provider = protocol.AgentClaude
+		argv = []string{"claude", "--resume", id}
+	default:
+		return protocol.SessionBinding{}, false
+	}
+	if protocol.NativeResumeID(argv) != id {
+		return protocol.SessionBinding{}, false
+	}
+	return protocol.SessionBinding{
+		TaskID:            taskID,
+		Provider:          provider,
+		ExternalSessionID: id,
+		ResumeArgv:        argv,
+	}, true
+}
+
+func backfillExternalLeadSessionBindings(ctx context.Context, conn *sql.Conn) error {
+	rows, err := conn.QueryContext(ctx, `
+SELECT t.id, t.lead_owner, COALESCE(w.root_path, ''), t.updated_at
+FROM tasks AS t
+LEFT JOIN workspaces AS w ON w.id = t.workspace_id
+WHERE t.lead_owner != ''
+  AND NOT EXISTS (SELECT 1 FROM task_session_bindings AS b WHERE b.task_id = t.id)`)
+	if err != nil {
+		return err
+	}
+	type candidate struct {
+		binding   protocol.SessionBinding
+		updatedAt string
+	}
+	var pending []candidate
+	for rows.Next() {
+		var taskID, owner, rootPath, updatedAt string
+		if err := rows.Scan(&taskID, &owner, &rootPath, &updatedAt); err != nil {
+			rows.Close()
+			return err
+		}
+		b, ok := ExternalLeadSessionBinding(owner, taskID)
+		if !ok {
+			continue
+		}
+		if rootPath != "" {
+			b.Cwd = filepath.Clean(rootPath)
+		}
+		pending = append(pending, candidate{binding: b, updatedAt: updatedAt})
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, item := range pending {
+		ts := item.updatedAt
+		if strings.TrimSpace(ts) == "" {
+			ts = formatTime(time.Now().UTC())
+		}
+		if _, err := conn.ExecContext(ctx,
+			"INSERT OR IGNORE INTO task_session_bindings("+taskSessionBindingColumns+", managed) VALUES (?, '', ?, ?, ?, ?, ?, 1)",
+			item.binding.TaskID, item.binding.Provider, item.binding.ExternalSessionID,
+			item.binding.Cwd, encodeStringSlice(item.binding.ResumeArgv), ts,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func taskMatchesSession(ctx context.Context, conn *sql.Conn, taskID, provider, externalSessionID string) (bool, error) {
+	taskID = strings.TrimSpace(taskID)
+	externalSessionID = strings.TrimSpace(externalSessionID)
+	if taskID == "" || externalSessionID == "" {
+		return false, nil
+	}
+	var rowProv string
+	err := conn.QueryRowContext(ctx,
+		`SELECT provider FROM task_session_bindings WHERE task_id = ? AND external_session_id = ?`,
+		taskID, externalSessionID,
+	).Scan(&rowProv)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	wantProv := canonicalSessionProvider(provider)
+	return wantProv == "" || wantProv == "shell" || canonicalSessionProvider(rowProv) == wantProv, nil
+}
+
 // RecordManagedBinding initializes a recovery binding, or replaces a previous
-// automatic binding when the reporting PTY owns this task. Explicit bindings
-// and bindings created before automatic tracking stay under user control.
+// automatic binding when the reporting PTY or external agent session owns this
+// task. Explicit bindings and bindings created before automatic tracking stay
+// under user control.
 func (s *Store) RecordManagedBinding(ctx context.Context, binding protocol.SessionBinding) (bool, error) {
+	binding.TaskID = strings.TrimSpace(binding.TaskID)
+	binding.PTYSessionID = strings.TrimSpace(binding.PTYSessionID)
+	binding.Provider = strings.TrimSpace(binding.Provider)
+	binding.ExternalSessionID = strings.TrimSpace(binding.ExternalSessionID)
+	binding.Cwd = strings.TrimSpace(binding.Cwd)
+	if binding.Cwd != "" {
+		binding.Cwd = filepath.Clean(binding.Cwd)
+	}
+	var owner string
+	switch {
+	case binding.PTYSessionID != "":
+		owner = "pty:" + binding.PTYSessionID
+	case canonicalSessionProvider(binding.Provider) != "" && binding.ExternalSessionID != "":
+		owner = canonicalSessionProvider(binding.Provider) + ":" + binding.ExternalSessionID
+	default:
+		return false, nil
+	}
 	argv := encodeStringSlice(binding.ResumeArgv)
-	owner := "pty:" + binding.PTYSessionID
 	var changed int64
 	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, "INSERT INTO task_session_bindings ("+taskSessionBindingColumns+`, managed)
@@ -137,6 +269,79 @@ func (s *Store) GetTaskSessionBinding(ctx context.Context, taskID string) (*prot
 		return nil, err
 	}
 	return &b, nil
+}
+
+// ListTaskSessionBindings returns all persisted task-to-agent-session bindings,
+// ordered from most recently updated to oldest.
+func (s *Store) ListTaskSessionBindings(ctx context.Context) ([]protocol.SessionBinding, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT "+taskSessionBindingColumns+" FROM task_session_bindings ORDER BY updated_at DESC, task_id DESC")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []protocol.SessionBinding
+	for rows.Next() {
+		var (
+			b          protocol.SessionBinding
+			argvJSON   string
+			updatedRaw string
+		)
+		if err := rows.Scan(&b.TaskID, &b.PTYSessionID, &b.Provider, &b.ExternalSessionID, &b.Cwd, &argvJSON, &updatedRaw); err != nil {
+			return nil, err
+		}
+		if b.ResumeArgv, err = unmarshalStringSlice(argvJSON); err != nil {
+			return nil, err
+		}
+		if b.UpdatedAt, err = parseTime(updatedRaw); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+// FindTaskIDBySession returns the most recent task ID linked to an external
+// foreground agent session, or empty string if none is recorded.
+func (s *Store) FindTaskIDBySession(ctx context.Context, provider, externalSessionID string) (string, error) {
+	externalSessionID = strings.TrimSpace(externalSessionID)
+	if externalSessionID == "" {
+		return "", nil
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	return findTaskIDBySession(ctx, conn, provider, externalSessionID)
+}
+
+func findTaskIDBySession(ctx context.Context, conn *sql.Conn, provider, externalSessionID string) (string, error) {
+	externalSessionID = strings.TrimSpace(externalSessionID)
+	if externalSessionID == "" {
+		return "", nil
+	}
+	wantProv := canonicalSessionProvider(provider)
+	rows, err := conn.QueryContext(ctx,
+		`SELECT b.task_id, b.provider FROM task_session_bindings AS b
+		JOIN tasks AS t ON t.id = b.task_id
+		WHERE b.external_session_id = ?
+		ORDER BY b.updated_at DESC, b.task_id DESC`,
+		externalSessionID,
+	)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var taskID, rowProv string
+		if err := rows.Scan(&taskID, &rowProv); err != nil {
+			return "", err
+		}
+		if wantProv == "" || wantProv == "shell" || canonicalSessionProvider(rowProv) == wantProv {
+			return taskID, nil
+		}
+	}
+	return "", rows.Err()
 }
 
 // DeleteTaskSessionBinding removes any stored session binding for a task.

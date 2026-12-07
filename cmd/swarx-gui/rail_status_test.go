@@ -1,36 +1,39 @@
 package main
 
 import (
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
 	"github.com/a1yamino/swarx/internal/protocol"
 )
 
-func TestRailDisplaysCompletedTaskWithLiveTerminal(t *testing.T) {
+func TestRailDisplaysTerminalStatusSectionsOnDemand(t *testing.T) {
 	wb := NewWorkbench(nil, "", "")
-	task := protocol.Task{ID: "task-done", Title: "Finished task", Status: protocol.TaskActive}
-	wb.store.ptySessions = []protocol.PTYSession{{ID: "pty-live", TaskID: task.ID, Status: protocol.PTYRunning}}
+	tabIdle := protocol.AgentTab{ID: "tab-idle", Title: "Shell", Provider: "shell", Cwd: "/repo"}
+	wb.store.agentTabs = []protocol.AgentTab{tabIdle}
+	wb.store.ptySessions = []protocol.PTYSession{{ID: "pty-idle", TabID: tabIdle.ID, Status: protocol.PTYRunning}}
 	tester := ui.NewTester(func(c *ui.Context) {
-		wb.store.rememberTask(task)
 		wb.store.bump()
 		wb.syncUIState()
-		wb.renderConversationRow(c, swarxPaletteOf(c), wb.uiRailTasks[0])
-	}, 400, 80)
-	if tester.HasText("已完工") {
-		t.Fatal("active task rendered as completed")
+		wb.renderLeftRail(c)
+	}, 260, 420)
+	if !tester.HasText("Idle") || tester.HasText("Working") || tester.HasText("Needs You") {
+		t.Fatal("expected only Idle section when all terminals are idle")
 	}
-	task.Status = protocol.TaskCompleted
+
+	wb.store.ptyActivities["pty-idle"] = protocol.PTYActivity{SessionID: "pty-idle", State: protocol.AgentTabWorking}
 	tester.Frame()
-	if !tester.HasText("已完工") {
-		t.Fatal("completed task lacks its terminal label while PTY stays running")
+	if !tester.HasText("Working") || tester.HasText("Needs You") || tester.HasText("Idle") {
+		t.Fatal("expected only Working section when terminal is working")
 	}
-	task.Status = protocol.TaskActive
-	task.Round = 2
+
+	wb.store.ptyActivities["pty-idle"] = protocol.PTYActivity{SessionID: "pty-idle", State: protocol.AgentTabWaiting}
 	tester.Frame()
-	if tester.HasText("已完工") {
-		t.Fatal("reopened task still displays completed label")
+	if !tester.HasText("Needs You") || tester.HasText("Working") || tester.HasText("Idle") {
+		t.Fatal("expected only Needs You section when terminal needs user attention")
 	}
 }
 
@@ -55,5 +58,201 @@ func TestSidePanelFiltersMembersAndShowsRoundDividerWhenReopened(t *testing.T) {
 	boardTester := ui.NewTester(func(c *ui.Context) { wb.renderBoardPosts(c, nil) }, 420, 320)
 	if !boardTester.HasText("第 2 轮协作") {
 		t.Fatal("expected round 2 divider on board timeline")
+	}
+}
+
+func TestExternalTaskConfirmationInTrayNotSidebar(t *testing.T) {
+	wb := NewWorkbench(nil, "", "")
+	extTask := protocol.Task{
+		ID: "task-ext", WorkspaceID: "ws-ext", Title: "External CLI Task",
+		LeadAgent: protocol.AgentCodex, Status: protocol.TaskWaitingConfirmation,
+	}
+	wb.store.connected = true
+	wb.store.tasks = []protocol.Task{extTask}
+	wb.store.snapshots[extTask.ID] = protocol.TaskSnapshot{
+		Task: extTask,
+		Workers: []protocol.Worker{{
+			ID: "w1", TaskID: extTask.ID, Name: "fixer", Role: protocol.RoleFixer, Status: protocol.WorkerWaitingPermission,
+		}},
+		PendingPermissions: []protocol.PermissionRequest{{
+			ID: "perm-ext-1", TaskID: extTask.ID, WorkerID: "w1",
+			ToolName: "bash", CommandOrPath: "git push origin main", Decision: protocol.DecisionPending,
+		}},
+	}
+	wb.store.bump()
+	wb.syncUIState()
+
+	if len(wb.uiRailTasks) != 0 {
+		t.Fatalf("external task must not appear in left sidebar, got %d rows", len(wb.uiRailTasks))
+	}
+	if len(wb.uiAttentionQueue) != 1 || wb.uiAttentionQueue[0].TaskID != extTask.ID {
+		t.Fatalf("external task attention must feed notifications/tray queue, got %+v", wb.uiAttentionQueue)
+	}
+	tray := wb.collectGlobalTrayTriage()
+	if tray.Total != 1 || len(tray.Perms) != 1 || tray.Perms[0].ID != extTask.ID {
+		t.Fatalf("expected external task confirmation in menu bar tray, got %+v", tray)
+	}
+}
+
+func TestChatStyleBoardChronologicalOrderAndNoGraph(t *testing.T) {
+	wb := NewWorkbench(nil, "", "")
+	wb.uiTaskID = "task-chat"
+	wb.uiSnap = &protocol.TaskSnapshot{
+		Task: protocol.Task{ID: "task-chat", Title: "Chat Board", Status: protocol.TaskActive, LeadAgent: protocol.AgentCodex},
+		Workers: []protocol.Worker{
+			{ID: "w1", TaskID: "task-chat", Name: "fixer", Role: protocol.RoleFixer, Driver: protocol.AgentCodex, Status: protocol.WorkerRunning},
+		},
+	}
+	wb.uiBoard = []protocol.BoardPost{
+		{ID: "p1", Seq: 1, AuthorID: protocol.MemberLead, Kind: protocol.PostBrief, Recipients: []string{"fixer"}, Body: "第一条派工消息"},
+		{ID: "p2", Seq: 2, AuthorID: "fixer", Kind: protocol.PostProgress, Body: "第二条成员进度回复"},
+		{ID: "p3", Seq: 3, AuthorID: protocol.MemberUser, Kind: protocol.PostReply, Recipients: []string{"fixer"}, Body: "第三条用户聊天指令"},
+		{ID: "p4", Seq: 4, AuthorID: protocol.MemberMonitor, Kind: protocol.PostMonitorPing, Body: "巡检状态正常"},
+	}
+	wb.sideTab = sideTabBoard
+	tester := ui.NewTester(func(c *ui.Context) { wb.renderSidePanel(c) }, 380, 640)
+	if tester.HasText("Graph") {
+		t.Fatal("Graph tab must be removed")
+	}
+	r1, ok1 := tester.Find("第一条派工消息")
+	r2, ok2 := tester.Find("第二条成员进度回复")
+	r3, ok3 := tester.Find("第三条用户聊天指令")
+	if !ok1 || !ok2 || !ok3 {
+		t.Fatalf("expected all chat bubbles rendered, found=%v,%v,%v texts=%q", ok1, ok2, ok3, tester.Texts())
+	}
+	if !(r1.Y < r2.Y && r2.Y < r3.Y) {
+		t.Fatalf("expected chronological top-to-bottom chat order: y1=%.1f y2=%.1f y3=%.1f", r1.Y, r2.Y, r3.Y)
+	}
+	if !tester.HasText("你") || !tester.HasText("巡检提醒") {
+		t.Fatalf("expected user sender label and system divider in chat view: %q", tester.Texts())
+	}
+}
+
+func TestOpenHistoricalTaskNoFallbackWithoutSessionBinding(t *testing.T) {
+	wb := NewWorkbench(nil, "", "")
+	task := protocol.Task{ID: "task-unbound", Title: "无会话旧任务", Status: protocol.TaskCompleted}
+	wb.store.tasks = []protocol.Task{task}
+	wb.store.bump()
+	wb.syncUIState()
+
+	wb.openHistoricalTask(task, true)
+	wb.syncUIState()
+	if len(wb.uiAgentTabs) != 0 || wb.uiActiveTabID != "" {
+		t.Fatalf("unbound historical task must not create a fallback terminal: tabs=%+v active=%q", wb.uiAgentTabs, wb.uiActiveTabID)
+	}
+	if wb.uiNotice == "" {
+		t.Fatal("expected clear notice when historical task has no recorded agent session")
+	}
+}
+
+func TestLiveSessionIdentityAndAuthoritativeBindings(t *testing.T) {
+	w := NewWorkbench(nil, "", "")
+	t1 := time.Unix(100, 0)
+	t2 := time.Unix(200, 0)
+	a := protocol.Task{ID: "task-a", Title: "A"}
+	b := protocol.Task{ID: "task-b", Title: "B"}
+	sa := protocol.SessionBinding{TaskID: a.ID, Provider: protocol.AgentCodex, ExternalSessionID: "sa", ResumeArgv: []string{"codex", "resume", "sa"}, UpdatedAt: t1}
+	sb := protocol.SessionBinding{TaskID: b.ID, Provider: protocol.AgentCodex, ExternalSessionID: "sb", ResumeArgv: []string{"codex", "resume", "sb"}, UpdatedAt: t2}
+	w.store.tasks = []protocol.Task{a, b}
+	w.store.snapshots[a.ID] = protocol.TaskSnapshot{Task: a, SessionBinding: &sa}
+	w.store.setSessionBindings([]protocol.SessionBinding{sa, sb})
+
+	// Exited tab must not match as already open.
+	tab := protocol.AgentTab{
+		ID: "tab-1", ActiveTaskID: a.ID, ExternalSessionID: "sa", Provider: protocol.AgentCodex,
+		PTYSessionID: "pty-1", TerminalStatus: protocol.PTYExited, UpdatedAt: t1,
+	}
+	w.store.agentTabs = []protocol.AgentTab{tab}
+	if got := w.store.openTabForTaskOrSessionLocked(a.ID, &sa); got != nil {
+		t.Fatalf("exited tab returned as already open: %+v", got)
+	}
+
+	// Running tab with different foreground session must match the live foreground, not stale ActiveTaskID.
+	tab.TerminalStatus = protocol.PTYRunning
+	w.store.agentTabs[0] = tab
+	w.store.updatePTYActivity(protocol.PTYActivity{SessionID: "pty-1", ForegroundProvider: protocol.AgentCodex, ForegroundSessionID: "sb", UpdatedAt: t2})
+	if got := w.store.openTabForTaskOrSessionLocked(a.ID, &sa); got != nil {
+		t.Fatalf("tab running sb wrongly matched task A: %+v", got)
+	}
+	if got := w.store.openTabForTaskOrSessionLocked("", &sb); got == nil || got.ID != tab.ID {
+		t.Fatalf("native history missed live foreground sb: %+v", got)
+	}
+
+	// Hook update newer than launch argv takes precedence on the same process.
+	tab.ActiveTaskID = b.ID
+	tab.ExternalSessionID = "sb"
+	tab.UpdatedAt = t2
+	w.store.agentTabs[0] = tab
+	w.store.ptyActivities["pty-1"] = protocol.PTYActivity{SessionID: "pty-1", ForegroundProvider: protocol.AgentCodex, ForegroundSessionID: "sa", UpdatedAt: t1}
+	if got := w.store.taskIDForTabLocked(tab); got != b.ID {
+		t.Fatalf("newer hook updated tab to B, got %q", got)
+	}
+
+	// When two tasks share one session, restoring the earlier task preserves explicit ActiveTaskID.
+	sbShared := sb
+	sbShared.ExternalSessionID = "sa"
+	sbShared.UpdatedAt = t2
+	w.store.setSessionBindings([]protocol.SessionBinding{sa, sbShared})
+	tab.ActiveTaskID = a.ID
+	tab.ExternalSessionID = "sa"
+	w.store.agentTabs[0] = tab
+	w.store.ptyActivities["pty-1"] = protocol.PTYActivity{SessionID: "pty-1", ForegroundProvider: protocol.AgentCodex, ForegroundSessionID: "sa", UpdatedAt: t2}
+	if got := w.store.taskIDForTabLocked(tab); got != a.ID {
+		t.Fatalf("restored earlier task A showed %q", got)
+	}
+
+	// Authoritative setSessionBindings must clear removed bindings instead of resurrecting from stale snapshots.
+	w.store.setSessionBindings([]protocol.SessionBinding{sbShared})
+	if got := w.store.bindingForTaskLocked(a.ID); got != nil {
+		t.Fatalf("cleared binding resurrected from stale snapshot: %+v", got)
+	}
+}
+
+func TestExternalNotificationAndTrayTargetOpenInspectorWithoutShell(t *testing.T) {
+	w := NewWorkbench(nil, "", "")
+	task := protocol.Task{ID: "task-ext-review", Title: "External CLI", Status: protocol.TaskWaitingConfirmation}
+	req := protocol.PermissionRequest{ID: "perm-1", TaskID: task.ID, Decision: protocol.DecisionPending}
+	w.store.tasks = []protocol.Task{task}
+	w.store.snapshots[task.ID] = protocol.TaskSnapshot{Task: task, PendingPermissions: []protocol.PermissionRequest{req}}
+	w.store.bump()
+	w.syncUIState()
+
+	w.HandleNotificationClick("perm:" + task.ID)
+	w.syncUIState()
+	if w.uiTaskID != task.ID || !w.shouldShowInspector() || len(w.uiRailTasks) != 0 || len(w.uiAgentTabs) != 0 {
+		t.Fatalf("notification routing failed: task=%q inspector=%v rail=%d tabs=%d", w.uiTaskID, w.shouldShowInspector(), len(w.uiRailTasks), len(w.uiAgentTabs))
+	}
+
+	diffTab := sideTabDiff
+	w.focusWorkbenchTarget(trayWorkbenchTarget{TaskID: task.ID, Tab: &diffTab})
+	w.syncUIState()
+	if w.uiTaskID != task.ID || w.sideTab != sideTabDiff || !w.shouldShowInspector() {
+		t.Fatalf("tray diff target failed: task=%q tab=%d inspector=%v", w.uiTaskID, w.sideTab, w.shouldShowInspector())
+	}
+}
+
+func TestChatBoardAutoScrollsLatestAndKeepsDividerMetadata(t *testing.T) {
+	const height = 340
+	w := NewWorkbench(nil, "", "")
+	w.uiTaskID = "task-long-chat"
+	w.uiSnap = &protocol.TaskSnapshot{Task: protocol.Task{ID: "task-long-chat", Status: protocol.TaskActive}}
+	for seq := 1; seq <= 35; seq++ {
+		w.uiBoard = append(w.uiBoard, protocol.BoardPost{
+			Seq: int64(seq), ID: fmt.Sprintf("p%d", seq), AuthorID: protocol.MemberLead, Kind: protocol.PostReply,
+			Body: fmt.Sprintf("Chat line %02d", seq),
+		})
+	}
+	w.uiBoard = append(w.uiBoard, protocol.BoardPost{
+		Seq: 36, ID: "p36", AuthorID: protocol.MemberMonitor, Kind: protocol.PostMonitorPing,
+		Recipients: []string{"verifier"}, RefSHA: "abcdef1234567", Body: "Checkpoint ping",
+	})
+	tester := ui.NewTester(func(c *ui.Context) { w.renderBoardTab(c, triageBundle{}) }, 410, height)
+	tester.Frame()
+	last, visible := tester.Find("Checkpoint ping")
+	if !visible || last.Y+last.H > height {
+		t.Fatalf("latest board message not scrolled into view: y=%v h=%v visible=%v scrollY=%v", last.Y, last.H, visible, w.boardScroll.Y)
+	}
+	if !tester.HasText("#36") || !tester.HasText("→ @verifier") || !tester.HasText("SHA abcdef1") {
+		t.Fatalf("system divider dropped checkpoint metadata: %q", tester.Texts())
 	}
 }

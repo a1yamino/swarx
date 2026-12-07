@@ -351,39 +351,21 @@ func TestSwarxTabLEDPulsePaintOnlyAndReduceMotion(t *testing.T) {
 	}
 }
 
-func TestWorkbenchMotionTabsGraphPaletteAndRail(t *testing.T) {
+func TestWorkbenchMotionTabsPaletteAndRail(t *testing.T) {
 	wb, tt := openWorkbenchMotionTester(t)
 	tt.Advance(600 * time.Millisecond)
 
-	// 1. Directional tab switch (Board -> Graph -> Board), zoom spring, active icon visibility & native menu.
-	clickUI(t, tt, "Graph")
-	if wb.sideTab != sideTabGraph || wb.sideTabDir != 1 {
-		t.Fatalf("sideTab=%d dir=%v, want Graph/+1", wb.sideTab, wb.sideTabDir)
+	// 1. Directional tab switch (Board -> Members -> Board), active icon visibility & native menu.
+	clickUI(t, tt, "Members")
+	if wb.sideTab != sideTabMembers || wb.sideTabDir != 1 {
+		t.Fatalf("sideTab=%d dir=%v, want Members/+1", wb.sideTab, wb.sideTabDir)
 	}
 	tt.Advance(16 * time.Millisecond)
-	midFwd, ok1 := tt.Find("全部成员")
+	midFwd, ok1 := tt.Find("@fixer")
 	tt.Advance(500 * time.Millisecond)
-	restFwd, ok2 := tt.Find("全部成员")
+	restFwd, ok2 := tt.Find("@fixer")
 	if !ok1 || !ok2 || midFwd.X <= restFwd.X+0.5 {
 		t.Fatalf("forward switch did not enter from right: ok=%v,%v mid=%.2f rest=%.2f", ok1, ok2, midFwd.X, restFwd.X)
-	}
-	clickUI(t, tt, "缩小拓扑")
-	tt.Advance(40 * time.Millisecond)
-	if !tt.FramePending() {
-		t.Fatal("expected smooth zoom spring animation")
-	}
-	tt.Advance(900 * time.Millisecond)
-
-	// Graph node hover lifts under normal motion, stays still under ReduceMotion.
-	restNode, ok := tt.Find("拓扑节点 @lead")
-	if !ok {
-		t.Fatal("missing graph node @lead")
-	}
-	tt.Move(restNode.X+restNode.W/2, restNode.Y+restNode.H/2)
-	tt.Advance(180 * time.Millisecond)
-	liftedNode, _ := tt.Find("拓扑节点 @lead")
-	if liftedNode.Y >= restNode.Y-0.2 {
-		t.Fatalf("expected graph node hover lift: restY=%.2f liftedY=%.2f", restNode.Y, liftedNode.Y)
 	}
 
 	clickUI(t, tt, "Board")
@@ -401,25 +383,30 @@ func TestWorkbenchMotionTabsGraphPaletteAndRail(t *testing.T) {
 		t.Fatalf("active inspector tab icon 'Board' occluded")
 	}
 
-	// Native View menu opens graph.
+	// Native View menu opens Diff (Graph removed).
 	opened := false
 	for _, section := range buildAppMenu(wb, func() { opened = true }, func() {}).Items() {
 		for _, item := range section.Submenu {
 			if item.Label == "查看协作拓扑图" {
-				if item.Accelerator != "CmdOrCtrl+Shift+G" {
+				t.Fatal("removed Graph menu item must not appear in native View menu")
+			}
+			if item.Label == "查看代码差异" {
+				if item.Accelerator != "CmdOrCtrl+Shift+D" {
 					t.Fatalf("accelerator=%q", item.Accelerator)
 				}
 				item.Click(item, nil)
 				tt.Frame()
-				if !opened || wb.sideTab != sideTabGraph || !tt.HasText("全部成员") {
-					t.Fatal("native graph menu did not open graph")
+				if !opened || wb.sideTab != sideTabDiff {
+					t.Fatal("native Diff menu did not open diff")
 				}
 			}
 		}
 	}
 	if !opened {
-		t.Fatal("native View menu lacks graph action")
+		t.Fatal("native View menu lacks diff action")
 	}
+	clickUI(t, tt, "协作")
+	tt.Advance(500 * time.Millisecond)
 
 	// 2. Rail selection accent visible + glides on row switch.
 	var activeTitle, otherTitle string
@@ -512,7 +499,7 @@ func TestSwarxInspectorPanelSlideCloseAndReduceMotion(t *testing.T) {
 		t.Fatalf("inspector did not slide in from right: mid=%.2f rest=%.2f", midRect.X, restRect.X)
 	}
 
-	// Under ReduceMotion, inspector reopen and graph node hover do not shift spatially.
+	// Under ReduceMotion, inspector reopen does not shift spatially.
 	wb.focusedWorkerID = ""
 	ttR := ui.NewTesterWith(wb.View, 1380, 820, ui.TesterOptions{Preferences: ui.Preferences{ReduceMotion: true}})
 	waitUI(t, ttR, "reduced loaded", func() bool { return wb.shouldShowInspector() })
@@ -524,19 +511,6 @@ func TestSwarxInspectorPanelSlideCloseAndReduceMotion(t *testing.T) {
 	restR, _ := ttR.Find("Board")
 	if diff := midR.X - restR.X; diff > 0.1 || diff < -0.1 {
 		t.Fatalf("inspector shifted under ReduceMotion: mid=%.2f rest=%.2f", midR.X, restR.X)
-	}
-	clickUI(t, ttR, "Graph")
-	ttR.Frame()
-	ttR.Frame()
-	restNode, ok := ttR.Find("拓扑节点 @lead")
-	if !ok {
-		t.Fatal("missing graph node under ReduceMotion")
-	}
-	ttR.Move(restNode.X+restNode.W/2, restNode.Y+restNode.H/2)
-	ttR.Advance(180 * time.Millisecond)
-	hovNode, _ := ttR.Find("拓扑节点 @lead")
-	if dy := hovNode.Y - restNode.Y; dy > 0.05 || dy < -0.05 {
-		t.Fatalf("graph node jumped under ReduceMotion: rest=%.2f hov=%.2f", restNode.Y, hovNode.Y)
 	}
 }
 

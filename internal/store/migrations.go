@@ -341,6 +341,12 @@ ALTER TABLE agent_tabs ADD COLUMN recovery_task_id TEXT NOT NULL DEFAULT '';
 		name:    "automatic_terminal_recovery",
 		sql:     `ALTER TABLE agent_tabs DROP COLUMN keep_after_loss;`,
 	},
+	{
+		version:  19,
+		name:     "task_session_bindings_session_index",
+		sql:      `CREATE INDEX IF NOT EXISTS idx_task_session_bindings_session ON task_session_bindings(external_session_id, updated_at DESC);`,
+		backfill: backfillExternalLeadSessionBindings,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/a1yamino/swarx/internal/store"
 )
 
 func (s *Server) maybeBindManagedSession(r *http.Request, taskID string) {
@@ -37,6 +38,27 @@ func (s *Server) maybeBindManagedSession(r *http.Request, taskID string) {
 		return stored, err
 	}); err != nil {
 		slog.WarnContext(r.Context(), "could not record managed terminal session", "task_id", taskID, "error", err)
+	}
+}
+
+// maybeBindExternalLeadSession records an external foreground agent session
+// mapping only on ownership-establishing actions (task creation or takeover),
+// never on read-only status/get requests.
+func (s *Server) maybeBindExternalLeadSession(ctx context.Context, source, taskID string) {
+	if s.store == nil || taskID == "" {
+		return
+	}
+	binding, ok := store.ExternalLeadSessionBinding(source, taskID)
+	if !ok {
+		return
+	}
+	if task, err := s.store.GetTask(ctx, taskID); err == nil {
+		if ws, err := s.store.GetWorkspace(ctx, task.WorkspaceID); err == nil && strings.TrimSpace(ws.RootPath) != "" {
+			binding.Cwd = ws.RootPath
+		}
+	}
+	if _, err := s.coord.RecordManagedBinding(ctx, binding); err != nil {
+		slog.WarnContext(ctx, "could not record external agent session binding", "task_id", taskID, "source", source, "error", err)
 	}
 }
 

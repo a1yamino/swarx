@@ -161,17 +161,6 @@ func (w *Workbench) toggleInspector() {
 	w.requestRedraw()
 }
 
-func (w *Workbench) toggleGraphTab() {
-	key := w.inspectorKey()
-	w.inspectorOverride[key] = true
-	if w.sideTab == sideTabGraph {
-		w.sideTab = sideTabBoard
-	} else {
-		w.sideTab = sideTabGraph
-	}
-	w.requestRedraw()
-}
-
 func (w *Workbench) quickConfirmOnActiveTab() bool {
 	if w.page != pageWorkbench || w.cmdPalette.open || w.confirmDialog.open || w.renameDialog.open || w.uiSnap == nil || w.uiTaskID == "" {
 		return false
@@ -205,24 +194,15 @@ func (w *Workbench) selectRailTaskByIndex(idx int) {
 	if idx < 0 {
 		return
 	}
-	for _, group := range groupRailTasks(w.uiRailTasks, w.uiWorkspaces) {
-		if w.collapsedProjects[group.Key] {
+	for _, section := range groupRailTerminals(w.uiRailTasks) {
+		if idx >= len(section.Items) {
+			idx -= len(section.Items)
 			continue
 		}
-		sections := [2][]railTaskVM{group.Tasks, nil}
-		if w.openArchivedProjects[group.Key] {
-			sections[1] = group.Archived
-		}
-		for _, rows := range sections {
-			if idx >= len(rows) {
-				idx -= len(rows)
-				continue
-			}
-			w.selectRailEntry(rows[idx])
-			w.focusTerminal = true
-			w.requestRedraw()
-			return
-		}
+		w.selectRailEntry(section.Items[idx])
+		w.focusTerminal = true
+		w.requestRedraw()
+		return
 	}
 }
 
@@ -233,8 +213,6 @@ func (w *Workbench) registerWindowEscape(c *ui.Context) {
 	switch {
 	case w.policyPopoverOpen:
 		dismiss = func() { w.policyPopoverOpen = false }
-	case w.graphFullscreen:
-		dismiss = func() { w.graphFullscreen = false }
 	case w.termFindOpen:
 		dismiss = func() {
 			w.termFindOpen = false
@@ -286,6 +264,10 @@ func init() {
 			icon: iconTerminal, run: func(w *Workbench) { w.openPlainTerminal("") },
 		},
 		{
+			id: "cmd-open-dir-terminal", title: "选择目录打开终端…", subtitle: "在指定目录中打开新终端",
+			icon: iconFolder, run: (*Workbench).openTerminalInPickedDirectory,
+		},
+		{
 			id: "cmd-new-conversation", title: "新建对话…", subtitle: "选择目录和启动命令",
 			run: func(w *Workbench) { w.openConversationComposer("") },
 		},
@@ -300,10 +282,6 @@ func init() {
 		{
 			key: ui.KeyBackslash, stroke: "\\", id: "cmd-toggle-inspector", title: "展开 / 收起侧栏",
 			subtitle: "在专注终端与协作审阅视图间切换（也支持 ⌘.）", run: (*Workbench).toggleInspector,
-		},
-		{
-			key: ui.KeyG, stroke: "G", shift: true, id: "cmd-toggle-graph",
-			title: "查看协作拓扑图", run: (*Workbench).toggleGraphTab,
 		},
 		{
 			id: "cmd-project-files", title: "浏览项目文件", icon: iconFolder,
@@ -440,58 +418,112 @@ func (w *Workbench) buildCommandPaletteEntries(query string) []paletteEntry {
 		}
 	}
 
-	// 2. Active Agent tabs & Swarm conversations (switch active session).
-	for _, vm := range w.uiRailTasks {
-		v := vm
-		title := v.displayTitle()
-		group := "对话"
-		badge := ""
-		agent := v.Task.LeadAgent
-		if v.Tab != nil {
-			group = "标签"
-			agent = v.Tab.Provider
-			badge = formatAgentName(agent)
-		} else {
-			badge = taskStatusLabel(v.Task.Status)
-		}
-		if v.isArchived() {
-			group = "已归档对话"
-		}
-		wsBase := filepath.Base(v.WorkspacePath)
-		if matches(title, agent, v.Branch, wsBase, v.ProjectPath, badge) {
-			sub := fmt.Sprintf("%s · %s", formatAgentName(agent), wsBase)
-			if v.Branch != "" {
-				sub += " · " + v.Branch
+	// 2. Active workbench terminals (in sidebar section order).
+	for _, section := range groupRailTerminals(w.uiRailTasks) {
+		for _, vm := range section.Items {
+			v := vm
+			title := v.displayTitle()
+			if foregroundTitle := v.foregroundCodexTitle(); foregroundTitle != "" {
+				title = foregroundTitle
 			}
-			agentIcon := w.railEntryIcon(v)
-			vis := v.Visual
-			led := ledHollow
-			switch vis.Status {
-			case protocol.AgentTabError:
-				led = ledRedline
-			case protocol.AgentTabWaiting:
-				led = ledAttention
-			case protocol.AgentTabWorking:
-				led = ledRunning
+			agent := ""
+			if v.Tab != nil {
+				agent = v.Tab.Provider
+			}
+			if v.ForegroundProvider != "" {
+				agent = v.ForegroundProvider
+			}
+			badge := section.Title
+			wsBase := filepath.Base(v.WorkspacePath)
+			if matches(title, agent, v.Branch, wsBase, v.ProjectPath, v.Task.Title, badge) {
+				sub := fmt.Sprintf("%s · %s", formatAgentName(agent), wsBase)
+				if v.Task.Title != "" && !strings.EqualFold(v.Task.Title, title) {
+					sub += " · " + v.Task.Title
+				}
+				agentIcon := w.railEntryIcon(v)
+				vis := v.Visual
+				led := ledHollow
+				switch vis.Status {
+				case protocol.AgentTabError:
+					led = ledRedline
+				case protocol.AgentTabWaiting:
+					led = ledAttention
+				case protocol.AgentTabWorking:
+					led = ledRunning
+				}
+				entries = append(entries, paletteEntry{
+					id:       v.railID(),
+					group:    "终端",
+					badge:    badge,
+					icon:     agentIcon,
+					led:      &led,
+					title:    title,
+					subtitle: sub,
+					run: func() {
+						w.selectRailEntry(v)
+						w.focusTerminal = true
+					},
+				})
+			}
+		}
+	}
+
+	// 3. Historical collaboration tasks (switches to open terminal or resumes recorded agent session).
+	now := time.Now()
+	workspacesByID := make(map[string]protocol.Workspace, len(w.uiWorkspaces))
+	for _, ws := range w.uiWorkspaces {
+		workspacesByID[ws.ID] = ws
+	}
+	for _, tk := range w.uiTasks {
+		task := tk
+		binding, hasBinding := w.uiSessionBindings[task.ID]
+		openTabID := ""
+		if hasBinding && strings.TrimSpace(binding.ExternalSessionID) != "" {
+			extID := strings.TrimSpace(binding.ExternalSessionID)
+			if prov := canonicalSessionProvider(binding.Provider); prov != "" {
+				openTabID = w.uiOpenTabBySession[prov+":"+extID]
+			} else {
+				openTabID = w.uiOpenTabBySession[":"+extID]
+			}
+		} else {
+			openTabID = w.uiOpenTabByTask[task.ID]
+		}
+		if openTabID == "" && (!hasBinding || len(binding.ResumeArgv) == 0) {
+			continue
+		}
+		provider := task.LeadAgent
+		if hasBinding && strings.TrimSpace(binding.Provider) != "" {
+			provider = binding.Provider
+		}
+		wsPath := workspacesByID[task.WorkspaceID].RootPath
+		if hasBinding && strings.TrimSpace(binding.Cwd) != "" {
+			wsPath = binding.Cwd
+		}
+		wsBase := filepath.Base(wsPath)
+		badge := formatAgentName(provider)
+		if openTabID != "" {
+			badge = "已打开"
+		}
+		statusText := taskStatusLabel(task.Status)
+		if matches(task.Title, task.ID, provider, binding.ExternalSessionID, wsBase, wsPath, statusText, badge) {
+			sub := fmt.Sprintf("%s · %s", formatAgentName(provider), statusText)
+			if wsBase != "" && wsBase != "." {
+				sub += " · " + wsBase
 			}
 			entries = append(entries, paletteEntry{
-				id:       v.railID(),
-				group:    group,
+				id:       "task-" + task.ID,
+				group:    "历史任务",
 				badge:    badge,
-				icon:     agentIcon,
-				led:      &led,
-				title:    title,
+				age:      formatRelativeAge(task.UpdatedAt, now),
+				icon:     agentIconFor(provider),
+				title:    task.Title,
 				subtitle: sub,
-				run: func() {
-					w.selectRailEntry(v)
-					w.focusTerminal = true
-				},
+				run:      func() { w.openHistoricalTask(task, true) },
 			})
 		}
 	}
 
-	// 3. Cross-agent native history (Codex / Antigravity / Claude Code).
-	now := time.Now()
+	// 4. Cross-agent native history (Codex / Antigravity / Claude Code).
 	for _, nh := range w.nativeHistory {
 		h := nh
 		sourceLabel := formatAgentName(h.Source)
@@ -719,6 +751,9 @@ func (w *Workbench) renderCommandPalette(c *ui.Context) {
 										ui.Text(c, e.subtitle).FontSize(10.5).TextColor(t.TextMuted).SingleLine().TruncateMiddle()
 									}
 								})
+								if e.group == "历史任务" && e.badge == "已打开" {
+									swarxPill(c, e.badge, t.Success, p.SuccessTint)
+								}
 								if e.age != "" {
 									ui.Text(c, e.age).Font("monospace").FontSize(10.5).TextColor(t.TextMuted).SingleLine().Shrink(0)
 								}
@@ -810,7 +845,6 @@ func buildAppMenu(wb *Workbench, onOpenWindow func(), onQuit func()) *mygo.Menu 
 			Label: "视图",
 			Submenu: []*mygo.MenuItem{
 				shortcutItem(ui.KeyBackslash),
-				shortcutItem(ui.KeyG),
 				shortcutItem(ui.KeyD),
 				shortcutItem(ui.KeyF),
 				mygo.Separator(),

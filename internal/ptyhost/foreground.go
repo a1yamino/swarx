@@ -70,13 +70,31 @@ func foregroundAgent(argv []string) string {
 		return protocol.AgentAntigravity
 	case isCodexProgram(argv):
 		return protocol.AgentCodex
+	case len(argv) > 0 && strings.EqualFold(filepath.Base(argv[0]), "claude"):
+		return protocol.AgentClaude
 	default:
 		return ""
 	}
 }
 
+func foregroundSessionID(argv []string) string {
+	if id := protocol.NativeResumeID(argv); id != "" {
+		return id
+	}
+	if len(argv) == 0 {
+		return ""
+	}
+	if isAGYProgram(argv) {
+		return parseAGYArgs(argv).conversationID
+	}
+	if args, ok := codexProgramArgs(argv); ok && len(args) >= 2 && args[0] == "resume" {
+		return strings.TrimSpace(args[1])
+	}
+	return ""
+}
+
 func isForegroundAgent(provider string) bool {
-	return provider == protocol.AgentAntigravity || provider == protocol.AgentCodex
+	return provider == protocol.AgentAntigravity || provider == protocol.AgentCodex || provider == protocol.AgentClaude
 }
 
 // watchForeground detects job-control changes even when the new foreground
@@ -135,7 +153,18 @@ func (s *Session) refreshForegroundLocked() bool {
 		provider = "shell"
 	}
 
-	changed := s.foregroundProvider != provider
+	sessionID := ""
+	if isForegroundAgent(provider) {
+		if s.hookSessionGroup != 0 && s.hookSessionGroup == pid && s.foregroundSessionID != "" {
+			sessionID = s.foregroundSessionID
+		} else {
+			s.hookSessionGroup = 0
+			sessionID = foregroundSessionID(argv)
+		}
+	} else {
+		s.hookSessionGroup = 0
+	}
+	changed := s.foregroundProvider != provider || s.foregroundSessionID != sessionID
 	if s.hookDriven && (changed || s.foregroundGroup != pid) &&
 		(isForegroundAgent(s.foregroundProvider) || isForegroundAgent(provider)) {
 		// A new agent job and the job that follows it each start with output
@@ -147,6 +176,7 @@ func (s *Session) refreshForegroundLocked() bool {
 	}
 	s.foregroundGroup = pid
 	s.foregroundProvider = provider
+	s.foregroundSessionID = sessionID
 	if changed {
 		s.activityAt = time.Now().UTC()
 	}

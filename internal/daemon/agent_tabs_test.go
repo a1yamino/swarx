@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -212,6 +213,169 @@ func TestTerminalRetentionLegacyParameterRetryAndBusyRemoval(t *testing.T) {
 		}
 		if _, err := os.Stat(db); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("competing daemon opened database: %v", err)
+		}
+	})
+
+	t.Run("external-session-binding-and-tab-auto-resolution", func(t *testing.T) {
+		ctx := t.Context()
+		h := newHarness(t, nil)
+
+		codexCli := client.New(client.Options{
+			SocketPath:       h.srv.SocketPath(),
+			DisableAutoStart: true,
+			LeadSource:       "codex:sess-ext-codex",
+		})
+		defer codexCli.Close()
+		claudeCli := client.New(client.Options{
+			SocketPath:       h.srv.SocketPath(),
+			DisableAutoStart: true,
+			LeadSource:       "claude:sess-ext-claude",
+		})
+		defer claudeCli.Close()
+
+		codexTask, err := codexCli.CreateTask(ctx, protocol.CreateTaskRequest{
+			WorkspacePath: h.repo, Title: "External Codex Task", Goal: "Verify external session mapping", LeadAgent: protocol.AgentCodex,
+		})
+		testutil.NoError(t, err)
+		claudeTask, err := claudeCli.CreateTask(ctx, protocol.CreateTaskRequest{
+			WorkspacePath: h.repo, Title: "External Claude Task", Goal: "Verify claude session mapping", LeadAgent: protocol.AgentClaude,
+		})
+		testutil.NoError(t, err)
+
+		// Both external tasks must record task_session_bindings and appear in ListTasks(include_workspaces=true).
+		codexSnap, err := h.lead.GetTask(ctx, codexTask.Task.ID)
+		testutil.NoError(t, err)
+		if codexSnap.SessionBinding == nil || codexSnap.SessionBinding.Provider != protocol.AgentCodex ||
+			codexSnap.SessionBinding.ExternalSessionID != "sess-ext-codex" ||
+			!slices.Equal(codexSnap.SessionBinding.ResumeArgv, []string{"codex", "resume", "sess-ext-codex"}) {
+			t.Fatalf("unexpected codex external binding: %+v", codexSnap.SessionBinding)
+		}
+		listed, err := h.lead.ListTasks(ctx, client.ListTasksFilter{IncludeWorkspaces: true})
+		testutil.NoError(t, err)
+		if len(listed.SessionBindings) < 2 {
+			t.Fatalf("expected session bindings in ListTasksResponse, got %+v", listed.SessionBindings)
+		}
+
+		// Opening a workbench tab for that external session automatically links its task.
+		resumedTab, err := h.lead.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{
+			WorkspacePath:     h.repo,
+			Title:             "Codex",
+			Provider:          protocol.AgentCodex,
+			Cwd:               h.repo,
+			ExternalSessionID: "sess-ext-codex",
+			ResumeArgv:        []string{"codex", "resume", "sess-ext-codex"},
+		})
+		testutil.NoError(t, err)
+		if resumedTab.ActiveTaskID != codexTask.Task.ID {
+			t.Fatalf("CreateAgentTab ActiveTaskID = %q, want %q", resumedTab.ActiveTaskID, codexTask.Task.ID)
+		}
+
+		// A plain shell tab that later reports a known agent session via hook auto-links to that task,
+		// and switching to a fresh unrelated session clears the old task link (L3).
+		shellTab, err := h.lead.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{
+			WorkspacePath: h.repo, Title: "Shell", Provider: "shell", Cwd: h.repo,
+		})
+		testutil.NoError(t, err)
+		ptyResp, err := h.lead.CreatePTYSession(ctx, protocol.CreatePTYRequest{
+			WorkspacePath: h.repo, Cwd: h.repo, TabID: shellTab.ID, Command: "/bin/sh", Args: []string{"-c", "read answer"},
+		})
+		testutil.NoError(t, err)
+		defer func() { _ = h.lead.DeletePTYSession(ctx, ptyResp.Session.ID) }()
+
+		linked, err := h.lead.BindAgentTabSession(ctx, shellTab.ID, protocol.BindTabSessionRequest{
+			Provider:          protocol.AgentClaude,
+			PTYSessionID:      ptyResp.Session.ID,
+			ExternalSessionID: "sess-ext-claude",
+			Cwd:               h.repo,
+			ResumeArgv:        []string{"claude", "--resume", "sess-ext-claude"},
+		})
+		testutil.NoError(t, err)
+		if linked.ActiveTaskID != claudeTask.Task.ID {
+			t.Fatalf("BindAgentTabSession ActiveTaskID = %q, want %q", linked.ActiveTaskID, claudeTask.Task.ID)
+		}
+
+		fresh, err := h.lead.BindAgentTabSession(ctx, shellTab.ID, protocol.BindTabSessionRequest{
+			Provider:          protocol.AgentClaude,
+			PTYSessionID:      ptyResp.Session.ID,
+			ExternalSessionID: "sess-fresh-unrelated",
+			Cwd:               h.repo,
+			ResumeArgv:        []string{"claude", "--resume", "sess-fresh-unrelated"},
+		})
+		testutil.NoError(t, err)
+		if fresh.ActiveTaskID != "" {
+			t.Fatalf("switching to an unrelated session leaked old ActiveTaskID %q", fresh.ActiveTaskID)
+		}
+
+		// Late stale hook for superseded session on the same PTY must be rejected (L3).
+		if _, err := h.lead.BindAgentTabSession(ctx, shellTab.ID, protocol.BindTabSessionRequest{
+			Provider:          protocol.AgentClaude,
+			PTYSessionID:      ptyResp.Session.ID,
+			ExternalSessionID: "sess-ext-claude",
+			Cwd:               h.repo,
+			ResumeArgv:        []string{"claude", "--resume", "sess-ext-claude"},
+		}); !protocol.IsCode(err, protocol.ErrConflict) {
+			t.Fatalf("expected ErrConflict for superseded same-PTY late hook, got %v", err)
+		}
+		afterLate, err := h.lead.GetAgentTab(ctx, shellTab.ID)
+		testutil.NoError(t, err)
+		if afterLate.ActiveTaskID != "" || afterLate.ExternalSessionID != "sess-fresh-unrelated" {
+			t.Fatalf("late hook mutated tab: %+v", afterLate)
+		}
+	})
+
+	t.Run("read-does-not-rebind-and-shell-does-not-copy-stale-agent", func(t *testing.T) {
+		ctx := t.Context()
+		h := newHarness(t, nil)
+
+		// 1. Clearing an external session binding must stay cleared across GetTask reads.
+		extCli := h.leadClient("codex:ext-clear-1")
+		created, err := extCli.CreateTask(ctx, protocol.CreateTaskRequest{
+			WorkspacePath: h.repo, Title: "Clearable", Goal: "Clearable", LeadAgent: protocol.AgentCodex,
+		})
+		testutil.NoError(t, err)
+		testutil.NoError(t, extCli.ClearTaskSessionBinding(ctx, created.Task.ID))
+		snap, err := extCli.GetTask(ctx, created.Task.ID)
+		testutil.NoError(t, err)
+		if snap.SessionBinding != nil {
+			t.Fatalf("GetTask resurrected cleared binding: %+v", snap.SessionBinding)
+		}
+
+		// 2. Reading an ownerless task from an external session must not hijack its binding.
+		ownerless, err := h.userClient().CreateTask(ctx, protocol.CreateTaskRequest{
+			WorkspacePath: h.repo, Title: "Ownerless GUI", Goal: "Ownerless GUI", LeadAgent: protocol.AgentCodex,
+		})
+		testutil.NoError(t, err)
+		otherSnap, err := h.leadClient("codex:unrelated-reader").GetTask(ctx, ownerless.Task.ID)
+		testutil.NoError(t, err)
+		if otherSnap.SessionBinding != nil {
+			t.Fatalf("GetTask bound unrelated external reader: %+v", otherSnap.SessionBinding)
+		}
+
+		// 3. Creating a task from a foreground plain Shell must not copy a previous agent hook's session.
+		shellTab, err := h.lead.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{
+			WorkspacePath: h.repo, Title: "Shell", Provider: "shell", Cwd: h.repo,
+		})
+		testutil.NoError(t, err)
+		ps, err := h.lead.CreatePTYSession(ctx, protocol.CreatePTYRequest{
+			TabID: shellTab.ID, WorkspacePath: h.repo, Cwd: h.repo, Command: "/bin/sh", Args: []string{"-c", "read input"},
+		})
+		testutil.NoError(t, err)
+		defer func() { _ = h.lead.DeletePTYSession(ctx, ps.Session.ID) }()
+		_, err = h.lead.BindAgentTabSession(ctx, shellTab.ID, protocol.BindTabSessionRequest{
+			Provider:          protocol.AgentCodex,
+			ExternalSessionID: "old-agent-sess",
+			PTYSessionID:      ps.Session.ID,
+			ResumeArgv:        []string{"codex", "resume", "old-agent-sess"},
+		})
+		testutil.NoError(t, err)
+		shellTask, err := h.leadClient("pty:"+ps.Session.ID).CreateTask(ctx, protocol.CreateTaskRequest{
+			TabID: shellTab.ID, WorkspacePath: h.repo, Title: "Shell Task", Goal: "Shell Task", LeadAgent: protocol.AgentCodex,
+		})
+		testutil.NoError(t, err)
+		shellSnap, err := h.lead.GetTask(ctx, shellTask.Task.ID)
+		testutil.NoError(t, err)
+		if shellSnap.SessionBinding != nil {
+			t.Fatalf("task created from foreground shell inherited stale agent session: %+v", shellSnap.SessionBinding)
 		}
 	})
 }

@@ -208,3 +208,44 @@ func TestTerminalRetentionColdReplacementCAS(t *testing.T) {
 		t.Fatalf("task ownership after CAS = %q, %v", taskAfter.LeadOwner, err)
 	}
 }
+
+func TestMigrationV19BackfillsExternalLeadSessionBindings(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "v18.db")
+	seed := `
+INSERT INTO workspaces(id, root_path, project_path, created_at) VALUES ('ws', '/repo', '/repo', '2026-12-03T08:00:00Z');
+INSERT INTO tasks(id, workspace_id, title, goal, status, lead_agent, lead_profile, lead_owner, created_at, updated_at)
+VALUES
+  ('task-codex', 'ws', 'Legacy Codex', 'Goal', 'completed', 'codex', '', 'codex:old-codex-sess', '2026-12-03T08:00:00Z', '2026-12-03T08:00:00Z'),
+  ('task-claude', 'ws', 'Legacy Claude', 'Goal', 'completed', 'claude', '', 'claude:old-claude-sess', '2026-12-03T08:00:00Z', '2026-12-03T08:00:00Z'),
+  ('task-pty', 'ws', 'Legacy PTY', 'Goal', 'completed', 'codex', '', 'pty:pty-1', '2026-12-03T08:00:00Z', '2026-12-03T08:00:00Z');
+`
+	seedDBAtVersion(t, path, 18, seed)
+
+	st, err := Open(ctx, path)
+	testutil.NoError(t, err)
+	defer st.Close()
+
+	codexBinding, err := st.GetTaskSessionBinding(ctx, "task-codex")
+	testutil.NoError(t, err)
+	if codexBinding == nil || codexBinding.Provider != protocol.AgentCodex || codexBinding.ExternalSessionID != "old-codex-sess" || codexBinding.Cwd != "/repo" {
+		t.Fatalf("expected backfilled codex binding, got %+v", codexBinding)
+	}
+	foundID, err := st.FindTaskIDBySession(ctx, protocol.AgentCodex, "old-codex-sess")
+	testutil.NoError(t, err)
+	if foundID != "task-codex" {
+		t.Fatalf("FindTaskIDBySession = %q, want task-codex", foundID)
+	}
+
+	claudeBinding, err := st.GetTaskSessionBinding(ctx, "task-claude")
+	testutil.NoError(t, err)
+	if claudeBinding == nil || claudeBinding.Provider != protocol.AgentClaude || claudeBinding.ExternalSessionID != "old-claude-sess" {
+		t.Fatalf("expected backfilled claude binding, got %+v", claudeBinding)
+	}
+
+	ptyBinding, err := st.GetTaskSessionBinding(ctx, "task-pty")
+	testutil.NoError(t, err)
+	if ptyBinding != nil {
+		t.Fatalf("pty lead_owner must not synthesize fake external binding: %+v", ptyBinding)
+	}
+}

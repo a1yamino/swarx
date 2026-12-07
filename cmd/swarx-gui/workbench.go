@@ -23,7 +23,6 @@ import (
 
 const (
 	sideTabBoard = iota
-	sideTabGraph
 	sideTabMembers
 	sideTabDiff
 	sideTabFiles
@@ -87,28 +86,12 @@ func (vm railTaskVM) foregroundCodexTitle() string {
 	return title + " · " + label
 }
 
-func (vm railTaskVM) workspaceID() string {
-	if vm.Tab != nil && strings.TrimSpace(vm.Tab.WorkspaceID) != "" {
-		return vm.Tab.WorkspaceID
-	}
-	return vm.Task.WorkspaceID
-}
-
-func railProjectKey(workspaceID, workspacePath, projectPath string) string {
-	if projectPath != "" {
-		return projectPath
-	}
-	if workspaceID != "" {
-		return workspaceID
-	}
-	return workspacePath
-}
-
-func (vm railTaskVM) reveal(w *Workbench) {
-	key := railProjectKey(vm.workspaceID(), vm.WorkspacePath, vm.ProjectPath)
-	delete(w.collapsedProjects, key)
-	if vm.isArchived() {
-		w.openArchivedProjects[key] = true
+func canonicalSessionProvider(provider string) string {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "antigravity":
+		return protocol.AgentAntigravity
+	default:
+		return strings.ToLower(strings.TrimSpace(provider))
 	}
 }
 
@@ -120,10 +103,7 @@ func (vm railTaskVM) isArchived() bool {
 }
 
 func (vm railTaskVM) isSelected(w *Workbench) bool {
-	if vm.Tab != nil && vm.Tab.ID != "" && w.uiActiveTabID != "" {
-		return vm.Tab.ID == w.uiActiveTabID
-	}
-	return vm.Tab == nil && w.uiActiveTabID == "" && vm.Task.ID != "" && vm.Task.ID == w.uiTaskID
+	return vm.Tab != nil && vm.Tab.ID != "" && vm.Tab.ID == w.uiActiveTabID
 }
 
 type taskProfileList struct {
@@ -132,30 +112,33 @@ type taskProfileList struct {
 }
 
 type workbenchStore struct {
-	listRevision   uint64
-	version        uint64
-	connected      bool
-	connError      string
-	daemonInfo     protocol.HealthResponse
-	workspaces     []protocol.Workspace
-	tasks          []protocol.Task
-	agentTabs      []protocol.AgentTab
-	activeTabID    string
-	activeTaskID   string
-	snapshots      map[string]protocol.TaskSnapshot
-	boards         map[string][]protocol.BoardPost
-	inboxes        map[string]protocol.InboxResponse
-	diffs          map[string][]protocol.BranchDiff
-	profiles       map[string]taskProfileList
-	baseProfiles   []protocol.ProfileView
-	candidates     []protocol.DetectedCLI
-	activities     map[string][]protocol.WorkerActivityEvent
-	ptyActivities  map[string]protocol.PTYActivity
-	escalations    map[string]int64 // taskID -> board seq of live SSE escalation (0 if seq unknown)
-	ptySessions    []protocol.PTYSession
-	prevMode       map[string]protocol.ApprovalMode
-	termPool       map[string]*cachedTerminal
-	resumeAttempts map[string]terminalResumeAttempt
+	listRevision    uint64
+	version         uint64
+	connected       bool
+	connError       string
+	daemonInfo      protocol.HealthResponse
+	workspaces                   []protocol.Workspace
+	tasks                        []protocol.Task
+	sessionBindings              map[string]protocol.SessionBinding
+	sessionBindingsAuthoritative bool
+	agentTabs                    []protocol.AgentTab
+	activeTabID                  string
+	activeTaskID                 string
+	reviewTaskID                 string
+	snapshots       map[string]protocol.TaskSnapshot
+	boards          map[string][]protocol.BoardPost
+	inboxes         map[string]protocol.InboxResponse
+	diffs           map[string][]protocol.BranchDiff
+	profiles        map[string]taskProfileList
+	baseProfiles    []protocol.ProfileView
+	candidates      []protocol.DetectedCLI
+	activities      map[string][]protocol.WorkerActivityEvent
+	ptyActivities   map[string]protocol.PTYActivity
+	escalations     map[string]int64 // taskID -> board seq of live SSE escalation (0 if seq unknown)
+	ptySessions     []protocol.PTYSession
+	prevMode        map[string]protocol.ApprovalMode
+	termPool        map[string]*cachedTerminal
+	resumeAttempts  map[string]terminalResumeAttempt
 
 	attachedSessionID string
 	attachedTabID     string
@@ -166,6 +149,257 @@ type workbenchStore struct {
 
 	lastNotice    string
 	pendingToasts []ui.Toast
+}
+
+func (s *workbenchStore) setSessionBindings(bindings []protocol.SessionBinding) {
+	if s.sessionBindings == nil {
+		s.sessionBindings = make(map[string]protocol.SessionBinding, len(bindings))
+	} else {
+		clear(s.sessionBindings)
+	}
+	for _, b := range bindings {
+		if b.TaskID != "" {
+			s.sessionBindings[b.TaskID] = b
+		}
+	}
+	s.sessionBindingsAuthoritative = true
+	for taskID, snap := range s.snapshots {
+		if b, ok := s.sessionBindings[taskID]; ok {
+			bCopy := b
+			snap.SessionBinding = &bCopy
+		} else {
+			snap.SessionBinding = nil
+		}
+		s.snapshots[taskID] = snap
+	}
+}
+
+func (s *workbenchStore) bindingForTaskLocked(taskID string) *protocol.SessionBinding {
+	if taskID == "" {
+		return nil
+	}
+	if b, ok := s.sessionBindings[taskID]; ok {
+		bCopy := b
+		return &bCopy
+	}
+	if s.sessionBindingsAuthoritative {
+		return nil
+	}
+	if snap, ok := s.snapshots[taskID]; ok && snap.SessionBinding != nil {
+		b := *snap.SessionBinding
+		return &b
+	}
+	return nil
+}
+
+func (s *workbenchStore) taskExistsLocked(taskID string) bool {
+	if taskID == "" {
+		return false
+	}
+	return slices.ContainsFunc(s.tasks, func(t protocol.Task) bool { return t.ID == taskID })
+}
+
+func (s *workbenchStore) taskMatchesSessionLocked(taskID, provider, externalSessionID string) bool {
+	extID := strings.TrimSpace(externalSessionID)
+	if taskID == "" || extID == "" {
+		return false
+	}
+	b := s.bindingForTaskLocked(taskID)
+	if b == nil || strings.TrimSpace(b.ExternalSessionID) != extID {
+		return false
+	}
+	wantProv := canonicalSessionProvider(provider)
+	if wantProv != "" && wantProv != "shell" && canonicalSessionProvider(b.Provider) != wantProv {
+		return false
+	}
+	return true
+}
+
+func (s *workbenchStore) taskIDForSessionLocked(provider, externalSessionID string) string {
+	extID := strings.TrimSpace(externalSessionID)
+	if extID == "" {
+		return ""
+	}
+	wantProv := canonicalSessionProvider(provider)
+	var (
+		bestID string
+		bestAt time.Time
+	)
+	check := func(b protocol.SessionBinding) {
+		if b.TaskID == "" || strings.TrimSpace(b.ExternalSessionID) != extID {
+			return
+		}
+		if wantProv != "" && wantProv != "shell" && canonicalSessionProvider(b.Provider) != wantProv {
+			return
+		}
+		if !s.taskExistsLocked(b.TaskID) {
+			return
+		}
+		if bestID == "" || b.UpdatedAt.After(bestAt) || (b.UpdatedAt.Equal(bestAt) && b.TaskID > bestID) {
+			bestID = b.TaskID
+			bestAt = b.UpdatedAt
+		}
+	}
+	for _, b := range s.sessionBindings {
+		check(b)
+	}
+	if !s.sessionBindingsAuthoritative {
+		for _, snap := range s.snapshots {
+			if snap.SessionBinding != nil {
+				check(*snap.SessionBinding)
+			}
+		}
+	}
+	return bestID
+}
+
+func (s *workbenchStore) ptyForTabLocked(tab protocol.AgentTab) (*protocol.PTYSession, *protocol.PTYActivity) {
+	var ptyPtr *protocol.PTYSession
+	if tab.PTYSessionID != "" {
+		for i := range s.ptySessions {
+			if s.ptySessions[i].ID == tab.PTYSessionID {
+				p := s.ptySessions[i]
+				ptyPtr = &p
+				break
+			}
+		}
+		if act, ok := s.ptyActivities[tab.PTYSessionID]; ok {
+			actCopy := act
+			return ptyPtr, &actCopy
+		}
+	}
+	if ptyPtr == nil && tab.ID != "" {
+		for i := range s.ptySessions {
+			if s.ptySessions[i].TabID == tab.ID {
+				p := s.ptySessions[i]
+				if ptyPtr == nil || (ptyPtr.Status != protocol.PTYRunning && p.Status == protocol.PTYRunning) {
+					ptyPtr = &p
+				}
+			}
+		}
+	}
+	if ptyPtr == nil && tab.ActiveTaskID != "" {
+		for i := range s.ptySessions {
+			if s.ptySessions[i].TaskID == tab.ActiveTaskID && legacyTaskTerminalForTab(&tab, s.ptySessions[i]) {
+				p := s.ptySessions[i]
+				if ptyPtr == nil || (ptyPtr.Status != protocol.PTYRunning && p.Status == protocol.PTYRunning) {
+					ptyPtr = &p
+				}
+			}
+		}
+	}
+	if ptyPtr != nil {
+		if act, ok := s.ptyActivities[ptyPtr.ID]; ok {
+			actCopy := act
+			return ptyPtr, &actCopy
+		}
+		if ptyPtr.Activity != nil {
+			actCopy := *ptyPtr.Activity
+			return ptyPtr, &actCopy
+		}
+	}
+	return ptyPtr, nil
+}
+
+func (s *workbenchStore) liveTabSessionLocked(tab protocol.AgentTab) (provider, sessionID string, live bool) {
+	pty, act := s.ptyForTabLocked(tab)
+	if pty != nil {
+		live = pty.Status == protocol.PTYRunning
+	} else {
+		live = tab.TerminalStatus == protocol.PTYRunning
+	}
+	if act != nil {
+		if strings.EqualFold(strings.TrimSpace(act.ForegroundProvider), "shell") &&
+			(strings.EqualFold(strings.TrimSpace(tab.Provider), "shell") || act.Source == "foreground_change") {
+			return "shell", "", live
+		}
+		if fgID := strings.TrimSpace(act.ForegroundSessionID); fgID != "" {
+			if tabExt := strings.TrimSpace(tab.ExternalSessionID); tabExt != "" && tab.UpdatedAt.After(act.UpdatedAt) {
+				return tab.Provider, tabExt, live
+			}
+			return act.ForegroundProvider, fgID, live
+		}
+	}
+	if tabExt := strings.TrimSpace(tab.ExternalSessionID); tabExt != "" {
+		return tab.Provider, tabExt, live
+	}
+	return tab.Provider, "", live
+}
+
+func (s *workbenchStore) taskIDForTabLocked(tab protocol.AgentTab) string {
+	prov, extID, _ := s.liveTabSessionLocked(tab)
+	if extID != "" {
+		if tab.ActiveTaskID != "" && s.taskExistsLocked(tab.ActiveTaskID) &&
+			s.taskMatchesSessionLocked(tab.ActiveTaskID, prov, extID) {
+			return tab.ActiveTaskID
+		}
+		return s.taskIDForSessionLocked(prov, extID)
+	}
+	if tab.ActiveTaskID != "" && s.taskExistsLocked(tab.ActiveTaskID) {
+		return tab.ActiveTaskID
+	}
+	return ""
+}
+
+func (s *workbenchStore) tabForCreatedTaskLocked(taskID string) *protocol.AgentTab {
+	if taskID == "" {
+		return nil
+	}
+	for _, tab := range s.agentTabs {
+		if !tab.Archived && tab.ActiveTaskID == taskID {
+			tCopy := tab
+			return &tCopy
+		}
+	}
+	return nil
+}
+
+func (s *workbenchStore) openTabForTaskOrSessionLocked(taskID string, binding *protocol.SessionBinding) *protocol.AgentTab {
+	wantExt := ""
+	wantProv := ""
+	if binding != nil {
+		wantExt = strings.TrimSpace(binding.ExternalSessionID)
+		wantProv = canonicalSessionProvider(binding.Provider)
+	}
+	if wantExt != "" {
+		var fallback *protocol.AgentTab
+		for _, tab := range s.agentTabs {
+			if tab.Archived {
+				continue
+			}
+			prov, extID, live := s.liveTabSessionLocked(tab)
+			if !live || extID != wantExt {
+				continue
+			}
+			if wantProv != "" && canonicalSessionProvider(prov) != wantProv {
+				continue
+			}
+			tCopy := tab
+			if taskID != "" && (tab.ActiveTaskID == taskID || s.taskIDForTabLocked(tab) == taskID) {
+				return &tCopy
+			}
+			if fallback == nil {
+				fallback = &tCopy
+			}
+		}
+		return fallback
+	}
+	if taskID != "" {
+		for _, tab := range s.agentTabs {
+			if tab.Archived {
+				continue
+			}
+			_, _, live := s.liveTabSessionLocked(tab)
+			if !live {
+				continue
+			}
+			if s.taskIDForTabLocked(tab) == taskID {
+				tCopy := tab
+				return &tCopy
+			}
+		}
+	}
+	return nil
 }
 
 func (s *workbenchStore) upsertAgentTab(tab protocol.AgentTab) {
@@ -195,9 +429,8 @@ func (s *workbenchStore) bump() {
 // Workbench holds the state and MyGo UI rendering tree for the Swarx
 // native desktop workbench.
 type Workbench struct {
-	fileBrowser           *fileBrowserState
-	fileBrowserLocations  map[fileBrowserWorkspace]fileBrowserLocation
-	terminalTabsSelection string
+	fileBrowser          *fileBrowserState
+	fileBrowserLocations map[fileBrowserWorkspace]fileBrowserLocation
 	projectDiff           *projectDiffState
 	visibleDiffTask       string
 	client                *client.Client
@@ -227,10 +460,8 @@ type Workbench struct {
 	profileBack          workbenchPage
 	profileEditor        profileEditor
 	taskComposer         taskComposer
-	selectedWorkspace    string
-	collapsedProjects    map[string]bool
-	openArchivedProjects map[string]bool
-	focusTerminal        bool
+	selectedWorkspace string
+	focusTerminal     bool
 	railW                float32
 	inspectorWidth       float32
 	inspectorResizing    bool
@@ -239,19 +470,7 @@ type Workbench struct {
 	sideTabDir           float32
 	focusedWorkerID      string
 
-	graphLayout       graphLayoutCache
-	graphStep         int
-	graphHoverNode    string
-	graphFocusNode    string
-	graphFilterActive bool
 	showHistoryRounds bool
-	graphZoom         float32
-	graphFitMode      bool
-	graphFullscreen   bool
-	graphScroll       ui.ScrollState
-	graphModalScroll  ui.ScrollState
-	graphGridCanvas   *ui.Canvas
-	graphGridDark     bool
 	nativeHistory     []nativeSessionEntry
 	nativeHistLoaded  bool
 	nativeHistLoading bool
@@ -263,6 +482,8 @@ type Workbench struct {
 	updates           desktopUpdates
 
 	boardScroll         ui.ScrollState
+	boardScrollTaskID   string
+	boardScrollCount    int
 	highlightedBoardSeq int64
 	jumpBoardSeq        int64
 	inspectorOverride   map[string]bool   // taskID -> explicit user show/hide override
@@ -315,13 +536,15 @@ type Workbench struct {
 	uiConnError                  string
 	uiWorkspaces                 []protocol.Workspace
 	uiTasks                      []protocol.Task
+	uiSessionBindings            map[string]protocol.SessionBinding
+	uiOpenTabByTask              map[string]string
+	uiOpenTabBySession           map[string]string
 	uiAgentTabs                  []protocol.AgentTab
 	uiRailTasks                  []railTaskVM
 	uiAttentionQueue             []AttentionItem
 	uiRecentWorkspaces           []string
-	uiActiveTabID                string
-	uiTaskID                     string
-	inspectTaskChoice            map[string]string
+	uiActiveTabID string
+	uiTaskID      string
 	uiSnap                       *protocol.TaskSnapshot
 	uiBoard                      []protocol.BoardPost
 	uiInbox                      protocol.InboxResponse
@@ -349,11 +572,11 @@ func NewWorkbench(cli *client.Client, workspaceDir, defaultCmd string) *Workbenc
 		defaultCmd:           defaultCmd,
 		railW:                defaultRailWidth,
 		inspectorWidth:       defaultInspectorWidth,
-		mdOpts:               markdown.Options{WrapCode: true},
-		inspectorOverride:    make(map[string]bool),
-		inspectTaskChoice:    make(map[string]string),
-		collapsedProjects:    make(map[string]bool),
-		openArchivedProjects: make(map[string]bool),
+		mdOpts:            markdown.Options{WrapCode: true},
+		inspectorOverride:  make(map[string]bool),
+		uiSessionBindings:  make(map[string]protocol.SessionBinding),
+		uiOpenTabByTask:    make(map[string]string),
+		uiOpenTabBySession: make(map[string]string),
 		workerConsoleDraft:   make(map[string]string),
 		boardDrafts:          make(map[string]string),
 		switchChoice:         make(map[string]string),
@@ -373,7 +596,8 @@ func NewWorkbench(cli *client.Client, workspaceDir, defaultCmd string) *Workbenc
 			workerOpsPending:     make(map[string]bool),
 		},
 		store: workbenchStore{
-			snapshots:      make(map[string]protocol.TaskSnapshot),
+			sessionBindings: make(map[string]protocol.SessionBinding),
+			snapshots:       make(map[string]protocol.TaskSnapshot),
 			boards:         make(map[string][]protocol.BoardPost),
 			inboxes:        make(map[string]protocol.InboxResponse),
 			diffs:          make(map[string][]protocol.BranchDiff),
@@ -539,7 +763,7 @@ func (w *Workbench) SelectTaskByID(taskID string) {
 	if taskID == "" {
 		return
 	}
-	w.selectTask(taskID)
+	w.focusWorkbenchTarget(trayWorkbenchTarget{TaskID: taskID})
 }
 
 // RefreshAll synchronizes health, tasks, profiles, PTY sessions, and live rail
@@ -591,7 +815,7 @@ func (w *Workbench) RefreshAll(ctx context.Context) error {
 		for _, tab := range w.store.agentTabs {
 			if tab.ID == w.store.activeTabID {
 				foundTab = true
-				activeID = tab.ActiveTaskID
+				activeID = w.store.taskIDForTabLocked(tab)
 				w.store.activeTaskID = activeID
 				break
 			}
@@ -600,18 +824,25 @@ func (w *Workbench) RefreshAll(ctx context.Context) error {
 			w.store.activeTabID = ""
 		}
 	}
-	if w.store.activeTabID == "" && activeID == "" && len(w.store.agentTabs) > 0 {
+	if w.store.activeTabID == "" && w.store.reviewTaskID == "" && len(w.store.agentTabs) > 0 {
 		for _, tab := range w.store.agentTabs {
 			if !tab.Archived {
 				w.store.activeTabID = tab.ID
-				w.store.activeTaskID = tab.ActiveTaskID
-				activeID = tab.ActiveTaskID
+				activeID = w.store.taskIDForTabLocked(tab)
+				w.store.activeTaskID = activeID
 				break
 			}
 		}
 	}
-	if w.store.activeTabID == "" && activeID != "" {
-		w.store.activeTabID = w.store.onlyTabForTask(activeID)
+	if w.store.activeTabID == "" {
+		if w.store.reviewTaskID != "" && w.store.taskExistsLocked(w.store.reviewTaskID) {
+			activeID = w.store.reviewTaskID
+			w.store.activeTaskID = activeID
+		} else {
+			w.store.reviewTaskID = ""
+			activeID = ""
+			w.store.activeTaskID = ""
+		}
 	}
 	activeTabID = w.store.activeTabID
 	if ptyLoaded {
@@ -732,6 +963,11 @@ func (w *Workbench) refreshTaskDetails(ctx context.Context, taskID string, loadP
 		delete(w.store.resumeAttempts, taskID)
 	}
 	w.store.snapshots[taskID] = snap
+	if snap.SessionBinding != nil {
+		w.store.sessionBindings[taskID] = *snap.SessionBinding
+	} else {
+		delete(w.store.sessionBindings, taskID)
+	}
 	w.store.boards[taskID] = boardPosts
 	w.store.inboxes[taskID] = inbox
 	if fetchDiff && diffErr == nil && diffResp != nil {
@@ -741,9 +977,6 @@ func (w *Workbench) refreshTaskDetails(ctx context.Context, taskID string, loadP
 		w.store.activities[taskID] = mergeWorkerActivities(w.store.activities[taskID], snap.RecentActivities)
 	}
 	w.store.rememberTask(snap.Task)
-	if w.store.activeTaskID == "" && !snap.Task.Archived {
-		w.store.activeTaskID = taskID
-	}
 	if snap.Task.Status.Terminal() {
 		delete(w.store.escalations, taskID)
 	} else {
@@ -883,6 +1116,7 @@ func (w *Workbench) HandleStreamEvent(ctx context.Context, ev protocol.StreamEve
 	case protocol.StreamPTYActivity:
 		var act protocol.PTYActivity
 		if json.Unmarshal(ev.Payload, &act) == nil && act.SessionID != "" {
+			var refreshTaskID string
 			w.mu.Lock()
 			if !w.store.updatePTYActivity(act) {
 				w.mu.Unlock()
@@ -894,8 +1128,18 @@ func (w *Workbench) HandleStreamEvent(ctx context.Context, ev protocol.StreamEve
 					w.store.ptySessions[i].Activity = &actCopy
 				}
 			}
+			if act.ForegroundSessionID != "" {
+				if tid := w.store.taskIDForSessionLocked(act.ForegroundProvider, act.ForegroundSessionID); tid != "" {
+					if _, loaded := w.store.snapshots[tid]; !loaded {
+						refreshTaskID = tid
+					}
+				}
+			}
 			w.store.bump()
 			w.mu.Unlock()
+			if refreshTaskID != "" {
+				w.refreshStreamTask(ctx, refreshTaskID)
+			}
 			w.requestRedraw()
 		}
 	case protocol.StreamTabUpdated:
@@ -905,15 +1149,16 @@ func (w *Workbench) HandleStreamEvent(ctx context.Context, ev protocol.StreamEve
 			w.store.upsertAgentTab(tab)
 			w.store.adoptAttachedTaskTab()
 			active := w.store.activeTabID == tab.ID
+			resolvedTaskID := w.store.taskIDForTabLocked(tab)
 			needsAttach := active && tab.TerminalStatus == protocol.PTYRunning &&
 				(w.store.attachedSessionID != tab.PTYSessionID || !w.store.attachedConn.isOpen())
 			if active {
-				w.store.activeTaskID = tab.ActiveTaskID
+				w.store.activeTaskID = resolvedTaskID
 			}
 			w.store.bump()
 			w.mu.Unlock()
-			if tab.ActiveTaskID != "" {
-				w.refreshStreamTask(ctx, tab.ActiveTaskID)
+			if resolvedTaskID != "" {
+				w.refreshStreamTask(ctx, resolvedTaskID)
 			}
 			if needsAttach {
 				w.runAction(func(ctx context.Context) {
@@ -1112,21 +1357,14 @@ func (w *Workbench) syncUIState() {
 
 	ver := w.store.version
 	activeTabID := w.store.activeTabID
-	activeID := w.store.activeTaskID
+	activeID := ""
 	var activeTab *protocol.AgentTab
 	if activeTabID != "" {
 		for _, tab := range w.store.agentTabs {
 			if tab.ID == activeTabID {
 				tabCopy := tab
 				activeTab = &tabCopy
-				if tab.ActiveTaskID != "" {
-					activeID = tab.ActiveTaskID
-				} else if choice := w.inspectTaskChoice[tab.WorkspaceID]; choice != "" &&
-					slices.ContainsFunc(w.store.tasks, func(t protocol.Task) bool { return t.ID == choice }) {
-					activeID = choice
-				} else {
-					activeID = ""
-				}
+				activeID = w.store.taskIDForTabLocked(tab)
 				break
 			}
 		}
@@ -1134,10 +1372,12 @@ func (w *Workbench) syncUIState() {
 			activeTabID = ""
 		}
 	}
+	if activeTab == nil && w.store.reviewTaskID != "" && w.store.taskExistsLocked(w.store.reviewTaskID) {
+		activeID = w.store.reviewTaskID
+	}
 
 	w.uiTerm, w.uiConn, w.uiSessionID = nil, nil, ""
-	if w.store.attachedConn.isOpen() && ((activeTabID != "" && w.store.attachedTabID == activeTabID) ||
-		(activeTabID == "" && activeID != "" && w.store.attachedTaskID == activeID)) {
+	if w.store.attachedConn.isOpen() && activeTabID != "" && w.store.attachedTabID == activeTabID {
 		w.uiTerm = w.store.attachedTerm
 		w.uiConn = w.store.attachedConn
 		w.uiSessionID = w.store.attachedSessionID
@@ -1164,6 +1404,19 @@ func (w *Workbench) syncUIState() {
 		}
 		w.uiWorkspaces = slices.Clone(w.store.workspaces)
 		w.uiTasks = slices.Clone(w.store.tasks)
+		w.uiSessionBindings = make(map[string]protocol.SessionBinding, len(w.store.sessionBindings))
+		for k, v := range w.store.sessionBindings {
+			w.uiSessionBindings[k] = v
+		}
+		if !w.store.sessionBindingsAuthoritative {
+			for id, snap := range w.store.snapshots {
+				if snap.SessionBinding != nil {
+					if _, exists := w.uiSessionBindings[id]; !exists {
+						w.uiSessionBindings[id] = *snap.SessionBinding
+					}
+				}
+			}
+		}
 		w.uiAgentTabs = slices.Clone(w.store.agentTabs)
 		w.uiCandidates = slices.Clone(w.store.candidates)
 		w.uiSessions = slices.Clone(w.store.ptySessions)
@@ -1287,23 +1540,48 @@ func (w *Workbench) syncUIState() {
 			}
 		}
 
-		rail := make([]railTaskVM, 0, len(w.uiAgentTabs)+len(w.uiTasks))
-		tabRepresentedTasks := make(map[string]bool, len(w.uiAgentTabs))
-		for _, tab := range w.uiAgentTabs {
-			task := tasksByID[tab.ActiveTaskID]
-			if task.ID != "" {
-				tabRepresentedTasks[task.ID] = true
+		// Left sidebar holds only workbench terminals; externally started tasks
+		// never appear as sidebar entries, though their attention items still
+		// feed the menu bar tray and native notifications.
+		rail := make([]railTaskVM, 0, len(w.uiAgentTabs))
+		openByTask := make(map[string]string, len(w.uiAgentTabs))
+		openBySession := make(map[string]string, len(w.uiAgentTabs))
+		for i := range w.uiAgentTabs {
+			tab := w.uiAgentTabs[i]
+			if tab.Archived {
+				continue
 			}
-			rail = append(rail, buildRailRow(&tab, task))
+			linkedTaskID := w.store.taskIDForTabLocked(tab)
+			if prov, extID, live := w.store.liveTabSessionLocked(tab); live {
+				if extID != "" {
+					key := canonicalSessionProvider(prov) + ":" + extID
+					if _, exists := openBySession[key]; !exists {
+						openBySession[key] = tab.ID
+					}
+					if _, exists := openBySession[":"+extID]; !exists {
+						openBySession[":"+extID] = tab.ID
+					}
+				}
+				if linkedTaskID != "" {
+					if _, exists := openByTask[linkedTaskID]; !exists {
+						openByTask[linkedTaskID] = tab.ID
+					}
+				}
+			}
+			task := tasksByID[linkedTaskID]
+			tabCopy := tab
+			rail = append(rail, buildRailRow(&tabCopy, task))
 		}
 		for _, task := range w.uiTasks {
-			if !tabRepresentedTasks[task.ID] {
-				rail = append(rail, buildRailRow(nil, task))
+			if !task.Archived && !seenTaskAttn[task.ID] {
+				_, _, _, _, _ = buildTaskMeta(task)
 			}
 		}
 
 		slices.SortStableFunc(attnQueue, compareAttentionItems)
 		w.uiRailTasks = rail
+		w.uiOpenTabByTask = openByTask
+		w.uiOpenTabBySession = openBySession
 		w.uiAttentionQueue = attnQueue
 		w.uiRecentWorkspaces = recentDirs
 		w.uiRailCacheVer = ver
@@ -1316,13 +1594,6 @@ func (w *Workbench) syncUIState() {
 		if w.uiTaskID != "" && w.uiTaskID != activeID &&
 			!slices.ContainsFunc(w.uiTasks, func(t protocol.Task) bool { return t.ID == w.uiTaskID && !t.Archived }) {
 			w.resetTaskView()
-		}
-		for _, row := range w.uiRailTasks {
-			if (activeTabID != "" && row.Tab != nil && row.Tab.ID == activeTabID) ||
-				(activeTabID == "" && activeID != "" && row.Task.ID == activeID) {
-				row.reveal(w)
-				break
-			}
 		}
 	}
 	if railDirty || selectionChanged {
@@ -1396,16 +1667,15 @@ func (w *Workbench) runAction(fn func(ctx context.Context)) {
 }
 
 func (w *Workbench) selectRailEntry(vm railTaskVM) {
-	vm.reveal(w)
 	w.focusedWorkerID = ""
 	w.boardRecipient = ""
+	// Selecting a different collaboration from the rail opens its overview.
+	if vm.Task.ID != "" && vm.Task.ID != w.uiTaskID {
+		w.sideTab = sideTabBoard
+	}
 	if vm.Tab != nil && vm.Tab.ID != "" {
 		w.selectTab(vm.Tab.ID)
 		return
-	}
-	// Selecting a different collaboration from the rail opens its overview.
-	if vm.Task.ID != w.uiTaskID {
-		w.sideTab = sideTabBoard
 	}
 	w.selectTask(vm.Task.ID)
 }
@@ -1425,11 +1695,12 @@ func (w *Workbench) selectTab(tabID string) {
 			break
 		}
 	}
-	changed := w.store.activeTabID != tabID
+	changed := w.store.activeTabID != tabID || w.store.reviewTaskID != ""
+	w.store.reviewTaskID = ""
 	w.store.activeTabID = tabID
 	nextTaskID := ""
 	if found != nil {
-		nextTaskID = found.ActiveTaskID
+		nextTaskID = w.store.taskIDForTabLocked(*found)
 	}
 	w.store.activeTaskID = nextTaskID
 	w.store.bump()
@@ -1438,6 +1709,9 @@ func (w *Workbench) selectTab(tabID string) {
 		w.resetTaskView()
 	}
 	w.requestRedraw()
+	if w.client == nil {
+		return
+	}
 	w.runAction(func(ctx context.Context) {
 		if nextTaskID != "" {
 			_ = w.RefreshTask(ctx, nextTaskID)
@@ -1484,37 +1758,132 @@ func (w *Workbench) resetTaskView() {
 	w.focusedWorkerID = ""
 	w.boardRecipient = ""
 	w.boardScroll.Y = 0
+	w.boardScrollTaskID = ""
+	w.boardScrollCount = 0
 	w.highlightedBoardSeq = 0
 	w.jumpBoardSeq = 0
-	w.graphStep = 0
-	w.graphHoverNode = ""
-	w.graphFocusNode = ""
-	w.graphFilterActive = false
-	w.graphZoom = 0
-	w.graphFitMode = false
-	w.graphFullscreen = false
-	w.graphScroll = ui.ScrollState{}
-	w.graphModalScroll = ui.ScrollState{}
 	w.diffRejectDraft = ""
 	w.diffRawPatch = ""
 	w.termFindOpen = false
 	w.termLastQuery = ""
 }
 
-// jumpToAttention switches directly to the blocked task AND focuses the exact
-// right-side action tab that resolves the blocking state.
-func (w *Workbench) jumpToAttention(item AttentionItem) {
-	w.page = pageWorkbench
-	w.sideTab = item.TargetTab
-	w.boardScroll.Y = 0
-	w.highlightedBoardSeq = 0
-	w.jumpBoardSeq = 0
-	w.selectTask(item.TaskID)
-	w.focusedWorkerID = ""
-	if item.TaskID != "" {
-		w.inspectorOverride[item.TaskID] = true
+// openHistoricalTask switches directly to an open workbench terminal already
+// running this task's agent session, or opens a new terminal resuming that
+// recorded agent session and links the task for the right inspector.
+func (w *Workbench) openHistoricalTask(task protocol.Task, openInspector bool) {
+	if task.ID == "" {
+		return
 	}
-	w.setNotice(fmt.Sprintf("已跳至阻塞项: %s · %s", item.TaskTitle, item.Badge))
+	w.cmdPalette.open = false
+	w.policyPopoverOpen = false
+	w.page = pageWorkbench
+
+	w.mu.Lock()
+	binding := w.store.bindingForTaskLocked(task.ID)
+	existing := w.store.openTabForTaskOrSessionLocked(task.ID, binding)
+	wsPath := w.resolveTaskWorkspacePathLocked(task, binding)
+	w.mu.Unlock()
+
+	if existing != nil {
+		w.selectTab(existing.ID)
+		if openInspector {
+			w.sideTab = sideTabBoard
+			w.inspectorOverride[task.ID] = true
+		}
+		w.focusTerminal = true
+		w.requestRedraw()
+		return
+	}
+	if binding == nil || len(binding.ResumeArgv) == 0 {
+		w.setNotice("该历史任务未记录 Agent 会话，无法恢复")
+		w.requestRedraw()
+		return
+	}
+	w.resumeTaskInNewTab(task, *binding, wsPath, openInspector, nil)
+}
+
+func (w *Workbench) resolveTaskWorkspacePathLocked(task protocol.Task, binding *protocol.SessionBinding) string {
+	if binding != nil && strings.TrimSpace(binding.Cwd) != "" {
+		return strings.TrimSpace(binding.Cwd)
+	}
+	for _, ws := range w.store.workspaces {
+		if ws.ID == task.WorkspaceID && strings.TrimSpace(ws.RootPath) != "" {
+			return strings.TrimSpace(ws.RootPath)
+		}
+	}
+	if snap, ok := w.store.snapshots[task.ID]; ok && strings.TrimSpace(snap.Workspace.RootPath) != "" {
+		return strings.TrimSpace(snap.Workspace.RootPath)
+	}
+	return ""
+}
+
+func (w *Workbench) resumeTaskInNewTab(task protocol.Task, binding protocol.SessionBinding, wsPath string, openInspector bool, target *trayWorkbenchTarget) {
+	if wsPath == "" {
+		wsPath = w.activeWorkspacePath()
+	}
+	title := strings.TrimSpace(task.Title)
+	if title == "" {
+		title = formatAgentName(binding.Provider)
+	}
+	argv := slices.Clone(binding.ResumeArgv)
+	req := protocol.CreateAgentTabRequest{
+		WorkspacePath:     wsPath,
+		Title:             title,
+		Provider:          binding.Provider,
+		Cwd:               wsPath,
+		ExternalSessionID: binding.ExternalSessionID,
+		ResumeArgv:        argv,
+		ActiveTaskID:      task.ID,
+	}
+	if openInspector {
+		if target != nil && target.Tab != nil && *target.Tab >= sideTabBoard && *target.Tab <= sideTabDiff {
+			w.sideTab = *target.Tab
+		} else {
+			w.sideTab = sideTabBoard
+		}
+		w.inspectorOverride[task.ID] = true
+	}
+	if w.client == nil {
+		return
+	}
+	w.runAction(func(ctx context.Context) {
+		tab, err := w.createAndOpenAgentTab(ctx, req, argv)
+		if tab == nil {
+			w.postUI(func() {
+				w.setNotice(fmt.Sprintf("恢复历史任务会话失败：%v", err))
+			})
+			return
+		}
+		_ = w.RefreshTask(ctx, task.ID)
+		w.postUI(func() {
+			w.selectedWorkspace = wsPath
+			w.focusedWorkerID = ""
+			if target != nil {
+				if target.Tab != nil && *target.Tab >= sideTabBoard && *target.Tab <= sideTabDiff {
+					w.sideTab = *target.Tab
+				}
+				w.inspectorOverride[task.ID] = true
+				w.focusedWorkerID = target.WorkerID
+				if target.Merge != nil {
+					w.showMergeDiff(task.ID, *target.Merge)
+				}
+			}
+			w.focusTerminal = true
+			if err != nil {
+				w.setNotice(fmt.Sprintf("已创建终端，%v", err))
+			} else {
+				w.setNotice("已恢复历史会话：" + title)
+			}
+		})
+	})
+}
+
+// jumpToAttention switches to the blocked task's terminal (or opens its
+// inspector/resumes its recorded session) and focuses the exact action tab.
+func (w *Workbench) jumpToAttention(item AttentionItem) {
+	tab := item.TargetTab
+	w.focusWorkbenchTarget(trayWorkbenchTarget{TaskID: item.TaskID, Tab: &tab})
 }
 
 // jumpToBoardPost switches the inspector to Board, highlights seq, and scrolls
@@ -1606,11 +1975,11 @@ func (w *Workbench) activeAgentTab() *protocol.AgentTab {
 }
 
 func (w *Workbench) inspectorKey() string {
-	if tab := w.activeAgentTab(); tab != nil && tab.ActiveTaskID == "" {
-		return "tab:" + tab.ID
-	}
 	if w.uiTaskID != "" {
 		return w.uiTaskID
+	}
+	if tab := w.activeAgentTab(); tab != nil {
+		return "tab:" + tab.ID
 	}
 	return "workbench"
 }
@@ -1727,7 +2096,6 @@ func (w *Workbench) View(c *ui.Context) {
 			}
 		}
 
-		w.renderGraphFullscreenModal(c)
 		w.renderCommandPalette(c)
 		w.renderRenameDialog(c)
 		w.renderCompletionDialog(c)
@@ -1902,57 +2270,95 @@ func (w *Workbench) renderReconnectBanner(c *ui.Context) {
 	})
 }
 
-type railWorkspaceGroup struct {
-	Key           string
-	WorkspaceID   string
-	WorkspacePath string
-	ProjectPath   string
-	Label         string
-	Tasks         []railTaskVM
-	Archived      []railTaskVM
+type railStatusSection struct {
+	Key   string
+	Title string
+	LED   swarxLEDState
+	Items []railTaskVM
 }
 
-func groupRailTasks(tasks []railTaskVM, workspaces []protocol.Workspace) []railWorkspaceGroup {
-	var groups []railWorkspaceGroup
-	indices := make(map[string]int)
-	groupFor := func(workspaceID, workspacePath, projectPath string) *railWorkspaceGroup {
-		key := railProjectKey(workspaceID, workspacePath, projectPath)
-		i, ok := indices[key]
-		if !ok {
-			i = len(groups)
-			indices[key] = i
-			label := key
-			if label == "" {
-				label = "项目"
+func groupRailTerminals(rows []railTaskVM) []railStatusSection {
+	var needsYou, working, idle []railTaskVM
+	needsYouDanger := false
+	for _, vm := range rows {
+		switch {
+		case vm.Visual.Status == protocol.AgentTabError || vm.Visual.Status == protocol.AgentTabWaiting || vm.Attention != nil:
+			if vm.Visual.Status == protocol.AgentTabError || (vm.Attention != nil && vm.Attention.Severity == SeverityDanger) {
+				needsYouDanger = true
 			}
-			groups = append(groups, railWorkspaceGroup{Key: key, WorkspaceID: workspaceID, Label: label})
-		}
-		group := &groups[i]
-		if group.WorkspaceID == "" {
-			group.WorkspaceID = workspaceID
-		}
-		if group.WorkspacePath == "" && workspacePath != "" {
-			group.WorkspacePath = workspacePath
-			group.Label = filepath.Base(workspacePath)
-		}
-		if projectPath != "" {
-			group.ProjectPath = projectPath
-			group.Label = filepath.Base(projectPath)
-		}
-		return group
-	}
-	for _, vm := range tasks {
-		group := groupFor(vm.workspaceID(), vm.WorkspacePath, vm.ProjectPath)
-		if vm.isArchived() {
-			group.Archived = append(group.Archived, vm)
-		} else {
-			group.Tasks = append(group.Tasks, vm)
+			needsYou = append(needsYou, vm)
+		case vm.Visual.Status == protocol.AgentTabWorking:
+			working = append(working, vm)
+		default:
+			idle = append(idle, vm)
 		}
 	}
-	for _, workspace := range workspaces {
-		groupFor(workspace.ID, workspace.RootPath, workspace.ProjectPath)
+	sortStable := func(list []railTaskVM) {
+		slices.SortStableFunc(list, func(a, b railTaskVM) int {
+			if a.Tab != nil && b.Tab != nil {
+				if order := a.Tab.CreatedAt.Compare(b.Tab.CreatedAt); order != 0 {
+					return order
+				}
+				return strings.Compare(a.Tab.ID, b.Tab.ID)
+			}
+			return strings.Compare(a.railID(), b.railID())
+		})
 	}
-	return groups
+	slices.SortStableFunc(needsYou, func(a, b railTaskVM) int {
+		aErr := a.Visual.Status == protocol.AgentTabError || (a.Attention != nil && a.Attention.Severity == SeverityDanger)
+		bErr := b.Visual.Status == protocol.AgentTabError || (b.Attention != nil && b.Attention.Severity == SeverityDanger)
+		if aErr != bErr {
+			if aErr {
+				return -1
+			}
+			return 1
+		}
+		if a.Attention != nil && b.Attention != nil {
+			if c := compareAttentionItems(*a.Attention, *b.Attention); c != 0 {
+				return c
+			}
+		}
+		if a.Tab != nil && b.Tab != nil {
+			if order := a.Tab.CreatedAt.Compare(b.Tab.CreatedAt); order != 0 {
+				return order
+			}
+			return strings.Compare(a.Tab.ID, b.Tab.ID)
+		}
+		return strings.Compare(a.railID(), b.railID())
+	})
+	sortStable(working)
+	sortStable(idle)
+
+	var sections []railStatusSection
+	if len(needsYou) > 0 {
+		led := ledAttention
+		if needsYouDanger {
+			led = ledRedline
+		}
+		sections = append(sections, railStatusSection{
+			Key:   "needs-you",
+			Title: "Needs You",
+			LED:   led,
+			Items: needsYou,
+		})
+	}
+	if len(working) > 0 {
+		sections = append(sections, railStatusSection{
+			Key:   "working",
+			Title: "Working",
+			LED:   ledRunning,
+			Items: working,
+		})
+	}
+	if len(idle) > 0 {
+		sections = append(sections, railStatusSection{
+			Key:   "idle",
+			Title: "Idle",
+			LED:   ledHollow,
+			Items: idle,
+		})
+	}
+	return sections
 }
 
 func liveForegroundProvider(pty *protocol.PTYSession, activity *protocol.PTYActivity) string {
@@ -1990,115 +2396,56 @@ func (w *Workbench) railEntryIcon(vm railTaskVM) *ui.SVG {
 func (w *Workbench) renderLeftRail(c *ui.Context) {
 	t := c.Theme()
 	p := swarxPaletteOf(c)
+	sections := groupRailTerminals(w.uiRailTasks)
 	ui.Column(c).Fill().Background(t.Background).BorderWidth(0, 1, 0, 0).BorderColor(p.Hairline).Children(func() {
 		hdr := swarxHeaderBar(c, p, func() {
-			ui.Text(c, "项目").FontSize(11.5).FontWeight(600).TextColor(t.TextMuted).SingleLine()
+			ui.Text(c, "终端").FontSize(11.5).FontWeight(600).TextColor(t.TextMuted).SingleLine()
 			ui.Spacer(c)
 			if swarxIconButton(c.Key("palette"), p, iconSearch, 22, "打开命令面板", w.cmdPalette.open).Clicked() {
 				w.toggleCommandPalette()
 			}
-			if swarxIconButton(c.Key("new-project"), p, iconPlus, 22, "新建项目", false).Clicked() {
-				w.chooseProject()
+			if swarxIconButton(c.Key("new-terminal"), p, iconPlus, 22, "新建终端", false).Clicked() {
+				w.openPlainTerminal("")
 			}
 		})
 		if bar := c.TitleBar(); bar.Left > 10 {
 			hdr.Padding(0, 10, 0, bar.Left)
 		}
 
-		if len(w.uiAttentionQueue) > 0 {
-			danger := w.uiAttentionQueue[0].Severity == SeverityDanger
-			led := ledAttention
-			if danger {
-				led = ledRedline
-			}
-			keyFg := pickColor(danger, t.Danger, t.Warning)
-			tint := pickColor(danger, p.DangerTint, p.WarningTint)
-			ui.Column(c.Key("global-jump-wrap")).Padding(4, 8, 2, 8).FillWidth().
-				Transition(swarxBannerTransition()).Children(func() {
-				jump := swarxTintedButton(c.Key("global-jump"), "", keyFg, tint, 7, 5, 8).Label("跳至下一个阻塞项").FillWidth().Border(1, keyFg.Alpha(0.18))
-				jump.Children(func() {
-					ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
-						swarxLED(c, p, led)
-						ui.Text(c, fmt.Sprintf("%d 个待处理", len(w.uiAttentionQueue))).
-							FontSize(11).FontWeight(500).TextColor(t.Text).SingleLine().Grow(1).
-							ContentTransition(swarxNumericTransition())
-						ui.Text(c, "⌘J").Font("monospace").FontSize(10.5).TextColor(keyFg).SingleLine().Shrink(0)
+		ui.Scroll(c).Grow(1).FillWidth().Padding(6, 6).Children(func() {
+			if len(sections) == 0 {
+				swarxEmptyState(c, p, iconTerminal, "暂无终端", "点击 + 新建终端，或按 ⌘K 恢复历史任务会话。", func() {
+					ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+						if swarxPrimaryButton(c.Key("empty-new-terminal"), p, "新建终端").Clicked() {
+							w.openPlainTerminal("")
+						}
+						if swarxSecondaryButton(c.Key("empty-pick-dir"), p, "选择目录").Clicked() {
+							w.openTerminalInPickedDirectory()
+						}
 					})
 				})
-				if jump.Clicked() {
-					w.jumpToAttention(w.uiAttentionQueue[0])
-				}
-			})
-		}
-
-		ui.Scroll(c).Grow(1).FillWidth().Padding(4, 6).Children(func() {
-			ui.Column(c).FillWidth().Gap(6).Children(func() {
-				for _, g := range groupRailTasks(w.uiRailTasks, w.uiWorkspaces) {
-					path := g.directory()
-					collapsed := w.collapsedProjects[g.Key]
-					ui.Column(c.Key("project-" + g.Key)).FillWidth().Gap(1).Children(func() {
-						ui.Row(c.Key("header")).FillWidth().Gap(2).AlignItems(ui.Center).Margin(4, 0, 1, 0).Children(func() {
-							action := "折叠项目 "
-							if collapsed {
-								action = "展开项目 "
+				return
+			}
+			ui.Column(c).FillWidth().Gap(10).Children(func() {
+				for _, sec := range sections {
+					section := sec
+					ui.Column(c.Key("rail-section-" + section.Key)).FillWidth().Gap(2).
+						Transition(swarxAccordionTransition()).Children(func() {
+						ui.Row(c.Key("hdr")).FillWidth().Padding(2, 8).Gap(6).AlignItems(ui.Center).Children(func() {
+							swarxLED(c, p, section.LED)
+							labelCol := t.TextMuted
+							if section.Key == "needs-you" {
+								labelCol = pickColor(section.LED == ledRedline, t.Danger, t.Warning)
+							} else if section.Key == "working" {
+								labelCol = p.TabWorking
 							}
-							folder := ui.ButtonBase(c.Key("fold")).
-								Grow(1).
-								Justify(ui.Start).
-								AlignItems(ui.Center).
-								Gap(4).
-								Padding(3, 6).
-								Radius(6).
-								Label(action + g.locationLabel()).
-								Tooltip(g.locationLabel()).
-								Expanded(!collapsed)
-							fBg := ui.Transparent
-							fFg := t.TextMuted
-							if folder.Pressed() {
-								fBg = t.SurfacePressed
-								fFg = t.Text
-							} else if folder.Hovered() {
-								fBg = t.SurfaceHover
-								fFg = t.Text
-							}
-							folder.Background(swarxAnimateColor(c, folder, "fold-bg", fBg))
-							fFg = swarxAnimateColor(c, folder, "fold-fg", fFg)
-							folder.Children(func() {
-								chev := ui.Icon(c.Key("fold-chev"), iconChevronRight).FontSize(10.5).TextColor(fFg).Shrink(0)
-								swarxRotateChevron(c, chev, !collapsed)
-								ui.Icon(c, iconFolder).FontSize(11.5).TextColor(fFg).Shrink(0)
-								ui.Text(c, g.Label).SingleLine().FontWeight(600).FontSize(11).TextColor(fFg).Grow(1)
-							})
-							if folder.Clicked() {
-								w.collapsedProjects[g.Key] = !collapsed
-								if w.uiActiveTabID == "" && w.uiTaskID == "" {
-									w.selectedWorkspace = g.WorkspacePath
-									w.requestRedraw()
-								}
-							}
-							if path != "" {
-								if swarxIconButton(c.Key("add-tab"), p, iconPlus, 20, "在项目新建终端 "+path, false).Clicked() {
-									w.openPlainTerminal(path)
-								}
-							}
-							if g.WorkspaceID != "" {
-								folder.ContextMenu(func(m *ui.Menu) {
-									if m.Item("删除项目").Chosen() {
-										w.requestDeleteRailProject(g)
-									}
-								})
-							}
+							ui.Text(c, section.Title).FontSize(10.5).FontWeight(600).TextColor(labelCol).SingleLine().Grow(1)
+							ui.Text(c, fmt.Sprintf("%d", len(section.Items))).
+								Font("monospace").FontSize(10).TextColor(t.TextMuted).SingleLine().
+								ContentTransition(swarxNumericTransition())
 						})
-						if !collapsed {
-							ui.Column(c.Key("project-items-" + g.Key)).FillWidth().Gap(1).
-								Transition(swarxAccordionTransition()).Children(func() {
-								for _, vm := range g.Tasks {
-									w.renderConversationRow(c, p, vm)
-								}
-								if len(g.Archived) > 0 {
-									w.renderArchivedConversations(c, p, g)
-								}
-							})
+						for _, vm := range section.Items {
+							w.renderTerminalRow(c, p, vm)
 						}
 					})
 				}
@@ -2125,11 +2472,6 @@ func (w *Workbench) renderLeftRail(c *ui.Context) {
 				ui.Row(c.Key("rail-status")).Gap(6).AlignItems(ui.Center).Grow(1).Children(func() {
 					swarxLED(c, p, connLED)
 					ui.Text(c, connLabel).FontSize(10.5).TextColor(connTextCol).SingleLine()
-					if len(w.uiAttentionQueue) > 0 {
-						ui.Text(c, fmt.Sprintf("%d", len(w.uiAttentionQueue))).
-							Font("monospace").FontSize(10.5).TextColor(p.LEDAttention).SingleLine().
-							ContentTransition(swarxNumericTransition())
-					}
 				})
 				if swarxIconButton(c.Key("rail-settings"), p, iconSettings, 22, "设置", false).Clicked() {
 					w.openWorkspaceProfiles()
@@ -2138,67 +2480,7 @@ func (w *Workbench) renderLeftRail(c *ui.Context) {
 	})
 }
 
-func (g railWorkspaceGroup) directory() string {
-	if g.ProjectPath != "" {
-		return g.ProjectPath
-	}
-	return g.WorkspacePath
-}
-
-func (g railWorkspaceGroup) locationLabel() string {
-	if path := g.directory(); path != "" {
-		return path
-	}
-	return g.Key
-}
-
-func (w *Workbench) renderArchivedConversations(c *ui.Context, p swarxPalette, g railWorkspaceGroup) {
-	t := c.Theme()
-	expanded := w.openArchivedProjects[g.Key]
-	action := "展开归档对话 "
-	if expanded {
-		action = "收起归档对话 "
-	}
-	archive := ui.ButtonBase(c.Key("archive")).
-		FillWidth().
-		Justify(ui.Start).
-		AlignItems(ui.Center).
-		Gap(5).
-		Padding(5, 10).
-		Radius(6).
-		Label(action + g.locationLabel()).
-		Expanded(expanded)
-	archBg := ui.Transparent
-	archFg := t.TextMuted
-	if archive.Pressed() {
-		archBg = t.SurfacePressed
-		archFg = t.Text
-	} else if archive.Hovered() {
-		archBg = t.SurfaceHover
-		archFg = t.Text
-	}
-	archive.Background(swarxAnimateColor(c, archive, "arch-bg", archBg))
-	archFg = swarxAnimateColor(c, archive, "arch-fg", archFg)
-	archive.Children(func() {
-		chev := ui.Icon(c.Key("arch-chev"), iconChevronRight).FontSize(11).TextColor(archFg).Shrink(0)
-		swarxRotateChevron(c, chev, expanded)
-		ui.Text(c, fmt.Sprintf("已归档 (%d)", len(g.Archived))).SingleLine().FontSize(11).TextColor(archFg).
-			ContentTransition(swarxNumericTransition())
-	})
-	if archive.Clicked() {
-		w.openArchivedProjects[g.Key] = !expanded
-	}
-	if expanded {
-		ui.Column(c.Key("archive-items-" + g.Key)).FillWidth().Gap(1).
-			Transition(swarxAccordionTransition()).Children(func() {
-			for _, vm := range g.Archived {
-				w.renderConversationRow(c, p, vm)
-			}
-		})
-	}
-}
-
-func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm railTaskVM) {
+func (w *Workbench) renderTerminalRow(c *ui.Context, p swarxPalette, vm railTaskVM) {
 	t := c.Theme()
 	rowKey := vm.railID()
 	title := vm.displayTitle()
@@ -2209,8 +2491,14 @@ func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm rail
 	agentIcon := w.railEntryIcon(vm)
 	vis := vm.Visual
 	offlineIdle := vis.Status == protocol.AgentTabIdle && vis.Offline
+	wsBase := ""
+	if path := strings.TrimSpace(vm.ProjectPath); path != "" {
+		wsBase = filepath.Base(path)
+	} else if path := strings.TrimSpace(vm.WorkspacePath); path != "" {
+		wsBase = filepath.Base(path)
+	}
 
-	ui.Row(c.Key("conversation-" + rowKey)).FillWidth().Gap(4).AlignItems(ui.Center).
+	ui.Row(c.Key("terminal-" + rowKey)).FillWidth().Gap(4).AlignItems(ui.Center).
 		Transition(ui.ElementTransition{
 			Colors:       true,
 			Animation:    &swarxSpringSmooth,
@@ -2223,12 +2511,12 @@ func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm rail
 			Grow(1).
 			Justify(ui.Start).
 			AlignItems(ui.Center).
-			Padding(5, 8, 5, 10).
-			Gap(6).
+			Padding(6, 8, 6, 10).
+			Gap(7).
 			Radius(6).
 			Label(title)
 		fg := t.Text
-		fw := 400
+		fw := 500
 		bg := ui.Transparent
 		switch {
 		case selected:
@@ -2240,8 +2528,10 @@ func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm rail
 			bg = t.SurfaceHover
 		case offlineIdle:
 			fg = t.TextMuted.Alpha(0.70)
+			fw = 400
 		default:
 			fg = t.TextMuted
+			fw = 400
 		}
 		bg = swarxAnimateColor(c, row, "rail-bg", bg)
 		fg = swarxAnimateColor(c, row, "rail-fg", fg)
@@ -2250,7 +2540,7 @@ func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm rail
 		row.Children(func() {
 			if selected {
 				ui.Box(c.Key("rail-accent-" + rowKey)).
-					Absolute().Left(2).Top(5).Bottom(5).Width(2.5).
+					Absolute().Left(2).Top(6).Bottom(6).Width(2.5).
 					Radius(999).
 					Background(t.Accent).
 					PassThrough().
@@ -2266,25 +2556,25 @@ func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm rail
 				iconCol = t.TextMuted.Alpha(0.60)
 			}
 			iconCol = swarxAnimateColor(c, row, "rail-ico", iconCol)
-			ui.Icon(c, agentIcon).FontSize(12.5).TextColor(iconCol).Shrink(0)
+			ui.Icon(c, agentIcon).FontSize(13).TextColor(iconCol).Shrink(0)
 			swarxTabLED(c, p, vis.Status, vis.Offline)
-			ui.Text(c, title).SingleLine().FontSize(11).FontWeight(fw).TextColor(fg).Grow(1)
-			if vm.Task.ID != "" && vm.Task.Status.Closed() {
-				ui.Text(c.Key("task-status"), taskStatusLabel(vm.Task.Status)).SingleLine().FontSize(10.5).TextColor(t.TextMuted).Shrink(0)
-			} else if vm.Tab != nil && vm.Tab.ActiveTaskID != "" {
-				swarxPill(c.Key("tab-swarm-pill"), "Swarm", p.TabWorking, p.SurfaceSubtle)
-			}
+			ui.Column(c.Key("meta")).Gap(1).Grow(1).MinWidth(0).Children(func() {
+				ui.Row(c.Key("title-row")).Gap(5).AlignItems(ui.Center).FillWidth().Children(func() {
+					ui.Text(c, title).SingleLine().Ellipsis("…").FontSize(11.5).FontWeight(fw).TextColor(fg).Grow(1)
+					if vm.Task.ID != "" {
+						swarxPill(c.Key("tab-swarm-pill"), "Swarm", p.TabWorking, p.SurfaceSubtle)
+					}
+				})
+				if wsBase != "" && !strings.EqualFold(wsBase, title) {
+					ui.Text(c, wsBase).SingleLine().Ellipsis("…").FontSize(10).TextColor(t.TextMuted.Alpha(0.80))
+				}
+			})
 		})
 		if row.Clicked() {
 			w.selectRailEntry(vm)
 			w.focusTerminal = true
 		}
 		row.ContextMenu(func(m *ui.Menu) {
-			if vm.Task.ID != "" {
-				if m.Item("重命名对话").Chosen() {
-					w.openRenameDialog(vm.Task.ID, vm.Task.Title)
-				}
-			}
 			if m.Item("在 Finder 中打开目录").Disabled(vm.WorkspacePath == "").Chosen() {
 				w.revealLocalPath(vm.WorkspacePath)
 			}
@@ -2293,26 +2583,8 @@ func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm rail
 					w.copyText("swarx term attach "+vm.Tab.ID, "连接命令")
 				}
 				w.renderTerminalLifecycleMenu(m, vm.Tab)
-			} else if vm.Task.ID != "" {
-				if m.Item("复制终端连接命令").Chosen() {
-					w.copyText("swarx attach --task "+vm.Task.ID, "连接命令")
-				}
-			}
-			if vm.Task.ID != "" {
 				m.Separator()
-				archiveLabel := "归档对话"
-				if vm.Task.Archived {
-					archiveLabel = "恢复对话"
-				}
-				if m.Item(archiveLabel).Chosen() {
-					w.changeTaskArchive(vm, !vm.Task.Archived)
-				}
-				if m.Item("删除对话").Chosen() {
-					w.requestDeleteTask(vm)
-				}
-			} else if vm.Tab != nil {
-				m.Separator()
-				if m.Item("移除标签").Chosen() {
+				if m.Item("移除终端").Chosen() {
 					w.requestDeleteAgentTab(*vm.Tab)
 				}
 			}
@@ -2331,7 +2603,14 @@ func (w *Workbench) renderConversationRow(c *ui.Context, p swarxPalette, vm rail
 func (w *Workbench) renderWorkspaceBar(c *ui.Context, p swarxPalette) {
 	t := c.Theme()
 	swarxHeaderBar(c.Key("workspace-bar"), p, func() {
-		w.renderTerminalTabs(c, p)
+		if ws := w.inspectorWorkspace(); strings.TrimSpace(ws.RootPath) != "" {
+			dirLabel := shortenHomePath(ws.RootPath)
+			ui.Row(c.Key("workspace-crumb")).Gap(5).AlignItems(ui.Center).Shrink(1).MinWidth(0).Children(func() {
+				ui.Icon(c, iconFolder).FontSize(11.5).TextColor(t.TextMuted).Shrink(0)
+				ui.Text(c, dirLabel).FontSize(11).TextColor(t.TextMuted).SingleLine().TruncateMiddle().Tooltip(ws.RootPath)
+			})
+		}
+		ui.Spacer(c)
 		button := func(tab int, label string, icon *ui.SVG) {
 			active := w.shouldShowInspector() && w.toolbarPanel() == tab
 			btn := ui.ButtonBase(c.Key(label)).Label(label).Expanded(active).Shrink(0).Padding(3, 8).Gap(4).Radius(6).AlignItems(ui.Center)
@@ -2352,7 +2631,7 @@ func (w *Workbench) renderWorkspaceBar(c *ui.Context, p swarxPalette) {
 				w.toggleToolbarPanel(tab)
 			}
 		}
-		if w.uiTaskID != "" || w.workspaceCollaboration() != "" {
+		if w.uiTaskID != "" {
 			button(sideTabBoard, "协作", iconTabBoard)
 		}
 		button(sideTabFiles, "文件", iconBrowserFile)
@@ -2370,31 +2649,11 @@ func (w *Workbench) toolbarPanel() int {
 	return sideTabBoard
 }
 
-func (w *Workbench) workspaceCollaboration() string {
-	if tab := w.activeAgentTab(); tab != nil {
-		for _, task := range w.uiTasks {
-			if !task.Archived && task.WorkspaceID == tab.WorkspaceID {
-				return task.ID
-			}
-		}
-	}
-	return ""
-}
-
 func (w *Workbench) toggleToolbarPanel(tab int) {
 	key := w.inspectorKey()
 	if w.shouldShowInspector() && w.toolbarPanel() == tab {
 		w.inspectorOverride[key] = false
 	} else {
-		if tab == sideTabBoard && w.uiTaskID == "" {
-			if taskID := w.workspaceCollaboration(); taskID != "" {
-				w.inspectTaskChoice[w.activeAgentTab().WorkspaceID] = taskID
-				w.mu.Lock()
-				w.store.bump()
-				w.mu.Unlock()
-				w.runAction(func(ctx context.Context) { _ = w.RefreshTask(ctx, taskID) })
-			}
-		}
 		w.sideTab = tab
 		w.inspectorOverride[key] = true
 	}
@@ -2508,7 +2767,7 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 				}
 			})
 			ui.Spacer(c)
-			if taskID == "" || (activeTab != nil && activeTab.ActiveTaskID != taskID) {
+			if activeTab == nil && taskID == "" {
 				return
 			}
 			moreBtn := swarxIconButton(c.Key("terminal-tools"), p, iconMore, 22, "终端操作", false)
@@ -2896,7 +3155,7 @@ func (w *Workbench) renderWorkerConsolePane(c *ui.Context, wk protocol.Worker) {
 										toolLabel = act.ToolName
 									}
 									ui.Text(ac.Key("tool"), toolLabel).
-										Font("monospace").FontSize(11).FontWeight(500).TextColor(p.GraphActive).SingleLine()
+										Font("monospace").FontSize(11).FontWeight(500).TextColor(t.Accent).SingleLine()
 									if act.ToolName != "" && act.Kind != "" && act.Kind != "tool_call" {
 										ui.Text(ac.Key("kind"), act.Kind).FontSize(10.5).TextColor(t.TextMuted).SingleLine()
 									}

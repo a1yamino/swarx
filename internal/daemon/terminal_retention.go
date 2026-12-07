@@ -138,7 +138,8 @@ func sameTerminalActivity(a, b *protocol.PTYActivity) bool {
 	// PTY output timestamps may advance on every read even when the visible
 	// activity is unchanged. Never publish one desktop event per buffer read.
 	return a.State == b.State && a.Source == b.Source && a.HookDriven == b.HookDriven &&
-		a.ForegroundProvider == b.ForegroundProvider && reflect.DeepEqual(a.ExitCode, b.ExitCode)
+		a.ForegroundProvider == b.ForegroundProvider && a.ForegroundSessionID == b.ForegroundSessionID &&
+		reflect.DeepEqual(a.ExitCode, b.ExitCode)
 }
 
 func exitCodeChanged(a, b protocol.PTYSession) bool {

@@ -1,11 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"image"
-	"image/draw"
 	"testing"
 	"time"
 
@@ -226,6 +223,12 @@ func TestShellRailFollowsForegroundActivity(t *testing.T) {
 					ID: session.TabID, ActiveTaskID: task.ID, PTYSessionID: session.ID,
 					Provider: "shell", Title: task.Title, WorkspaceID: task.WorkspaceID,
 				}}
+			} else {
+				w.syncUIState()
+				if len(w.uiRailTasks) != 0 {
+					t.Fatalf("external un-tabbed task must not appear in sidebar, got %d rows", len(w.uiRailTasks))
+				}
+				return
 			}
 			activity := protocol.PTYActivity{SessionID: session.ID, State: protocol.AgentTabIdle,
 				ForegroundProvider: "shell", UpdatedAt: time.Unix(1, 0)}
@@ -305,33 +308,16 @@ func TestStandaloneShellShowsLiveCodexInRailAndHeader(t *testing.T) {
 			}
 			refresh(shell)
 			tt := ui.NewTester(w.View, 1280, 780)
-			var shellGlyph []byte
 			check := func(title, gone string, icon *ui.SVG) {
 				t.Helper()
 				tt.Frame()
-				topTab, ok := tt.AccessByRole(ui.RoleTab, test.shell)
-				if !ok || topTab.Offscreen || !topTab.Selected {
-					t.Fatalf("top tab should retain the selected terminal's persisted title %q: %+v", test.shell, topTab)
-				}
-				// Sample only the leading glyph: a stable tab name can otherwise hide a stale icon.
-				r := topTab.Bounds
-				point := image.Pt(int(r.X)+8, int(r.Y+r.H/2)-7)
-				glyph := image.NewRGBA(image.Rect(0, 0, 12, 14))
-				draw.Draw(glyph, glyph.Bounds(), tt.Image(), point, draw.Src)
-				if shellGlyph == nil {
-					shellGlyph = glyph.Pix
-				}
-				if bytes.Equal(shellGlyph, glyph.Pix) != (icon == iconAgentShell) {
-					t.Fatalf("top tab glyph did not follow foreground change to %q", title)
-				}
-
 				rail, ok := tt.AccessByRole(ui.RoleButton, title)
 				if !ok || rail.Offscreen {
 					t.Fatalf("sidebar should show the foreground title %q: %+v", title, rail)
 				}
 				header, ok := tt.AccessByRole(ui.RoleText, title)
-				if !ok || header.Offscreen || header.Bounds.Y < topTab.Bounds.Y+topTab.Bounds.H {
-					t.Fatalf("terminal pane header below the top tab should show the foreground title %q: %+v", title, header)
+				if !ok || header.Offscreen {
+					t.Fatalf("terminal pane header should show the foreground title %q: %+v", title, header)
 				}
 				if gone != title {
 					if _, ok := tt.AccessByRole(ui.RoleButton, gone); ok {

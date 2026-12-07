@@ -72,11 +72,11 @@ func notificationTaskID(notificationID string) string {
 	return ""
 }
 
-// HandleNotificationClick routes desktop notification clicks directly to the
-// originating task and target triage panel.
+// HandleNotificationClick routes desktop notification clicks to the matching
+// workbench terminal (or resumes its recorded agent session / opens external
+// task triage in the right inspector without spawning a plain shell).
 func (w *Workbench) HandleNotificationClick(notificationID string) {
 	taskID := notificationTaskID(notificationID)
-	targetTab := sideTabBoard
 	if taskID == "" {
 		if len(w.uiAttentionQueue) > 0 {
 			w.jumpToAttention(w.uiAttentionQueue[0])
@@ -89,13 +89,7 @@ func (w *Workbench) HandleNotificationClick(notificationID string) {
 			return
 		}
 	}
-	w.page = pageWorkbench
-	w.sideTab = targetTab
-	w.boardScroll.Y = 0
-	w.focusedWorkerID = ""
-	w.inspectorOverride[taskID] = true
-	w.selectTask(taskID)
-	w.requestRedraw()
+	w.focusWorkbenchTarget(trayWorkbenchTarget{TaskID: taskID})
 }
 
 // Dialog.Open waits for the native panel. Return from the render callback
@@ -129,31 +123,13 @@ func (w *Workbench) pickProjectDir(current string, complete func(string, error))
 	}()
 }
 
-func (w *Workbench) chooseProject() {
+func (w *Workbench) openTerminalInPickedDirectory() {
 	w.pickProjectDir(w.activeWorkspacePath(), func(path string, err error) {
 		if err != nil {
-			w.setNotice(fmt.Sprintf("选择项目目录失败：%v", err))
+			w.setNotice(fmt.Sprintf("选择目录失败：%v", err))
 			return
 		}
-		w.addProject(path)
-	})
-}
-
-func (w *Workbench) addProject(path string) {
-	w.runAction(func(ctx context.Context) {
-		ws, err := w.client.EnsureWorkspace(ctx, path)
-		if err != nil {
-			w.setNotice(fmt.Sprintf("新建项目失败：%v", err))
-			return
-		}
-		if _, _, _, err := w.refreshTaskList(ctx); err != nil {
-			w.setNotice(fmt.Sprintf("项目已添加，刷新侧栏失败：%v", err))
-			return
-		}
-		w.postUI(func() {
-			w.selectedWorkspace = ws.RootPath
-			delete(w.collapsedProjects, railProjectKey(ws.ID, ws.RootPath, ws.ProjectPath))
-		})
+		w.openPlainTerminal(path)
 	})
 }
 
@@ -252,13 +228,39 @@ func (s *workbenchStore) rememberTask(task protocol.Task) {
 // The task already exists when this runs. A terminal failure stays on that
 // task so the user can retry opening the terminal without creating another task.
 func (w *Workbench) openCreatedTask(ctx context.Context, task protocol.Task) error {
-	w.mu.Lock()
-	w.store.activeTabID = ""
-	w.store.activeTaskID = task.ID
-	w.store.rememberTask(task)
-	w.mu.Unlock()
 	if err := w.RefreshTask(ctx, task.ID); err != nil {
 		return fmt.Errorf("读取对话失败：%w", err)
 	}
+	w.mu.Lock()
+	project := ""
+	if snap, ok := w.store.snapshots[task.ID]; ok {
+		project = snap.Workspace.RootPath
+	}
+	existing := w.store.tabForCreatedTaskLocked(task.ID)
+	w.mu.Unlock()
+	var tab *protocol.AgentTab
+	if existing != nil {
+		tab = existing
+	} else {
+		created, err := w.client.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{
+			WorkspacePath: project,
+			Title:         task.Title,
+			Provider:      task.LeadAgent,
+			Cwd:           project,
+			ActiveTaskID:  task.ID,
+		})
+		if err != nil {
+			return fmt.Errorf("创建终端失败：%w", err)
+		}
+		tab = created
+	}
+	w.mu.Lock()
+	w.store.upsertAgentTab(*tab)
+	w.store.reviewTaskID = ""
+	w.store.activeTabID = tab.ID
+	w.store.activeTaskID = task.ID
+	w.store.rememberTask(task)
+	w.store.bump()
+	w.mu.Unlock()
 	return w.StartAndAttachPTY(ctx, task.ID)
 }

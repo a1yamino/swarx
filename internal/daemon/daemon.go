@@ -128,9 +128,10 @@ type Server struct {
 	terminalWake   chan struct{}
 	terminalDone   chan struct{}
 	terminalCancel context.CancelFunc
-	lastTerminals  map[string]protocol.PTYSession
-	lastHolderID   string
-	recoveryErrors sync.Map // tab ID to cold recovery failure
+	lastTerminals      map[string]protocol.PTYSession
+	lastHolderID       string
+	recoveryErrors     sync.Map // tab ID to cold recovery failure
+	supersededSessions map[string]map[string]bool // ptyID -> superseded provider:externalSessionID (guarded by ptyLifecycle)
 
 	leadLocks    sync.Map // task ID -> *sync.Mutex; serializes handoff with admitted writes
 	mu           sync.Mutex

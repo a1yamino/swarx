@@ -200,6 +200,9 @@ type PTYActivity struct {
 	// ForegroundProvider is the live CLI provider or "shell" when the original
 	// shell owns the foreground. An empty value means it has not been identified.
 	ForegroundProvider string `json:"foreground_provider,omitempty"`
+	// ForegroundSessionID is the native session ID extracted from a live
+	// foreground resume command when running in this terminal.
+	ForegroundSessionID string `json:"foreground_session_id,omitempty"`
 }
 
 // AgentTab represents an independent interactive terminal or CLI agent tab inside

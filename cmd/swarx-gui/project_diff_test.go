@@ -23,9 +23,18 @@ func TestProjectDiffWithoutCollaboration(t *testing.T) {
 	wb := loadTestWorkbench(t, ctx, cli, "", "/bin/sh")
 	tt := ui.NewTester(wb.View, 1380, 820)
 
+	registerProject := func(path string) {
+		t.Helper()
+		ws, err := cli.EnsureWorkspace(ctx, path)
+		testutil.NoError(t, err)
+		_, _, _, err = wb.refreshTaskList(ctx)
+		testutil.NoError(t, err)
+		wb.postUI(func() { wb.selectedWorkspace = ws.RootPath })
+	}
+
 	clickUI(t, tt, "改动")
 	waitUI(t, tt, "no registered project", func() bool { return tt.HasText("未选择项目") })
-	wb.addProject(t.TempDir())
+	registerProject(t.TempDir())
 	waitUI(t, tt, "non-Git project", func() bool { return tt.HasText("当前项目不是 Git 工作树") })
 
 	root, err := filepath.EvalSymlinks(t.TempDir())
@@ -37,7 +46,7 @@ func TestProjectDiffWithoutCollaboration(t *testing.T) {
 	}
 	initTestGitWorktrees(t, root, map[string]string{"project.txt": "original\n"}, linked)
 
-	wb.addProject(root)
+	registerProject(root)
 	waitUI(t, tt, "clean registered project without terminals", func() bool {
 		return tt.HasText("工作树干净") && wb.uiActiveTabID == "" && wb.uiTaskID == ""
 	})
@@ -50,18 +59,13 @@ func TestProjectDiffWithoutCollaboration(t *testing.T) {
 		return canCopy && tt.HasText("+main checkout line")
 	})
 	clickUI(t, tt, "关闭")
-	for _, tabLabel := range []string{"Board", "Graph", "Members"} {
+	for _, tabLabel := range []string{"Board", "Members"} {
 		if _, exists := tt.Access(tabLabel); exists {
 			t.Fatalf("project Diff exposed collaboration control %q", tabLabel)
 		}
 	}
 
-	openShell := "在项目新建终端 " + root
-	waitUI(t, tt, "project terminal button after dismissing the patch", func() bool {
-		_, available := tt.Access(openShell)
-		return available
-	})
-	clickUI(t, tt, openShell)
+	wb.openPlainTerminal(root)
 	waitUI(t, tt, "ordinary Shell is attached", func() bool {
 		tab := wb.activeAgentTab()
 		return tab != nil && tab.Provider == "shell" && wb.uiTerm != nil
@@ -84,10 +88,11 @@ func TestProjectDiffWithoutCollaboration(t *testing.T) {
 
 	writeFile(linked, "linked checkout line")
 	tab, err := cli.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{
-		WorkspacePath: linked,
-		Cwd:           linked,
-		Title:         "Linked Codex",
-		Provider:      protocol.AgentCodex,
+		WorkspacePath:     linked,
+		Cwd:               linked,
+		Title:             "Linked Codex",
+		Provider:          protocol.AgentCodex,
+		ExternalSessionID: "codex-linked-1",
 	})
 	testutil.NoError(t, err)
 	refreshWorkbenchUI(t, ctx, wb)
@@ -102,17 +107,33 @@ func TestProjectDiffWithoutCollaboration(t *testing.T) {
 		t.Fatalf("project Diff created a collaboration: %+v, %v", tasks, err)
 	}
 
+	// An unrelated external task in the same repo must not appear in the sidebar or attach to this tab.
 	task, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
-		WorkspacePath: linked, Title: "同项目协作", LeadAgent: "shell",
+		WorkspacePath: linked, Title: "同项目协作", LeadAgent: protocol.AgentCodex,
 	})
 	testutil.NoError(t, err)
 	refreshWorkbenchUI(t, ctx, wb)
-	waitUI(t, tt, "collaboration available from project Diff", func() bool {
-		_, available := tt.Access("查看协作 " + task.Task.Title)
-		return available
+	tt.Frame()
+	if tt.HasText(task.Task.Title) {
+		t.Fatalf("external task must not appear in left sidebar: %q", tt.Texts())
+	}
+	if _, hasCollab := tt.Access("协作"); hasCollab {
+		t.Fatal("unbound terminal must not expose collaboration panel for an unrelated task")
+	}
+
+	// Once the task is linked to this foreground agent session, the right sidebar can expand to view it.
+	_, err = cli.BindTaskSession(ctx, task.Task.ID, protocol.BindSessionRequest{
+		Provider: protocol.AgentCodex, ExternalSessionID: "codex-linked-1", Cwd: linked,
+		ResumeArgv: []string{"codex", "resume", "codex-linked-1"},
 	})
-	clickUI(t, tt, "查看协作 "+task.Task.Title)
-	waitUI(t, tt, "collaboration inspector on the original tab", func() bool {
+	testutil.NoError(t, err)
+	refreshWorkbenchUI(t, ctx, wb)
+	waitUI(t, tt, "session-linked terminal exposes collaboration toggle", func() bool {
+		_, hasCollab := tt.Access("协作")
+		return wb.uiTaskID == task.Task.ID && wb.uiActiveTabID == tab.ID && hasCollab
+	})
+	clickUI(t, tt, "协作")
+	waitUI(t, tt, "collaboration inspector opens for session-linked task", func() bool {
 		_, hasBoard := tt.Access("Board")
 		return hasBoard && wb.uiTaskID == task.Task.ID && wb.uiActiveTabID == tab.ID
 	})
@@ -120,10 +141,6 @@ func TestProjectDiffWithoutCollaboration(t *testing.T) {
 	waitUI(t, tt, "Files also available while inspecting the collaboration", func() bool {
 		_, canOpen := tt.Access("预览文件 project.txt")
 		return wb.fileBrowser != nil && wb.fileBrowser.workspace.root == linked && wb.uiTaskID == task.Task.ID && canOpen
-	})
-	clickUI(t, tt, "查看项目 Diff")
-	waitUI(t, tt, "project Diff restored on the original tab", func() bool {
-		return tt.HasText("+linked checkout line") && wb.uiTaskID == "" && wb.uiActiveTabID == tab.ID
 	})
 }
 

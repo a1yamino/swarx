@@ -92,19 +92,82 @@ func (s *guiShell) openWorkbench(ctx context.Context, target trayWorkbenchTarget
 }
 
 func (w *Workbench) focusWorkbenchTarget(target trayWorkbenchTarget) {
-	if target.TaskID == "" {
+	taskID := strings.TrimSpace(target.TaskID)
+	if taskID == "" {
 		return
 	}
-	w.SelectTaskByID(target.TaskID)
-	if target.Tab != nil && *target.Tab >= sideTabBoard && *target.Tab <= sideTabDiff {
-		w.sideTab = *target.Tab
-		w.inspectorOverride[target.TaskID] = true
+	target.TaskID = taskID
+	w.cmdPalette.open = false
+	w.policyPopoverOpen = false
+	w.page = pageWorkbench
+
+	applyTargetOverlay := func() {
+		if target.Tab != nil && *target.Tab >= sideTabBoard && *target.Tab <= sideTabDiff {
+			w.sideTab = *target.Tab
+		} else if target.Merge != nil {
+			w.sideTab = sideTabDiff
+		} else {
+			w.sideTab = sideTabBoard
+		}
+		w.inspectorOverride[taskID] = true
 		w.focusedWorkerID = target.WorkerID
+		if target.Merge != nil {
+			w.showMergeDiff(taskID, *target.Merge)
+		}
 	}
-	if target.Merge != nil {
-		w.showMergeDiff(target.TaskID, *target.Merge)
+
+	w.mu.Lock()
+	var task protocol.Task
+	foundTask := false
+	for _, tk := range w.store.tasks {
+		if tk.ID == taskID {
+			task = tk
+			foundTask = true
+			break
+		}
 	}
+	binding := w.store.bindingForTaskLocked(taskID)
+	existing := w.store.openTabForTaskOrSessionLocked(taskID, binding)
+	wsPath := w.resolveTaskWorkspacePathLocked(task, binding)
+	w.mu.Unlock()
+
+	if existing != nil {
+		w.selectTab(existing.ID)
+		applyTargetOverlay()
+		w.focusTerminal = true
+		w.requestRedraw()
+		return
+	}
+
+	// Select task for right-side inspector review without adding a sidebar row
+	// or spawning a plain shell. If the task has a recorded resumable agent
+	// session, also launch its resumed terminal asynchronously.
+	w.mu.Lock()
+	w.store.activeTabID = ""
+	w.store.reviewTaskID = taskID
+	w.store.activeTaskID = taskID
+	if !foundTask {
+		w.store.tasks = append([]protocol.Task{{ID: taskID}}, w.store.tasks...)
+	}
+	w.store.bump()
+	w.mu.Unlock()
+	w.resetTaskView()
+	applyTargetOverlay()
 	w.requestRedraw()
+
+	if binding != nil && len(binding.ResumeArgv) > 0 && w.client != nil {
+		targetCopy := target
+		if !foundTask {
+			task.ID = taskID
+		}
+		w.resumeTaskInNewTab(task, *binding, wsPath, true, &targetCopy)
+		return
+	}
+	if w.client != nil {
+		w.runAction(func(ctx context.Context) {
+			_ = w.RefreshTask(ctx, taskID)
+		})
+	}
 }
 
 // Update the status item from the daemon snapshot even with no flyout rendered.

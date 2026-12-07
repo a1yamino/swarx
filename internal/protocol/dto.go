@@ -243,8 +243,9 @@ type TaskSnapshot struct {
 
 // ListTasksResponse returns tasks matching a workspace/status filter.
 type ListTasksResponse struct {
-	Tasks      []Task      `json:"tasks"`
-	Workspaces []Workspace `json:"workspaces,omitempty"` // Included on request for the unfiltered list.
+	Tasks           []Task           `json:"tasks"`
+	Workspaces      []Workspace      `json:"workspaces,omitempty"`       // Included on request for the unfiltered list.
+	SessionBindings []SessionBinding `json:"session_bindings,omitempty"` // Included on request for the unfiltered list.
 }
 
 // CompleteTaskRequest marks a task completed after lead final review.

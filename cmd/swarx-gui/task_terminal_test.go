@@ -94,7 +94,12 @@ func TestExplicitHostedLeadQueriesCurrentTaskPolicy(t *testing.T) {
 			})
 			testutil.NoError(t, err)
 			taskID := created.Task.ID
-			w.selectTask(taskID)
+			tab, err := cli.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{
+				WorkspacePath: workspace, Title: tc.agent, Provider: tc.agent, Cwd: workspace, ActiveTaskID: taskID,
+			})
+			testutil.NoError(t, err)
+			refreshWorkbenchUI(t, ctx, w)
+			w.selectTab(tab.ID)
 			testutil.NoError(t, w.RefreshTask(ctx, taskID))
 			waitUI(t, tt, "the explicit lead launch is available", func() bool {
 				return w.uiTaskID == taskID && tt.HasText("启动自动接续")
@@ -165,6 +170,10 @@ func TestOrdinaryTerminalDoesNotTakeOverExternalLead(t *testing.T) {
 	if created.Task.LeadOwner != owner {
 		t.Fatalf("expected external create to own the task, got %q", created.Task.LeadOwner)
 	}
+	_, err = cli.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{
+		WorkspacePath: workspace, Title: created.Task.Title, Provider: protocol.AgentAntigravity, Cwd: workspace, ActiveTaskID: taskID,
+	})
+	testutil.NoError(t, err)
 	w := loadTestWorkbench(t, ctx, cli, workspace, "")
 	tt := ui.NewTester(w.View, 1380, 800)
 	sessions := func(want int) []protocol.PTYSession {
@@ -462,6 +471,10 @@ func TestShellSessionBindingResumeAndClearUI(t *testing.T) {
 			WorkspacePath: wsDir, Title: title, LeadAgent: "shell",
 		})
 		testutil.NoError(t, err, "CreateTask")
+		_, err = cli.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{
+			WorkspacePath: wsDir, Title: title, Provider: "shell", Cwd: wsDir, ActiveTaskID: created.Task.ID,
+		})
+		testutil.NoError(t, err, "CreateAgentTab")
 		return created.Task
 	}
 	bind := func(taskID, externalID string) {
@@ -634,6 +647,10 @@ exec /bin/cat
 		WorkspacePath: wsDir, Title: "已完成的恢复测试", LeadAgent: "shell",
 	})
 	testutil.NoError(t, err)
+	_, err = cli.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{
+		WorkspacePath: wsDir, Title: bound.Task.Title, Provider: "shell", Cwd: wsDir, ActiveTaskID: bound.Task.ID,
+	})
+	testutil.NoError(t, err)
 	logPath := filepath.Join(wsDir, "agy-resume.log")
 	if _, err := cli.BindTaskSession(ctx, bound.Task.ID, protocol.BindSessionRequest{
 		Provider: protocol.AgentAntigravity, Cwd: wsDir, ExternalSessionID: conversationID,
@@ -646,6 +663,10 @@ exec /bin/cat
 	}
 	other, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
 		WorkspacePath: wsDir, Title: "另一个普通会话", LeadAgent: "shell",
+	})
+	testutil.NoError(t, err)
+	_, err = cli.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{
+		WorkspacePath: wsDir, Title: other.Task.Title, Provider: "shell", Cwd: wsDir, ActiveTaskID: other.Task.ID,
 	})
 	testutil.NoError(t, err)
 	t.Setenv("SHELL", "/bin/sh")

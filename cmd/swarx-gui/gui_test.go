@@ -310,6 +310,28 @@ func startTestDaemonServer(t *testing.T) *testDaemonServer {
 		sockPath: sockPath,
 		ptyMgr:   ptyhost.NewManager(),
 		tasks:    []protocol.Task{task1, task2},
+		agentTabs: []protocol.AgentTab{
+			{
+				ID:           "tab_csv",
+				WorkspaceID:  "ws_1",
+				Title:        task1.Title,
+				Provider:     task1.LeadAgent,
+				Cwd:          wsDir,
+				ActiveTaskID: task1.ID,
+				CreatedAt:    now,
+				UpdatedAt:    now,
+			},
+			{
+				ID:           "tab_bench",
+				WorkspaceID:  "ws_1",
+				Title:        task2.Title,
+				Provider:     task2.LeadAgent,
+				Cwd:          wsDir,
+				ActiveTaskID: task2.ID,
+				CreatedAt:    now.Add(time.Second),
+				UpdatedAt:    now.Add(time.Second),
+			},
+		},
 		snapshots: map[string]protocol.TaskSnapshot{
 			"task_csv": {
 				Task:      task1,
@@ -588,8 +610,24 @@ func (d *testDaemonServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		d.mu.Lock()
 		tasks := append([]protocol.Task(nil), d.tasks...)
+		var workspaces []protocol.Workspace
+		var bindings []protocol.SessionBinding
+		seenWS := make(map[string]bool)
+		for _, snap := range d.snapshots {
+			if snap.Workspace.ID != "" && !seenWS[snap.Workspace.ID] {
+				seenWS[snap.Workspace.ID] = true
+				workspaces = append(workspaces, snap.Workspace)
+			}
+			if snap.SessionBinding != nil {
+				bindings = append(bindings, *snap.SessionBinding)
+			}
+		}
 		d.mu.Unlock()
-		testutil.WriteJSON(w, http.StatusOK, protocol.ListTasksResponse{Tasks: tasks})
+		testutil.WriteJSON(w, http.StatusOK, protocol.ListTasksResponse{
+			Tasks:           tasks,
+			Workspaces:      workspaces,
+			SessionBindings: bindings,
+		})
 	case path == protocol.PathAgentTabs || strings.HasPrefix(path, protocol.PathAgentTabs+"/"):
 		d.serveAgentTabs(w, r)
 	case strings.HasPrefix(path, protocol.PathTasks+"/"):
@@ -1490,6 +1528,19 @@ func TestConversationRailBlockerNavigation(t *testing.T) {
 
 	daemon.update(func(d *testDaemonServer) {
 		d.tasks = []protocol.Task{tClean, tPerm, tQuota, tCircuit, tClarify, tMerge}
+		d.agentTabs = make([]protocol.AgentTab, 0, len(d.tasks))
+		for i, tk := range d.tasks {
+			d.agentTabs = append(d.agentTabs, protocol.AgentTab{
+				ID:           "tab_" + tk.ID,
+				WorkspaceID:  ws.ID,
+				Title:        tk.Title,
+				Provider:     tk.LeadAgent,
+				Cwd:          wsDir,
+				ActiveTaskID: tk.ID,
+				CreatedAt:    now.Add(time.Duration(i) * time.Second),
+				UpdatedAt:    now.Add(time.Duration(i) * time.Second),
+			})
+		}
 		d.snapshots = map[string]protocol.TaskSnapshot{
 			"task_clean": {Task: tClean, Workspace: ws, Workers: []protocol.Worker{{ID: "w_clean", TaskID: "task_clean", Name: "scout", Role: protocol.RoleGeneral, ProfileID: "self", Status: protocol.WorkerRunning}}},
 			"task_perm": {
@@ -1555,8 +1606,8 @@ func TestConversationRailBlockerNavigation(t *testing.T) {
 	daemon.broadcastSSE(protocol.StreamEvent{
 		Type: protocol.StreamWorkerActivity, TaskID: "task_perm", Timestamp: time.Now().UTC(), Payload: actPayload,
 	})
-	// Global navigation opens the highest-priority blocker in Board.
-	clickUI(t, tt, "跳至下一个阻塞项")
+	// Global navigation shortcut opens the highest-priority blocker in Board.
+	tt.Key(ui.Cmd, ui.KeyJ)
 	waitUI(t, tt, "global jump opened task_perm permissions in Board", func() bool {
 		return wb.uiTaskID == "task_perm" && wb.sideTab == sideTabBoard && tt.HasText("待确认权限请求（1）")
 	})
@@ -1611,6 +1662,16 @@ func TestEscalationBlockerRecoveryOnNonTerminalTask(t *testing.T) {
 
 	daemon.mu.Lock()
 	daemon.tasks = []protocol.Task{taskRec}
+	daemon.agentTabs = []protocol.AgentTab{{
+		ID:           "tab_rec",
+		WorkspaceID:  "ws_1",
+		Title:        taskRec.Title,
+		Provider:     taskRec.LeadAgent,
+		Cwd:          wsDir,
+		ActiveTaskID: taskRec.ID,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}}
 	daemon.snapshots = map[string]protocol.TaskSnapshot{
 		"task_rec": {
 			Task:      taskRec,
@@ -1931,9 +1992,9 @@ func TestTerminalLaunchProjectGrouping(t *testing.T) {
 		return ok
 	}
 	waitUI(t, tt, "the empty workbench shows the terminal sidebar", func() bool {
-		return visible("文件") && visible("新建项目") && visible("打开命令面板") && wb.uiActiveTabID == "" && wb.uiTaskID == "" && wb.uiTerm == nil
+		return visible("文件") && visible("新建终端") && visible("打开命令面板") && wb.uiActiveTabID == "" && wb.uiTaskID == "" && wb.uiTerm == nil
 	})
-	if visible("新建终端") || visible("在指定目录打开终端") || tt.HasText("本地多智能体协同工作台") || visible("新对话") || visible("终端操作") || tt.HasText("Swarm") {
+	if visible("新建项目") || tt.HasText("本地多智能体协同工作台") || visible("新对话") || visible("终端操作") || tt.HasText("Swarm") {
 		t.Fatalf("unexpected controls on the empty workbench: %q", tt.Texts())
 	}
 
@@ -1964,7 +2025,7 @@ func TestTerminalLaunchProjectGrouping(t *testing.T) {
 			return wb.page == pageWorkbench && active != nil && active.ID != previousID &&
 				wb.uiTaskID == "" && wb.uiSessionID != "" && wb.uiSessionID == active.PTYSessionID && wb.uiTerm != nil
 		})
-		if visible("终端操作") || !visible("文件") || tt.HasText("Swarm") || tt.HasText("开始对话") {
+		if !visible("文件") || tt.HasText("Swarm") || tt.HasText("开始对话") {
 			t.Fatalf("standalone shell displayed unexpected controls: %q", tt.Texts())
 		}
 		sessionID := wb.uiSessionID
@@ -1980,57 +2041,40 @@ func TestTerminalLaunchProjectGrouping(t *testing.T) {
 		return *tab, sessionID
 	}
 
-	wb.addProject(workspace)
-	waitUI(t, tt, "registered project is visible before any terminal is opened", func() bool {
-		return visible("在项目新建终端 " + workspace)
-	})
-	projectList, err := cli.ListTasks(ctx, client.ListTasksFilter{IncludeWorkspaces: true})
-	if err != nil || len(projectList.Workspaces) != 1 || len(projectList.Tasks) != 0 {
-		t.Fatalf("adding a project should only register its workspace: %+v, %v", projectList, err)
-	}
-	if tabs, err := cli.ListAgentTabs(ctx, "", true); err != nil || len(tabs.Tabs) != 0 {
-		t.Fatalf("adding a project created a terminal tab: %+v, %v", tabs, err)
-	}
-	if ptys, err := cli.ListPTYSessions(ctx, client.ListPTYFilter{}); err != nil || len(ptys.Sessions) != 0 {
-		t.Fatalf("adding a project started a PTY: %+v, %v", ptys, err)
-	}
-	clickUI(t, tt, "在项目新建终端 "+workspace)
+	clickUI(t, tt, "新建终端")
 	first, firstSession := checkShell("")
+	if !tt.HasText("Idle") || tt.HasText("Needs You") || tt.HasText("Working") {
+		t.Fatalf("idle terminal should only render the Idle section: %q", tt.Texts())
+	}
 	tt.Type("shell_tab_mark=42; printf 'initial-%s\\n' \"$shell_tab_mark\"")
 	tt.Key(0, ui.KeyEnter)
 	waitUI(t, tt, "the original shell accepted input before switching", func() bool {
 		return wb.uiTerm != nil && strings.Contains(wb.uiTerm.Text(), "initial-42")
 	})
 
-	clickUI(t, tt, "在项目新建终端 "+workspace)
+	clickUI(t, tt, "新建终端")
 	second, secondSession := checkShell(first.ID)
 	if second.WorkspaceID != first.WorkspaceID || second.Title == first.Title || secondSession == firstSession {
-		t.Fatalf("expected distinct terminals grouped under one project, got %+v and %+v", first, second)
+		t.Fatalf("expected distinct terminals in one workspace, got %+v and %+v", first, second)
 	}
 	if tasks, err := cli.ListTasks(ctx, client.ListTasksFilter{}); err != nil || len(tasks.Tasks) != 0 {
 		t.Fatalf("opening ordinary terminals created a task: %+v, %v", tasks, err)
 	}
+	// An externally started collaboration task must NOT automatically appear in the left sidebar.
 	other, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{
 		WorkspacePath: t.TempDir(), Title: "其他项目的任务", LeadAgent: "shell",
 	})
 	testutil.NoError(t, err)
 	refreshWorkbenchUI(t, ctx, wb)
-	waitUI(t, tt, "an unrelated project's task is visible", func() bool { return visible(other.Task.Title) })
+	tt.Frame()
+	if visible(other.Task.Title) || tt.HasText(other.Task.Title) {
+		t.Fatalf("external task must not appear in the left sidebar: %q", tt.Texts())
+	}
 	if wb.uiActiveTabID != second.ID || !visible("文件") || tt.HasText("Swarm") {
 		t.Fatalf("the unrelated task changed terminal selection or exposed Swarm: %q", tt.Texts())
 	}
 
-	clickUI(t, tt, "折叠项目 "+workspace)
-	waitUI(t, tt, "collapsing the project hides both terminals and keeps the selected instance", func() bool {
-		return visible("展开项目 "+workspace) && !visible(first.Title) && !visible(second.Title) &&
-			wb.uiActiveTabID == second.ID && wb.uiSessionID == secondSession
-	})
-	tabButton, found := tt.AccessByRole(ui.RoleTab, first.Title)
-	if !found {
-		t.Fatal("collapsed project lost its toolbar terminal tab")
-	}
-	bounds := tabButton.Bounds
-	tt.ClickAt(bounds.X+bounds.W/2, bounds.Y+bounds.H/2)
+	clickUI(t, tt, first.Title)
 	waitUI(t, tt, "the first terminal reattaches to its original PTY", func() bool {
 		return wb.uiActiveTabID == first.ID && wb.uiTaskID == "" && wb.uiSessionID == firstSession && wb.uiTerm != nil
 	})
@@ -2054,6 +2098,9 @@ func TestConversationInspectorAndWorkerConsole(t *testing.T) {
 	}
 	daemon.mu.Lock()
 	daemon.tasks = []protocol.Task{soloTask}
+	daemon.agentTabs = []protocol.AgentTab{{
+		ID: "tab_solo", WorkspaceID: "ws_created", Title: soloTask.Title, Provider: "shell", Cwd: wsDir, ActiveTaskID: soloTask.ID, CreatedAt: now, UpdatedAt: now,
+	}}
 	daemon.snapshots = map[string]protocol.TaskSnapshot{
 		soloTask.ID: {Task: soloTask, Workspace: protocol.Workspace{ID: "ws_created", RootPath: wsDir, CreatedAt: now}},
 	}
@@ -2116,6 +2163,9 @@ func TestConversationInspectorAndWorkerConsole(t *testing.T) {
 	}
 	daemon.mu.Lock()
 	daemon.tasks = append([]protocol.Task{coopTask}, daemon.tasks...)
+	daemon.agentTabs = append([]protocol.AgentTab{{
+		ID: "tab_coop", WorkspaceID: "ws_created", Title: coopTask.Title, Provider: coopTask.LeadAgent, Cwd: wsDir, ActiveTaskID: coopTask.ID, CreatedAt: now.Add(time.Second), UpdatedAt: now.Add(time.Second),
+	}}, daemon.agentTabs...)
 	daemon.snapshots["task_coop"] = protocol.TaskSnapshot{
 		Task:      coopTask,
 		Workspace: protocol.Workspace{ID: "ws_created", RootPath: wsDir, CreatedAt: now},
@@ -2272,6 +2322,7 @@ func TestSSEReconnectResumesWithLastEventID(t *testing.T) {
 	snap.Task.Title = "重连刷新后标题"
 	daemon.snapshots["task_csv"] = snap
 	daemon.tasks[0] = snap.Task
+	daemon.agentTabs[0].Title = "重连刷新后标题"
 	daemon.mu.Unlock()
 
 	waitUI(t, tt, "SSE reconnected with Last-Event-ID=1, refreshed state, and replayed event 2", func() bool {

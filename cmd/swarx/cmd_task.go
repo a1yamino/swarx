@@ -819,6 +819,8 @@ func foregroundSessionSource() string {
 		{"external:", os.Getenv("SWARX_LEAD_SOURCE")},
 		{"agy:", agysession.CurrentConversationID()},
 		{"codex:", os.Getenv("CODEX_THREAD_ID")},
+		{"claude:", os.Getenv("CLAUDE_CODE_SESSION_ID")},
+		{"claude:", os.Getenv("CLAUDE_SESSION_ID")},
 	} {
 		if id := strings.TrimSpace(pair[1]); id != "" {
 			return pair[0] + id

@@ -109,6 +109,7 @@ func (s *Server) handleEndAgentTab(w http.ResponseWriter, r *http.Request) error
 	if err := s.endTerminal(r.Context(), tab.PTYSessionID); err != nil {
 		return err
 	}
+	delete(s.supersededSessions, tab.PTYSessionID)
 	tab, err = s.store.GetAgentTab(r.Context(), tabID)
 	if err != nil {
 		return err
@@ -167,15 +168,55 @@ func (s *Server) patchAgentTab(ctx context.Context, tabID string, req protocol.U
 	return tab, nil
 }
 
+func canonicalProviderName(p string) string {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "antigravity":
+		return protocol.AgentAntigravity
+	default:
+		return strings.ToLower(strings.TrimSpace(p))
+	}
+}
+
 func (s *Server) bindAgentTabSession(ctx context.Context, tabID string, req protocol.BindTabSessionRequest) (protocol.AgentTab, error) {
 	s.ptyLifecycle.Lock()
 	defer s.ptyLifecycle.Unlock()
-	tab, unbound, err := s.store.UpdateAgentTabSession(ctx, tabID, req)
+
+	ptyID := strings.TrimSpace(req.PTYSessionID)
+	nextExt := strings.TrimSpace(req.ExternalSessionID)
+	if ptyID != "" && nextExt != "" {
+		if existing, err := s.store.GetAgentTab(ctx, tabID); err == nil && existing.PTYSessionID == ptyID {
+			nextProv := canonicalProviderName(req.Provider)
+			if nextProv == "" {
+				nextProv = canonicalProviderName(existing.Provider)
+			}
+			nextKey := nextProv + ":" + nextExt
+			if s.supersededSessions != nil && s.supersededSessions[ptyID][nextKey] {
+				return protocol.AgentTab{}, protocol.NewError(protocol.ErrConflict, "stale session report superseded by a newer session on this PTY")
+			}
+			if existing.ExternalSessionID != "" && existing.ExternalSessionID != nextExt {
+				oldKey := canonicalProviderName(existing.Provider) + ":" + existing.ExternalSessionID
+				if s.supersededSessions == nil {
+					s.supersededSessions = make(map[string]map[string]bool)
+				}
+				if s.supersededSessions[ptyID] == nil {
+					s.supersededSessions[ptyID] = make(map[string]bool)
+				}
+				s.supersededSessions[ptyID][oldKey] = true
+			}
+		}
+	}
+
+	tab, taskChanged, err := s.store.UpdateAgentTabSession(ctx, tabID, req)
 	if err != nil {
 		return protocol.AgentTab{}, err
 	}
-	if unbound && tab.PTYSessionID != "" {
-		s.syncTabPTYTask(ctx, tab.PTYSessionID, "")
+	if tab.PTYSessionID != "" && tab.ExternalSessionID != "" {
+		if host, hErr := s.terminalHost(ctx, false); hErr == nil && host != nil {
+			_ = host.SetForegroundSession(ctx, tab.PTYSessionID, tab.Provider, tab.ExternalSessionID)
+		}
+	}
+	if taskChanged && tab.PTYSessionID != "" {
+		s.syncTabPTYTask(ctx, tab.PTYSessionID, tab.ActiveTaskID)
 	}
 	s.coord.Events().PublishStream(protocol.StreamTabUpdated, tab.ActiveTaskID, tab)
 	return tab, nil
@@ -230,6 +271,36 @@ func (s *Server) bindTaskToCallerTab(ctx context.Context, r *http.Request, expli
 			ptyID = tab.PTYSessionID
 		}
 		s.syncTabPTYTask(ctx, ptyID, taskID)
+		if tab.ExternalSessionID != "" && tab.Provider != "" && !strings.EqualFold(tab.Provider, "shell") &&
+			len(tab.ResumeArgv) > 0 && ptyID != "" && tab.RecoveryPTYID == ptyID &&
+			s.livePTYForegroundMatchesProvider(ctx, ptyID, tab.Provider) {
+			_, _ = s.coord.RecordManagedBinding(ctx, protocol.SessionBinding{
+				TaskID:            taskID,
+				PTYSessionID:      ptyID,
+				Provider:          tab.Provider,
+				ExternalSessionID: tab.ExternalSessionID,
+				Cwd:               tab.Cwd,
+				ResumeArgv:        tab.ResumeArgv,
+			})
+		}
 		s.coord.Events().PublishStream(protocol.StreamTabUpdated, taskID, tab)
 	}
+}
+
+func (s *Server) livePTYForegroundMatchesProvider(ctx context.Context, ptyID, provider string) bool {
+	want := canonicalProviderName(provider)
+	if want == "" || want == "shell" {
+		return false
+	}
+	_, sessions, err := s.liveTerminals(ctx)
+	if err != nil {
+		return false
+	}
+	for _, meta := range sessions {
+		if meta.ID != ptyID || meta.Status != protocol.PTYRunning || meta.Activity == nil {
+			continue
+		}
+		return canonicalProviderName(meta.Activity.ForegroundProvider) == want
+	}
+	return false
 }

@@ -41,6 +41,7 @@ type holderCommand struct {
 	Create      protocol.CreatePTYRequest `json:"create,omitempty"`
 	Evidence    protocol.ManagedSession   `json:"evidence,omitempty"`
 	BindingPID  int                       `json:"binding_pid,omitempty"`
+	Provider    string                    `json:"provider,omitempty"`
 	ExternalID  string                    `json:"external_id,omitempty"`
 }
 
@@ -318,6 +319,9 @@ func (h *holder) command(ctx context.Context, action string, req holderCommand) 
 		return s.IdleInteractiveShell(ctx), nil
 	case "task":
 		s.SetTaskID(req.TaskID)
+		return nil, nil
+	case "foreground-session":
+		s.SetForegroundSession(req.Provider, req.ExternalID)
 		return nil, nil
 	case "skips-permissions":
 		return s.AGYSkipsPermissions(req.TaskID), nil

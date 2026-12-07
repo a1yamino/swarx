@@ -260,6 +260,9 @@ func (m *Manager) Start(opts StartOptions) (*Session, error) {
 		s.refreshForegroundLocked()
 	} else {
 		s.foregroundProvider = foregroundAgent(argv)
+		if isForegroundAgent(s.foregroundProvider) {
+			s.foregroundSessionID = foregroundSessionID(argv)
+		}
 	}
 
 	if recovery != nil {
@@ -486,8 +489,10 @@ type Session struct {
 	activitySource     string
 	activityAt         time.Time
 	activityGen        uint64
-	foregroundGroup    int
-	foregroundProvider string
+	foregroundGroup     int
+	hookSessionGroup    int
+	foregroundProvider  string
+	foregroundSessionID string
 	silenceDuration    time.Duration
 	silenceTimer       *time.Timer
 	nextClient         uint64
@@ -535,6 +540,43 @@ func (s *Session) SetTaskID(taskID string) {
 	s.mu.Unlock()
 }
 
+// SetForegroundSession records an authoritative hook-reported session identity
+// for the current foreground agent process, superseding initial launch argv
+// until the foreground process changes. If a shell session's actual foreground
+// process is not a matching agent (e.g. already returned to the shell), it is
+// not spoofed.
+func (s *Session) SetForegroundSession(provider, sessionID string) {
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	if provider == "antigravity" {
+		provider = protocol.AgentAntigravity
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.shellSession {
+		s.refreshForegroundLocked()
+	}
+	if !isForegroundAgent(s.foregroundProvider) || (provider != "" && s.foregroundProvider != provider) {
+		s.mu.Unlock()
+		return
+	}
+	changed := s.foregroundSessionID != sessionID
+	s.foregroundSessionID = sessionID
+	s.hookSessionGroup = s.foregroundGroup
+	if !s.shellSession && s.hookSessionGroup == 0 {
+		s.hookSessionGroup = -1
+	}
+	if changed {
+		s.activityAt = time.Now().UTC()
+	}
+	act := s.activitySnapshotLocked()
+	cb := s.onActivity
+	s.mu.Unlock()
+	s.emitActivity(changed, cb, act)
+}
+
 func (s *Session) frame(typ protocol.PTYFrameType) protocol.PTYFrame {
 	return protocol.PTYFrame{Type: typ, SessionID: s.id, Timestamp: time.Now().UTC()}
 }
@@ -575,7 +617,8 @@ func (s *Session) activitySnapshotLocked() protocol.PTYActivity {
 		TabID:              s.tabID,
 		State:              s.activityState,
 		HookDriven:         s.hookDriven,
-		ForegroundProvider: s.foregroundProvider,
+		ForegroundProvider:  s.foregroundProvider,
+		ForegroundSessionID: s.foregroundSessionID,
 		Source:             s.activitySource,
 		UpdatedAt:          s.activityAt,
 	}
