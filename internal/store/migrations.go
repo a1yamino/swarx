@@ -347,6 +347,19 @@ ALTER TABLE agent_tabs ADD COLUMN recovery_task_id TEXT NOT NULL DEFAULT '';
 		sql:      `CREATE INDEX IF NOT EXISTS idx_task_session_bindings_session ON task_session_bindings(external_session_id, updated_at DESC);`,
 		backfill: backfillExternalLeadSessionBindings,
 	},
+	{
+		version: 20,
+		name:    "agy_activity_context",
+		sql: `
+ALTER TABLE pty_sessions ADD COLUMN agy_context_revision INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE pty_sessions ADD COLUMN agy_context_pid INTEGER NOT NULL DEFAULT 0;
+`,
+	},
+	{
+		version: 21,
+		name:    "custom_agent_tab_title",
+		sql:     `ALTER TABLE agent_tabs ADD COLUMN custom_title TEXT NOT NULL DEFAULT '';`,
+	},
 }
 
 func (s *Store) migrate(ctx context.Context) error {

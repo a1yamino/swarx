@@ -11,9 +11,10 @@ import (
 )
 
 const agentTabSelect = `
-SELECT tab.id, tab.workspace_id, tab.title, tab.provider, tab.cwd, tab.pty_session_id,
+SELECT tab.id, tab.workspace_id, COALESCE(NULLIF(tab.custom_title, ''), tab.title), tab.provider, tab.cwd, tab.pty_session_id,
 	tab.external_session_id, tab.resume_argv_json, tab.active_task_id, tab.pinned, tab.archived,
-	tab.recovery_pty_id, COALESCE(pty.status, ''), pty.exit_code, tab.created_at, tab.updated_at
+	tab.recovery_pty_id, COALESCE(pty.status, ''), pty.exit_code, tab.created_at, tab.updated_at, tab.custom_title,
+	CASE WHEN tab.custom_title != '' THEN tab.title ELSE '' END
 FROM agent_tabs AS tab LEFT JOIN pty_sessions AS pty ON pty.id = tab.pty_session_id`
 
 const agentTabByID = agentTabSelect + " WHERE tab.id = ?"
@@ -34,6 +35,7 @@ func (s *Store) CreateAgentTab(ctx context.Context, tab protocol.AgentTab) (prot
 			tab.Title = "终端会话"
 		}
 	}
+	tab.CustomTitle = strings.TrimSpace(tab.CustomTitle)
 	tab.Provider = strings.TrimSpace(tab.Provider)
 	tab.Cwd = strings.TrimSpace(tab.Cwd)
 	tab.ExternalSessionID = strings.TrimSpace(tab.ExternalSessionID)
@@ -54,11 +56,11 @@ func (s *Store) CreateAgentTab(ctx context.Context, tab protocol.AgentTab) (prot
 		_, err := conn.ExecContext(ctx, `
 INSERT INTO agent_tabs(
 	id, workspace_id, title, provider, cwd, pty_session_id,
-	external_session_id, resume_argv_json, active_task_id, pinned, archived, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	external_session_id, resume_argv_json, active_task_id, pinned, archived, created_at, updated_at, custom_title
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			tab.ID, tab.WorkspaceID, tab.Title, tab.Provider, tab.Cwd, tab.PTYSessionID,
 			tab.ExternalSessionID, encodeStringSlice(tab.ResumeArgv), nullIfEmpty(tab.ActiveTaskID),
-			tab.Pinned, tab.Archived, formatTime(tab.CreatedAt), formatTime(tab.UpdatedAt))
+			tab.Pinned, tab.Archived, formatTime(tab.CreatedAt), formatTime(tab.UpdatedAt), tab.CustomTitle)
 		return err
 	})
 	if err != nil {
@@ -102,12 +104,15 @@ func (s *Store) UpdateAgentTab(ctx context.Context, id string, req protocol.Upda
 	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
 		sets := []string{"updated_at = ?"}
 		args := []any{formatTime(time.Now().UTC())}
-		if req.Title != nil {
+		if req.CustomTitle != nil {
+			sets = append(sets, "custom_title = ?")
+			args = append(args, strings.TrimSpace(*req.CustomTitle))
+		} else if req.Title != nil {
 			trimmed := strings.TrimSpace(*req.Title)
 			if trimmed == "" {
 				return protocol.NewError(protocol.ErrInvalidArgument, "tab title must not be empty")
 			}
-			sets = append(sets, "title = ?")
+			sets = append(sets, "custom_title = ?")
 			args = append(args, trimmed)
 		}
 		if req.PTYSessionID != nil {
@@ -239,6 +244,15 @@ func (s *Store) UpdateAgentTabSession(ctx context.Context, tabID string, req pro
 			return protocol.NewError(protocol.ErrConflict, "session report is from another PTY instance")
 		}
 		nextPTY = existingPTY
+		if req.PTYSessionID != "" && canonicalSessionProvider(nextProv) == protocol.AgentAntigravity {
+			var reported bool
+			if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pty_sessions WHERE id=? AND agy_context_revision>0)`, nextPTY).Scan(&reported); err != nil {
+				return err
+			}
+			if reported {
+				return protocol.NewError(protocol.ErrConflict, "AGY session updates require a live active conversation report")
+			}
+		}
 		nextExt := strings.TrimSpace(req.ExternalSessionID)
 		if nextExt == "" {
 			nextExt = existingExt
@@ -325,11 +339,12 @@ func syncTaskBindingTab(ctx context.Context, conn *sql.Conn, tabID string, b pro
 		provider=?, cwd=CASE WHEN ?='' THEN cwd ELSE ? END, recovery_pty_id=pty_session_id, recovery_task_id=?, updated_at=?
 		WHERE (?='' OR id=?) AND pty_session_id=? AND (active_task_id IS NULL OR active_task_id=?)
 		AND (external_session_id='' OR external_session_id=? OR recovery_pty_id='')
-		AND EXISTS (SELECT 1 FROM pty_sessions WHERE id=agent_tabs.pty_session_id AND status='running' AND task_id=?)
+		AND EXISTS (SELECT 1 FROM pty_sessions WHERE id=agent_tabs.pty_session_id AND status='running' AND task_id=?
+			AND (agy_context_revision=0 OR agent_tabs.external_session_id=?))
 		AND EXISTS (SELECT 1 FROM task_session_bindings WHERE task_id=? AND pty_session_id=?
 			AND external_session_id=? AND provider=? AND resume_argv_json=?)`,
 		b.ExternalSessionID, argv, b.Provider, b.Cwd, b.Cwd, b.TaskID, formatTime(time.Now().UTC()), tabID, tabID, b.PTYSessionID, b.TaskID,
-		b.ExternalSessionID, b.TaskID, b.TaskID, b.PTYSessionID, b.ExternalSessionID, b.Provider, argv)
+		b.ExternalSessionID, b.TaskID, b.ExternalSessionID, b.TaskID, b.PTYSessionID, b.ExternalSessionID, b.Provider, argv)
 	return err
 }
 
@@ -358,7 +373,7 @@ func scanAgentTab(sc scanner) (protocol.AgentTab, error) {
 	if err := sc.Scan(
 		&tab.ID, &tab.WorkspaceID, &tab.Title, &tab.Provider, &tab.Cwd,
 		&tab.PTYSessionID, &tab.ExternalSessionID, &argvRaw, &activeTask,
-		&tab.Pinned, &tab.Archived, &tab.RecoveryPTYID, &tab.TerminalStatus, &tab.ExitCode, &createdRaw, &updatedRaw,
+		&tab.Pinned, &tab.Archived, &tab.RecoveryPTYID, &tab.TerminalStatus, &tab.ExitCode, &createdRaw, &updatedRaw, &tab.CustomTitle, &tab.BaseTitle,
 	); err != nil {
 		return protocol.AgentTab{}, err
 	}

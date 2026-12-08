@@ -48,6 +48,10 @@ swarx_installer=$(mktemp) &&
 | Antigravity CLI | `swarx setup agy` | `/swarx 帮我拆分这个任务` |
 | Claude Code | `swarx setup claude` | `/swarx 帮我拆分这个任务` |
 
+运行 `swarx setup agy` 后，重新打开托管终端中的 agy。在 agy 专用标签或普通 Shell 中执行 `/new`，工作台会收起旧任务的协作面板。用 `/resume` 切回原会话时，面板会恢复。CLI 和 MCP 省略任务 ID 时使用当前会话的任务。
+
+终端标签默认显示当前智能体的会话名。右键标签，选择「重命名终端标签」，即可固定自己的名称。选择「恢复自动命名」后，标签会重新跟随当前会话。
+
 ## 从源码安装
 
 安装仓库指定版本的 Go，然后在终端执行以下命令。源码安装会将技能链接到当前仓库，请保留克隆目录。[Go 版本](go.mod)

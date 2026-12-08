@@ -237,9 +237,9 @@ func (s *Session) publishAGYImport(fromID, toID, sourceApp string) {
 		s.mu.Unlock()
 		return
 	}
-	changedAct := s.foregroundSessionID != toID
-	s.foregroundSessionID = toID
+	changedAct := s.agyContext == nil && s.foregroundSessionID != toID
 	if changedAct {
+		s.foregroundSessionID = toID
 		s.activityAt = now
 	}
 	s.recovery = &protocol.PTYRecovery{
@@ -247,6 +247,7 @@ func (s *Session) publishAGYImport(fromID, toID, sourceApp string) {
 		ConversationID:       toID,
 		SourceConversationID: fromID,
 		SourceApp:            sourceApp,
+		SourceTaskID:         s.launchTaskID,
 	}
 	act := s.activitySnapshotLocked()
 	actCb := s.onActivity

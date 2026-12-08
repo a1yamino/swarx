@@ -220,11 +220,15 @@ func (a *invocation) client() *client.Client {
 }
 
 func (a *invocation) openClient(g globalOpts, extra ...func(*client.Options)) *client.Client {
+	evidence := a.managedSessionCandidate(g)
+	if evidence != nil && evidence.HasAGYContext {
+		evidence.TaskID = ""
+	}
 	opts := client.Options{
 		SocketPath:       g.socketPath,
 		DisableAutoStart: g.noAutoStart,
 		LeadSource:       currentLeadSource(),
-		ManagedSession:   a.managedSessionCandidate(g),
+		ManagedSession:   evidence,
 	}
 	for _, fn := range extra {
 		fn(&opts)

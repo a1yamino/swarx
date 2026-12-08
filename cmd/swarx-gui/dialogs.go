@@ -19,7 +19,8 @@ type confirmDialogState struct {
 
 type renameDialogState struct {
 	open, busy, needFocus bool
-	taskID, draft, err    string
+	taskID, tabID         string
+	draft, err            string
 }
 
 func (w *Workbench) openConfirmDialog(title, message, cancelLabel, confirmLabel string, onConfirm func()) {
@@ -88,11 +89,49 @@ func (w *Workbench) stopWorkerAction(taskID string, wk protocol.Worker) {
 }
 
 func (w *Workbench) openRenameDialog(taskID, currentTitle string) {
-	if taskID == "" {
+	if taskID == "" || w.renameDialog.busy {
 		return
 	}
 	w.renameDialog = renameDialogState{open: true, taskID: taskID, draft: currentTitle, needFocus: true}
 	w.requestRedraw()
+}
+
+func (w *Workbench) openTabRenameDialog(tabID, currentTitle string) {
+	if tabID == "" || w.renameDialog.busy {
+		return
+	}
+	w.renameDialog = renameDialogState{open: true, tabID: tabID, draft: currentTitle, needFocus: true}
+	w.requestRedraw()
+}
+
+func (w *Workbench) updateTabTitle(ctx context.Context, tabID, title string) (string, error) {
+	updated, err := w.client.UpdateAgentTab(ctx, tabID, protocol.UpdateAgentTabRequest{CustomTitle: &title})
+	if err != nil {
+		return "", err
+	}
+	w.mutateStore(func() {
+		for i, tab := range w.store.agentTabs {
+			if tab.ID == tabID {
+				w.store.agentTabs[i].Title = updated.Title
+				w.store.agentTabs[i].CustomTitle = updated.CustomTitle
+				w.store.agentTabs[i].BaseTitle = updated.BaseTitle
+				w.refreshNativeSessionTitlesLocked()
+				break
+			}
+		}
+	})
+	w.requestRedraw()
+	return updated.CustomTitle, nil
+}
+
+func (w *Workbench) resetTabTitle(tabID string) {
+	w.runAction(func(ctx context.Context) {
+		if _, err := w.updateTabTitle(ctx, tabID, ""); err != nil {
+			w.setNotice(fmt.Sprintf("恢复自动命名失败：%v", err))
+			return
+		}
+		w.setNotice("已恢复自动命名")
+	})
 }
 
 func (w *Workbench) submitRenameDialog() {
@@ -102,30 +141,51 @@ func (w *Workbench) submitRenameDialog() {
 	}
 	title := strings.TrimSpace(d.draft)
 	if title == "" {
-		d.err = "对话名称不能为空"
+		d.err = renameFieldLabel(d) + "不能为空"
 		return
 	}
-	taskID := d.taskID
+	tabID, taskID := d.tabID, d.taskID
 	d.busy, d.err = true, ""
 	w.runAction(func(ctx context.Context) {
-		updated, err := w.client.RenameTask(ctx, taskID, title)
+		var savedTitle string
+		var err error
+		if tabID != "" {
+			savedTitle, err = w.updateTabTitle(ctx, tabID, title)
+		} else {
+			savedTitle, err = w.renameTask(ctx, taskID, title)
+		}
 		if err != nil {
 			w.postUI(func() {
 				d.busy = false
-				d.err = fmt.Sprintf("重命名失败: %v", err)
+				d.err = fmt.Sprintf("重命名失败：%v", err)
 			})
 			return
 		}
-		w.mutateStore(func() {
-			w.store.rememberTask(*updated)
-			if snap, ok := w.store.snapshots[taskID]; ok {
-				snap.Task.Title, snap.Task.UpdatedAt = updated.Title, updated.UpdatedAt
-				w.store.snapshots[taskID] = snap
-			}
-		})
 		w.postUI(func() { w.renameDialog = renameDialogState{} })
-		w.setNotice("已重命名为：" + updated.Title)
+		w.setNotice("已重命名为：" + savedTitle)
 	})
+}
+
+func (w *Workbench) renameTask(ctx context.Context, taskID, title string) (string, error) {
+	updated, err := w.client.RenameTask(ctx, taskID, title)
+	if err != nil {
+		return "", err
+	}
+	w.mutateStore(func() {
+		w.store.rememberTask(*updated)
+		if snap, ok := w.store.snapshots[taskID]; ok {
+			snap.Task.Title, snap.Task.UpdatedAt = updated.Title, updated.UpdatedAt
+			w.store.snapshots[taskID] = snap
+		}
+	})
+	return updated.Title, nil
+}
+
+func renameFieldLabel(d *renameDialogState) string {
+	if d.tabID != "" {
+		return "标签名称"
+	}
+	return "对话名称"
 }
 
 func (w *Workbench) renderRenameDialog(c *ui.Context) {
@@ -135,11 +195,16 @@ func (w *Workbench) renderRenameDialog(c *ui.Context) {
 	t, p := c.Theme(), swarxPaletteOf(c)
 	swarxGlassModal(c, "rename-modal", p, &w.renameDialog.open, 420, func() {
 		d := &w.renameDialog
+		label := renameFieldLabel(d)
+		heading, placeholder := "重命名对话", "例如：修复 CSV 导出引号转义"
+		if d.tabID != "" {
+			heading, placeholder = "重命名终端标签", "例如：调试终端"
+		}
 		ui.Column(c.Key("rename-body")).FillWidth().Padding(16, 18).Gap(10).Children(func() {
-			ui.Text(c, "重命名对话").FontSize(13).FontWeight(600)
+			ui.Text(c, heading).FontSize(13).FontWeight(600)
 			ui.Column(c).Gap(6).FillWidth().Children(func() {
-				swarxSectionLabel(c, "对话名称")
-				in := ui.TextInput(c.Key("rename-input"), &d.draft).Label("对话名称").Placeholder("例如：修复 CSV 导出引号转义").Disabled(d.busy).FillWidth()
+				swarxSectionLabel(c, label)
+				in := ui.TextInput(c.Key("rename-input"), &d.draft).Label(label).Placeholder(placeholder).Disabled(d.busy).FillWidth()
 				if d.needFocus {
 					in.Focus()
 					d.needFocus = false
@@ -230,7 +295,7 @@ func (w *Workbench) renderPolicyControl(c *ui.Context, snap *protocol.TaskSnapsh
 					w.requestCompleteTask(snap, w.uiInbox)
 				}
 				if swarxTintedButton(c.Key("cancel-task"), "取消协作", pickColor(busy, t.TextMuted, t.Danger), pickColor(busy, p.SurfaceSubtle, p.DangerTint), 6, 6, 12, busy).
-					Label("取消协作 "+task.ID).Clicked() {
+					Label("取消协作 " + task.ID).Clicked() {
 					w.policyPopoverOpen = false
 					w.requestCancelTask(task.ID, task.Title)
 				}

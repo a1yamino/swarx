@@ -43,6 +43,8 @@ type holderCommand struct {
 	BindingPID  int                       `json:"binding_pid,omitempty"`
 	Provider    string                    `json:"provider,omitempty"`
 	ExternalID  string                    `json:"external_id,omitempty"`
+
+	AGYContext *protocol.AGYActivityContext `json:"agy_context,omitempty"`
 }
 
 type bindingCandidate struct {
@@ -323,6 +325,11 @@ func (h *holder) command(ctx context.Context, action string, req holderCommand) 
 	case "foreground-session":
 		s.SetForegroundSession(req.Provider, req.ExternalID)
 		return nil, nil
+	case "agy-context":
+		if req.AGYContext == nil {
+			return nil, protocol.NewError(protocol.ErrInvalidArgument, "AGY active conversation report is required")
+		}
+		return s.ReportAGYActivityContext(*req.AGYContext)
 	case "skips-permissions":
 		return s.AGYSkipsPermissions(req.TaskID), nil
 	case "binding":

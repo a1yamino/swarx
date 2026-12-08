@@ -12,7 +12,8 @@ import (
 )
 
 func (w *Workbench) requestDeleteAgentTab(tab protocol.AgentTab) {
-	message := fmt.Sprintf("将从侧栏永久移除终端「%s」，保留 Swarm 协作历史。若终端仍有活跃作业，请先选择「结束终端」。", tab.Title)
+	title := w.visibleTabTitle(tab)
+	message := fmt.Sprintf("将从侧栏永久移除终端「%s」，保留 Swarm 协作历史。若终端仍有活跃作业，请先选择「结束终端」。", title)
 	w.openConfirmDialog("移除终端？", message, "取消", "移除终端", func() {
 		w.runAction(func(ctx context.Context) {
 			if err := w.client.DeleteAgentTab(ctx, tab.ID); err != nil {
@@ -34,7 +35,7 @@ func (w *Workbench) requestDeleteAgentTab(tab protocol.AgentTab) {
 				}
 			})
 			_ = w.RefreshAll(ctx)
-			w.setNotice("已移除终端 " + tab.Title)
+			w.setNotice("已移除终端 " + title)
 		})
 	})
 }
@@ -48,7 +49,7 @@ func (w *Workbench) retryTerminalRecovery(tabID string) {
 }
 
 func (w *Workbench) requestEndTerminal(tab protocol.AgentTab) {
-	message := fmt.Sprintf("将结束「%s」中的进程，标签仍可在侧栏找到。", tab.Title)
+	message := fmt.Sprintf("将结束「%s」中的进程，标签仍可在侧栏找到。", w.visibleTabTitle(tab))
 	w.openConfirmDialog("结束终端？", message, "取消", "结束终端", func() {
 		w.runAction(func(ctx context.Context) {
 			updated, err := w.client.EndAgentTab(ctx, tab.ID)
@@ -117,6 +118,9 @@ func (w *Workbench) startNextPlainTerminal() {
 	for _, tab := range w.store.agentTabs {
 		if tab.Cwd == wsPath {
 			titles[tab.Title] = true
+			if tab.BaseTitle != "" {
+				titles[tab.BaseTitle] = true
+			}
 		}
 	}
 	w.mu.Unlock()

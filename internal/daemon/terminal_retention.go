@@ -99,6 +99,10 @@ func (s *Server) reconcileTerminals(ctx context.Context, force bool) error {
 			(!known || !reflect.DeepEqual(prev.Recovery, meta.Recovery)) {
 			s.maybeUpgradeImportedAGYSession(ctx, meta)
 		}
+		if err := s.syncAGYActivityContext(ctx, host, &meta); err != nil {
+			return err
+		}
+		current[meta.ID] = meta
 		if meta.Activity != nil && !sameTerminalActivity(prev.Activity, meta.Activity) {
 			s.coord.Events().PublishStream(protocol.StreamPTYActivity, meta.ID, *meta.Activity)
 		}
@@ -143,6 +147,7 @@ func sameTerminalActivity(a, b *protocol.PTYActivity) bool {
 	// activity is unchanged. Never publish one desktop event per buffer read.
 	return a.State == b.State && a.Source == b.Source && a.HookDriven == b.HookDriven &&
 		a.ForegroundProvider == b.ForegroundProvider && a.ForegroundSessionID == b.ForegroundSessionID &&
+		reflect.DeepEqual(a.AGYContext, b.AGYContext) &&
 		reflect.DeepEqual(a.ExitCode, b.ExitCode)
 }
 

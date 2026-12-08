@@ -258,19 +258,54 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) error 
 		return err
 	}
 	req.LeadSource = leadSource(r)
+	tabID := defaultStr(strings.TrimSpace(req.TabID), strings.TrimSpace(r.Header.Get(protocol.HeaderTabID)))
+	var host terminalHost
+	var meta protocol.PTYSession
+	var err error
+	var attachToAGY bool
+	if tabID != "" || strings.HasPrefix(req.LeadSource, "pty:") {
+		s.ptyLifecycle.Lock()
+		defer s.ptyLifecycle.Unlock()
+		host, meta, err = s.callerAGYContext(r, tabID)
+		if err != nil {
+			return err
+		}
+		attachToAGY = host != nil
+	}
 	if id := strings.TrimSpace(req.ReuseTaskID); id != "" {
 		unlock := s.lockLead(id)
 		defer unlock()
 		if err := s.checkLead(r, id, false); err != nil {
 			return err
 		}
+		if host != nil {
+			binding, err := s.store.GetTaskSessionBinding(r.Context(), id)
+			if err != nil {
+				return err
+			}
+			attachToAGY = binding == nil || (canonicalProviderName(binding.Provider) == protocol.AgentAntigravity &&
+				binding.ExternalSessionID == meta.Activity.AGYContext.ConversationID)
+		}
 	}
 	resp, err := s.coord.CreateTask(r.Context(), req)
 	if err != nil {
 		return err
 	}
-	s.bindTaskToCallerTab(r.Context(), r, req.TabID, resp.Task.ID)
-	s.maybeBindManagedSession(r, resp.Task.ID)
+	if attachToAGY {
+		tab, err := s.store.BindAGYContextTask(r.Context(), meta, resp.Task.ID)
+		if err != nil {
+			return err
+		}
+		if tab.ID != "" {
+			s.coord.Events().PublishStream(protocol.StreamTabUpdated, tab.ActiveTaskID, tab)
+		}
+		if err := s.syncAGYActivityContext(r.Context(), host, &meta); err != nil {
+			return err
+		}
+	} else if host == nil {
+		s.bindTaskToCallerTab(r.Context(), r, req.TabID, resp.Task.ID)
+		s.maybeBindManagedSession(r, resp.Task.ID)
+	}
 	s.maybeBindExternalLeadSession(r.Context(), req.LeadSource, resp.Task.ID)
 	writeJSON(w, http.StatusCreated, resp)
 	return nil
@@ -681,6 +716,21 @@ func (s *Server) handlePTY(w http.ResponseWriter, r *http.Request) {
 	}
 	if host == nil {
 		writeError(w, protocol.Errorf(protocol.ErrNotFound, "terminal %q is not running", id))
+		return
+	}
+	if r.Method == http.MethodPost && id != "" && action == "agy-context" {
+		s.reportAGYActivityContext(w, r, id, host)
+		return
+	}
+	if r.Method == http.MethodGet && id != "" && action == "" {
+		s.ptyLifecycle.Lock()
+		defer s.ptyLifecycle.Unlock()
+		meta, err := s.getLiveTerminal(r.Context(), host, id)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, meta)
 		return
 	}
 	if r.Method == http.MethodGet && action == "attach" && s.ptyMgr != nil {

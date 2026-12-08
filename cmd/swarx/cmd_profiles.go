@@ -63,7 +63,7 @@ func (a *invocation) cmdProfilesList(ctx context.Context, args []string) int {
 	)
 	fs := a.newFlagSet("profiles list")
 	fs.StringVar(&workspace, "workspace", "", "Workspace root path (defaults to the task workspace, or cwd without a task)")
-	fs.StringVar(&taskID, "task", "", "Task ID (defaults to $SWARX_TASK_ID)")
+	fs.StringVar(&taskID, "task", "", "Task ID (defaults to the current task context)")
 	fs.StringVar(&leadAgent, "lead-agent", "", "Foreground client identifier for the self profile (defaults to the task's lead)")
 	fs.Var(&allowlist, "allow", "Task-level allowlist profile IDs (repeatable or comma-separated)")
 	fs.BoolVar(&refresh, "refresh", false, "Force authorized drivers to refresh their model choices")
@@ -73,7 +73,10 @@ func (a *invocation) cmdProfilesList(ctx context.Context, args []string) int {
 		return code
 	}
 
-	taskID = resolveTaskIDFlag(taskID)
+	taskID, err := a.resolveTaskIDFlag(ctx, taskID)
+	if err != nil {
+		return a.fail(err)
+	}
 	if taskID == "" {
 		workspace = a.defaultWorkspace(workspace)
 	}

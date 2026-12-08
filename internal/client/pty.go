@@ -74,7 +74,7 @@ func (c *Client) AttachPTY(ctx context.Context, sessionID string, opts PTYAttach
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", UpgradeProtocolPTY)
 	req.Header.Set("Accept", "application/x-ndjson")
-	c.applyAuthHeaders(req.Header)
+	c.applyAuthHeaders(req)
 
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)

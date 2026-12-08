@@ -137,6 +137,7 @@ func (s *Server) createAgentTab(ctx context.Context, req protocol.CreateAgentTab
 	tab, err := s.store.CreateAgentTab(ctx, protocol.AgentTab{
 		WorkspaceID:       ws.ID,
 		Title:             req.Title,
+		CustomTitle:       req.CustomTitle,
 		Provider:          req.Provider,
 		Cwd:               req.Cwd,
 		PTYSessionID:      req.PTYSessionID,

@@ -569,6 +569,7 @@ type ReportPTYActivityRequest struct {
 type CreateAgentTabRequest struct {
 	WorkspacePath     string   `json:"workspace_path"`
 	Title             string   `json:"title,omitempty"`
+	CustomTitle       string   `json:"custom_title,omitempty"`
 	Provider          string   `json:"provider"`
 	Cwd               string   `json:"cwd,omitempty"`
 	PTYSessionID      string   `json:"pty_session_id,omitempty"`
@@ -581,7 +582,8 @@ type CreateAgentTabRequest struct {
 
 // UpdateAgentTabRequest updates editable or binding metadata on an Agent tab.
 type UpdateAgentTabRequest struct {
-	Title         *string `json:"title,omitempty"`
+	Title         *string `json:"title,omitempty"`        // Legacy alias for setting a custom title.
+	CustomTitle   *string `json:"custom_title,omitempty"` // Empty returns the tab to automatic naming.
 	PTYSessionID  *string `json:"pty_session_id,omitempty"`
 	ActiveTaskID  *string `json:"active_task_id,omitempty"`
 	Pinned        *bool   `json:"pinned,omitempty"`

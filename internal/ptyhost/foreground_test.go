@@ -114,13 +114,18 @@ while [ ! -e "$AGY_TEST_CONTROL/exit" ]; do sleep 0.05; done
 	writeInput(t, shell, strconv.Quote(agy)+"\n")
 	// Idle remains idle. The SSE callback still needs the provider change.
 	waitActivity(shell, protocol.AgentAntigravity, protocol.AgentTabIdle, false)
+	firstPID, _ := shell.foregroundProgram()
+	_, err := shell.ReportAGYActivityContext(protocol.AGYActivityContext{
+		PID: firstPID, Revision: 1, ConversationID: "first-job",
+	})
+	testutil.NoError(t, err)
 	if activity := shell.Metadata().Activity; activity.ForegroundProvider != protocol.AgentAntigravity {
 		t.Fatalf("activity read after the manual launch = %+v", activity)
 	}
 	unblock(manualControl, "output")
 	waitActivity(shell, protocol.AgentAntigravity, protocol.AgentTabWorking, false)
 	waitActivity(shell, protocol.AgentAntigravity, protocol.AgentTabIdle, false)
-	_, err := mgr.ReportActivity(shell.ID(), protocol.AgentTabWaiting, "agy:PermissionRequest")
+	_, err = mgr.ReportActivity(shell.ID(), protocol.AgentTabWaiting, "agy:PermissionRequest")
 	testutil.NoError(t, err)
 	waitActivity(shell, protocol.AgentAntigravity, protocol.AgentTabWaiting, true)
 	unblock(manualControl, "exit")
@@ -148,6 +153,20 @@ while [ ! -e "$AGY_TEST_CONTROL/exit" ]; do sleep 0.05; done
 	testutil.NoError(t, os.Mkdir(secondControl, 0o700))
 	writeInput(t, shell, "AGY_TEST_CONTROL="+strconv.Quote(secondControl)+" "+strconv.Quote(agy)+"\n")
 	waitActivity(shell, protocol.AgentAntigravity, protocol.AgentTabIdle, false)
+	secondPID, _ := shell.foregroundProgram()
+	if firstPID == secondPID {
+		t.Fatalf("two AGY jobs had the same foreground PID %d", firstPID)
+	}
+	_, err = shell.ReportAGYActivityContext(protocol.AGYActivityContext{
+		PID: secondPID, Revision: 2, ConversationID: "second-job",
+	})
+	testutil.NoError(t, err)
+	_, err = shell.ReportAGYActivityContext(protocol.AGYActivityContext{
+		PID: firstPID, Revision: 3, ConversationID: "first-job",
+	})
+	if !protocol.IsCode(err, protocol.ErrConflict) || shell.Metadata().Activity.ForegroundSessionID != "second-job" {
+		t.Fatalf("old job changed its replacement's conversation: %v", err)
+	}
 	unblock(secondControl, "output")
 	unblock(secondControl, "exit")
 }

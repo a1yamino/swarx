@@ -134,6 +134,10 @@ func (a *invocation) cmdMCP(ctx context.Context, args []string) int {
 		}
 	})
 
+	managedSession := a.managedSessionCandidate(globalOpts{})
+	if managedSession != nil && isAGYProvider(leadAgent) {
+		managedSession.HasAGYContext = true
+	}
 	srv, err := mcp.NewServer(cli, mcp.Config{
 		Mode:                 mode,
 		TaskID:               taskID,
@@ -141,6 +145,8 @@ func (a *invocation) cmdMCP(ctx context.Context, args []string) int {
 		WorkerToken:          token,
 		DefaultWorkspacePath: workspace,
 		DefaultLeadAgent:     leadAgent,
+		ManagedSession:       managedSession,
+		ManagedSocketPath:    os.Getenv(client.EnvSocketPath),
 		ServerVersion:        Version,
 		Stderr:               a.Stderr,
 	})

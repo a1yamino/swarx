@@ -33,6 +33,8 @@ func (a *invocation) cmdSession(ctx context.Context, args []string) int {
 		return a.cmdSessionBind(ctx, rest)
 	case "clear":
 		return a.cmdSessionClear(ctx, rest)
+	case "agy-title":
+		return a.cmdAGYTitle(ctx, rest)
 	case "hook":
 		return a.cmdSessionHook(ctx, rest)
 	case "hook-install", "hook-uninstall":
@@ -76,27 +78,33 @@ func (a *invocation) cmdSessionBind(ctx context.Context, args []string) int {
 		ifManaged  bool
 	)
 	fs := a.newFlagSet("session bind")
-	fs.StringVar(&taskID, "task", "", "Target task ID (default $SWARX_TASK_ID)")
+	fs.StringVar(&taskID, "task", "", "Target task ID (defaults to the current task context)")
 	fs.StringVar(&ptyID, "pty", "", "Hosted PTY session ID (default $SWARX_PTY_SESSION_ID)")
 	fs.StringVar(&provider, "provider", "", "External CLI/provider identifier (required, e.g. codex, claude, mycli)")
 	fs.StringVar(&externalID, "id", "", "External session or thread ID")
 	fs.StringVar(&cwd, "cwd", "", "Working directory for resuming the external session")
-	fs.BoolVar(&ifManaged, "if-managed", false, "Exit 0 silently when SWARX_TASK_ID or SWARX_SOCKET is unset")
+	fs.BoolVar(&ifManaged, "if-managed", false, "Exit 0 silently when there is no task context or daemon socket")
 	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
 	}
 
-	taskID = resolveTaskIDFlag(taskID)
 	ptyID = firstNonEmpty(ptyID, os.Getenv("SWARX_PTY_SESSION_ID"))
 	provider = strings.TrimSpace(provider)
 	externalID = strings.TrimSpace(externalID)
 	cwd = strings.TrimSpace(cwd)
 
-	if ifManaged && (taskID == "" || firstNonEmpty(a.socketPath, os.Getenv(client.EnvSocketPath)) == "") {
+	if ifManaged && firstNonEmpty(a.socketPath, os.Getenv(client.EnvSocketPath)) == "" {
+		return a.succeed(map[string]any{"skipped": true, "reason": "not_managed"}, func(io.Writer) {})
+	}
+	taskID, err := a.resolveTaskIDFlag(ctx, taskID)
+	if err != nil {
+		return a.fail(err)
+	}
+	if ifManaged && taskID == "" {
 		return a.succeed(map[string]any{"skipped": true, "reason": "not_managed"}, func(io.Writer) {})
 	}
 	if taskID == "" {
-		return a.failArg("--task is required (or set SWARX_TASK_ID)")
+		return a.failArg("--task is required without a current task context")
 	}
 	if code, ok := a.requireNonEmpty("provider", provider); !ok {
 		return code
@@ -122,13 +130,16 @@ func (a *invocation) cmdSessionBind(ctx context.Context, args []string) int {
 func (a *invocation) cmdSessionClear(ctx context.Context, args []string) int {
 	var taskID string
 	fs := a.newFlagSet("session clear")
-	fs.StringVar(&taskID, "task", "", "Target task ID (default $SWARX_TASK_ID)")
+	fs.StringVar(&taskID, "task", "", "Target task ID (defaults to the current task context)")
 	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
 	}
-	taskID = resolveTaskIDFlag(taskID)
+	taskID, err := a.resolveTaskIDFlag(ctx, taskID)
+	if err != nil {
+		return a.fail(err)
+	}
 	if taskID == "" {
-		return a.failArg("--task is required (or set SWARX_TASK_ID)")
+		return a.failArg("--task is required without a current task context")
 	}
 
 	if err := a.client().ClearTaskSessionBinding(ctx, taskID); err != nil {
@@ -173,7 +184,7 @@ func (a *invocation) cmdSessionHook(ctx context.Context, args []string) int {
 		return a.failArg("provider is required (usage: swarx session hook <provider> [-- <resume template...>])")
 	}
 
-	taskID = resolveTaskIDFlag(taskID)
+	taskID = firstNonEmpty(taskID, os.Getenv("SWARX_TASK_ID"))
 	tabID = firstNonEmpty(tabID, os.Getenv("SWARX_TAB_ID"))
 	socketPath := firstNonEmpty(a.socketPath, os.Getenv(client.EnvSocketPath))
 	ptyID = firstNonEmpty(ptyID, os.Getenv("SWARX_PTY_SESSION_ID"))

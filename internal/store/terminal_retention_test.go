@@ -48,11 +48,13 @@ UPDATE agent_tabs SET keep_after_loss = 1 WHERE id = 'tab-ended';
 
 	tab, err := store.GetAgentTab(ctx, "tab-old")
 	if err != nil || !tab.KeepAfterLoss || tab.TerminalStatus != protocol.PTYLost || tab.ExitCode != nil ||
+		tab.Title != "Tab" || tab.CustomTitle != "" ||
 		tab.ActiveTaskID != "task" || tab.ExternalSessionID != "native" || tab.RecoveryPTYID != "" || !tab.Pinned {
 		t.Fatalf("migrated running terminal = %+v, %v", tab, err)
 	}
 	history, err := store.GetAgentTab(ctx, "tab-native")
-	if err != nil || !history.KeepAfterLoss || history.TerminalStatus != "" || history.ExitCode != nil || history.ExternalSessionID != "history" {
+	if err != nil || !history.KeepAfterLoss || history.TerminalStatus != "" || history.ExitCode != nil ||
+		history.ExternalSessionID != "history" || history.Title != "Native history" || history.CustomTitle != "" {
 		t.Fatalf("migrated native history = %+v, %v", history, err)
 	}
 	ended, err := store.GetAgentTab(ctx, "tab-ended")

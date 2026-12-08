@@ -68,7 +68,7 @@ func (c *Client) SubscribeEvents(ctx context.Context, opts SubscribeOptions) (*E
 		if opts.LastEventID != "" {
 			req.Header.Set("Last-Event-ID", opts.LastEventID)
 		}
-		c.applyAuthHeaders(req.Header)
+		c.applyAuthHeaders(req)
 		return c.httpClient.Do(req)
 	})
 	if err != nil {

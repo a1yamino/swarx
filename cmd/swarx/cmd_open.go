@@ -25,12 +25,12 @@ type guiLaunchResult struct {
 	Mode    string   `json:"mode,omitempty"`
 }
 
-func (a *invocation) cmdGUI(_ context.Context, args []string) int {
+func (a *invocation) cmdGUI(ctx context.Context, args []string) int {
 	tray := a.name == "tray"
 	res := guiLaunchResult{}
 	fs := a.newFlagSet(a.name)
 	if !tray {
-		fs.StringVar(&res.TaskID, "task", "", "Task ID to focus in the desktop workbench (default $SWARX_TASK_ID)")
+		fs.StringVar(&res.TaskID, "task", "", "Task ID to focus in the desktop workbench (defaults to the current task context)")
 	}
 	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
@@ -43,7 +43,11 @@ func (a *invocation) cmdGUI(_ context.Context, args []string) int {
 		if res.TaskID == "" {
 			res.TaskID = fs.Arg(0)
 		}
-		res.TaskID = resolveTaskIDFlag(res.TaskID)
+		taskID, err := a.resolveTaskIDFlag(ctx, res.TaskID)
+		if err != nil {
+			return a.fail(err)
+		}
+		res.TaskID = taskID
 	}
 	exe, _ := os.Executable()
 	res.Socket = strings.TrimSpace(a.socketPath)

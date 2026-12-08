@@ -203,6 +203,18 @@ type PTYActivity struct {
 	// ForegroundSessionID is the native session ID extracted from a live
 	// foreground resume command when running in this terminal.
 	ForegroundSessionID string `json:"foreground_session_id,omitempty"`
+	// AGYContext is present when the live AGY job has reported its active
+	// conversation. A present context with an empty ID selects a fresh chat.
+	AGYContext *AGYActivityContext `json:"agy_context,omitempty"`
+}
+
+// AGYActivityContext describes a title update from the foreground AGY process.
+type AGYActivityContext struct {
+	PID               int    `json:"pid"`
+	Revision          uint64 `json:"revision"` // Source monotonic clock, in nanoseconds.
+	ConversationID    string `json:"conversation_id"`
+	ConversationTitle string `json:"conversation_title,omitempty"`
+	SkipPermissions   bool   `json:"skip_permissions,omitempty"` // Set by the PTY host from live argv.
 }
 
 // AgentTab represents an independent interactive terminal or CLI agent tab inside
@@ -212,7 +224,9 @@ type AgentTab struct {
 	RecoveryPTYID     string    `json:"-"`
 	ID                string    `json:"id"`
 	WorkspaceID       string    `json:"workspace_id"`
-	Title             string    `json:"title"`
+	Title             string    `json:"title"`                  // Custom title or original fallback.
+	CustomTitle       string    `json:"custom_title,omitempty"` // Empty uses automatic naming.
+	BaseTitle         string    `json:"base_title,omitempty"`   // Original fallback when a custom title is set.
 	Provider          string    `json:"provider"`
 	Cwd               string    `json:"cwd,omitempty"`
 	PTYSessionID      string    `json:"pty_session_id,omitempty"`
@@ -256,6 +270,7 @@ type PTYRecovery struct {
 	ConversationID       string `json:"conversation_id,omitempty"`
 	SourceConversationID string `json:"source_conversation_id,omitempty"`
 	SourceApp            string `json:"source_app,omitempty"`
+	SourceTaskID         string `json:"source_task_id,omitempty"`
 }
 
 // SessionBinding records an external interactive CLI session reported inside a

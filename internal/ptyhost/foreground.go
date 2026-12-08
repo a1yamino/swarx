@@ -145,6 +145,10 @@ func (s *Session) refreshLocalCwdLocked() bool {
 
 func (s *Session) refreshForegroundLocked() bool {
 	pid, argv := s.foregroundProgram()
+	return s.updateForegroundLocked(pid, argv)
+}
+
+func (s *Session) updateForegroundLocked(pid int, argv []string) bool {
 	if pid == 0 || (pid == s.foregroundGroup && (len(argv) == 0 || argv[0] == "")) {
 		return false
 	}
@@ -153,9 +157,16 @@ func (s *Session) refreshForegroundLocked() bool {
 		provider = "shell"
 	}
 
+	contextChanged := s.agyContext != nil && (provider != protocol.AgentAntigravity || s.agyContext.PID != pid)
+	if contextChanged {
+		s.agyContext = nil
+		s.hookSessionGroup = 0
+	}
 	sessionID := ""
 	if isForegroundAgent(provider) {
-		if s.hookSessionGroup != 0 && s.hookSessionGroup == pid && s.foregroundSessionID != "" {
+		if s.agyContext != nil {
+			sessionID = s.agyContext.ConversationID
+		} else if s.hookSessionGroup != 0 && s.hookSessionGroup == pid && s.foregroundSessionID != "" {
 			sessionID = s.foregroundSessionID
 		} else {
 			s.hookSessionGroup = 0
@@ -164,7 +175,7 @@ func (s *Session) refreshForegroundLocked() bool {
 	} else {
 		s.hookSessionGroup = 0
 	}
-	changed := s.foregroundProvider != provider || s.foregroundSessionID != sessionID
+	changed := contextChanged || s.foregroundProvider != provider || s.foregroundSessionID != sessionID
 	if s.hookDriven && (changed || s.foregroundGroup != pid) &&
 		(isForegroundAgent(s.foregroundProvider) || isForegroundAgent(provider)) {
 		// A new agent job and the job that follows it each start with output

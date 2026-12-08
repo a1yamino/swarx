@@ -37,6 +37,14 @@ func (s *Session) managedBindingCandidate(taskID string, evidence protocol.Manag
 	if len(argv) == 0 {
 		return nil, 0
 	}
+	s.mu.Lock()
+	reportedAGY := s.agyContext != nil && s.agyContext.PID == pid
+	s.mu.Unlock()
+	if reportedAGY {
+		// Title reports and task creation own AGY's active association once
+		// this process has supplied a versioned context.
+		return nil, 0
+	}
 	binding := protocol.SessionBinding{TaskID: taskID, PTYSessionID: s.id, Cwd: s.cwd}
 	switch filepath.Base(argv[0]) {
 	case "agy", "antigravity":

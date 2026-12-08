@@ -297,6 +297,16 @@ func (r *Remote) SetForegroundSession(ctx context.Context, id, provider, session
 	return r.command(ctx, "foreground-session", holderCommand{ID: id, Provider: provider, ExternalID: sessionID}, nil)
 }
 
+func (r *Remote) ReportAGYActivityContext(ctx context.Context, id string, report protocol.AGYActivityContext) (protocol.PTYSession, error) {
+	return commandResult[protocol.PTYSession](r, ctx, "agy-context", holderCommand{ID: id, AGYContext: &report})
+}
+
+func (r *Remote) SessionMetadata(ctx context.Context, id string) (protocol.PTYSession, error) {
+	var meta protocol.PTYSession
+	err := r.call(ctx, http.MethodGet, protocol.PathPTYSessions+"/"+id, nil, &meta)
+	return meta, err
+}
+
 func (r *Remote) SkipsPermissions(ctx context.Context, id, taskID string) (bool, error) {
 	return commandResult[bool](r, ctx, "skips-permissions", holderCommand{ID: id, TaskID: taskID})
 }

@@ -56,7 +56,7 @@ func (a *App) printSetupUsage(w io.Writer) {
 
 Connect an external CLI or launch companion to Swarx on demand (idempotent, preserves existing user configs):
   codex   Link Swarx skill (~/.agents/skills/swarx), register global Codex MCP server, and install SessionStart hook
-  agy     Link Swarx skill (~/.gemini/config/skills/swarx)
+  agy     Link Swarx skill and track the active conversation inside hosted terminals
   claude  Link Swarx skill (~/.claude/skills/swarx) and install Claude Code SessionStart hook
   tray    Install or manage user LaunchAgent (~/Library/LaunchAgents/io.swarx.tray.plist) with --enable|--disable|--status
 
@@ -288,11 +288,17 @@ func (a *invocation) cmdSetupAgy(args []string) int {
 	if err != nil {
 		return a.fail(err)
 	}
+	hook, err := sessionhook.InstallAGYContext(sessionhook.Options{})
+	if err != nil {
+		return a.fail(err)
+	}
 	return a.succeed(map[string]any{
-		"target":     "agy",
-		"skill_link": linkPath,
-		"action":     action,
+		"session_context": hook,
+		"target":          "agy",
+		"skill_link":      linkPath,
+		"action":          action,
 	}, func(w io.Writer) {
+		fmt.Fprintf(w, "Antigravity CLI session tracking %s: %s\n", hook.Action, hook.ConfigPath)
 		fmt.Fprintf(w, "Antigravity CLI skill %s: %s\n", action, linkPath)
 	})
 }

@@ -256,3 +256,73 @@ func TestChatBoardAutoScrollsLatestAndKeepsDividerMetadata(t *testing.T) {
 		t.Fatalf("system divider dropped checkpoint metadata: %q", tester.Texts())
 	}
 }
+
+func TestAGYLiveConversationSwitchResolvesInspectorAndRail(t *testing.T) {
+	w := NewWorkbench(nil, "", "")
+	task := protocol.Task{ID: "task-a"}
+	binding := protocol.SessionBinding{TaskID: task.ID, ExternalSessionID: "a", Provider: "agy"}
+	tab := protocol.AgentTab{ID: "tab", PTYSessionID: "pty", ActiveTaskID: task.ID, ExternalSessionID: "a", Provider: "agy", TerminalStatus: protocol.PTYRunning}
+	w.store.activeTabID = tab.ID
+	w.store.agentTabs = []protocol.AgentTab{tab}
+	w.store.tasks = []protocol.Task{task}
+	w.store.setSessionBindings([]protocol.SessionBinding{binding})
+	w.store.snapshots[task.ID] = protocol.TaskSnapshot{Task: task, Workers: []protocol.Worker{{ID: "worker-a"}}}
+	for i, id := range []string{"a", "", "b", "a"} {
+		w.store.updatePTYActivity(protocol.PTYActivity{
+			SessionID: tab.PTYSessionID, ForegroundProvider: "agy", ForegroundSessionID: id, UpdatedAt: time.Unix(int64(i), 0),
+			AGYContext: &protocol.AGYActivityContext{PID: 1, Revision: uint64(i + 1), ConversationID: id},
+		})
+		w.store.bump()
+		w.syncUIState()
+		want := ""
+		if id == "a" {
+			want = task.ID
+		}
+		if w.uiTaskID != want || w.uiRailTasks[0].Task.ID != want || w.shouldShowInspector() != (want != "") {
+			t.Fatalf("conversation %q: task %q, rail %q, inspector %v", id, w.uiTaskID, w.uiRailTasks[0].Task.ID, w.shouldShowInspector())
+		}
+	}
+}
+
+func TestTerminalTitleFollowsNativeSessionUntilRenamed(t *testing.T) {
+	w := NewWorkbench(nil, "", "")
+	tab := protocol.AgentTab{ID: "tab", Provider: "agy", Title: "旧任务标题", ActiveTaskID: "task-a", ExternalSessionID: "a",
+		PTYSessionID: "pty", TerminalStatus: protocol.PTYRunning}
+	w.store.agentTabs = []protocol.AgentTab{tab}
+	w.store.activeTabID = tab.ID
+	w.store.tasks = []protocol.Task{{ID: "task-a", Title: tab.Title}}
+	w.store.setSessionBindings([]protocol.SessionBinding{{TaskID: "task-a", Provider: "agy", ExternalSessionID: "a"}})
+	w.store.nativeSessionTitles = map[nativeSessionTitleKey]*nativeSessionTitle{
+		{provider: "agy", id: "a"}: {fromSession: "会话甲"},
+		{provider: "agy", id: "b"}: {fromHistory: "会话乙"},
+	}
+	tester := ui.NewTester(w.View, 1280, 780)
+	for i, tc := range []struct{ session, custom, want string }{
+		{"a", "", "会话甲"}, {"", "", "Antigravity"}, {"b", "", "会话乙"},
+		{"b", "我的标签", "我的标签"}, {"a", "我的标签", "我的标签"}, {"", "我的标签", "我的标签"},
+		{"b", "", "会话乙"}, {"a", "", "会话甲"},
+	} {
+		w.store.agentTabs[0].CustomTitle = tc.custom
+		w.store.setPTYSessions([]protocol.PTYSession{{ID: "pty", TabID: "tab", Status: protocol.PTYRunning, Activity: &protocol.PTYActivity{
+			SessionID: "pty", ForegroundProvider: "agy", ForegroundSessionID: tc.session, UpdatedAt: time.Unix(int64(i+1), 0),
+			AGYContext: &protocol.AGYActivityContext{ConversationID: tc.session},
+		}}})
+		w.store.bump()
+		tester.Frame()
+		if _, ok := tester.AccessByRole(ui.RoleButton, tc.want); !ok {
+			t.Fatalf("sidebar missing %q for session %q, custom %q", tc.want, tc.session, tc.custom)
+		}
+		if _, ok := tester.AccessByRole(ui.RoleText, tc.want); !ok {
+			t.Fatalf("header missing %q", tc.want)
+		}
+		found := false
+		for _, e := range w.buildCommandPaletteEntries(tc.want) {
+			if e.id == "tab-tab" && e.title == tc.want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("terminal palette entry missing %q", tc.want)
+		}
+	}
+}

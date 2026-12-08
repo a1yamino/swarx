@@ -27,15 +27,19 @@ func TestAgentTabsCRUDAutoBindAndNewSessionReset(t *testing.T) {
 	created, err := h.lead.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{
 		WorkspacePath: h.repo, Title: "Codex Main", Provider: "codex", Cwd: h.repo,
 	})
-	if err != nil || created.ID == "" || created.ActiveTaskID != "" {
+	if err != nil || created.ID == "" || created.ActiveTaskID != "" || created.CustomTitle != "" || created.BaseTitle != "" {
 		t.Fatalf("CreateAgentTab: %+v (%v)", created, err)
 	}
 	pinned, newTitle := true, "Codex Feature"
 	updated, err := h.lead.UpdateAgentTab(ctx, created.ID, protocol.UpdateAgentTabRequest{Title: &newTitle, Pinned: &pinned})
-	if err != nil || updated.Title != "Codex Feature" || !updated.Pinned {
+	if err != nil || updated.Title != newTitle || updated.CustomTitle != newTitle || !updated.Pinned {
 		t.Fatalf("UpdateAgentTab: %+v (%v)", updated, err)
 	}
-	if list, err := h.lead.ListAgentTabs(ctx, updated.WorkspaceID, false); err != nil || len(list.Tabs) != 1 || list.Tabs[0].ID != created.ID {
+	if saved, err := h.lead.GetAgentTab(ctx, created.ID); err != nil || saved.Title != newTitle || saved.BaseTitle != created.Title {
+		t.Fatalf("GetAgentTab after legacy title patch: %+v (%v)", saved, err)
+	}
+	if list, err := h.lead.ListAgentTabs(ctx, updated.WorkspaceID, false); err != nil || len(list.Tabs) != 1 ||
+		list.Tabs[0].ID != created.ID || list.Tabs[0].Title != newTitle || list.Tabs[0].BaseTitle != created.Title {
 		t.Fatalf("ListAgentTabs: %+v (%v)", list, err)
 	}
 
@@ -50,8 +54,20 @@ func TestAgentTabsCRUDAutoBindAndNewSessionReset(t *testing.T) {
 	if s1, err := h.lead.BindAgentTabSession(ctx, created.ID, protocol.BindTabSessionRequest{Provider: "codex", ExternalSessionID: "sess-aaa"}); err != nil || s1.ActiveTaskID != task.ID || s1.ExternalSessionID != "sess-aaa" {
 		t.Fatalf("BindAgentTabSession #1: %+v (%v)", s1, err)
 	}
-	if s2, err := h.lead.BindAgentTabSession(ctx, created.ID, protocol.BindTabSessionRequest{Provider: "codex", ExternalSessionID: "sess-bbb"}); err != nil || s2.ActiveTaskID != "" || s2.ExternalSessionID != "sess-bbb" {
+	if s2, err := h.lead.BindAgentTabSession(ctx, created.ID, protocol.BindTabSessionRequest{Provider: "codex", ExternalSessionID: "sess-bbb"}); err != nil || s2.ActiveTaskID != "" || s2.ExternalSessionID != "sess-bbb" || s2.CustomTitle != newTitle {
 		t.Fatalf("BindAgentTabSession /new: %+v (%v)", s2, err)
+	}
+	clear := ""
+	updated, err = h.lead.UpdateAgentTab(ctx, created.ID, protocol.UpdateAgentTabRequest{CustomTitle: &clear})
+	if err != nil || updated.Title != created.Title || updated.CustomTitle != "" {
+		t.Fatalf("clear custom title: %+v (%v)", updated, err)
+	}
+	if saved, err := h.lead.GetAgentTab(ctx, created.ID); err != nil || saved.Title != created.Title || saved.CustomTitle != "" || saved.BaseTitle != "" {
+		t.Fatalf("GetAgentTab after clearing custom title: %+v (%v)", saved, err)
+	}
+	if list, err := h.lead.ListAgentTabs(ctx, created.WorkspaceID, false); err != nil || len(list.Tabs) != 1 ||
+		list.Tabs[0].ID != created.ID || list.Tabs[0].Title != created.Title {
+		t.Fatalf("ListAgentTabs after clearing custom title: %+v (%v)", list, err)
 	}
 	_, err = h.lead.GetTask(ctx, task.ID)
 	testutil.NoError(t, err, "task preserved after /new")
@@ -62,6 +78,26 @@ func TestAgentTabsCRUDAutoBindAndNewSessionReset(t *testing.T) {
 	}
 	_, err = h.lead.GetTask(ctx, task.ID)
 	testutil.NoError(t, err, "task preserved after DeleteAgentTab")
+}
+
+func TestAgentTabCreatePersistsExplicitCustomTitle(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := t.Context()
+	tab, err := h.lead.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{
+		WorkspacePath: h.repo, Provider: "shell", Title: "Shell 2", CustomTitle: "  Release  ",
+	})
+	testutil.NoError(t, err)
+	saved, err := h.lead.GetAgentTab(ctx, tab.ID)
+	testutil.NoError(t, err)
+	if saved.Title != "Release" || saved.CustomTitle != "Release" {
+		t.Fatalf("saved tab title: %+v", saved)
+	}
+	clear := ""
+	updated, err := h.lead.UpdateAgentTab(ctx, tab.ID, protocol.UpdateAgentTabRequest{CustomTitle: &clear})
+	testutil.NoError(t, err)
+	if updated.Title != "Shell 2" || updated.CustomTitle != "" {
+		t.Fatalf("cleared tab title: %+v", updated)
+	}
 }
 
 func TestShellTabTaskCreationSyncsPTYPreventsDuplicateAndBindsSession(t *testing.T) {

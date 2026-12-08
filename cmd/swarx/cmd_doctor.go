@@ -42,7 +42,7 @@ func (a *invocation) cmdDoctor(ctx context.Context, args []string) int {
 	fs := a.newFlagSet("doctor")
 	fs.StringVar(&workspace, "workspace", "", "Workspace root path for profile validation when daemon is running")
 
-	fs.StringVar(&taskID, "task", "", "Task context for profile authorization (defaults to $SWARX_TASK_ID)")
+	fs.StringVar(&taskID, "task", "", "Task ID for profile authorization (defaults to the current task context)")
 	fs.StringVar(&leadAgent, "lead-agent", "", "Foreground client identifier, as for profiles list")
 	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
@@ -71,7 +71,7 @@ func (a *invocation) cmdDoctor(ctx context.Context, args []string) int {
 		report.GitPath = gitPath
 	}
 
-	taskID = resolveTaskIDFlag(taskID)
+	taskID, taskErr := a.resolveTaskIDFlag(ctx, taskID)
 	if taskID == "" {
 		workspace = a.defaultWorkspace(workspace)
 	}
@@ -81,18 +81,24 @@ func (a *invocation) cmdDoctor(ctx context.Context, args []string) int {
 		if report.BuildID != "" && health.BuildID != report.BuildID {
 			report.DaemonStale = true
 		}
-		profiles, err := cli.ListProfiles(ctx, protocol.ListProfilesRequest{WorkspacePath: workspace, TaskID: taskID, LeadAgent: leadAgent, IncludeDetect: true})
-		if err != nil {
-			report.ProfileError = err.Error()
+		if taskErr != nil {
+			report.ProfileError = taskErr.Error()
 		} else {
-			report.DetectedCLIs = profiles.Candidates
+			profiles, err := cli.ListProfiles(ctx, protocol.ListProfilesRequest{WorkspacePath: workspace, TaskID: taskID, LeadAgent: leadAgent, IncludeDetect: true})
+			if err != nil {
+				report.ProfileError = err.Error()
+			} else {
+				report.DetectedCLIs = profiles.Candidates
+			}
 		}
 		if val, verr := cli.ValidateProfiles(ctx, protocol.ValidateProfilesRequest{WorkspacePath: workspace, LeadAgent: leadAgent}); verr == nil {
 			report.Validation = val
 		}
 	} else {
 		report.DaemonError = err.Error()
-		if taskID != "" {
+		if taskErr != nil {
+			report.ProfileError = taskErr.Error()
+		} else if taskID != "" {
 			report.ProfileError = "task authorization is unavailable while the daemon is offline"
 		} else {
 			resolved, resolveErr := profile.Resolve(profile.ResolveOptions{GlobalPath: filepath.Join(cfgDir, "profiles.yaml"), RepoRoot: workspace, LeadAgent: leadAgent, LookPath: a.LookPath})

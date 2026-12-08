@@ -235,6 +235,7 @@ func (m *Manager) Start(opts StartOptions) (*Session, error) {
 		id:              opts.ID,
 		workspaceID:     opts.WorkspaceID,
 		taskID:          opts.TaskID,
+		launchTaskID:    opts.TaskID,
 		tabID:           opts.TabID,
 		command:         cmdDisplay,
 		cwd:             cwd,
@@ -306,7 +307,7 @@ func (m *Manager) Start(opts StartOptions) (*Session, error) {
 	go s.readLoop()
 
 	m.notify(s.Metadata())
-	if s.shellSession {
+	if s.shellSession || isAGYProgram(argv) {
 		go s.watchForeground()
 	}
 	if recovery != nil && recovery.observation != nil {
@@ -463,6 +464,7 @@ type Session struct {
 	id           string
 	workspaceID  string
 	taskID       string
+	launchTaskID string
 	tabID        string
 	command      string
 	cwd          string
@@ -506,6 +508,9 @@ type Session struct {
 	silenceTimer       *time.Timer
 	nextClient         uint64
 	clients            map[uint64]*Client
+
+	agyContext         *protocol.AGYActivityContext
+	agyContextRevision uint64
 
 	waitDone   chan struct{}
 	readDone   chan struct{}
@@ -568,6 +573,10 @@ func (s *Session) SetForegroundSession(provider, sessionID string) {
 		s.refreshForegroundLocked()
 	}
 	if !isForegroundAgent(s.foregroundProvider) || (provider != "" && s.foregroundProvider != provider) {
+		s.mu.Unlock()
+		return
+	}
+	if s.agyContext != nil {
 		s.mu.Unlock()
 		return
 	}
@@ -634,6 +643,9 @@ func (s *Session) activitySnapshotLocked() protocol.PTYActivity {
 	if s.exited {
 		code := s.exitCode
 		act.ExitCode = &code
+	} else if s.agyContext != nil {
+		snapshot := *s.agyContext
+		act.AGYContext = &snapshot
 	}
 	return act
 }
@@ -645,6 +657,9 @@ func (s *Session) Metadata() protocol.PTYSession {
 	s.vtMu.Unlock()
 
 	s.mu.Lock()
+	if s.agyContext != nil && !s.exited && !s.closed {
+		s.refreshForegroundLocked()
+	}
 	status, taskID, lastLocalCwd := s.status, s.taskID, s.lastLocalCwd
 	var recovery *protocol.PTYRecovery
 	if s.recovery != nil {

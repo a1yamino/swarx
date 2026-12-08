@@ -586,6 +586,10 @@ func (c *Client) GetPTYSession(ctx context.Context, sessionID string) (*protocol
 	return requestResource[protocol.PTYSession](ctx, c, ptyResource, http.MethodGet, sessionID, nil)
 }
 
+func (c *Client) ReportAGYActivityContext(ctx context.Context, sessionID string, req protocol.AGYActivityContext) (*protocol.PTYSession, error) {
+	return requestResource[protocol.PTYSession](ctx, c, ptyResource, http.MethodPost, sessionID, req, "agy-context")
+}
+
 // ReportPTYActivity posts a CLI lifecycle hook activity transition for a PTY session.
 func (c *Client) ReportPTYActivity(ctx context.Context, sessionID string, req protocol.ReportPTYActivityRequest) (*protocol.PTYActivity, error) {
 	return requestResource[protocol.PTYActivity](ctx, c, ptyResource, http.MethodPost, sessionID, req, "activity")
@@ -726,7 +730,7 @@ func (c *Client) sendRequest(ctx context.Context, method, path string, query url
 			req.Header.Set("Content-Type", "application/json")
 		}
 		req.Header.Set("Accept", "application/json")
-		c.applyAuthHeaders(req.Header)
+		c.applyAuthHeaders(req)
 		return c.httpClient.Do(req)
 	})
 }
@@ -759,14 +763,19 @@ func encodeManagedSession(opts Options) string {
 	return string(raw)
 }
 
-func (c *Client) applyAuthHeaders(h http.Header) {
+func (c *Client) applyAuthHeaders(req *http.Request) {
+	h := req.Header
 	if c.workerToken == "" && c.workerID == "" {
 		if c.interactiveUser {
 			h.Set(protocol.HeaderInteractiveUser, "1")
 		} else {
 			h.Set(protocol.HeaderLeadSource, c.leadSource)
-			if c.managedSession != "" {
-				h.Set(protocol.HeaderManagedSession, c.managedSession)
+			evidence := c.managedSession
+			if session, ok := req.Context().Value(managedSessionKey{}).(managedSessionRequest); ok && session.matchesSocket(c.socketPath) {
+				evidence = encodeManagedSession(Options{ManagedSession: &session.ManagedSession})
+			}
+			if evidence != "" {
+				h.Set(protocol.HeaderManagedSession, evidence)
 			}
 		}
 		if tabID := strings.TrimSpace(os.Getenv("SWARX_TAB_ID")); tabID != "" {

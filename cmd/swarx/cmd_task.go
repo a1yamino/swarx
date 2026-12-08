@@ -16,8 +16,20 @@ import (
 	"github.com/a1yamino/swarx/internal/protocol"
 )
 
-func resolveTaskIDFlag(taskID string) string {
-	return firstNonEmpty(taskID, os.Getenv("SWARX_TASK_ID"))
+func (a *invocation) resolveTaskIDFlag(ctx context.Context, taskID string) (string, error) {
+	if taskID = strings.TrimSpace(taskID); taskID != "" {
+		return taskID, nil
+	}
+	resolved, err := a.implicitTaskContext(ctx)
+	return resolved.ID, err
+}
+
+func (a *invocation) implicitTaskContext(ctx context.Context) (client.TaskContext, error) {
+	legacy := os.Getenv("SWARX_TASK_ID")
+	if managed := a.managedSessionCandidate(globalOpts{}); managed != nil {
+		return a.client().ResolveImplicitTask(client.WithManagedSession(ctx, *managed, os.Getenv(client.EnvSocketPath)), legacy)
+	}
+	return client.TaskContext{ID: strings.TrimSpace(legacy)}, nil
 }
 
 func explicitFlags(fs *flag.FlagSet) map[string]bool {
@@ -28,18 +40,22 @@ func explicitFlags(fs *flag.FlagSet) map[string]bool {
 
 func (a *invocation) taskFlagSet(name string, taskID *string) *flag.FlagSet {
 	fs := a.newFlagSet(name)
-	fs.StringVar(taskID, "task", "", "Task ID (required)")
+	fs.StringVar(taskID, "task", "", "Task ID (defaults to the current task context)")
 	return fs
 }
 
-func (a *invocation) parseTaskFlags(fs *flag.FlagSet, args []string, taskID *string, allowPositional bool) (int, bool) {
+func (a *invocation) parseTaskFlags(ctx context.Context, fs *flag.FlagSet, args []string, taskID *string, allowPositional bool) (int, bool) {
 	if code, ok := a.parseFlags(fs, args); !ok {
 		return code, false
 	}
 	if allowPositional && *taskID == "" {
 		*taskID = fs.Arg(0)
 	}
-	*taskID = resolveTaskIDFlag(*taskID)
+	resolved, err := a.resolveTaskIDFlag(ctx, *taskID)
+	if err != nil {
+		return a.fail(err), false
+	}
+	*taskID = resolved
 	return a.requireNonEmpty("task", *taskID)
 }
 
@@ -56,7 +72,7 @@ func (a *invocation) cmdCreate(ctx context.Context, args []string) int {
 	fs.BoolVar(&req.AllowLeadMerge, "allow-lead-merge", false, "Authorize foreground lead to merge verified worktree branches (defaults to policy.yaml)")
 	fs.StringVar(&worktreeStr, "worktree", string(protocol.WorktreeAuto), "Worktree mode: auto | on | off")
 	fs.IntVar(&req.ReworkLimit, "rework-limit", 0, "Max verification rework rounds before escalation (default 3)")
-	fs.StringVar(&req.ReuseTaskID, "reuse-task", strings.TrimSpace(os.Getenv("SWARX_TASK_ID")), "Upgrade an open task with no members in place (defaults to $SWARX_TASK_ID; conflicts do not create a task)")
+	fs.StringVar(&req.ReuseTaskID, "reuse-task", "", "Upgrade an open task with no members in place (defaults to the current task context)")
 	fs.Var((*repeatStringFlag)(&req.Conventions), "convention", "Task convention/constraint (repeatable)")
 	fs.Var((*stringSliceFlag)(&req.AllowedProfiles), "allow-profile", "Task-scoped allowed profile IDs (repeatable or comma-separated)")
 
@@ -67,6 +83,13 @@ func (a *invocation) cmdCreate(ctx context.Context, args []string) int {
 
 	if code, ok := a.requireNonEmpty("title", req.Title, "goal", req.Goal); !ok {
 		return code
+	}
+	if !explicit["reuse-task"] {
+		reuseTaskID, err := a.resolveTaskIDFlag(ctx, "")
+		if err != nil {
+			return a.fail(err)
+		}
+		req.ReuseTaskID = reuseTaskID
 	}
 	if strings.TrimSpace(req.ReuseTaskID) == "" && strings.TrimSpace(req.LeadAgent) == "" {
 		return a.failArg("--lead-agent is required for a new task; pass the foreground client identifier (e.g. codex or agy)")
@@ -87,7 +110,7 @@ func (a *invocation) cmdCreate(ctx context.Context, args []string) int {
 	if explicit["allow-lead-merge"] {
 		req.AllowLeadMergeOverride = &req.AllowLeadMerge
 	}
-	// When auto-upgrading a hosted session ($SWARX_TASK_ID), avoid overwriting
+	// When upgrading an existing task, avoid overwriting
 	// the session's existing policy settings unless explicitly passed.
 	if req.ReuseTaskID != "" && !explicit["worktree"] {
 		req.WorktreeMode = ""
@@ -170,7 +193,7 @@ func (a *invocation) cmdSpawn(ctx context.Context, args []string) int {
 	fs.StringVar(&worktreeStr, "worktree", "", "Override worktree mode: auto | on | off (omit to inherit the task mode)")
 	fs.StringVar(&req.Verifier, "verifier", "", "Optional paired verifier worker name")
 
-	if code, ok := a.parseTaskFlags(fs, args, &taskID, false); !ok {
+	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, false); !ok {
 		return code
 	}
 	if code, ok := a.requireNonEmpty("name", req.Name); !ok {
@@ -274,7 +297,7 @@ func (a *invocation) cmdWait(ctx context.Context, args []string) int {
 	fs.Int64Var(&req.SinceSeq, "since-seq", 0, "Wait for events after this board sequence")
 	fs.IntVar(&req.TimeoutSeconds, "timeout", 60, "Timeout in seconds before heartbeat")
 
-	if code, ok := a.parseTaskFlags(fs, args, &taskID, false); !ok {
+	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, false); !ok {
 		return code
 	}
 
@@ -293,7 +316,7 @@ func (a *invocation) cmdInbox(ctx context.Context, args []string) int {
 	fs := a.taskFlagSet("inbox", &taskID)
 	fs.StringVar(&memberID, "member", memberID, "Member ID (defaults to lead)")
 
-	if code, ok := a.parseTaskFlags(fs, args, &taskID, false); !ok {
+	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, false); !ok {
 		return code
 	}
 
@@ -319,12 +342,12 @@ func (a *invocation) cmdInbox(ctx context.Context, args []string) int {
 func (a *invocation) cmdAssign(ctx context.Context, args []string) int {
 	var taskID, member, assignmentType, refSHA, body string
 	fs := a.newFlagSet("assign")
-	fs.StringVar(&taskID, "task", "", "Task ID (defaults to SWARX_TASK_ID)")
+	fs.StringVar(&taskID, "task", "", "Task ID (defaults to the current task context)")
 	fs.StringVar(&member, "member", "", "One available member name or ID in the current round (required)")
 	fs.StringVar(&assignmentType, "assignment-type", "", "Type of deliverable. Choose implementation or review (required).")
 	fs.StringVar(&refSHA, "ref-sha", "", "Optional commit SHA reference for implementation. Swarx records the current workspace version for review.")
 	fs.StringVar(&body, "body", "", "Deliverable and acceptance criteria (or positional args)")
-	if code, ok := a.parseTaskFlags(fs, args, &taskID, false); !ok {
+	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, false); !ok {
 		return code
 	}
 	body = resolveBodyArg(fs, body)
@@ -363,7 +386,7 @@ func (a *invocation) cmdPost(ctx context.Context, args []string) int {
 	fs.Int64Var(&req.ReviewSeq, "review-seq", 0, "Board sequence of the review assignment or recheck notice you used (required after a recheck is requested)")
 	fs.StringVar(&result, "result", "", "Review outcome: pass or fail (requires --assignment-seq)")
 
-	if code, ok := a.parseTaskFlags(fs, args, &taskID, false); !ok {
+	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, false); !ok {
 		return code
 	}
 	req.Body = resolveBodyArg(fs, req.Body)
@@ -404,7 +427,7 @@ func (a *invocation) cmdReply(ctx context.Context, args []string) int {
 	fs.Int64Var(&req.ReplyToSeq, "reply-to", 0, "Clarification post sequence number")
 	fs.StringVar(&req.Body, "body", "", "Reply text (or positional args)")
 
-	if code, ok := a.parseTaskFlags(fs, args, &taskID, false); !ok {
+	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, false); !ok {
 		return code
 	}
 	req.Body = resolveBodyArg(fs, req.Body)
@@ -425,7 +448,7 @@ func (a *invocation) cmdStatus(ctx context.Context, args []string) int {
 		statusStr string
 	)
 	fs := a.newFlagSet("status")
-	fs.StringVar(&taskID, "task", "", "Task ID (omit to list all tasks)")
+	fs.StringVar(&taskID, "task", "", "Task ID (defaults to the current task context when no filters are given)")
 	fs.StringVar(&workspace, "workspace", "", "Filter task list by workspace root path")
 	fs.StringVar(&statusStr, "status", "", "Filter task list by status")
 
@@ -436,7 +459,14 @@ func (a *invocation) cmdStatus(ctx context.Context, args []string) int {
 		taskID = fs.Arg(0)
 	}
 	if taskID == "" && strings.TrimSpace(workspace) == "" && strings.TrimSpace(statusStr) == "" {
-		taskID = resolveTaskIDFlag(taskID)
+		resolved, err := a.implicitTaskContext(ctx)
+		if err != nil {
+			return a.fail(err)
+		}
+		if resolved.HostedAGY && resolved.ID == "" {
+			return a.fail(protocol.NewError(protocol.ErrNotFound, "the current Antigravity conversation has no collaboration task"))
+		}
+		taskID = resolved.ID
 	}
 
 	cli := a.client()
@@ -522,7 +552,7 @@ func (a *invocation) cmdBoard(ctx context.Context, args []string) int {
 	fs.StringVar(&req.MemberID, "member", "", "Optional member filter")
 	fs.StringVar(&seqsStr, "seqs", "", "Comma-separated post seqs to fetch (e.g. 1,4)")
 
-	if code, ok := a.parseTaskFlags(fs, args, &taskID, true); !ok {
+	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, true); !ok {
 		return code
 	}
 	explicit := explicitFlags(fs)
@@ -575,7 +605,7 @@ func (a *invocation) cmdDiff(ctx context.Context, args []string) int {
 	fs.StringVar(&req.WorkerID, "worker-id", "", "Filter by worker ID")
 	fs.BoolVar(&statOnly, "stat", false, "Print diff stat only in text mode")
 
-	if code, ok := a.parseTaskFlags(fs, args, &taskID, true); !ok {
+	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, true); !ok {
 		return code
 	}
 
@@ -618,7 +648,7 @@ func (a *invocation) cmdApprove(ctx context.Context, args []string) int {
 	fs.BoolVar(&asLead, "as-lead", false, "Set --decided-by=lead_delegated")
 	fs.StringVar(&reason, "reason", "", "Optional audit reason")
 
-	if code, ok := a.parseTaskFlags(fs, args, &taskID, false); !ok {
+	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, false); !ok {
 		return code
 	}
 	if code, ok := a.requireNonEmpty("id", permID); !ok {
@@ -668,7 +698,7 @@ func (a *invocation) cmdApproveMode(ctx context.Context, args []string) int {
 	fs.StringVar(&modeStr, "mode", "", "Approval mode: manual | lead_delegated | always_allow")
 	fs.StringVar(&updatedBy, "by", updatedBy, "Actor updating approval mode: user | lead")
 
-	if code, ok := a.parseTaskFlags(fs, args, &taskID, false); !ok {
+	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, false); !ok {
 		return code
 	}
 	if modeStr == "" && fs.NArg() > 0 {
@@ -701,7 +731,7 @@ func (a *invocation) cmdMerge(ctx context.Context, args []string) int {
 	fs.BoolVar(&req.CleanupAfter, "cleanup", false, "Clean up worktree and branch after successful merge")
 	fs.Var(&authorizeLead, "authorize-lead", "Explicitly update allow_lead_merge authorization (true/false)")
 
-	if code, ok := a.parseTaskFlags(fs, args, &taskID, false); !ok {
+	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, false); !ok {
 		return code
 	}
 
@@ -738,7 +768,7 @@ func (a *invocation) cmdWorker(ctx context.Context, args []string) int {
 		fs.StringVar(&profileID, "profile-id", "", "Alias for --profile")
 		fs.StringVar(&reason, "reason", "", "Reason for switching profile")
 	}
-	if code, ok := a.parseTaskFlags(fs, args, &taskID, false); !ok {
+	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, false); !ok {
 		return code
 	}
 	if code, ok := a.requireNonEmpty("worker", workerID); !ok {
@@ -784,7 +814,7 @@ func (a *invocation) cmdComplete(ctx context.Context, args []string) int {
 	fs.StringVar(&req.Reason, "reason", "", "Reason for accepting submissions or interrupting completion")
 	fs.BoolVar(&req.CleanupForced, "force-cleanup", false, "Force cleanup of temporary worktrees")
 
-	if code, ok := a.parseTaskFlags(fs, args, &taskID, true); !ok {
+	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, true); !ok {
 		return code
 	}
 
@@ -803,7 +833,7 @@ func (a *invocation) cmdReopen(ctx context.Context, args []string) int {
 	fs.StringVar(&req.Goal, "goal", "", "Optional updated task goal")
 	fs.Var((*repeatStringFlag)(&req.Conventions), "convention", "Optional updated convention (repeatable)")
 
-	if code, ok := a.parseTaskFlags(fs, args, &taskID, true); !ok {
+	if code, ok := a.parseTaskFlags(ctx, fs, args, &taskID, true); !ok {
 		return code
 	}
 
@@ -839,7 +869,7 @@ func currentLeadSource() string {
 
 func (a *invocation) cmdTakeover(ctx context.Context, args []string) int {
 	fs := a.newFlagSet("takeover")
-	task := fs.String("task", "", "Task ID (default $SWARX_TASK_ID)")
+	task := fs.String("task", "", "Task ID (defaults to the current task context)")
 	from := fs.String("from", "", "Current lead_owner shown by status (required)")
 	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
@@ -847,7 +877,11 @@ func (a *invocation) cmdTakeover(ctx context.Context, args []string) int {
 	if strings.TrimSpace(*from) == "" {
 		return a.failArg("--from requires the current lead_owner shown by status")
 	}
-	result, err := a.client().Takeover(ctx, resolveTaskIDFlag(*task), *from)
+	taskID, err := a.resolveTaskIDFlag(ctx, *task)
+	if err != nil {
+		return a.fail(err)
+	}
+	result, err := a.client().Takeover(ctx, taskID, *from)
 	return a.result(result, err, func(w io.Writer) { fmt.Fprintf(w, "Task %s lead owner: %s\n", result.ID, result.LeadOwner) })
 }
 

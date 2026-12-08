@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"strings"
 
@@ -9,23 +10,33 @@ import (
 	"github.com/a1yamino/swarx/internal/protocol"
 )
 
-func resolveMCPTaskID(taskID string) string {
-	if trimmed := strings.TrimSpace(taskID); trimmed != "" {
-		return trimmed
+const agyConversationMetaKey = "antigravity.google/root_conversation_id"
+
+func withLeadToolSession(ctx context.Context, session protocol.ManagedSession, socketPath string, rawMeta json.RawMessage) context.Context {
+	var meta map[string]json.RawMessage
+	_ = json.Unmarshal(rawMeta, &meta)
+	session.AGYID = ""
+	if rawID, ok := meta[agyConversationMetaKey]; ok {
+		session.HasAGYContext = true
+		_ = json.Unmarshal(rawID, &session.AGYID)
+		session.AGYID = strings.TrimSpace(session.AGYID)
 	}
-	return strings.TrimSpace(os.Getenv("SWARX_TASK_ID"))
+	if session.HasAGYContext {
+		session.TaskID = ""
+	}
+	return client.WithManagedSession(ctx, session, socketPath)
+}
+
+func (s *Server) resolveMCPTaskID(ctx context.Context, taskID string) (string, error) {
+	if trimmed := strings.TrimSpace(taskID); trimmed != "" {
+		return trimmed, nil
+	}
+	resolved, err := s.backend.ResolveImplicitTask(ctx, os.Getenv("SWARX_TASK_ID"))
+	return resolved.ID, err
 }
 
 type leadTaskArgs struct {
 	TaskID string `json:"task_id"`
-}
-
-func (args *leadTaskArgs) resolveTask() error {
-	args.TaskID = resolveMCPTaskID(args.TaskID)
-	if args.TaskID == "" {
-		return protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
-	}
-	return nil
 }
 
 // LeadToolNames returns the names exposed by the lead MCP server.
@@ -43,7 +54,11 @@ func (s *Server) registerLeadTools() {
 	registerTool(s, "swarm_list_profiles", "List authorized member presets and runtime ACP model choices for a workspace or task.",
 		func(ctx context.Context, req protocol.ListProfilesRequest) (*protocol.ListProfilesResponse, error) {
 			req.IncludeModels = true
-			req.TaskID = resolveMCPTaskID(req.TaskID)
+			taskID, err := s.resolveMCPTaskID(ctx, req.TaskID)
+			if err != nil {
+				return nil, err
+			}
+			req.TaskID = taskID
 			if req.TaskID == "" {
 				if req.WorkspacePath == "" {
 					req.WorkspacePath = s.cfg.DefaultWorkspacePath
@@ -63,7 +78,11 @@ func (s *Server) registerLeadTools() {
 			if req.WorkspacePath == "" {
 				req.WorkspacePath = s.cfg.DefaultWorkspacePath
 			}
-			req.ReuseTaskID = resolveMCPTaskID(req.ReuseTaskID)
+			reuseTaskID, err := s.resolveMCPTaskID(ctx, req.ReuseTaskID)
+			if err != nil {
+				return nil, err
+			}
+			req.ReuseTaskID = reuseTaskID
 			if req.ReuseTaskID == "" && req.LeadAgent == "" {
 				req.LeadAgent = s.cfg.DefaultLeadAgent
 			}

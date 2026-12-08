@@ -48,7 +48,12 @@ func startSessionTestDaemon(t *testing.T, options ...func(*daemon.Config)) (stri
 	return sock, cli, repo
 }
 
-func startSessionTestPTY(t *testing.T, cli *client.Client, taskID, cwd, agent string, args ...string) (string, []string) {
+type sessionTestProcess struct {
+	PID  int
+	Argv []string
+}
+
+func startSessionTestPTY(t *testing.T, cli *client.Client, taskID, cwd, agent string, args ...string) (string, sessionTestProcess) {
 	t.Helper()
 	dir := t.TempDir()
 	name := filepath.Join(dir, agent)
@@ -64,14 +69,25 @@ func startSessionTestPTY(t *testing.T, cli *client.Client, taskID, cwd, agent st
 	t.Cleanup(func() { _ = cli.DeletePTYSession(context.Background(), pty.Session.ID) })
 	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 		if raw, err := os.ReadFile(argvFile); err == nil {
-			var got []string
-			if json.Unmarshal(raw, &got) == nil {
+			var got sessionTestProcess
+			if json.Unmarshal(raw, &got) == nil && got.PID > 0 {
 				return pty.Session.ID, got
 			}
 		}
 	}
 	t.Fatal("foreground CLI fixture did not start")
-	return "", nil
+	return "", sessionTestProcess{}
+}
+
+func reportSessionTestAGY(t *testing.T, cli *client.Client, ptyID string, process sessionTestProcess, conversationID string) {
+	t.Helper()
+	meta, err := cli.ReportAGYActivityContext(context.Background(), ptyID, protocol.AGYActivityContext{
+		PID: process.PID, Revision: 1, ConversationID: conversationID,
+	})
+	testutil.NoError(t, err, "report foreground AGY context")
+	if meta.Activity == nil || meta.Activity.AGYContext == nil || meta.Activity.AGYContext.ConversationID != conversationID {
+		t.Fatalf("foreground context was not applied: %+v", meta.Activity)
+	}
 }
 
 func runCLI(t *testing.T, stdin string, args ...string) (int, string, string) {
@@ -467,11 +483,12 @@ func TestManagedAGYCreateBindsTheCallingConversation(t *testing.T) {
 	testutil.NoError(t, err)
 	t.Setenv("SWARX_SOCKET", sock)
 	t.Setenv("SWARX_TASK_ID", task.Task.ID)
-	ptyID, _ := startSessionTestPTY(t, cli, task.Task.ID, repo, "agy")
+	ptyID, process := startSessionTestPTY(t, cli, task.Task.ID, repo, "agy")
 	t.Setenv("SWARX_PTY_SESSION_ID", ptyID)
 	t.Setenv("CODEX_THREAD_ID", "unrelated-parent")
 	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
 	t.Setenv("ANTIGRAVITY_SOURCE_METADATA", `{"tool":{"conversationId":"test-agy-turn"}}`)
+	reportSessionTestAGY(t, cli, ptyID, process, "test-agy-turn")
 	code, out, stderr := runCLI(t, "", "--json", "create", "--workspace", repo, "--title", "Task", "--goal", "test binding", "--lead-agent", "agy")
 	if code != 0 {
 		t.Fatalf("create: %s %s", out, stderr)
@@ -489,7 +506,7 @@ func TestMain(m *testing.M) {
 	argvFile := os.Getenv("SWARX_TEST_FOREGROUND_ARGV")
 	if (argvFile != "" && (name == "codex" || name == "agy")) || (name == "agy" && os.Getenv("SWARX_TEST_FOREGROUND_AGY") == "1") {
 		if argvFile != "" {
-			raw, _ := json.Marshal(os.Args[1:])
+			raw, _ := json.Marshal(sessionTestProcess{PID: os.Getpid(), Argv: os.Args[1:]})
 			if err := os.WriteFile(argvFile, raw, 0o600); err != nil {
 				os.Exit(1)
 			}
@@ -501,7 +518,7 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func TestManagedAGYContinuationBindsStatusAndSpawn(t *testing.T) {
+func TestManagedAGYContinuationRoutesStatusAndSpawn(t *testing.T) {
 	ctx := context.Background()
 	driver := acp.NewACPDriver(acp.NewAntigravityAdapter(acp.AntigravityOptions{}),
 		acp.WithTransportFactory(func(context.Context, acp.SessionSpec) (acp.Transport, error) {
@@ -528,6 +545,10 @@ func TestManagedAGYContinuationBindsStatusAndSpawn(t *testing.T) {
 			t.Fatalf("%v: %s %s", args, out, stderr)
 		}
 	}
+	assertCLIError := func(code protocol.ErrorCode, args ...string) {
+		t.Helper()
+		runAppErr(t, sock, code, append([]string{"--json"}, args...)...)
+	}
 	assertBinding := func(taskID, ptyID string, argv []string) *protocol.SessionBinding {
 		t.Helper()
 		snap, err := cli.GetTask(ctx, taskID)
@@ -546,69 +567,76 @@ func TestManagedAGYContinuationBindsStatusAndSpawn(t *testing.T) {
 		return binding
 	}
 	taskID, unrelatedID := createTask("Continue"), createTask("Unrelated")
-	ptyID, _ := startSessionTestPTY(t, cli, taskID, repo, "agy", "--dangerously-skip-permissions", "--prompt-interactive", "Continue this task")
+	ptyID, process := startSessionTestPTY(t, cli, taskID, repo, "agy", "--dangerously-skip-permissions", "--prompt-interactive", "Continue this task")
 	t.Setenv("SWARX_SOCKET", sock)
 	t.Setenv("SWARX_TASK_ID", taskID)
 	t.Setenv("SWARX_PTY_SESSION_ID", ptyID)
 	t.Setenv("CODEX_THREAD_ID", "unrelated-codex")
 	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "session-original")
 	t.Setenv("ANTIGRAVITY_SOURCE_METADATA", `{"tool":{"conversationId":"mismatched-agy"}}`)
-	assertCLI("status")
+	assertCLIError(protocol.ErrInvalidArgument, "status")
 	assertBinding(taskID, "", nil)
 
 	t.Setenv("ANTIGRAVITY_SOURCE_METADATA", `{"tool":{"conversationId":"session-original"}}`)
 	assertCLI("status", "--task", unrelatedID)
 	assertBinding(unrelatedID, "", nil)
 	assertBinding(taskID, "", nil)
+	reportSessionTestAGY(t, cli, ptyID, process, "session-original")
 	t.Setenv("SWARX_TASK_ID", unrelatedID)
-	assertCLI("status")
+	routed := runAppJSON[protocol.TaskSnapshot](t, sock, "--json", "status")
+	if routed.Task.ID != taskID {
+		t.Fatalf("status reached stale environment task %q, want %q", routed.Task.ID, taskID)
+	}
 	assertBinding(unrelatedID, "", nil)
-	t.Setenv("SWARX_TASK_ID", taskID)
-	assertCLI("status")
 	wantArgv := []string{"agy", "--conversation", "session-original", "--dangerously-skip-permissions"}
 	assertBinding(taskID, ptyID, wantArgv)
 	assertCLI("spawn", "--name", "fixture", "--profile", "self", "--foreground-model", "gemini-flash", "--brief", "Exercise continuation")
 	original := assertBinding(taskID, ptyID, wantArgv)
 
-	secondPTY, _ := startSessionTestPTY(t, cli, taskID, repo, "agy", "--prompt-interactive", "Take over the task")
+	secondPTY, secondProcess := startSessionTestPTY(t, cli, taskID, repo, "agy", "--prompt-interactive", "Take over the task")
 	t.Setenv("SWARX_PTY_SESSION_ID", secondPTY)
 	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "session-next")
 	t.Setenv("ANTIGRAVITY_SOURCE_METADATA", "")
-	assertCLI("status")
+	reportSessionTestAGY(t, cli, secondPTY, secondProcess, "session-next")
 	assertBinding(taskID, ptyID, wantArgv)
-	assertCLI("takeover", "--from", "pty:"+ptyID)
-	assertCLI("status")
-	newArgv := []string{"agy", "--conversation", "session-next"}
-	assertBinding(taskID, secondPTY, newArgv)
+	assertCLIError(protocol.ErrNotFound, "status")
+	list := runAppJSON[protocol.ListTasksResponse](t, sock, "--json", "status", "--workspace", repo)
+	if !slices.ContainsFunc(list.Tasks, func(task protocol.Task) bool { return task.ID == taskID }) {
+		t.Fatalf("workspace status did not list the original task %q: %+v", taskID, list.Tasks)
+	}
+	assertCLI("takeover", "--task", taskID, "--from", "pty:"+ptyID)
+	assertCLI("status", "--task", taskID)
+	assertBinding(taskID, ptyID, wantArgv)
 	t.Setenv("SWARX_PTY_SESSION_ID", ptyID)
 	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "session-from-old-owner")
-	assertCLI("status")
-	assertBinding(taskID, secondPTY, newArgv)
+	assertCLIError(protocol.ErrConflict, "status")
+	assertBinding(taskID, ptyID, wantArgv)
 	t.Setenv("SWARX_PTY_SESSION_ID", secondPTY)
 	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "session-next")
-	assertCLI("session", "clear")
-	assertCLI("status")
+	assertCLI("session", "clear", "--task", taskID)
+	assertCLI("status", "--task", taskID)
 	assertBinding(taskID, "", nil)
 
 	testutil.NoError(t, cli.DeletePTYSession(ctx, ptyID))
-	_, restoredArgv := startSessionTestPTY(t, cli, taskID, original.Cwd, original.ResumeArgv[0], original.ResumeArgv[1:]...)
-	if !slices.Equal(restoredArgv, wantArgv[1:]) {
-		t.Fatalf("restored process received %v, want %v", restoredArgv, wantArgv[1:])
+	_, restored := startSessionTestPTY(t, cli, taskID, original.Cwd, original.ResumeArgv[0], original.ResumeArgv[1:]...)
+	if !slices.Equal(restored.Argv, wantArgv[1:]) {
+		t.Fatalf("restored process received %v, want %v", restored.Argv, wantArgv[1:])
 	}
 }
 
-func TestManagedMCPStatusBindsExplicitAGYConversation(t *testing.T) {
+func TestManagedMCPStatusUsesReportedAGYConversation(t *testing.T) {
 	ctx := context.Background()
 	sock, cli, repo := startSessionTestDaemon(t)
 	task, err := cli.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: repo, Title: "Continue via MCP", LeadAgent: "agy"})
 	testutil.NoError(t, err)
-	ptyID, _ := startSessionTestPTY(t, cli, task.Task.ID, repo, "agy", "--conversation", "agy-mcp-resume")
+	ptyID, process := startSessionTestPTY(t, cli, task.Task.ID, repo, "agy", "--conversation", "agy-mcp-resume")
 	t.Setenv("SWARX_SOCKET", sock)
 	t.Setenv("SWARX_TASK_ID", task.Task.ID)
 	t.Setenv("SWARX_PTY_SESSION_ID", ptyID)
 	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
 	t.Setenv("ANTIGRAVITY_SOURCE_METADATA", "")
-	input := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"swarm_status","arguments":{}}}` + "\n"
+	reportSessionTestAGY(t, cli, ptyID, process, "agy-mcp-resume")
+	input := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"swarm_status","arguments":{},"_meta":{"antigravity.google/root_conversation_id":"agy-mcp-resume"}}}` + "\n"
 	code, out, stderr := runCLI(t, input, "mcp", "--mode", "lead", "--lead-agent", "agy")
 	if code != 0 {
 		t.Fatalf("mcp: %s %s", out, stderr)
@@ -638,6 +666,7 @@ func TestManagedMCPStatusBindsExplicitAGYConversation(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("SWARX_PTY_SESSION_ID", nextPTY)
+	input = `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"swarm_status","arguments":{"task_id":"` + task.Task.ID + `"}}}` + "\n"
 	if code, out, stderr := runCLI(t, input, "mcp", "--mode", "lead"); code != 0 {
 		t.Fatalf("mcp after takeover: %s %s", out, stderr)
 	}
@@ -705,5 +734,16 @@ func TestForegroundSessionSourceReadsOfficialClaudeEnvVar(t *testing.T) {
 	t.Setenv("CLAUDE_SESSION_ID", "claude-legacy-1")
 	if got := foregroundSessionSource(); got != "claude:claude-official-42" {
 		t.Fatalf("precedence foregroundSessionSource() = %q, want %q", got, "claude:claude-official-42")
+	}
+}
+
+
+func TestAGYTitleForwardsOriginalInputWhenDaemonOffline(t *testing.T) {
+	t.Setenv("SWARX_SOCKET", filepath.Join(t.TempDir(), "absent.sock"))
+	t.Setenv("SWARX_PTY_SESSION_ID", "pty-managed")
+	const input = "{\"conversation_id\":\"active\",\"agent_state\":\"idle\"}\n"
+	code, stdout, stderr := runCLI(t, input, "session", "agy-title", "printf 'custom title: '; cat")
+	if code != 0 || stdout != "custom title: "+input || stderr != "" {
+		t.Fatalf("title command returned %d, stdout=%q stderr=%q", code, stdout, stderr)
 	}
 }

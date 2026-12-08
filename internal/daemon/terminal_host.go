@@ -23,6 +23,8 @@ type terminalHost interface {
 	IdleShell(context.Context, string) (bool, error)
 	SetSessionTask(context.Context, string, string) error
 	SetForegroundSession(context.Context, string, string, string) error
+	ReportAGYActivityContext(context.Context, string, protocol.AGYActivityContext) (protocol.PTYSession, error)
+	SessionMetadata(context.Context, string) (protocol.PTYSession, error)
 	SkipsPermissions(context.Context, string, string) (bool, error)
 	ObserveManagedBinding(context.Context, string, string, protocol.ManagedSession, func(protocol.SessionBinding) (bool, error)) error
 }
@@ -65,6 +67,20 @@ func (h embeddedTerminals) SetForegroundSession(_ context.Context, id, provider,
 		return nil
 	}
 	return protocol.Errorf(protocol.ErrNotFound, "terminal %q no longer exists", id)
+}
+
+func (h embeddedTerminals) ReportAGYActivityContext(_ context.Context, id string, report protocol.AGYActivityContext) (protocol.PTYSession, error) {
+	if session, ok := h.Get(id); ok {
+		return session.ReportAGYActivityContext(report)
+	}
+	return protocol.PTYSession{}, protocol.Errorf(protocol.ErrNotFound, "terminal %q no longer exists", id)
+}
+
+func (h embeddedTerminals) SessionMetadata(_ context.Context, id string) (protocol.PTYSession, error) {
+	if session, ok := h.Get(id); ok {
+		return session.Metadata(), nil
+	}
+	return protocol.PTYSession{}, protocol.Errorf(protocol.ErrNotFound, "terminal %q no longer exists", id)
 }
 
 func (h embeddedTerminals) SkipsPermissions(_ context.Context, id, taskID string) (bool, error) {

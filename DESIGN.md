@@ -36,7 +36,7 @@ CLI、MCP 服务和桌面工作台共享任务记录。用户可以切换入口�
 - 托管终端中的 AGY 和 Codex 可以通过带终端上下文的 CLI 或 Lead MCP 请求记录恢复命令。守护进程核对前台进程与会话 ID，这种自动识别保留用户设置的任务绑定。外部负责人的会话映射在创建或接管任务时写入。
 - **按需接入客户端技能、MCP 与菜单栏**：
   - Codex：运行 `swarx setup codex`（链接 `~/.agents/skills/swarx`、在项目目录外校验并注册全局 MCP 服务并安装 Codex Hook；若已有冲突的同名配置则提示并保留，可用 `codex mcp get swarx` 检查）。随后在 Codex 中输入 `$swarx 帮我拆分这个任务` 或在 `/skills` 选择 `swarx`。
-  - Antigravity CLI：运行 `swarx setup agy` 链接 `~/.gemini/config/skills/swarx`，随后在前台输入 `/swarx` 和任务。
+  - Antigravity CLI：运行 `swarx setup agy` 链接 `~/.gemini/config/skills/swarx` 并接入活动会话回调。重新启动 agy 后，工作台、CLI 和 Lead MCP 根据该终端的当前会话选择任务。切换会话会保留各自的任务绑定。
   - Claude Code：运行 `swarx setup claude` 链接 `~/.claude/skills/swarx` 并注册 Claude Hook，随后在前台输入 `/swarx` 和任务。
   - macOS 菜单栏常驻伴侣：运行 `swarx setup tray --enable|--disable|--status` 管理 LaunchAgent 自启。
 

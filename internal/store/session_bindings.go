@@ -116,7 +116,12 @@ WHERE t.lead_owner != ''
 	return nil
 }
 
-func taskMatchesSession(ctx context.Context, conn *sql.Conn, taskID, provider, externalSessionID string) (bool, error) {
+type sessionBindingReader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func taskMatchesSession(ctx context.Context, conn sessionBindingReader, taskID, provider, externalSessionID string) (bool, error) {
 	taskID = strings.TrimSpace(taskID)
 	externalSessionID = strings.TrimSpace(externalSessionID)
 	if taskID == "" || externalSessionID == "" {
@@ -315,7 +320,7 @@ func (s *Store) FindTaskIDBySession(ctx context.Context, provider, externalSessi
 	return findTaskIDBySession(ctx, conn, provider, externalSessionID)
 }
 
-func findTaskIDBySession(ctx context.Context, conn *sql.Conn, provider, externalSessionID string) (string, error) {
+func findTaskIDBySession(ctx context.Context, conn sessionBindingReader, provider, externalSessionID string) (string, error) {
 	externalSessionID = strings.TrimSpace(externalSessionID)
 	if externalSessionID == "" {
 		return "", nil
@@ -401,10 +406,13 @@ func (s *Store) UpgradeImportedAGYSession(ctx context.Context, taskID, tabID, pt
 UPDATE agent_tabs
 SET provider = ?, external_session_id = ?, resume_argv_json = ?,
 	recovery_pty_id = ?, recovery_task_id = COALESCE(NULLIF(active_task_id, ''), ?),
+	active_task_id = COALESCE(active_task_id, (SELECT task_id FROM task_session_bindings
+		WHERE task_id=? AND lower(provider) IN ('agy', 'antigravity') AND external_session_id=?)),
 	updated_at = ?
 WHERE id = ? AND pty_session_id = ?
-  AND (external_session_id = '' OR external_session_id = ?)`,
-				protocol.AgentAntigravity, toID, argvJSON, ptyID, taskID, now, tabID, ptyID, fromID,
+  AND (external_session_id = '' OR external_session_id = ? OR (external_session_id = ? AND active_task_id IS NULL
+	AND EXISTS (SELECT 1 FROM task_session_bindings WHERE task_id=? AND lower(provider) IN ('agy', 'antigravity') AND external_session_id=?)))`,
+				protocol.AgentAntigravity, toID, argvJSON, ptyID, taskID, taskID, fromID, now, tabID, ptyID, fromID, toID, taskID, fromID,
 			)
 			if err != nil {
 				return err
@@ -417,6 +425,11 @@ WHERE id = ? AND pty_session_id = ?
 					return err
 				}
 				updatedTab = &tab
+				if tab.ActiveTaskID != "" {
+					if _, err := conn.ExecContext(ctx, `UPDATE pty_sessions SET task_id=? WHERE id=? AND status='running'`, tab.ActiveTaskID, ptyID); err != nil {
+						return err
+					}
+				}
 			}
 		}
 

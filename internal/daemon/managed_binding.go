@@ -78,13 +78,24 @@ func (s *Server) maybeUpgradeImportedAGYSession(ctx context.Context, meta protoc
 		return
 	}
 	resumeArgv := []string{"agy", "--conversation", meta.Recovery.ConversationID}
-	if host, err := s.terminalHost(ctx, false); err == nil && host != nil {
+	tabID := meta.TabID
+	if meta.Activity != nil && meta.Activity.AGYContext != nil {
+		if meta.Activity.AGYContext.SkipPermissions {
+			resumeArgv = append(resumeArgv, "--dangerously-skip-permissions")
+		}
+		if current := meta.Activity.AGYContext.ConversationID; current != "" && current != meta.Recovery.ConversationID {
+			// A recorded import updates its task history without retargeting
+			// a foreground chat the user has selected since the import.
+			tabID = ""
+		}
+	} else if host, err := s.terminalHost(ctx, false); err == nil && host != nil {
 		if skips, err := host.SkipsPermissions(ctx, meta.ID, meta.TaskID); err == nil && skips {
 			resumeArgv = append(resumeArgv, "--dangerously-skip-permissions")
 		}
 	}
+	taskID := defaultStr(meta.Recovery.SourceTaskID, meta.TaskID)
 	updatedTab, updatedTask, err := s.store.UpgradeImportedAGYSession(
-		ctx, meta.TaskID, meta.TabID, meta.ID,
+		ctx, taskID, tabID, meta.ID,
 		meta.Recovery.SourceConversationID, meta.Recovery.ConversationID, meta.Cwd, resumeArgv,
 	)
 	if err != nil {
@@ -95,7 +106,7 @@ func (s *Server) maybeUpgradeImportedAGYSession(ctx context.Context, meta protoc
 		s.coord.Events().PublishStream(protocol.StreamTabUpdated, updatedTab.ActiveTaskID, *updatedTab)
 	}
 	if updatedTask {
-		tid := meta.TaskID
+		tid := taskID
 		if tid == "" && updatedTab != nil {
 			tid = updatedTab.ActiveTaskID
 		}

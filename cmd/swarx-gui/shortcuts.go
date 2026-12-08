@@ -423,9 +423,6 @@ func (w *Workbench) buildCommandPaletteEntries(query string) []paletteEntry {
 		for _, vm := range section.Items {
 			v := vm
 			title := v.displayTitle()
-			if foregroundTitle := v.foregroundCodexTitle(); foregroundTitle != "" {
-				title = foregroundTitle
-			}
 			agent := ""
 			if v.Tab != nil {
 				agent = v.Tab.Provider
@@ -551,6 +548,27 @@ func (w *Workbench) buildCommandPaletteEntries(query string) []paletteEntry {
 	for _, command := range appCommands {
 		if command.id != "" && command.key != ui.KeyF {
 			cmds = append(cmds, command.paletteEntry(w))
+		}
+	}
+	if tab := w.activeAgentTab(); tab != nil {
+		title := w.visibleTabTitle(*tab)
+		cmds = append(cmds, paletteEntry{
+			id:       "cmd-rename-tab",
+			group:    "命令",
+			badge:    "终端标签",
+			title:    "重命名终端标签",
+			subtitle: title,
+			run:      func() { w.openTabRenameDialog(tab.ID, title) },
+		})
+		if tab.CustomTitle != "" {
+			cmds = append(cmds, paletteEntry{
+				id:       "cmd-reset-tab-title",
+				group:    "命令",
+				badge:    "终端标签",
+				title:    "恢复自动命名",
+				subtitle: title,
+				run:      func() { w.resetTabTitle(tab.ID) },
+			})
 		}
 	}
 	if w.uiSnap != nil && !w.uiSnap.Task.Status.Terminal() {

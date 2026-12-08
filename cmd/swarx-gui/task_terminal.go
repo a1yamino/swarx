@@ -756,6 +756,7 @@ func (w *Workbench) refreshPTYSessionsLocked(ctx context.Context) ([]protocol.PT
 	}
 	w.mu.Lock()
 	w.store.setPTYSessions(resp.Sessions)
+	w.refreshNativeSessionTitlesLocked()
 	w.store.bump()
 	w.mu.Unlock()
 	w.requestRedraw()
