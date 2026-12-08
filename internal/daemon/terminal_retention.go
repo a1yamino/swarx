@@ -95,6 +95,10 @@ func (s *Server) reconcileTerminals(ctx context.Context, force bool) error {
 		} else if !reflect.DeepEqual(prev.Recovery, meta.Recovery) {
 			s.coord.Events().PublishStream(protocol.StreamPTYUpdated, meta.TaskID, meta)
 		}
+		if meta.Recovery != nil && meta.Recovery.State == "imported" &&
+			(!known || !reflect.DeepEqual(prev.Recovery, meta.Recovery)) {
+			s.maybeUpgradeImportedAGYSession(ctx, meta)
+		}
 		if meta.Activity != nil && !sameTerminalActivity(prev.Activity, meta.Activity) {
 			s.coord.Events().PublishStream(protocol.StreamPTYActivity, meta.ID, *meta.Activity)
 		}

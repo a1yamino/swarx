@@ -165,6 +165,10 @@ func (w *Workbench) startNextPlainTerminal() {
 }
 
 func (w *Workbench) createAndOpenAgentTab(ctx context.Context, req protocol.CreateAgentTabRequest, argv []string) (*protocol.AgentTab, error) {
+	return w.createAndOpenAgentTabWithImport(ctx, req, argv, "")
+}
+
+func (w *Workbench) createAndOpenAgentTabWithImport(ctx context.Context, req protocol.CreateAgentTabRequest, argv []string, agyImportSourceID string) (*protocol.AgentTab, error) {
 	tab, err := w.client.CreateAgentTab(ctx, req)
 	if err != nil {
 		return nil, err
@@ -176,7 +180,7 @@ func (w *Workbench) createAndOpenAgentTab(ctx context.Context, req protocol.Crea
 	if !workspaceKnown {
 		_, _, _, refreshErr = w.refreshTaskList(ctx)
 	}
-	if started, err := w.startTabPTY(ctx, *tab, argv); err != nil {
+	if started, err := w.startTabPTYWithImport(ctx, *tab, argv, agyImportSourceID); err != nil {
 		if started || protocol.IsCode(err, protocol.ErrTimeout) || protocol.IsCode(err, protocol.ErrDaemonUnavailable) {
 			return tab, fmt.Errorf("终端打开失败：%w", err)
 		}

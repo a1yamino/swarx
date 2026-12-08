@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -378,4 +379,135 @@ func TestTerminalRetentionLegacyParameterRetryAndBusyRemoval(t *testing.T) {
 			t.Fatalf("task created from foreground shell inherited stale agent session: %+v", shellSnap.SessionBinding)
 		}
 	})
+}
+
+func TestAGYForeignAppConflictAndAutoUpgradeOnFork(t *testing.T) {
+	const (
+		foreignID = "1f7a64be-aeaa-4edd-9dee-a61df221c8a4"
+		cliID     = "cfee7825-925b-4430-825e-5154333f898a"
+	)
+	ctx := t.Context()
+	h := newHarness(t, nil)
+
+	fakeHome := t.TempDir()
+	desktopDir := filepath.Join(fakeHome, ".gemini", "antigravity", "conversations")
+	cliLogDir := filepath.Join(fakeHome, ".gemini", "antigravity-cli", "log")
+	testutil.NoError(t, os.MkdirAll(desktopDir, 0o700))
+	testutil.NoError(t, os.MkdirAll(cliLogDir, 0o700))
+
+	db, err := sql.Open("sqlite", filepath.Join(desktopDir, foreignID+".db"))
+	testutil.NoError(t, err)
+	_, err = db.Exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY); INSERT INTO steps (idx) VALUES (1);")
+	testutil.NoError(t, err)
+	testutil.NoError(t, db.Close())
+
+	agyBin := filepath.Join(t.TempDir(), "agy")
+	testutil.NoError(t, os.WriteFile(agyBin, []byte(`#!/bin/sh
+set -eu
+printf 'I1208 11:35:11.804791      50 server.go:2980] Starting language server process with pid %d\n' "$$" > "$NATIVE_LOG"
+printf 'I1208 12:53:00.195546   22957 server.go:2831] Forked conversation %s -> %s\n' "$SRC_ID" "$DST_ID" >> "$NATIVE_LOG"
+exec sleep 30
+`), 0o700))
+
+	// 1. Create a task owned by an external Antigravity Desktop session (managed=1 binding).
+	extLead := h.leadClient("agy:" + foreignID)
+	created, err := extLead.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: h.repo,
+		Title:         "Desktop AGY Task",
+		Goal:          "Review PR",
+		LeadAgent:     protocol.AgentAntigravity,
+		LeadProfile:   "self",
+	})
+	testutil.NoError(t, err)
+
+	// 2. Direct resume with `agy --conversation <foreignID>` is blocked as foreign-app conflict.
+	user := h.userClient()
+	_, err = user.CreatePTYSession(ctx, protocol.CreatePTYRequest{
+		WorkspacePath: h.repo,
+		TaskID:        created.Task.ID,
+		Command:       agyBin,
+		Args:          []string{"--conversation", foreignID},
+		Cwd:           h.repo,
+		Env:           map[string]string{"HOME": fakeHome},
+	})
+	var pErr *protocol.Error
+	if !errors.As(err, &pErr) || pErr.Code != protocol.ErrConflict || pErr.Details["reason"] != "agy_foreign_app_session" {
+		t.Fatalf("expected foreign-app ErrConflict, got %v", err)
+	}
+
+	// 3. Launching plain `agy` with AGYImportSourceID upgrades both AgentTab and managed binding on fork.
+	tab, err := user.CreateAgentTab(ctx, protocol.CreateAgentTabRequest{
+		WorkspacePath: h.repo,
+		Title:         created.Task.Title,
+		Provider:      protocol.AgentAntigravity,
+		Cwd:           h.repo,
+		ActiveTaskID:  created.Task.ID,
+	})
+	testutil.NoError(t, err)
+
+	logPath := filepath.Join(cliLogDir, "cli-20261208_125300.log")
+	ptyResp, err := user.CreatePTYSession(ctx, protocol.CreatePTYRequest{
+		WorkspacePath:     h.repo,
+		TaskID:            created.Task.ID,
+		TabID:             tab.ID,
+		Command:           agyBin,
+		Cwd:               h.repo,
+		AGYImportSourceID: foreignID,
+		Env: map[string]string{
+			"HOME":       fakeHome,
+			"NATIVE_LOG": logPath,
+			"SRC_ID":     foreignID,
+			"DST_ID":     cliID,
+		},
+	})
+	testutil.NoError(t, err)
+	defer func() { _ = user.DeletePTYSession(ctx, ptyResp.Session.ID) }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		gotTab, tabErr := user.GetAgentTab(ctx, tab.ID)
+		gotSnap, snapErr := user.GetTask(ctx, created.Task.ID)
+		if tabErr == nil && snapErr == nil &&
+			gotTab.ExternalSessionID == cliID &&
+			gotSnap.SessionBinding != nil && gotSnap.SessionBinding.ExternalSessionID == cliID {
+			if gotTab.ActiveTaskID != created.Task.ID {
+				t.Fatalf("upgrade lost ActiveTaskID: got %q, want %q", gotTab.ActiveTaskID, created.Task.ID)
+			}
+			if !slices.Equal(gotTab.ResumeArgv, []string{"agy", "--conversation", cliID}) {
+				t.Fatalf("unexpected tab ResumeArgv: %+v", gotTab.ResumeArgv)
+			}
+			if !slices.Equal(gotSnap.SessionBinding.ResumeArgv, []string{"agy", "--conversation", cliID}) {
+				t.Fatalf("unexpected binding ResumeArgv: %+v", gotSnap.SessionBinding.ResumeArgv)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for fork upgrade: tab=%+v (%v) snap=%+v (%v)", gotTab, tabErr, gotSnap, snapErr)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// 4. Inverse check (L3): manual binding (managed=0) must NOT be overwritten by UpgradeImportedAGYSession.
+	_, err = user.BindTaskSession(ctx, created.Task.ID, protocol.BindSessionRequest{
+		Provider:          protocol.AgentAntigravity,
+		ExternalSessionID: cliID,
+		PTYSessionID:      ptyResp.Session.ID,
+		Cwd:               h.repo,
+		ResumeArgv:        []string{"agy", "--conversation", cliID, "--dangerously-skip-permissions"},
+	})
+	testutil.NoError(t, err)
+
+	_, updatedTask, err := h.srv.store.UpgradeImportedAGYSession(
+		ctx, created.Task.ID, tab.ID, ptyResp.Session.ID,
+		cliID, "another-conv-id", h.repo, []string{"agy", "--conversation", "another-conv-id"},
+	)
+	testutil.NoError(t, err)
+	if updatedTask {
+		t.Fatal("manual (managed=0) binding should not be overwritten by UpgradeImportedAGYSession")
+	}
+	afterSnap, err := user.GetTask(ctx, created.Task.ID)
+	testutil.NoError(t, err)
+	if afterSnap.SessionBinding == nil || afterSnap.SessionBinding.ExternalSessionID != cliID {
+		t.Fatalf("manual binding was clobbered: %+v", afterSnap.SessionBinding)
+	}
 }

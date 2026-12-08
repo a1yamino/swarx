@@ -71,9 +71,10 @@ type StartOptions struct {
 	Rows            int
 	CellW           int
 	CellH           int
-	RingBufferBytes int
-	DisableMirror   bool
-	SilenceTimeout  time.Duration
+	RingBufferBytes   int
+	DisableMirror     bool
+	SilenceTimeout    time.Duration
+	AGYImportSourceID string
 }
 
 // ColorRGB is a wire-safe sRGB color tuple used to sync window themes to the
@@ -218,7 +219,7 @@ func (m *Manager) Start(opts StartOptions) (*Session, error) {
 		Cols: uint16(opts.Cols), Rows: uint16(opts.Rows),
 		X: uint16(opts.Cols * opts.CellW), Y: uint16(opts.Rows * opts.CellH),
 	}
-	recovery, err := m.prepareAGYResume(argv, cwd, opts.Env)
+	recovery, err := m.prepareAGYResume(argv, cwd, opts.Env, opts.AGYImportSourceID)
 	if err != nil {
 		return nil, err
 	}
@@ -266,11 +267,19 @@ func (m *Manager) Start(opts StartOptions) (*Session, error) {
 	}
 
 	if recovery != nil {
-		state := "unconfirmed"
-		if recovery.observation != nil {
-			state = "checking"
+		if recovery.awaitingImport && recovery.observation != nil {
+			s.recovery = &protocol.PTYRecovery{
+				State:                "awaiting_import",
+				SourceConversationID: recovery.importSourceID,
+				SourceApp:            recovery.sourceApp,
+			}
+		} else {
+			state := "unconfirmed"
+			if recovery.observation != nil {
+				state = "checking"
+			}
+			s.recovery = &protocol.PTYRecovery{State: state}
 		}
-		s.recovery = &protocol.PTYRecovery{State: state}
 	}
 
 	if !opts.DisableMirror {
@@ -928,7 +937,7 @@ func (s *Session) waitLoop() {
 	}
 	s.activitySource = "process_exit"
 	s.activityAt = time.Now().UTC()
-	if s.recovery != nil && s.recovery.State == "checking" {
+	if s.recovery != nil && (s.recovery.State == "checking" || s.recovery.State == "awaiting_import") {
 		s.recovery = &protocol.PTYRecovery{State: "unconfirmed"}
 	}
 	act, cb := s.activitySnapshotLocked(), s.onActivity

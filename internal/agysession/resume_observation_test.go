@@ -143,3 +143,47 @@ func TestResumeObservationFollowsLateNamedRedraw(t *testing.T) {
 	appendTestLog(t, f, testBoot(97222)+testRedraw(id, 48))
 	expect("reused log", pid, 0, false)
 }
+
+func testFork(fromID, toID string) string {
+	return fmt.Sprintf("%sForked conversation %s -> %s\n", testLogHeader, fromID, toID)
+}
+
+func TestResumeObservationDetectsForkForMatchingPIDAndSource(t *testing.T) {
+	const (
+		fromID  = "1f7a64be-aeaa-4edd-9dee-a61df221c8a4"
+		toID    = "cfee7825-925b-4430-825e-5154333f898a"
+		otherID = "81f2e78a-e5c7-4d80-a67c-20d79b46f1a7"
+		pid     = 84445
+	)
+	file := filepath.Join(t.TempDir(), "cli.log")
+	o, err := BeginResumeObservation("", fromID, file)
+	testutil.NoError(t, err)
+	f, err := os.Create(file)
+	testutil.NoError(t, err)
+	defer f.Close()
+
+	// Wrong PID fork is ignored.
+	appendTestLog(t, f, testBoot(pid)+testFork(otherID, toID))
+	if res := o.ReadObservation(pid); res.ForkedTo != "" {
+		t.Fatalf("unrelated source fork should not match: %+v", res)
+	}
+
+	// Unrelated PID log cannot hijack.
+	otherFile := filepath.Join(t.TempDir(), "other.log")
+	o2, err := BeginResumeObservation("", fromID, otherFile)
+	testutil.NoError(t, err)
+	f2, err := os.Create(otherFile)
+	testutil.NoError(t, err)
+	defer f2.Close()
+	appendTestLog(t, f2, testBoot(pid+1)+testFork(fromID, toID))
+	if res := o2.ReadObservation(pid); res.ForkedTo != "" {
+		t.Fatalf("wrong PID fork should not match: %+v", res)
+	}
+
+	// Matching PID + matching fromID updates target and captures subsequent redraw for toID.
+	appendTestLog(t, f, testRedraw(fromID, 1)+testFork(fromID, toID)+testRedraw(toID, 42))
+	res := o.ReadObservation(pid)
+	if res.ForkedFrom != fromID || res.ForkedTo != toID || res.Items != 42 || !res.Observed {
+		t.Fatalf("unexpected fork observation: %+v", res)
+	}
+}

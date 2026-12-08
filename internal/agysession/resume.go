@@ -20,41 +20,75 @@ import (
 type ResumeStatus string
 
 const (
-	ResumeShadowed ResumeStatus = "shadowed"
-	ResumeHistory  ResumeStatus = "history"
-	ResumeUnknown  ResumeStatus = "unknown"
+	ResumeShadowed   ResumeStatus = "shadowed"
+	ResumeHistory    ResumeStatus = "history"
+	ResumeForeignApp ResumeStatus = "foreign_app"
+	ResumeUnknown    ResumeStatus = "unknown"
 )
 
 type ResumeReason string
 
 const (
-	ResumeEmptySQLite      ResumeReason = "empty_sqlite_with_proto_history"
-	ResumeSQLiteHistory    ResumeReason = "sqlite_history"
-	ResumeLegacyHistory    ResumeReason = "legacy_proto_history"
-	ResumeInvalidLocation  ResumeReason = "invalid_location"
-	ResumeSQLiteBusy       ResumeReason = "sqlite_busy"
-	ResumeSQLiteUnreadable ResumeReason = "sqlite_unreadable"
-	ResumeSQLiteSchema     ResumeReason = "sqlite_schema_unknown"
-	ResumeNoHistory        ResumeReason = "insufficient_history_evidence"
-	ResumeCheckCancelled   ResumeReason = "check_cancelled"
+	ResumeEmptySQLite       ResumeReason = "empty_sqlite_with_proto_history"
+	ResumeSQLiteHistory     ResumeReason = "sqlite_history"
+	ResumeLegacyHistory     ResumeReason = "legacy_proto_history"
+	ResumeForeignAppHistory ResumeReason = "foreign_app_history"
+	ResumeInvalidLocation   ResumeReason = "invalid_location"
+	ResumeSQLiteBusy        ResumeReason = "sqlite_busy"
+	ResumeSQLiteUnreadable  ResumeReason = "sqlite_unreadable"
+	ResumeSQLiteSchema      ResumeReason = "sqlite_schema_unknown"
+	ResumeNoHistory         ResumeReason = "insufficient_history_evidence"
+	ResumeCheckCancelled    ResumeReason = "check_cancelled"
 )
 
 // ResumeInspection reports storage evidence without reading a conversation
 // through AGY or returning conversation contents. History is not proof of a
 // successful resume. Shadowed identifies an empty SQLite store alongside
-// evidence of legacy history for the same conversation.
+// evidence of legacy history for the same conversation. ForeignApp identifies
+// a conversation stored under another Antigravity app directory (e.g. Desktop
+// or IDE) that cannot be resumed directly by `agy --conversation`.
 type ResumeInspection struct {
-	Status ResumeStatus
-	Reason ResumeReason
+	Status    ResumeStatus
+	Reason    ResumeReason
+	SourceApp string
 }
 
 var resumeConversationID = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
+var foreignAppDirs = []string{"antigravity", "antigravity-ide"}
+
 // InspectResume examines the explicitly selected AGY data directory. It uses
 // an immutable SQLite connection and declines to classify an active database
-// snapshot rather than recover or checkpoint it.
+// snapshot rather than recover or checkpoint it. When no local history exists,
+// it checks sibling Antigravity app directories to detect cross-app sessions.
 func InspectResume(ctx context.Context, dataDir, conversationID string) ResumeInspection {
-	unknown := func(reason ResumeReason) ResumeInspection { return ResumeInspection{ResumeUnknown, reason} }
+	primary := inspectResumeInDir(ctx, dataDir, conversationID)
+	if primary != (ResumeInspection{Status: ResumeUnknown, Reason: ResumeNoHistory}) {
+		return primary
+	}
+	base, err := filepath.EvalSymlinks(dataDir)
+	if err != nil {
+		return primary
+	}
+	parentDir := filepath.Dir(base)
+	selfDir := filepath.Base(base)
+	for _, sibling := range foreignAppDirs {
+		if sibling == selfDir {
+			continue
+		}
+		res := inspectResumeInDir(ctx, filepath.Join(parentDir, sibling), conversationID)
+		if res.Reason == ResumeCheckCancelled {
+			return ResumeInspection{Status: ResumeUnknown, Reason: ResumeCheckCancelled}
+		}
+		if res.Status == ResumeHistory || res.Status == ResumeShadowed || res.Reason == ResumeSQLiteBusy {
+			return ResumeInspection{Status: ResumeForeignApp, Reason: ResumeForeignAppHistory, SourceApp: sibling}
+		}
+	}
+	return primary
+}
+
+func inspectResumeInDir(ctx context.Context, dataDir, conversationID string) ResumeInspection {
+	unknown := func(reason ResumeReason) ResumeInspection { return ResumeInspection{Status: ResumeUnknown, Reason: reason} }
 	if !resumeConversationID.MatchString(conversationID) || !filepath.IsAbs(dataDir) {
 		return unknown(ResumeInvalidLocation)
 	}
@@ -86,7 +120,7 @@ func InspectResume(ctx context.Context, dataDir, conversationID string) ResumeIn
 			return unknown(reason)
 		}
 		if hasHistory {
-			return ResumeInspection{ResumeHistory, ResumeSQLiteHistory}
+			return ResumeInspection{Status: ResumeHistory, Reason: ResumeSQLiteHistory}
 		}
 	}
 
@@ -109,9 +143,9 @@ func InspectResume(ctx context.Context, dataDir, conversationID string) ResumeIn
 		return unknown(ResumeSQLiteBusy)
 	}
 	if dbInfo == nil {
-		return ResumeInspection{ResumeHistory, ResumeLegacyHistory}
+		return ResumeInspection{Status: ResumeHistory, Reason: ResumeLegacyHistory}
 	}
-	return ResumeInspection{ResumeShadowed, ResumeEmptySQLite}
+	return ResumeInspection{Status: ResumeShadowed, Reason: ResumeEmptySQLite}
 }
 
 // AGY paths are keyed by UUID. A symlink is not evidence about the requested

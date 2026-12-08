@@ -2,6 +2,7 @@ package ptyhost
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
@@ -11,8 +12,11 @@ import (
 )
 
 type agyResume struct {
-	observation *agysession.ResumeObservation
-	historical  bool
+	observation    *agysession.ResumeObservation
+	historical     bool
+	awaitingImport bool
+	importSourceID string
+	sourceApp      string
 }
 
 type agyArgs struct {
@@ -94,10 +98,29 @@ func (s *Session) AGYSkipsPermissions(taskID string) bool {
 	return parseAGYArgs(argv).skipPermissions
 }
 
-func (m *Manager) prepareAGYResume(argv []string, cwd string, env map[string]string) (*agyResume, error) {
+func formatAGYForeignAppMessage(sourceApp, conversationID string) string {
+	appLabel := "另一个 Antigravity 客户端"
+	switch sourceApp {
+	case "antigravity":
+		appLabel = "Antigravity 桌面端"
+	case "antigravity-ide":
+		appLabel = "Antigravity IDE"
+	}
+	shortID := conversationID
+	if len(shortID) > 8 {
+		shortID = shortID[:8]
+	}
+	return fmt.Sprintf(
+		"该会话保存在 %s（~/.gemini/%s），而 `agy --conversation` 仅读取 ~/.gemini/antigravity-cli，直接恢复会打开空对话。请打开 AGY 并运行 /resume 选择原会话（%s）导入，Swarx 会自动更新绑定。",
+		appLabel, sourceApp, shortID,
+	)
+}
+
+func (m *Manager) prepareAGYResume(argv []string, cwd string, env map[string]string, importSourceID string) (*agyResume, error) {
 	parsed := parseAGYArgs(argv)
 	id, logFile := parsed.conversationID, parsed.logFile
-	if id == "" {
+	importSourceID = strings.TrimSpace(importSourceID)
+	if id == "" && (importSourceID == "" || len(argv) == 0 || !isAGYName(filepath.Base(argv[0]))) {
 		return nil, nil
 	}
 	dir := m.agyDataDir
@@ -110,20 +133,41 @@ func (m *Manager) prepareAGYResume(argv []string, cwd string, env map[string]str
 	if dir == "" {
 		return &agyResume{}, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	preflight := agysession.InspectResume(ctx, dir, id)
-	if preflight.Status == agysession.ResumeShadowed {
-		return nil, protocol.NewError(protocol.ErrConflict, "AGY 的 SQLite 会话库为 0 步，同一会话仍有原生存档和历史消息。已暂停恢复，避免打开空对话。请先备份该会话文件，在副本上验证 .pb 可加载，再移开空库并重试。").WithDetails(map[string]any{"reason": "agy_history_shadowed", "conversation_id": id})
-	}
 	if logFile != "" && !filepath.IsAbs(logFile) {
 		logFile = filepath.Join(cwd, logFile)
 	}
-	obs, err := agysession.BeginResumeObservation(dir, id, logFile)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if id != "" {
+		preflight := agysession.InspectResume(ctx, dir, id)
+		switch preflight.Status {
+		case agysession.ResumeShadowed:
+			return nil, protocol.NewError(protocol.ErrConflict, "AGY 的 SQLite 会话库为 0 步，同一会话仍有原生存档和历史消息。已暂停恢复，避免打开空对话。请先备份该会话文件，在副本上验证 .pb 可加载，再移开空库并重试。").WithDetails(map[string]any{"reason": "agy_history_shadowed", "conversation_id": id})
+		case agysession.ResumeForeignApp:
+			return nil, protocol.NewError(protocol.ErrConflict, formatAGYForeignAppMessage(preflight.SourceApp, id)).WithDetails(map[string]any{
+				"reason":          "agy_foreign_app_session",
+				"conversation_id": id,
+				"source_app":      preflight.SourceApp,
+			})
+		}
+		obs, err := agysession.BeginResumeObservation(dir, id, logFile)
+		if err != nil {
+			return &agyResume{}, nil
+		}
+		return &agyResume{observation: obs, historical: preflight.Status == agysession.ResumeHistory}, nil
+	}
+
+	preflight := agysession.InspectResume(ctx, dir, importSourceID)
+	obs, err := agysession.BeginResumeObservation(dir, importSourceID, logFile)
 	if err != nil {
 		return &agyResume{}, nil
 	}
-	return &agyResume{observation: obs, historical: preflight.Status == agysession.ResumeHistory}, nil
+	return &agyResume{
+		observation:    obs,
+		awaitingImport: true,
+		importSourceID: importSourceID,
+		sourceApp:      preflight.SourceApp,
+	}, nil
 }
 
 func (s *Session) observeAGYResume(resume *agyResume, startupWindow, recheckInterval time.Duration) {
@@ -137,14 +181,25 @@ func (s *Session) observeAGYResume(resume *agyResume, startupWindow, recheckInte
 		case <-ctx.Done():
 		}
 	}()
-	n, observed := resume.observation.Wait(ctx, s.cmd.Process.Pid)
-	s.publishAGYRecovery(resume.historical, n, observed)
-	if !resume.historical || (observed && n > 1) {
+	pid := s.cmd.Process.Pid
+	res := resume.observation.WaitObservation(ctx, pid)
+	if res.ForkedTo != "" {
+		fromID := res.ForkedFrom
+		if fromID == "" {
+			fromID = resume.importSourceID
+		}
+		s.publishAGYImport(fromID, res.ForkedTo, resume.sourceApp)
 		return
 	}
+	if !resume.awaitingImport {
+		s.publishAGYRecovery(resume.historical, res.Items, res.Observed)
+		if !resume.historical || (res.Observed && res.Items > 1) {
+			return
+		}
+	}
 
-	// AGY may first name the conversation in a later redraw, e.g. when
-	// resizing the window. Keep the launch cursor until this process exits.
+	// AGY may first name the conversation (or fork/import it via /resume) in a
+	// later redraw. Keep the launch cursor until this process exits.
 	ticker := time.NewTicker(recheckInterval)
 	defer ticker.Stop()
 	for {
@@ -152,12 +207,55 @@ func (s *Session) observeAGYResume(resume *agyResume, startupWindow, recheckInte
 		case <-s.waitDone:
 			return
 		case <-ticker.C:
-			n, observed = resume.observation.Read(s.cmd.Process.Pid)
-			s.publishAGYRecovery(true, n, observed)
-			if observed && n > 1 {
+			res = resume.observation.ReadObservation(pid)
+			if res.ForkedTo != "" {
+				fromID := res.ForkedFrom
+				if fromID == "" {
+					fromID = resume.importSourceID
+				}
+				s.publishAGYImport(fromID, res.ForkedTo, resume.sourceApp)
 				return
 			}
+			if !resume.awaitingImport {
+				s.publishAGYRecovery(true, res.Items, res.Observed)
+				if res.Observed && res.Items > 1 {
+					return
+				}
+			}
 		}
+	}
+}
+
+func (s *Session) publishAGYImport(fromID, toID, sourceApp string) {
+	now := time.Now().UTC()
+	s.mu.Lock()
+	if s.exited || s.closed {
+		s.mu.Unlock()
+		return
+	}
+	if s.recovery != nil && s.recovery.State == "imported" && s.recovery.ConversationID == toID {
+		s.mu.Unlock()
+		return
+	}
+	changedAct := s.foregroundSessionID != toID
+	s.foregroundSessionID = toID
+	if changedAct {
+		s.activityAt = now
+	}
+	s.recovery = &protocol.PTYRecovery{
+		State:                "imported",
+		ConversationID:       toID,
+		SourceConversationID: fromID,
+		SourceApp:            sourceApp,
+	}
+	act := s.activitySnapshotLocked()
+	actCb := s.onActivity
+	changeCb := s.onChange
+	s.mu.Unlock()
+
+	s.emitActivity(changedAct, actCb, act)
+	if changeCb != nil {
+		changeCb(s.Metadata())
 	}
 }
 

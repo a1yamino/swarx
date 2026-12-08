@@ -249,10 +249,13 @@ type PTYSession struct {
 	Activity         *PTYActivity `json:"activity,omitempty"`
 }
 
-// PTYRecovery records what AGY reported rendering during this PTY's resume.
+// PTYRecovery records what AGY reported rendering or importing during this PTY's resume.
 type PTYRecovery struct {
-	State string `json:"state"`
-	Items int    `json:"items,omitempty"`
+	State                string `json:"state"`
+	Items                int    `json:"items,omitempty"`
+	ConversationID       string `json:"conversation_id,omitempty"`
+	SourceConversationID string `json:"source_conversation_id,omitempty"`
+	SourceApp            string `json:"source_app,omitempty"`
 }
 
 // SessionBinding records an external interactive CLI session reported inside a

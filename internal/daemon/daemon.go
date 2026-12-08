@@ -546,6 +546,9 @@ func (s *Server) syncPTYSessionToStore(meta protocol.PTYSession) {
 	defer cancel()
 
 	_ = s.store.RecordTerminalState(ctx, meta)
+	if meta.Recovery != nil && meta.Recovery.State == "imported" {
+		s.maybeUpgradeImportedAGYSession(ctx, meta)
+	}
 }
 
 // Initial registration is confined to the start request. Resize and exit

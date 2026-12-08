@@ -930,3 +930,110 @@ func TestShellTabTaskReconnectReusesExistingPTYWithoutDuplication(t *testing.T) 
 		}
 	}
 }
+
+func TestAGYForeignAppResumeViaCmdKAndManualImport(t *testing.T) {
+	const (
+		foreignID = "1f7a64be-aeaa-4edd-9dee-a61df221c8a4"
+		cliID     = "cfee7825-925b-4430-825e-5154333f898a"
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir+":/bin:/usr/bin")
+
+	desktopConvs := filepath.Join(home, ".gemini", "antigravity", "conversations")
+	cliLogDir := filepath.Join(home, ".gemini", "antigravity-cli", "log")
+	testutil.NoError(t, os.MkdirAll(desktopConvs, 0o755))
+	testutil.NoError(t, os.MkdirAll(cliLogDir, 0o755))
+
+	db, err := sql.Open("sqlite", filepath.Join(desktopConvs, foreignID+".db"))
+	testutil.NoError(t, err)
+	_, err = db.Exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY); INSERT INTO steps (idx) VALUES (1);")
+	testutil.NoError(t, err)
+	testutil.NoError(t, db.Close())
+
+	wsDir := t.TempDir()
+	argvOut := filepath.Join(wsDir, "agy-argv.txt")
+	releaseFork := filepath.Join(wsDir, "release-fork")
+	logPath := filepath.Join(cliLogDir, "cli-20261208_120000.log")
+
+	agentScript := `#!/bin/sh
+set -eu
+printf '%s\n' "$*" > "` + argvOut + `"
+printf 'agy TUI ready\n'
+printf 'I1208 11:35:11.804791      50 server.go:2980] Starting language server process with pid %d\n' "$$" > "` + logPath + `"
+while [ ! -f "` + releaseFork + `" ]; do /bin/sleep 0.025; done
+printf 'I1208 12:53:00.195546   22957 server.go:2831] Forked conversation ` + foreignID + ` -> ` + cliID + `\n' >> "` + logPath + `"
+exec /bin/cat
+`
+	testutil.NoError(t, os.WriteFile(filepath.Join(binDir, "agy"), []byte(agentScript), 0o755))
+
+	stateDir := testutil.ShortTempDir(t, "swarx-gui-foreign-")
+	cli := startLeadTestDaemonIn(t, ctx, stateDir)
+	extLead := client.New(client.Options{
+		SocketPath:       filepath.Join(stateDir, "d.sock"),
+		DisableAutoStart: true,
+		LeadSource:       "agy:" + foreignID,
+	})
+	t.Cleanup(func() { _ = extLead.Close() })
+
+	taskResp, err := extLead.CreateTask(ctx, protocol.CreateTaskRequest{
+		WorkspacePath: wsDir,
+		Title:         "桌面端跨端恢复测试",
+		Goal:          "Review PR",
+		LeadAgent:     protocol.AgentAntigravity,
+	})
+	testutil.NoError(t, err)
+	_, err = extLead.CompleteTask(ctx, taskResp.Task.ID, protocol.CompleteTaskRequest{})
+	testutil.NoError(t, err)
+
+	wb := loadTestWorkbench(t, ctx, cli, wsDir, "/bin/sh")
+	startTestWorkbenchEvents(t, ctx, wb)
+	tt := ui.NewTester(wb.View, 1380, 820)
+	tt.Frame()
+
+	// Open historical task from Cmd+K.
+	tt.Key(ui.Cmd, ui.KeyK)
+	waitUI(t, tt, "palette shows historical desktop AGY task", func() bool {
+		return wb.cmdPalette.open && tt.HasText(taskResp.Task.Title)
+	})
+	clickUI(t, tt, taskResp.Task.Title)
+	waitUI(t, tt, "foreign-app conflict shown without spawning agy", func() bool {
+		return wb.uiTaskID == taskResp.Task.ID && !wb.cmdPalette.open &&
+			tt.HasText("Antigravity 桌面端") && tt.HasText("打开 AGY（通过 /resume 导入）")
+	})
+	if _, statErr := os.Stat(argvOut); !os.IsNotExist(statErr) {
+		t.Fatalf("foreign-app conflict must not launch agy --conversation, stat err: %v", statErr)
+	}
+
+	// Click manual import button: spawns plain `agy` without `--conversation` and shows guidance banner.
+	clickUI(t, tt, "打开 AGY（通过 /resume 导入）")
+	waitUI(t, tt, "plain agy launched with awaiting_import banner", func() bool {
+		return wb.uiTerm != nil && strings.Contains(wb.uiTerm.Text(), "agy TUI ready") &&
+			tt.HasText("请在此终端运行 /resume 并选择原会话")
+	})
+	gotArgv, err := os.ReadFile(argvOut)
+	testutil.NoError(t, err)
+	if strings.TrimSpace(string(gotArgv)) != "" {
+		t.Fatalf("expected plain `agy` launch without --conversation, got args %q", string(gotArgv))
+	}
+
+	// Simulate user picking the conversation in `/resume`, causing AGY to fork to cliID.
+	testutil.NoError(t, os.WriteFile(releaseFork, nil, 0o600))
+	waitUI(t, tt, "fork upgrades binding and clears awaiting_import warning banner", func() bool {
+		snap, sErr := cli.GetTask(ctx, taskResp.Task.ID)
+		tabs, tErr := cli.ListAgentTabs(ctx, "", false)
+		if sErr != nil || tErr != nil || snap.SessionBinding == nil || snap.SessionBinding.ExternalSessionID != cliID {
+			return false
+		}
+		if len(tabs.Tabs) == 0 || tabs.Tabs[0].ExternalSessionID != cliID || tabs.Tabs[0].ActiveTaskID != taskResp.Task.ID {
+			return false
+		}
+		return !tt.HasText("请在此终端运行 /resume 并选择原会话") &&
+			slices.Equal(snap.SessionBinding.ResumeArgv, []string{"agy", "--conversation", cliID}) &&
+			slices.Equal(tabs.Tabs[0].ResumeArgv, []string{"agy", "--conversation", cliID})
+	})
+}

@@ -19,7 +19,7 @@ const (
 
 func assertResume(t *testing.T, dir, id string, status ResumeStatus, reason ResumeReason) {
 	t.Helper()
-	if got, want := InspectResume(context.Background(), dir, id), (ResumeInspection{status, reason}); got != want {
+	if got, want := InspectResume(context.Background(), dir, id), (ResumeInspection{Status: status, Reason: reason}); got != want {
 		t.Fatalf("InspectResume(%q, %q) = %+v, want %+v", dir, id, got, want)
 	}
 }
@@ -145,4 +145,79 @@ func writeResumeFixture(t *testing.T, path, contents string) {
 	t.Helper()
 	testutil.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
 	testutil.NoError(t, os.WriteFile(path, []byte(contents), 0o600))
+}
+
+func TestInspectResumeDetectsForeignAppHistory(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		sibling   string
+		walActive bool
+		populated bool
+		localPop  bool
+		want      ResumeInspection
+	}{
+		{
+			name:      "desktop SQLite history",
+			sibling:   "antigravity",
+			populated: true,
+			want:      ResumeInspection{Status: ResumeForeignApp, Reason: ResumeForeignAppHistory, SourceApp: "antigravity"},
+		},
+		{
+			name:      "desktop active WAL busy",
+			sibling:   "antigravity",
+			walActive: true,
+			want:      ResumeInspection{Status: ResumeForeignApp, Reason: ResumeForeignAppHistory, SourceApp: "antigravity"},
+		},
+		{
+			name:      "IDE SQLite history",
+			sibling:   "antigravity-ide",
+			populated: true,
+			want:      ResumeInspection{Status: ResumeForeignApp, Reason: ResumeForeignAppHistory, SourceApp: "antigravity-ide"},
+		},
+		{
+			name:    "empty 0-step DB in sibling is not foreign history",
+			sibling: "antigravity",
+			want:    ResumeInspection{Status: ResumeUnknown, Reason: ResumeNoHistory},
+		},
+		{
+			name:      "local CLI history takes precedence over sibling",
+			sibling:   "antigravity",
+			populated: true,
+			localPop:  true,
+			want:      ResumeInspection{Status: ResumeHistory, Reason: ResumeSQLiteHistory},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			cliDir := filepath.Join(root, "antigravity-cli")
+			sibDir := filepath.Join(root, tc.sibling)
+			testutil.NoError(t, os.MkdirAll(cliDir, 0o700))
+
+			sibPath := resumeDBPath(sibDir)
+			if tc.walActive {
+				db := openResumeTestDB(t, sibPath,
+					"PRAGMA journal_mode=WAL", "PRAGMA wal_autocheckpoint=0",
+					"CREATE TABLE steps (idx INTEGER PRIMARY KEY)", "PRAGMA wal_checkpoint(TRUNCATE)",
+					"INSERT INTO steps (idx) VALUES (1)")
+				_ = db
+			} else {
+				db := openResumeTestDB(t, sibPath, "CREATE TABLE steps (idx INTEGER PRIMARY KEY)")
+				if tc.populated {
+					execResumeSQL(t, db, "INSERT INTO steps (idx) VALUES (1)")
+				}
+				testutil.NoError(t, db.Close())
+			}
+
+			if tc.localPop {
+				localDB := openResumeTestDB(t, resumeDBPath(cliDir), "CREATE TABLE steps (idx INTEGER PRIMARY KEY)")
+				execResumeSQL(t, localDB, "INSERT INTO steps (idx) VALUES (1)")
+				testutil.NoError(t, localDB.Close())
+			}
+
+			got := InspectResume(context.Background(), cliDir, resumeTestID)
+			if got != tc.want {
+				t.Fatalf("InspectResume = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
 }

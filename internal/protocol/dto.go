@@ -538,6 +538,7 @@ type CreatePTYRequest struct {
 	Env               map[string]string `json:"env,omitempty"`
 	Cols              int               `json:"cols,omitempty"`
 	Rows              int               `json:"rows,omitempty"`
+	AGYImportSourceID string            `json:"agy_import_source_id,omitempty"`
 }
 
 // CreatePTYResponse returns the newly created PTYSession.

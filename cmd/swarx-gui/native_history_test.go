@@ -71,11 +71,54 @@ func TestCmdPaletteCrossAgentNativeHistoryReadOnly(t *testing.T) {
 	}
 	testutil.NoError(t, db.Close())
 
-	// 2. AGY brain fixture.
-	agyConvDir := filepath.Join(home, ".gemini", "antigravity", "brain", "conv-agy-99")
+	// 2. AGY CLI SQLite + conversation store fixture (and Desktop-only items that must be ignored).
+	agyCliDir := filepath.Join(home, ".gemini", "antigravity-cli")
+	agyConvDir := filepath.Join(agyCliDir, "conversations")
 	testutil.NoError(t, os.MkdirAll(agyConvDir, 0o755))
-	agyTaskFile := filepath.Join(agyConvDir, "task.md")
-	testutil.NoError(t, os.WriteFile(agyTaskFile, []byte("# Design Graph Topology Canvas\n"), 0o644))
+	testutil.NoError(t, os.WriteFile(filepath.Join(agyConvDir, "conv-agy-99.db"), []byte("cli-conv"), 0o600))
+	testutil.NoError(t, os.WriteFile(filepath.Join(agyConvDir, "conv-desktop-row.db"), []byte("desktop-row"), 0o600))
+	testutil.NoError(t, os.WriteFile(filepath.Join(agyConvDir, "conv-zero-step.db"), []byte("zero-step"), 0o600))
+	testutil.NoError(t, os.WriteFile(filepath.Join(agyConvDir, "conv-excluded-ws.db"), []byte("excluded-ws"), 0o600))
+
+	// Desktop-only brain directory must not be scanned as resumable CLI history.
+	desktopBrainDir := filepath.Join(home, ".gemini", "antigravity", "brain", "desktop-only-99")
+	testutil.NoError(t, os.MkdirAll(desktopBrainDir, 0o755))
+	testutil.NoError(t, os.WriteFile(filepath.Join(desktopBrainDir, "task.md"), []byte("# Desktop Only Session\n"), 0o644))
+
+	agyDB := filepath.Join(agyCliDir, "conversation_summaries.db")
+	agyURI := url.URL{Scheme: "file", Path: filepath.ToSlash(agyDB)}
+	adb, err := sql.Open("sqlite", agyURI.String())
+	testutil.NoError(t, err)
+	if _, err := adb.Exec(`CREATE TABLE conversation_summaries (
+		conversation_id TEXT PRIMARY KEY,
+		title TEXT NOT NULL DEFAULT "",
+		preview TEXT NOT NULL DEFAULT "",
+		step_count INTEGER NOT NULL DEFAULT 0,
+		last_modified_time TEXT NOT NULL,
+		workspace_uris TEXT NOT NULL,
+		app_data_dir TEXT NOT NULL DEFAULT ""
+	);`); err != nil {
+		t.Fatal(err)
+	}
+	homeURI := (&url.URL{Scheme: "file", Path: filepath.ToSlash(home)}).String()
+	sshURI := (&url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(home, ".ssh"))}).String()
+	nowRFC := time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339Nano)
+	for _, row := range []struct {
+		id, title, preview, uris, appDir string
+		steps                            int
+	}{
+		{"conv-agy-99", "Design Graph Topology Canvas", "preview", `["` + homeURI + `"]`, "antigravity-cli", 12},
+		{"conv-desktop-row", "Desktop App Row", "preview", `["` + homeURI + `"]`, "antigravity", 12},
+		{"conv-zero-step", "Empty Zero Step", "preview", `["` + homeURI + `"]`, "antigravity-cli", 0},
+		{"conv-excluded-ws", "Secret SSH Session", "preview", `["` + sshURI + `"]`, "antigravity-cli", 5},
+		{"conv-missing-store", "Deleted Store Row", "preview", `["` + homeURI + `"]`, "antigravity-cli", 9},
+	} {
+		if _, err := adb.Exec(`INSERT INTO conversation_summaries (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, app_data_dir) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			row.id, row.title, row.preview, row.steps, nowRFC, row.uris, row.appDir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	testutil.NoError(t, adb.Close())
 
 	// 3. Claude JSONL fixture.
 	claudeProjDir := filepath.Join(home, ".claude", "projects", "-tmp-repo")
@@ -84,7 +127,7 @@ func TestCmdPaletteCrossAgentNativeHistoryReadOnly(t *testing.T) {
 	testutil.NoError(t, os.WriteFile(claudeFile, []byte(`{"sessionId":"claude-sess-7","cwd":"`+filepath.ToSlash(home)+`","summary":"Audit billing webhook"}`+"\n"), 0o644))
 
 	// Record initial mtimes and bytes to prove read-only behavior (L2).
-	tracked := []string{codexDB, agyTaskFile, claudeFile}
+	tracked := []string{codexDB, agyDB, claudeFile}
 	origMod := make(map[string]time.Time, len(tracked))
 	origBytes := make(map[string][]byte, len(tracked))
 	for _, p := range tracked {
@@ -131,18 +174,27 @@ func TestCmdPaletteCrossAgentNativeHistoryReadOnly(t *testing.T) {
 			t.Fatalf("read-only violation: bytes changed for %s", p)
 		}
 	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if _, err := os.Lstat(agyDB + suffix); !os.IsNotExist(err) {
+			t.Fatalf("read-only scan created SQLite sidecar %s: %v", suffix, err)
+		}
+	}
 
-	// Verify AGY resume command uses `--conversation <id>`.
+	// Verify AGY resume command uses `--conversation <id>` and resolved workspace path.
 	var agyFound bool
 	for _, e := range entries {
-		if e.Source == "agy" && e.SessionID == "conv-agy-99" {
+		if e.Source == "agy" {
+			if e.SessionID != "conv-agy-99" {
+				t.Fatalf("unexpected AGY entry leaked (desktop/zero-step/excluded/missing): %+v", e)
+			}
 			agyFound = true
 			if e.Command != "agy --conversation conv-agy-99" ||
+				e.WorkspacePath != filepath.Clean(home) ||
 				len(e.ResumeArgv) != 3 ||
 				e.ResumeArgv[0] != "agy" ||
 				e.ResumeArgv[1] != "--conversation" ||
 				e.ResumeArgv[2] != "conv-agy-99" {
-				t.Fatalf("unexpected AGY resume command/argv: %+v", e)
+				t.Fatalf("unexpected AGY resume command/argv/workspace: %+v", e)
 			}
 		}
 	}
@@ -220,5 +272,22 @@ func TestNativeHistoryScanWindowCapAndCredentialExclusions(t *testing.T) {
 		if e.SessionID == "stale-31d" || e.Title == "Excluded Secret" {
 			t.Fatalf("unexpected stale or excluded history entry leaked: %+v", e)
 		}
+	}
+}
+
+func TestAGYNativeHistoryCLIBrainFallback(t *testing.T) {
+	home := t.TempDir()
+	brainConv := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "cli-brain-1")
+	testutil.NoError(t, os.MkdirAll(brainConv, 0o755))
+	testutil.NoError(t, os.WriteFile(filepath.Join(brainConv, "task.md"), []byte("# Fallback CLI Brain Title\n"), 0o644))
+
+	// Desktop brain directory must still be ignored when DB is absent.
+	desktopBrain := filepath.Join(home, ".gemini", "antigravity", "brain", "desktop-brain-1")
+	testutil.NoError(t, os.MkdirAll(desktopBrain, 0o755))
+	testutil.NoError(t, os.WriteFile(filepath.Join(desktopBrain, "task.md"), []byte("# Desktop Brain\n"), 0o644))
+
+	entries := scanNativeSessionHistoryWithOptions(home, time.Now(), nil)
+	if len(entries) != 1 || entries[0].SessionID != "cli-brain-1" || entries[0].Title != "Fallback CLI Brain Title" {
+		t.Fatalf("expected only antigravity-cli brain fallback entry, got %+v", entries)
 	}
 }

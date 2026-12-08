@@ -146,3 +146,99 @@ func TestParseAGYArgs(t *testing.T) {
 		}
 	}
 }
+
+func TestAGYResumeBlocksForeignAppAndTracksManualImportFork(t *testing.T) {
+	const (
+		foreignID = "1f7a64be-aeaa-4edd-9dee-a61df221c8a4"
+		cliID     = "cfee7825-925b-4430-825e-5154333f898a"
+	)
+	root := t.TempDir()
+	desktopDir := filepath.Join(root, "antigravity", "conversations")
+	cliDataDir := filepath.Join(root, "antigravity-cli")
+	testutil.NoError(t, os.MkdirAll(desktopDir, 0o700))
+	testutil.NoError(t, os.MkdirAll(filepath.Join(cliDataDir, "log"), 0o700))
+
+	db, err := sql.Open("sqlite", filepath.Join(desktopDir, foreignID+".db"))
+	testutil.NoError(t, err)
+	_, err = db.Exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY); INSERT INTO steps (idx) VALUES (1);")
+	testutil.NoError(t, err)
+	testutil.NoError(t, db.Close())
+
+	agyBin := filepath.Join(root, "agy")
+	testutil.NoError(t, os.WriteFile(agyBin, []byte(`#!/bin/sh
+set -eu
+touch launched
+printf 'I1208 11:35:11.804791      50 server.go:2980] Starting language server process with pid %d\n' "$$" > "$NATIVE_LOG"
+printf 'I1208 12:53:00.195546   22957 server.go:2831] Forked conversation %s -> %s\n' "$SRC_ID" "$DST_ID" >> "$NATIVE_LOG"
+exec sleep 30
+`), 0o700))
+
+	events := make(chan protocol.PTYSession, 8)
+	mgr := NewManager(WithSessionCallback(func(meta protocol.PTYSession) {
+		select {
+		case events <- meta:
+		default:
+		}
+	}))
+	mgr.agyDataDir = cliDataDir
+
+	// 1. Direct `agy --conversation <foreignID>` is rejected without spawning.
+	_, err = mgr.Start(StartOptions{
+		TaskID:        "task",
+		Command:       agyBin,
+		Args:          []string{"--conversation", foreignID},
+		Cwd:           root,
+		DisableMirror: true,
+	})
+	var failure *protocol.Error
+	if !errors.As(err, &failure) || failure.Code != protocol.ErrConflict ||
+		failure.Details["reason"] != "agy_foreign_app_session" || failure.Details["source_app"] != "antigravity" {
+		t.Fatalf("expected foreign-app conflict error, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(root, "launched")); !os.IsNotExist(statErr) {
+		t.Fatalf("process should not have been launched on foreign-app conflict: %v", statErr)
+	}
+
+	// 2. Plain `agy` with AGYImportSourceID tracks awaiting_import -> imported.
+	logPath := filepath.Join(cliDataDir, "log", "cli-20261208_113511.log")
+	sess, err := mgr.Start(StartOptions{
+		TaskID:            "task",
+		Command:           agyBin,
+		Cwd:               root,
+		DisableMirror:     true,
+		AGYImportSourceID: foreignID,
+		Env: map[string]string{
+			"NATIVE_LOG": logPath,
+			"SRC_ID":     foreignID,
+			"DST_ID":     cliID,
+		},
+	})
+	testutil.NoError(t, err)
+	defer sess.Close()
+
+	// Note: StartOptions without Args means log-file wasn't passed; let's verify default log dir discovery worked.
+	first := <-events
+	if first.Recovery == nil || first.Recovery.State != "awaiting_import" ||
+		first.Recovery.SourceConversationID != foreignID || first.Recovery.SourceApp != "antigravity" {
+		t.Fatalf("expected initial awaiting_import recovery, got %+v", first.Recovery)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	for {
+		select {
+		case ev := <-events:
+			if ev.Recovery != nil && ev.Recovery.State == "imported" {
+				if ev.Recovery.ConversationID != cliID || ev.Recovery.SourceConversationID != foreignID || ev.Recovery.SourceApp != "antigravity" {
+					t.Fatalf("unexpected imported recovery: %+v", ev.Recovery)
+				}
+				if ev.Activity == nil || ev.Activity.ForegroundSessionID != cliID {
+					t.Fatalf("expected foreground session ID updated to %s, got %+v", cliID, ev.Activity)
+				}
+				return
+			}
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for imported recovery event (latest=%+v)", sess.Metadata())
+		}
+	}
+}

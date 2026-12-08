@@ -36,9 +36,20 @@ const nativeLogHeader = `^I[0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]+ +[0-9]+ [
 var (
 	bootMarker   = []byte("Starting language server process with pid ")
 	redrawMarker = []byte("Full redraw completed (RerenderAll)")
+	forkMarker   = []byte("Forked conversation ")
 	nativeBoot   = regexp.MustCompile(nativeLogHeader + `Starting language server process with pid ([0-9]+)\s*$`)
 	nativeRedraw = regexp.MustCompile(nativeLogHeader + `Full redraw completed \(RerenderAll\) for conversation ([^\s]*) \(epoch [0-9]+, items ([0-9]+)\) in [^\s]+\s*$`)
+	nativeFork   = regexp.MustCompile(nativeLogHeader + `Forked conversation ([^\s]+) -> ([^\s]+)\s*$`)
 )
+
+// ResumeObservationResult describes rendered items and any conversation fork
+// observed in the AGY CLI log for the launched process.
+type ResumeObservationResult struct {
+	Items      int
+	Observed   bool
+	ForkedFrom string
+	ForkedTo   string
+}
 
 // BeginResumeObservation takes a metadata-only snapshot before starting the PTY.
 // An empty dataDir uses AGY's normal CLI data directory. A caller-specified logFile
@@ -125,27 +136,36 @@ type nativeLogCursor struct {
 	ambiguous   bool
 	items       int
 	observed    bool
+	forkedFrom  string
+	forkedTo    string
 }
 
 // Wait returns as soon as AGY reports multiple rendered items for this launch.
 // A single item (or an empty redraw) stays provisional until ctx ends. The caller
 // bounds the startup window and cancels it when the PTY exits or is replaced.
 func (o *ResumeObservation) Wait(ctx context.Context, pid int) (items int, observed bool) {
+	res := o.WaitObservation(ctx, pid)
+	return res.Items, res.Observed
+}
+
+// WaitObservation polls the AGY CLI log until multiple items are rendered or
+// the target conversation is forked to a new local CLI conversation ID.
+func (o *ResumeObservation) WaitObservation(ctx context.Context, pid int) ResumeObservationResult {
 	if o == nil || pid <= 0 {
-		return 0, false
+		return ResumeObservationResult{}
 	}
 	ticker := time.NewTicker(150 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		items, observed = o.Read(pid)
-		if items > 1 {
-			return items, true
+		res := o.ReadObservation(pid)
+		if res.Items > 1 || res.ForkedTo != "" {
+			return res
 		}
 		if ctx.Err() != nil {
-			return items, observed
+			return res
 		}
 		select {
-		case <-ctx.Done(): // One final read catches the last flushed redraw.
+		case <-ctx.Done(): // One final read catches the last flushed redraw or fork.
 		case <-ticker.C:
 		}
 	}
@@ -155,26 +175,33 @@ func (o *ResumeObservation) Wait(ctx context.Context, pid int) (items int, obser
 // be called again after the initial Wait expires. All scans share one PID and
 // cursor so a resize minutes later can supply the first attributable redraw.
 func (o *ResumeObservation) Read(pid int) (int, bool) {
+	res := o.ReadObservation(pid)
+	return res.Items, res.Observed
+}
+
+// ReadObservation consumes newly written records once and returns both redraw
+// state and any observed conversation fork for this process.
+func (o *ResumeObservation) ReadObservation(pid int) ResumeObservationResult {
 	if o == nil || pid <= 0 {
-		return 0, false
+		return ResumeObservationResult{}
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.pid != 0 && o.pid != pid {
-		return 0, false
+		return ResumeObservationResult{}
 	}
 	o.pid = pid
 	if o.bound != "" {
 		fi, err := os.Lstat(o.bound)
 		cur := o.cursors[o.bound]
 		if err != nil || !os.SameFile(cur.file, fi) {
-			return 0, false
+			return ResumeObservationResult{}
 		}
 		return cur.inspect(o.bound, fi.Size(), pid, o.conversationID)
 	}
 	files, err := o.logFiles()
 	if err != nil {
-		return 0, false
+		return ResumeObservationResult{}
 	}
 	for name, fi := range files {
 		// A preexisting explicit log may still be written by its original owner.
@@ -186,21 +213,21 @@ func (o *ResumeObservation) Read(pid int) (int, bool) {
 			cur = &nativeLogCursor{file: fi}
 			o.cursors[name] = cur
 		}
-		items, seen := cur.inspect(name, fi.Size(), pid, o.conversationID)
+		res := cur.inspect(name, fi.Size(), pid, o.conversationID)
 		if cur.matchingPID && !cur.ambiguous {
 			o.bound = name
-			return items, seen
+			return res
 		}
 	}
-	return 0, false
+	return ResumeObservationResult{}
 }
 
-func (c *nativeLogCursor) inspect(name string, size int64, pid int, id string) (int, bool) {
+func (c *nativeLogCursor) inspect(name string, size int64, pid int, id string) ResumeObservationResult {
 	if size < c.offset {
 		c.ambiguous = true
 	}
 	if c.ambiguous {
-		return 0, false
+		return ResumeObservationResult{}
 	}
 	// A second PID marker further into this same snapshot makes the file ambiguous.
 	inspectedSnapshot := size-c.offset <= nativeLogReadLimit
@@ -208,9 +235,14 @@ func (c *nativeLogCursor) inspect(name string, size int64, pid int, id string) (
 		c.read(name, size, pid, id)
 	}
 	if !inspectedSnapshot || c.ambiguous {
-		return 0, false
+		return ResumeObservationResult{}
 	}
-	return c.items, c.observed
+	return ResumeObservationResult{
+		Items:      c.items,
+		Observed:   c.observed,
+		ForkedFrom: c.forkedFrom,
+		ForkedTo:   c.forkedTo,
+	}
 }
 
 func (c *nativeLogCursor) read(name string, size int64, pid int, id string) {
@@ -222,6 +254,10 @@ func (c *nativeLogCursor) read(name string, size int64, pid int, id string) {
 	fi, err := f.Stat()
 	if err != nil || !os.SameFile(fi, c.file) {
 		return
+	}
+	targetID := id
+	if c.forkedTo != "" {
+		targetID = c.forkedTo
 	}
 	// Bound each polling pass so a noisy log cannot delay PTY shutdown.
 	reader := bufio.NewReader(io.NewSectionReader(f, c.offset, min(size-c.offset, nativeLogReadLimit)))
@@ -250,11 +286,28 @@ func (c *nativeLogCursor) read(name string, size int64, pid int, id string) {
 				c.matchingPID = true
 			}
 		}
-		if !c.matchingPID || !bytes.Contains(line, redrawMarker) {
+		if !c.matchingPID {
+			continue
+		}
+		if bytes.Contains(line, forkMarker) {
+			if m := nativeFork.FindSubmatch(line); m != nil {
+				fromID, toID := string(m[1]), string(m[2])
+				if validConversationID(fromID) && validConversationID(toID) && fromID == targetID && toID != fromID {
+					if c.forkedFrom == "" {
+						c.forkedFrom = fromID
+					}
+					c.forkedTo = toID
+					targetID = toID
+					c.items, c.observed = 0, false
+				}
+			}
+			continue
+		}
+		if !bytes.Contains(line, redrawMarker) {
 			continue
 		}
 		if m := nativeRedraw.FindSubmatch(line); m != nil {
-			if string(m[1]) != id {
+			if string(m[1]) != targetID {
 				// An anonymous frame or a different live conversation does not confirm the target.
 				c.items, c.observed = 0, false
 			} else if n, err := strconv.Atoi(string(m[2])); err == nil {

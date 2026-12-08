@@ -31,8 +31,10 @@ type cachedTerminal struct {
 }
 
 type terminalResumeAttempt struct {
-	binding *protocol.SessionBinding
-	message string
+	binding          *protocol.SessionBinding
+	message          string
+	foreignAppSource string
+	foreignConvID    string
 }
 
 func canResumeTask(snap protocol.TaskSnapshot) bool {
@@ -111,6 +113,34 @@ func agyHistoryConflict(err error) *protocol.Error {
 		return problem
 	}
 	return nil
+}
+
+func agyForeignAppConflict(err error) *protocol.Error {
+	var problem *protocol.Error
+	if errors.As(err, &problem) && problem.Code == protocol.ErrConflict && problem.Details["reason"] == "agy_foreign_app_session" {
+		return problem
+	}
+	return nil
+}
+
+func resumeAttemptForError(binding *protocol.SessionBinding, err error) (terminalResumeAttempt, bool) {
+	if problem := agyHistoryConflict(err); problem != nil {
+		return terminalResumeAttempt{binding: binding, message: problem.Message}, true
+	}
+	if problem := agyForeignAppConflict(err); problem != nil {
+		sourceApp, _ := problem.Details["source_app"].(string)
+		convID, _ := problem.Details["conversation_id"].(string)
+		if convID == "" && binding != nil {
+			convID = binding.ExternalSessionID
+		}
+		return terminalResumeAttempt{
+			binding:          binding,
+			message:          problem.Message,
+			foreignAppSource: sourceApp,
+			foreignConvID:    convID,
+		}, true
+	}
+	return terminalResumeAttempt{}, false
 }
 
 type terminalAction int
@@ -201,10 +231,14 @@ func runningTabSession(tab protocol.AgentTab, sessions []protocol.PTYSession) st
 }
 
 func (w *Workbench) startTabPTY(ctx context.Context, tab protocol.AgentTab, customArgv []string) (started bool, err error) {
+	return w.startTabPTYWithImport(ctx, tab, customArgv, "")
+}
+
+func (w *Workbench) startTabPTYWithImport(ctx context.Context, tab protocol.AgentTab, customArgv []string, agyImportSourceID string) (started bool, err error) {
 	w.ptyMu.Lock()
 	defer w.ptyMu.Unlock()
 
-	if len(customArgv) == 0 {
+	if len(customArgv) == 0 && strings.TrimSpace(agyImportSourceID) == "" {
 		sessions, err := w.refreshPTYSessionsLocked(ctx)
 		if err != nil {
 			return false, err
@@ -218,6 +252,9 @@ func (w *Workbench) startTabPTY(ctx context.Context, tab protocol.AgentTab, cust
 	req, err := w.buildTabPTYRequest(tab, customArgv)
 	if err != nil {
 		return false, err
+	}
+	if trimmed := strings.TrimSpace(agyImportSourceID); trimmed != "" {
+		req.AGYImportSourceID = trimmed
 	}
 	created, err := w.client.CreatePTYSession(ctx, req)
 	if err != nil {
@@ -339,12 +376,15 @@ func (w *Workbench) connectTaskTerminal(ctx context.Context, taskID string, acti
 		if err == nil || expectedLeadOwner != nil || (action != findTerminal && action != resumeTerminal) || !canResumeTask(snap) {
 			return
 		}
-		message := fmt.Sprintf("恢复会话失败：%v", err)
-		if problem := agyHistoryConflict(err); problem != nil {
-			message = problem.Message
+		attempt, ok := resumeAttemptForError(snap.SessionBinding, err)
+		if !ok {
+			attempt = terminalResumeAttempt{
+				binding: snap.SessionBinding,
+				message: fmt.Sprintf("恢复会话失败：%v", err),
+			}
 		}
 		w.mu.Lock()
-		w.store.resumeAttempts[taskID] = terminalResumeAttempt{binding: snap.SessionBinding, message: message}
+		w.store.resumeAttempts[taskID] = attempt
 		w.store.bump()
 		w.mu.Unlock()
 		w.requestRedraw()
@@ -739,6 +779,25 @@ func (w *Workbench) terminalRecoveryNotice() (message string, warn bool) {
 			return fmt.Sprintf("已发现旧会话历史。AGY 在核对期间仅报告渲染 %d 项，当前终端可能是空对话。", session.Recovery.Items), true
 		case "unconfirmed":
 			return "暂时无法确认 AGY 是否已显示会话历史。", false
+		case "awaiting_import":
+			sourceLabel := "另一个 Antigravity 客户端"
+			switch session.Recovery.SourceApp {
+			case "antigravity":
+				sourceLabel = "Antigravity 桌面端"
+			case "antigravity-ide":
+				sourceLabel = "Antigravity IDE"
+			}
+			shortID := session.Recovery.SourceConversationID
+			if len(shortID) > 8 {
+				shortID = shortID[:8]
+			}
+			return fmt.Sprintf("该会话来自 %s，请在此终端运行 /resume 并选择原会话（%s）导入；导入后 Swarx 会自动更新绑定。", sourceLabel, shortID), true
+		case "imported":
+			shortID := session.Recovery.ConversationID
+			if len(shortID) > 8 {
+				shortID = shortID[:8]
+			}
+			return fmt.Sprintf("AGY 已导入会话（%s），Swarx 已自动更新绑定。", shortID), false
 		}
 	}
 	return "", false

@@ -71,3 +71,38 @@ func (s *Server) syncManagedBindingToTab(ctx context.Context, tabID string, bind
 		s.coord.Events().PublishStream(protocol.StreamTabUpdated, updated.ActiveTaskID, updated)
 	}
 }
+
+func (s *Server) maybeUpgradeImportedAGYSession(ctx context.Context, meta protocol.PTYSession) {
+	if s.store == nil || meta.Recovery == nil || meta.Recovery.State != "imported" ||
+		meta.Recovery.ConversationID == "" || meta.Recovery.SourceConversationID == "" {
+		return
+	}
+	resumeArgv := []string{"agy", "--conversation", meta.Recovery.ConversationID}
+	if host, err := s.terminalHost(ctx, false); err == nil && host != nil {
+		if skips, err := host.SkipsPermissions(ctx, meta.ID, meta.TaskID); err == nil && skips {
+			resumeArgv = append(resumeArgv, "--dangerously-skip-permissions")
+		}
+	}
+	updatedTab, updatedTask, err := s.store.UpgradeImportedAGYSession(
+		ctx, meta.TaskID, meta.TabID, meta.ID,
+		meta.Recovery.SourceConversationID, meta.Recovery.ConversationID, meta.Cwd, resumeArgv,
+	)
+	if err != nil {
+		slog.WarnContext(ctx, "could not upgrade imported AGY session binding", "pty_id", meta.ID, "error", err)
+		return
+	}
+	if updatedTab != nil {
+		s.coord.Events().PublishStream(protocol.StreamTabUpdated, updatedTab.ActiveTaskID, *updatedTab)
+	}
+	if updatedTask {
+		tid := meta.TaskID
+		if tid == "" && updatedTab != nil {
+			tid = updatedTab.ActiveTaskID
+		}
+		if tid != "" {
+			if task, err := s.store.GetTask(ctx, tid); err == nil {
+				s.coord.Events().PublishStream(protocol.StreamTaskUpdated, tid, task)
+			}
+		}
+	}
+}

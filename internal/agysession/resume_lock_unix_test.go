@@ -50,7 +50,7 @@ func TestInspectResumeDeclinesLockedSQLite(t *testing.T) {
 	if _, err := io.ReadFull(output, ready[:]); err != nil || ready[0] != 'R' {
 		t.Fatalf("could not hold the database lock: %v", err)
 	}
-	if got := InspectResume(ctx, dir, resumeTestID); got != (ResumeInspection{ResumeUnknown, ResumeSQLiteBusy}) {
+	if got := InspectResume(ctx, dir, resumeTestID); got != (ResumeInspection{Status: ResumeUnknown, Reason: ResumeSQLiteBusy}) {
 		t.Fatalf("a lock must not be read as an empty database, got %+v", got)
 	}
 }

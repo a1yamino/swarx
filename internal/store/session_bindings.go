@@ -372,3 +372,82 @@ func requireTaskExists(ctx context.Context, conn *sql.Conn, taskID string) error
 	err := conn.QueryRowContext(ctx, "SELECT 1 FROM tasks WHERE id = ?", taskID).Scan(&exists)
 	return mapNotFound(err, "task", taskID)
 }
+
+// UpgradeImportedAGYSession atomically upgrades an agent tab and/or managed
+// AGY task session binding when a live PTY imports/forks a foreign conversation
+// into a local CLI conversation ID. It preserves active_task_id and refuses to
+// overwrite manual (managed = 0) or unrelated bindings.
+func (s *Store) UpgradeImportedAGYSession(ctx context.Context, taskID, tabID, ptyID, fromID, toID, cwd string, resumeArgv []string) (*protocol.AgentTab, bool, error) {
+	taskID = strings.TrimSpace(taskID)
+	tabID = strings.TrimSpace(tabID)
+	ptyID = strings.TrimSpace(ptyID)
+	fromID = strings.TrimSpace(fromID)
+	toID = strings.TrimSpace(toID)
+	cwd = strings.TrimSpace(cwd)
+	if cwd != "" {
+		cwd = filepath.Clean(cwd)
+	}
+	if ptyID == "" || fromID == "" || toID == "" || fromID == toID || protocol.NativeResumeID(resumeArgv) != toID {
+		return nil, false, nil
+	}
+	argvJSON := encodeStringSlice(resumeArgv)
+	now := formatTime(time.Now().UTC())
+
+	var updatedTab *protocol.AgentTab
+	var updatedTask bool
+	err := s.withWriteTx(ctx, func(conn *sql.Conn) error {
+		if tabID != "" {
+			res, err := conn.ExecContext(ctx, `
+UPDATE agent_tabs
+SET provider = ?, external_session_id = ?, resume_argv_json = ?,
+	recovery_pty_id = ?, recovery_task_id = COALESCE(NULLIF(active_task_id, ''), ?),
+	updated_at = ?
+WHERE id = ? AND pty_session_id = ?
+  AND (external_session_id = '' OR external_session_id = ?)`,
+				protocol.AgentAntigravity, toID, argvJSON, ptyID, taskID, now, tabID, ptyID, fromID,
+			)
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil {
+				return err
+			} else if n > 0 {
+				tab, err := scanExisting(conn.QueryRowContext(ctx, agentTabByID, tabID), scanAgentTab, "agent_tab", tabID)
+				if err != nil {
+					return err
+				}
+				updatedTab = &tab
+			}
+		}
+
+		effectiveTaskID := taskID
+		if effectiveTaskID == "" && updatedTab != nil {
+			effectiveTaskID = updatedTab.ActiveTaskID
+		}
+		if effectiveTaskID != "" {
+			res, err := conn.ExecContext(ctx, `
+UPDATE task_session_bindings
+SET pty_session_id = ?, provider = ?, external_session_id = ?,
+	cwd = CASE WHEN ? != '' THEN ? ELSE cwd END,
+	resume_argv_json = ?, updated_at = ?
+WHERE task_id = ? AND managed = 1
+  AND lower(provider) IN ('agy', 'antigravity')
+  AND external_session_id = ?`,
+				ptyID, protocol.AgentAntigravity, toID, cwd, cwd, argvJSON, now, effectiveTaskID, fromID,
+			)
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil {
+				return err
+			} else if n > 0 {
+				updatedTask = true
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return updatedTab, updatedTask, nil
+}

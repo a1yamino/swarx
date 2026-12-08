@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -79,7 +80,7 @@ func scanNativeSessionHistoryWithOptions(homeOverride string, now time.Time, ext
 	cutoff := now.Add(-nativeHistoryMaxAge)
 	var out []nativeSessionEntry
 	out = append(out, scanCodexNativeHistory(filepath.Join(home, ".codex"), home, cutoff, extraExcludes)...)
-	out = append(out, scanAGYNativeHistory(filepath.Join(home, ".gemini", "antigravity", "brain"), cutoff)...)
+	out = append(out, scanAGYNativeHistory(filepath.Join(home, ".gemini", "antigravity-cli"), home, cutoff, extraExcludes)...)
 	out = append(out, scanClaudeNativeHistory(filepath.Join(home, ".claude", "projects"), home, cutoff, extraExcludes)...)
 
 	sort.SliceStable(out, func(i, j int) bool {
@@ -275,7 +276,182 @@ func readCodexJSONLHeader(path string) (id, cwd, title string) {
 	return id, cwd, strings.TrimSpace(title)
 }
 
-func scanAGYNativeHistory(brainRoot string, cutoff time.Time) []nativeSessionEntry {
+func scanAGYNativeHistory(agyRoot, home string, cutoff time.Time, extraExcludes []string) []nativeSessionEntry {
+	if items, dbExists := readAGYNativeDB(agyRoot, home, cutoff, extraExcludes); dbExists {
+		return items
+	}
+	return scanAGYBrainFallback(filepath.Join(agyRoot, "brain"), cutoff)
+}
+
+func readAGYNativeDB(agyRoot, home string, cutoff time.Time, extraExcludes []string) ([]nativeSessionEntry, bool) {
+	dbPath := filepath.Join(agyRoot, "conversation_summaries.db")
+	info, err := os.Stat(dbPath)
+	if err != nil || info.IsDir() {
+		return nil, false
+	}
+	abs, err := filepath.Abs(dbPath)
+	if err != nil {
+		return nil, true
+	}
+
+	querySummaries := func(rawQuery string) ([]nativeSessionEntry, error) {
+		uri := url.URL{Scheme: "file", Path: filepath.ToSlash(abs), RawQuery: rawQuery}
+		db, err := sql.Open("sqlite", uri.String())
+		if err != nil {
+			return nil, err
+		}
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		rows, err := db.QueryContext(ctx, `
+SELECT conversation_id, COALESCE(title, ''), COALESCE(preview, ''),
+	COALESCE(workspace_uris, ''), COALESCE(last_modified_time, ''),
+	COALESCE(step_count, 0), COALESCE(app_data_dir, '')
+FROM conversation_summaries
+ORDER BY last_modified_time DESC
+LIMIT ?`, maxNativeHistoryPerSource*4)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+
+		var items []nativeSessionEntry
+		for len(items) < maxNativeHistoryPerSource && rows.Next() {
+			var id, title, preview, urisRaw, modRaw, appDataDir string
+			var stepCount int64
+			if err := rows.Scan(&id, &title, &preview, &urisRaw, &modRaw, &stepCount, &appDataDir); err != nil {
+				continue
+			}
+			id = strings.TrimSpace(id)
+			appDataDir = strings.TrimSpace(appDataDir)
+			if id == "" || stepCount <= 0 || (appDataDir != "" && appDataDir != "antigravity-cli") {
+				continue
+			}
+			if !hasAGYConversationStore(agyRoot, id) {
+				continue
+			}
+			cwd := parseAGYWorkspaceURIs(urisRaw)
+			if isExcludedHistoryPath(cwd, home, extraExcludes) {
+				continue
+			}
+			updatedAt := parseAGYTimestamp(modRaw)
+			if !updatedAt.IsZero() && updatedAt.Before(cutoff) {
+				continue
+			}
+			resolvedTitle := strings.TrimSpace(title)
+			if resolvedTitle == "" {
+				resolvedTitle = readAGYAnnotationTitle(filepath.Join(agyRoot, "annotations", id+".pbtxt"))
+			}
+			if resolvedTitle == "" {
+				resolvedTitle = readAGYTitle(filepath.Join(agyRoot, "brain", id))
+			}
+			if resolvedTitle == "" {
+				resolvedTitle = strings.TrimSpace(preview)
+			}
+			items = append(items, agyHistorySource.entry(id, cwd, resolvedTitle, updatedAt))
+		}
+		return items, rows.Err()
+	}
+
+	if items, err := querySummaries("mode=ro"); err == nil {
+		return items, true
+	}
+	items, err := querySummaries("mode=ro&immutable=1")
+	if err != nil {
+		return nil, true
+	}
+	return items, true
+}
+
+func hasAGYConversationStore(agyRoot, id string) bool {
+	if id == "" || strings.ContainsAny(id, `/\`) {
+		return false
+	}
+	for _, ext := range []string{".db", ".pb"} {
+		info, err := os.Lstat(filepath.Join(agyRoot, "conversations", id+ext))
+		if err == nil && info.Mode().IsRegular() {
+			return true
+		}
+	}
+	return false
+}
+
+func parseAGYWorkspaceURIs(raw string) string {
+	var uris []string
+	if json.Unmarshal([]byte(raw), &uris) != nil {
+		return ""
+	}
+	for _, item := range uris {
+		u, err := url.Parse(strings.TrimSpace(item))
+		if err != nil || !strings.EqualFold(u.Scheme, "file") || u.Path == "" {
+			continue
+		}
+		return filepath.Clean(filepath.FromSlash(u.Path))
+	}
+	return ""
+}
+
+func parseAGYTimestamp(raw string) time.Time {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05Z07:00",
+		"2006-01-02 15:04:05-07:00",
+		"2006-01-02 15:04:05",
+	} {
+		if ts, err := time.Parse(layout, s); err == nil {
+			return ts
+		}
+	}
+	return time.Time{}
+}
+
+func readAGYAnnotationTitle(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	buf := make([]byte, 1024)
+	n, _ := f.Read(buf)
+	text := string(buf[:n])
+	idx := strings.Index(text, `title:"`)
+	if idx < 0 {
+		return ""
+	}
+	rest := text[idx+len(`title:`):]
+	end := 1
+	escaped := false
+	for end < len(rest) {
+		ch := rest[end]
+		if escaped {
+			escaped = false
+			end++
+			continue
+		}
+		if ch == '\\' {
+			escaped = true
+			end++
+			continue
+		}
+		if ch == '"' {
+			if unquoted, err := strconv.Unquote(rest[:end+1]); err == nil {
+				return strings.TrimSpace(unquoted)
+			}
+			return strings.TrimSpace(rest[1:end])
+		}
+		end++
+	}
+	return ""
+}
+
+func scanAGYBrainFallback(brainRoot string, cutoff time.Time) []nativeSessionEntry {
 	entries, err := os.ReadDir(brainRoot)
 	if err != nil {
 		return nil

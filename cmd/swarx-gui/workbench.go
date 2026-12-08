@@ -560,6 +560,8 @@ type Workbench struct {
 	uiConn                       *remotePTYConn
 	uiSessionID                  string
 	uiResumeIssue                string
+	uiResumeForeignSource        string
+	uiResumeForeignConvID        string
 	uiResumeAttempted            bool
 	uiNotice                     string
 	uiPendingToasts              []ui.Toast
@@ -1383,11 +1385,15 @@ func (w *Workbench) syncUIState() {
 		w.uiSessionID = w.store.attachedSessionID
 	}
 	w.uiResumeIssue = ""
+	w.uiResumeForeignSource = ""
+	w.uiResumeForeignConvID = ""
 	w.uiResumeAttempted = false
 	if activeID != "" {
 		if issue, ok := w.store.resumeAttempts[activeID]; ok {
 			if sameResumeBinding(w.store.snapshots[activeID].SessionBinding, issue.binding) {
 				w.uiResumeIssue = issue.message
+				w.uiResumeForeignSource = issue.foreignAppSource
+				w.uiResumeForeignConvID = issue.foreignConvID
 				w.uiResumeAttempted = true
 			}
 		}
@@ -1850,6 +1856,32 @@ func (w *Workbench) resumeTaskInNewTab(task protocol.Task, binding protocol.Sess
 	w.runAction(func(ctx context.Context) {
 		tab, err := w.createAndOpenAgentTab(ctx, req, argv)
 		if tab == nil {
+			if attempt, ok := resumeAttemptForError(&binding, err); ok {
+				_ = w.RefreshTask(ctx, task.ID)
+				w.mutateStore(func() {
+					if snap, exists := w.store.snapshots[task.ID]; exists && snap.SessionBinding != nil {
+						attempt.binding = snap.SessionBinding
+					}
+					w.store.resumeAttempts[task.ID] = attempt
+					w.store.activeTabID = ""
+					w.store.activeTaskID = task.ID
+					w.store.reviewTaskID = task.ID
+				})
+				w.postUI(func() {
+					w.selectedWorkspace = wsPath
+					w.focusedWorkerID = ""
+					if openInspector {
+						if target != nil && target.Tab != nil && *target.Tab >= sideTabBoard && *target.Tab <= sideTabDiff {
+							w.sideTab = *target.Tab
+						} else {
+							w.sideTab = sideTabBoard
+						}
+						w.inspectorOverride[task.ID] = true
+					}
+					w.requestRedraw()
+				})
+				return
+			}
 			w.postUI(func() {
 				w.setNotice(fmt.Sprintf("恢复历史任务会话失败：%v", err))
 			})
@@ -1874,6 +1906,59 @@ func (w *Workbench) resumeTaskInNewTab(task protocol.Task, binding protocol.Sess
 				w.setNotice(fmt.Sprintf("已创建终端，%v", err))
 			} else {
 				w.setNotice("已恢复历史会话：" + title)
+			}
+		})
+	})
+}
+
+func (w *Workbench) openAGYForManualImport(taskID string, binding protocol.SessionBinding, foreignConvID string) {
+	if strings.TrimSpace(taskID) == "" || strings.TrimSpace(foreignConvID) == "" || w.client == nil {
+		return
+	}
+	w.mu.Lock()
+	var task protocol.Task
+	var wsPath string
+	if snap, ok := w.store.snapshots[taskID]; ok {
+		task = snap.Task
+		wsPath = w.resolveTaskWorkspacePathLocked(task, &binding)
+	}
+	if wsPath == "" {
+		wsPath = strings.TrimSpace(binding.Cwd)
+	}
+	w.mu.Unlock()
+	if wsPath == "" {
+		wsPath = w.activeWorkspacePath()
+	}
+	title := strings.TrimSpace(task.Title)
+	if title == "" {
+		title = formatAgentName(protocol.AgentAntigravity)
+	}
+	argv := []string{protocol.AgentAntigravity}
+	if slices.Contains(binding.ResumeArgv, "--dangerously-skip-permissions") {
+		argv = append(argv, "--dangerously-skip-permissions")
+	}
+	req := protocol.CreateAgentTabRequest{
+		WorkspacePath: wsPath,
+		Title:         title,
+		Provider:      protocol.AgentAntigravity,
+		Cwd:           wsPath,
+		ActiveTaskID:  taskID,
+	}
+	w.runAction(func(ctx context.Context) {
+		tab, err := w.createAndOpenAgentTabWithImport(ctx, req, argv, foreignConvID)
+		if tab == nil {
+			w.postUI(func() {
+				w.setNotice(fmt.Sprintf("打开 AGY 失败：%v", err))
+			})
+			return
+		}
+		_ = w.RefreshTask(ctx, taskID)
+		w.postUI(func() {
+			w.selectedWorkspace = wsPath
+			w.focusedWorkerID = ""
+			w.focusTerminal = true
+			if err != nil {
+				w.setNotice(fmt.Sprintf("已创建终端，%v", err))
 			}
 		})
 	})
@@ -2889,7 +2974,16 @@ func (w *Workbench) renderTerminalPane(c *ui.Context) {
 				title = "正在恢复终端…"
 			} else if terminalStatus != protocol.PTYRunning && (canResume || canOpen) {
 				actions = func() {
-					if canResumeDirect {
+					if w.uiResumeForeignConvID != "" && binding != nil {
+						bindingCopy := *binding
+						foreignID := w.uiResumeForeignConvID
+						if swarxPrimaryButton(c.Key("center-import-agy"), p, "打开 AGY（通过 /resume 导入）").Padding(6, 16).Clicked() {
+							w.openAGYForManualImport(taskID, bindingCopy, foreignID)
+						}
+						if canOpen && swarxSecondaryButton(c.Key("center-open-shell"), p, "打开空 Shell").Padding(6, 14).Clicked() {
+							w.openTerminal(taskID, openShellTerminal)
+						}
+					} else if canResumeDirect {
 						label := fmt.Sprintf("恢复 %s 会话", providerLabel)
 						if w.uiResumeIssue != "" {
 							label = "重试恢复"

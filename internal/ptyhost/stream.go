@@ -303,7 +303,8 @@ func (m *Manager) StartRequestWithWorkspace(req protocol.CreatePTYRequest, id, w
 		Argv:        req.Argv,
 		Cwd:         cmp.Or(req.Cwd, req.WorkspacePath),
 		Env:         req.Env,
-		Cols:        req.Cols,
-		Rows:        req.Rows,
+		Cols:              req.Cols,
+		Rows:              req.Rows,
+		AGYImportSourceID: req.AGYImportSourceID,
 	})
 }
