@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/a1yamino/swarx/internal/testutil"
+	"github.com/stillpluto/swarx/internal/testutil"
 )
 
 func TestCurrentModelUsesCallingThreadAndActiveTurn(t *testing.T) {

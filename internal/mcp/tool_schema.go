@@ -7,7 +7,7 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/protocol"
 )
 
 func registerTool[Args, Res any](s *Server, name, description string, handler func(context.Context, Args) (Res, error)) {

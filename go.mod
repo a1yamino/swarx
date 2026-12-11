@@ -1,4 +1,4 @@
-module github.com/a1yamino/swarx
+module github.com/stillpluto/swarx
 
 go 1.27.3
 

@@ -8,8 +8,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/a1yamino/swarx/internal/protocol"
-	"github.com/a1yamino/swarx/internal/worktree"
+	"github.com/stillpluto/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/worktree"
 )
 
 // IntegrationSnapshot records what a shared-workspace verifier is about to

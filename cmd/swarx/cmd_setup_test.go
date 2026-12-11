@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/a1yamino/swarx/internal/client"
-	"github.com/a1yamino/swarx/internal/daemon"
-	"github.com/a1yamino/swarx/internal/testutil"
+	"github.com/stillpluto/swarx/internal/client"
+	"github.com/stillpluto/swarx/internal/daemon"
+	"github.com/stillpluto/swarx/internal/testutil"
 	"gopkg.in/yaml.v3"
 )
 

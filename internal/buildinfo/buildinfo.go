@@ -6,7 +6,7 @@ import (
 )
 
 // BuildID may be overridden at link time via:
-// -ldflags "-X github.com/a1yamino/swarx/internal/buildinfo.BuildID=..."
+// -ldflags "-X github.com/stillpluto/swarx/internal/buildinfo.BuildID=..."
 var BuildID = ""
 
 // Current returns the binary build fingerprint from BuildID or Go's embedded

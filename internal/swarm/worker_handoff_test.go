@@ -10,8 +10,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/a1yamino/swarx/internal/protocol"
-	"github.com/a1yamino/swarx/internal/testutil"
+	"github.com/stillpluto/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/testutil"
 )
 
 func TestContextInjectionRestoresImplementationHandoff(t *testing.T) {

@@ -6,7 +6,7 @@ import (
 	"io"
 	"strings"
 
-	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/protocol"
 )
 
 func (a *invocation) cmdProfiles(ctx context.Context, args []string) int {

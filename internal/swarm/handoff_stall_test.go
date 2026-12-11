@@ -11,9 +11,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/a1yamino/swarx/internal/policy"
-	"github.com/a1yamino/swarx/internal/protocol"
-	"github.com/a1yamino/swarx/internal/testutil"
+	"github.com/stillpluto/swarx/internal/policy"
+	"github.com/stillpluto/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/testutil"
 )
 
 func TestSubmitVerifyMetadataAndVerifierWakeupPrompt(t *testing.T) {

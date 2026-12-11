@@ -18,14 +18,14 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/a1yamino/swarx/internal/acp"
-	"github.com/a1yamino/swarx/internal/buildinfo"
-	"github.com/a1yamino/swarx/internal/client"
-	"github.com/a1yamino/swarx/internal/profile"
-	"github.com/a1yamino/swarx/internal/protocol"
-	"github.com/a1yamino/swarx/internal/store"
-	"github.com/a1yamino/swarx/internal/swarm"
-	"github.com/a1yamino/swarx/internal/worktree"
+	"github.com/stillpluto/swarx/internal/acp"
+	"github.com/stillpluto/swarx/internal/buildinfo"
+	"github.com/stillpluto/swarx/internal/client"
+	"github.com/stillpluto/swarx/internal/profile"
+	"github.com/stillpluto/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/store"
+	"github.com/stillpluto/swarx/internal/swarm"
+	"github.com/stillpluto/swarx/internal/worktree"
 )
 
 const (

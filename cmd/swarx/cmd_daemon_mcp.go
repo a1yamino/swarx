@@ -6,10 +6,10 @@ import (
 	"os"
 	"strings"
 
-	"github.com/a1yamino/swarx/internal/client"
-	"github.com/a1yamino/swarx/internal/daemon"
-	"github.com/a1yamino/swarx/internal/mcp"
-	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/client"
+	"github.com/stillpluto/swarx/internal/daemon"
+	"github.com/stillpluto/swarx/internal/mcp"
+	"github.com/stillpluto/swarx/internal/protocol"
 )
 
 func init() {

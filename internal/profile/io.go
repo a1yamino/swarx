@@ -10,7 +10,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/protocol"
 )
 
 // DefaultGlobalPath returns `~/.config/swarx/profiles.yaml` (honoring

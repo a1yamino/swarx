@@ -19,7 +19,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/protocol"
 )
 
 // Store wraps the SQLite database connection pool and enforces schema

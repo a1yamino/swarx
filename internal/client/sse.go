@@ -10,7 +10,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/protocol"
 )
 
 // SubscribeOptions configures an SSE subscription to GET /v1/events.

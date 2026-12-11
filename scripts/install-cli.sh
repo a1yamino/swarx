@@ -129,7 +129,7 @@ if exists "$cli_link"; then
   fi
 fi
 
-releases=https://github.com/a1yamino/swarx/releases
+releases=https://github.com/stillpluto/swarx/releases
 if [ "$#" -eq 1 ]; then
   tag=$1
 else

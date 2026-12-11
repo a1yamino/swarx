@@ -13,8 +13,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/a1yamino/swarx/internal/mcp"
-	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/mcp"
+	"github.com/stillpluto/swarx/internal/protocol"
 )
 
 var swarxContextEnvKeys = map[string]bool{

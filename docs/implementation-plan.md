@@ -7,7 +7,7 @@
 | 项目 | 本机现状 | 工程含义 |
 | --- | --- | --- |
 | Go 工具链 | `go1.27.3 darwin/arm64` | 单语言实现 `swarxd`、CLI、MCP Server 与 MyGo GUI；结合 `modernc.org/sqlite` 与 `mygo` 的 `purego` 运行时加载可全程 `CGO_ENABLED=0` |
-| Go Module | `github.com/a1yamino/swarx` | 依据当前 `gh auth status` 登录账号 `a1yamino` 确定，便于后续开源发布与 `go install` |
+| Go Module | `github.com/stillpluto/swarx` | 与 GitHub 仓库地址保持一致 |
 | Git | `git 2.56.0` | 原生支持按需 `git worktree`、独立分支提交与 commit SHA 锚定 |
 | Antigravity CLI | `/opt/homebrew/bin/agy` (`1.5.12`) | 内置官方合规 ACP Server：`agy acp --stdio`（支持 `--sandbox`、`--process-per-session`） |
 | Codex CLI + ACP | `/opt/homebrew/bin/codex` (`0.169.0`) + `/opt/homebrew/bin/codex-acp` (`@agentclientprotocol/codex-acp@2.8.0`) | 已全局安装 `codex-acp`，同时保留 `npx -y --package=@agentclientprotocol/codex-acp -- codex-acp` 自动回退 |
@@ -187,7 +187,7 @@ stateDiagram-v2
 
 ### Phase 1：基础骨架、持久化、配置与规则引擎
 
-- 初始化 Go module（`github.com/a1yamino/swarx`）、基础 CLI 框架与 `internal/protocol`。
+- 初始化 Go module（`github.com/stillpluto/swarx`）、基础 CLI 框架与 `internal/protocol`。
 - 实现 `internal/store`（SQLite WAL + 自动迁移 + 并发访问测试，含 `lead_approval_mode` 与 `allow_lead_merge` 字段）。
 - 实现 `internal/profile`：
   - 默认同配置合成逻辑 + 本机 CLI 候选扫描（`codex-acp` 优先 `PATH`、回退 `npx`）；
@@ -249,7 +249,7 @@ stateDiagram-v2
 
 ## 六、已确认的产品与工程决策
 
-1. **Go Module 路径**：采用 GitHub 路径 `github.com/a1yamino/swarx`（依据当前 `gh auth status` 登录账号 `a1yamino`）。
+1. **Go Module 路径**：采用 GitHub 路径 `github.com/stillpluto/swarx`。
 2. **`codex-acp` 安装与调用策略**：已全局安装 `@agentclientprotocol/codex-acp@2.8.0`；运行时优先查找 `PATH` 中的 `codex-acp`，未找到时自动回退 `npx -y --package=@agentclientprotocol/codex-acp -- codex-acp`。
 3. **开工顺序**：先完成 Phase 0 前置技术 Spike（补跑完 Spike 0.2 运行时实测）锁定接口假设后，再推进 Phase 1–4 实施。
 4. **纯 Skill 权限确认与持续同意开关**：允许用户显式授权前台负责人 LLM 代为同意权限请求（`swarm_approve`），并支持随时开启/关闭**“持续同意（always-allow）”模式**以保证任务流畅，所有审批动作均完整写入 `permission_requests` 审计日志。

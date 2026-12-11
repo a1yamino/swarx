@@ -7,11 +7,11 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/a1yamino/swarx/internal/buildinfo"
-	"github.com/a1yamino/swarx/internal/client"
-	"github.com/a1yamino/swarx/internal/daemon"
-	"github.com/a1yamino/swarx/internal/profile"
-	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/buildinfo"
+	"github.com/stillpluto/swarx/internal/client"
+	"github.com/stillpluto/swarx/internal/daemon"
+	"github.com/stillpluto/swarx/internal/profile"
+	"github.com/stillpluto/swarx/internal/protocol"
 )
 
 var doctorBuildID = buildinfo.Current

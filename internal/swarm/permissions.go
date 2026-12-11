@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/a1yamino/swarx/internal/policy"
-	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/policy"
+	"github.com/stillpluto/swarx/internal/protocol"
 )
 
 // EvaluateWorkerPermission runs the deterministic policy engine + task approval

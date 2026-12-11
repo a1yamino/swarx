@@ -22,15 +22,15 @@ import (
 
 	sdk "github.com/coder/acp-go-sdk"
 
-	"github.com/a1yamino/swarx/internal/acp"
-	"github.com/a1yamino/swarx/internal/client"
-	"github.com/a1yamino/swarx/internal/daemon"
-	"github.com/a1yamino/swarx/internal/mcp"
-	"github.com/a1yamino/swarx/internal/protocol"
-	"github.com/a1yamino/swarx/internal/swarm"
-	"github.com/a1yamino/swarx/internal/testutil"
-	"github.com/a1yamino/swarx/internal/worktree"
-	"github.com/a1yamino/swarx/tests/fakeacp"
+	"github.com/stillpluto/swarx/internal/acp"
+	"github.com/stillpluto/swarx/internal/client"
+	"github.com/stillpluto/swarx/internal/daemon"
+	"github.com/stillpluto/swarx/internal/mcp"
+	"github.com/stillpluto/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/swarm"
+	"github.com/stillpluto/swarx/internal/testutil"
+	"github.com/stillpluto/swarx/internal/worktree"
+	"github.com/stillpluto/swarx/tests/fakeacp"
 )
 
 // e2eWorkerHandler handles one scripted ACP worker turn using real MCP worker

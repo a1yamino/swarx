@@ -4,7 +4,7 @@ import (
 	"context"
 	"slices"
 
-	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/protocol"
 )
 
 func (c *Coordinator) listPendingClarifications(ctx context.Context, taskID string) ([]protocol.BoardPost, error) {

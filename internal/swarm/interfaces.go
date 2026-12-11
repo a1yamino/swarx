@@ -13,11 +13,11 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/a1yamino/swarx/internal/policy"
-	"github.com/a1yamino/swarx/internal/profile"
-	"github.com/a1yamino/swarx/internal/protocol"
-	"github.com/a1yamino/swarx/internal/store"
-	"github.com/a1yamino/swarx/internal/worktree"
+	"github.com/stillpluto/swarx/internal/policy"
+	"github.com/stillpluto/swarx/internal/profile"
+	"github.com/stillpluto/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/store"
+	"github.com/stillpluto/swarx/internal/worktree"
 )
 
 // MCPServerConfig describes a stdio MCP server injected into a worker session.

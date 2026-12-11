@@ -10,12 +10,12 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/a1yamino/swarx/internal/acp"
-	"github.com/a1yamino/swarx/internal/client"
-	"github.com/a1yamino/swarx/internal/policy"
-	"github.com/a1yamino/swarx/internal/protocol"
-	"github.com/a1yamino/swarx/internal/swarm"
-	"github.com/a1yamino/swarx/internal/worktree"
+	"github.com/stillpluto/swarx/internal/acp"
+	"github.com/stillpluto/swarx/internal/client"
+	"github.com/stillpluto/swarx/internal/policy"
+	"github.com/stillpluto/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/swarm"
+	"github.com/stillpluto/swarx/internal/worktree"
 )
 
 // --- ACP Runtime Adapter ---

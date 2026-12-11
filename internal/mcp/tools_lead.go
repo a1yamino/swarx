@@ -5,8 +5,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/a1yamino/swarx/internal/client"
-	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/client"
+	"github.com/stillpluto/swarx/internal/protocol"
 )
 
 func (s *Server) resolveMCPTaskID(taskID string) string {

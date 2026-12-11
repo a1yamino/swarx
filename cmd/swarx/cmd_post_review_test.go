@@ -6,9 +6,9 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/a1yamino/swarx/internal/client"
-	"github.com/a1yamino/swarx/internal/protocol"
-	"github.com/a1yamino/swarx/internal/testutil"
+	"github.com/stillpluto/swarx/internal/client"
+	"github.com/stillpluto/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/testutil"
 )
 
 func TestPostReviewCLIForwardsWorkerIdentityAndEvidence(t *testing.T) {

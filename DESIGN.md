@@ -66,7 +66,7 @@ CLI 与 MCP 服务共享任务记录与实时事件流（`GET /v1/events` SSE）
 
 - **工作区与持久化**：`swarxd` 使用纯 Go `modernc.org/sqlite`（WAL 模式，默认 `~/.local/state/swarx/state.db`）持久化 8 张核心表：工作区（`workspaces`）、任务（`tasks`）、成员会话与 worktree 决策（`workers`）、消息板与游标（`board_posts`、`member_cursors`）、权限审批（`permission_requests`）、待合入状态（`waiting_merges`）与模型目录缓存（`model_catalogs`）。完整代码与 Diff 保留在对应工作目录并从 Git/文件系统实时读取，送验记录另存对应版本锚点与差异摘录。
 - **常驻运行与事件流**：退出外部客户端后，`swarxd` 继续推进后台在途任务，并提供 `GET /v1/events` SSE 实时事件流供外部观察器订阅。守护进程重启时，原先正在启动、运行或等待权限的后台成员会标记为已停止。
-- **纯 Go 单栈**（Go Module：`github.com/a1yamino/swarx`，全量支持 `CGO_ENABLED=0`）：
+- **纯 Go 单栈**（Go Module：`github.com/stillpluto/swarx`，全量支持 `CGO_ENABLED=0`）：
   - `swarxd`：由 `swarx daemon` 启动的本地守护进程，负责 ACP 客户端（`agy acp` 和 `codex-acp`，后者缺失时回退至 `npx -y --package=@agentclientprotocol/codex-acp -- codex-acp`）、Pi 原生 RPC 驱动、消息板与工单调度、按需 worktree 管理、确定性规则引擎、SSE 事件流与 SQLite 存储。
   - `swarx`：薄 CLI 与内置 MCP Server（Lead / Worker 双模式），供用户命令行运维、后台成员工具调用及外部 Agent 客户端通过 Skill 调用。
 

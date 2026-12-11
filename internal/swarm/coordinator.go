@@ -14,9 +14,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/a1yamino/swarx/internal/profile"
-	"github.com/a1yamino/swarx/internal/protocol"
-	"github.com/a1yamino/swarx/internal/store"
+	"github.com/stillpluto/swarx/internal/profile"
+	"github.com/stillpluto/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/store"
 )
 
 const (

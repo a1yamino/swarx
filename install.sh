@@ -31,7 +31,7 @@ fi
 if [ -z "$BUILD_ID" ]; then
   BUILD_ID=$(date -u +%Y%m%d%H%M%S)
 fi
-LDFLAGS="-X github.com/a1yamino/swarx/internal/buildinfo.BuildID=$BUILD_ID"
+LDFLAGS="-X github.com/stillpluto/swarx/internal/buildinfo.BuildID=$BUILD_ID"
 
 echo "正在构建并安装 Swarx…"
 (cd "$ROOT" && CGO_ENABLED=0 go install -ldflags "$LDFLAGS" ./cmd/swarx)

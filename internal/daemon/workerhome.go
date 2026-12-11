@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/a1yamino/swarx/internal/codexsession"
-	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/codexsession"
+	"github.com/stillpluto/swarx/internal/protocol"
 )
 
 func (a *acpRuntimeAdapter) workerEnv(agent, resumeID string, base map[string]string) (map[string]string, error) {

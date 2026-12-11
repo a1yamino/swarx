@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/a1yamino/swarx/internal/client"
-	"github.com/a1yamino/swarx/internal/mcp"
-	"github.com/a1yamino/swarx/internal/protocol"
-	"github.com/a1yamino/swarx/internal/testutil"
+	"github.com/stillpluto/swarx/internal/client"
+	"github.com/stillpluto/swarx/internal/mcp"
+	"github.com/stillpluto/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/testutil"
 )
 
 func TestCLILazyStartsRealDaemonE2E(t *testing.T) {

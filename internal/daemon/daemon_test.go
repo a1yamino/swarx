@@ -15,13 +15,13 @@ import (
 
 	sdk "github.com/coder/acp-go-sdk"
 
-	"github.com/a1yamino/swarx/internal/acp"
-	"github.com/a1yamino/swarx/internal/client"
-	"github.com/a1yamino/swarx/internal/profile"
-	"github.com/a1yamino/swarx/internal/protocol"
-	"github.com/a1yamino/swarx/internal/swarm"
-	"github.com/a1yamino/swarx/internal/testutil"
-	"github.com/a1yamino/swarx/tests/fakeacp"
+	"github.com/stillpluto/swarx/internal/acp"
+	"github.com/stillpluto/swarx/internal/client"
+	"github.com/stillpluto/swarx/internal/profile"
+	"github.com/stillpluto/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/swarm"
+	"github.com/stillpluto/swarx/internal/testutil"
+	"github.com/stillpluto/swarx/tests/fakeacp"
 )
 
 func TestDaemonLockPIDStaleSocketAndGracefulShutdown(t *testing.T) {

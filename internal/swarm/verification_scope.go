@@ -6,7 +6,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/protocol"
 )
 
 // Paths are literal inputs, including files the worker may create later.

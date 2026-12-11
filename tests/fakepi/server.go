@@ -10,7 +10,7 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/a1yamino/swarx/internal/acp"
+	"github.com/stillpluto/swarx/internal/acp"
 )
 
 type Model struct {

@@ -12,8 +12,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/a1yamino/swarx/internal/client"
-	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/client"
+	"github.com/stillpluto/swarx/internal/protocol"
 )
 
 // Mode selects which isolated tool surface the MCP server exposes.

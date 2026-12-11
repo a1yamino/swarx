@@ -52,7 +52,7 @@ toolchain=$(awk '
 [[ -n $toolchain ]] || fail "go.mod does not declare a Go version"
 export GOTOOLCHAIN="$toolchain" GOWORK=off GOENV=off GOFLAGS=
 export CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" GOAMD64=v1 GOARM64=v8.0
-ldflags="-s -w -X main.Version=$version -X github.com/a1yamino/swarx/internal/buildinfo.BuildID=$build_id"
+ldflags="-s -w -X main.Version=$version -X github.com/stillpluto/swarx/internal/buildinfo.BuildID=$build_id"
 
 mkdir -p -- "$output"
 [[ ! -d "$output/$tar_name" ]] || fail "archive path is a directory: $output/$tar_name"

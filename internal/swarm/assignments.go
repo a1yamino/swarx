@@ -6,7 +6,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/protocol"
 )
 
 func (c *Coordinator) appendAssignment(ctx context.Context, task protocol.Task, post protocol.BoardPost, assignmentType protocol.AssignmentType) (protocol.BoardPost, error) {

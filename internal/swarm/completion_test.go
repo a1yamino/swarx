@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/a1yamino/swarx/internal/protocol"
-	"github.com/a1yamino/swarx/internal/testutil"
+	"github.com/stillpluto/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/testutil"
 )
 
 func TestCompleteTaskWaitsForInFlightVerification(t *testing.T) {

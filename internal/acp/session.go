@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/protocol"
 )
 
 // sessionState is the transport and permission lifecycle shared by both wire protocols.

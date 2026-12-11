@@ -1,52 +1,96 @@
 # Swarx
 
-Swarx 让多个编码智能体在本机协作。你可以从惯用的客户端（Codex、Antigravity CLI、Claude Code 等）通过 Skill、MCP 或 CLI 派工、验收和收回结果；所有入口共用同一个按需启动的本地守护进程 `swarxd`。
+[简体中文](README.zh-CN.md)
 
-## 安装或更新 CLI
+**Give your coding agent a teammate from another provider.** From Antigravity CLI, Codex, or Claude Code, ask one agent to make a change and another to verify it. If the verifier reports a failure, Swarx sends the evidence back to the original author for another pass.
 
-预编译包适用于 macOS 和使用 glibc 的 Linux，均提供 x86-64 和 ARM64 两种架构。发布稳定版后，下面的命令会自动选择本机架构、校验安装包，并在替换旧版前验证新版 CLI。安装使用当前用户的目录，无需 Go、Git 或管理员权限。
+Here’s an example request in Antigravity CLI.
+
+> /swarx Ask Codex to fix the CSV export bug. Assign a separate Antigravity worker to test names containing commas and quotes. Send any failing case back to Codex, then retest the fix. Leave the merge to me.
+
+Swarx starts a local daemon on demand to coordinate the team. The agents share a task board with assignments, test results, and the revision each reviewer checked. You can follow the work from your original conversation or the CLI. Each agent still uses its own provider account, permissions, and quota.
+
+## Quick start
+
+Try a read-only review first. This example uses **Antigravity CLI** as the lead and **Codex** as a background worker. Install and sign in to both clients. The Codex worker needs `codex-acp` on your path or `npx` to launch `@agentclientprotocol/codex-acp`.
+
+### 1. Install the CLI
+
+The installer selects the latest stable CLI for macOS or Linux (glibc) on x86-64 or ARM64. It checks the archive’s SHA-256 digest and installs to your home directory. The CLI works without the desktop app.
 
 ```sh
-swarx_installer=$(mktemp) &&
-  curl -fsSL https://github.com/a1yamino/swarx/releases/latest/download/install-cli.sh -o "$swarx_installer" &&
-  sh "$swarx_installer" &&
-  rm -f "$swarx_installer"
+installer=$(mktemp) &&
+  curl -fsSL https://raw.githubusercontent.com/stillpluto/swarx/main/scripts/install-cli.sh -o "$installer" &&
+  sh "$installer" &&
+  rm -f "$installer"
 ```
 
-命令入口是 `~/.local/bin/swarx`。如果终端尚未找到它，执行 `export PATH="$HOME/.local/bin:$PATH"`。用 `swarx version` 查看版本，用 `swarx doctor --json` 查看运行状态。从源码版切换时，可用 `command -v swarx` 核对终端选中的路径。若客户端仍配置了旧版的路径，`setup` 会指出冲突并保留原配置。
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+swarx version
+swarx setup agy
+```
 
-更新 CLI 时重跑安装命令。需要固定版本时，从该版本的发布页下载 `install-cli.sh`，执行 `sh install-cli.sh vX.Y.Z`，把参数换成实际标签。若诊断出现 `daemon_stale: true`，请在在途协作任务结束后重启 `swarxd`。
+### 2. Ask for a second opinion
 
-## 接入智能体
+Start a new Antigravity CLI session in a Git repository with an uncommitted change. Pick a change you can share with both providers.
 
-先安装并登录要使用的客户端，再执行对应命令按需接入：
+> /swarx Ask Codex to review my uncommitted changes without editing files. Check each finding against the code yourself. Report only reproducible issues with file paths and line numbers, or tell me what you checked if none were found.
 
-| 客户端 | 接入命令 | 在客户端中发起任务 |
+The lead should return the review in the same conversation. To see the handoff, run `swarx status` in another terminal, then use the task ID in `swarx board --task <id>`. Check who reviewed the change and what evidence they posted.
+
+## Start from another client
+
+Run setup for the client where you **start** a task. Reopen the client after setup. You can skip setup for clients used only as background workers.
+
+| Start in | Run once | Example prompt |
 | --- | --- | --- |
-| Codex | `swarx setup codex` | `$swarx 帮我拆分这个任务` |
-| Antigravity CLI | `swarx setup agy` | `/swarx 帮我拆分这个任务` |
-| Claude Code | `swarx setup claude` | `/swarx 帮我拆分这个任务` |
+| Antigravity CLI | `swarx setup agy` | `/swarx Ask Codex to review my diff.` |
+| Codex | `swarx setup codex` | `$swarx Ask Antigravity to reproduce the failing test.` |
+| Claude Code | `swarx setup claude` | `/swarx Ask Codex to trace this error to its source.` |
 
-## 从源码安装
+Setup links the Swarx skill. Codex setup also registers a global MCP server. In v0.1.0, Codex and Claude Code setup additionally install a session hook by default. Run `swarx setup --help` for version-specific options.
 
-安装仓库指定版本的 Go，然后在终端执行以下命令。源码安装会将技能链接到当前仓库，请保留克隆目录。[Go 版本](go.mod)
+Background workers use separate drivers. Antigravity uses `agy acp`. Codex uses `codex-acp`. Other drivers require explicit configuration and authorization. Run `swarx doctor --json` to check the installation and `swarx models` in your project to see available choices.
+
+## What happens when a fix fails review?
+
+The [CSV export test](tests/e2e/csv_export_e2e_test.go) exercises this sequence with scripted agent turns, a real Git repository, and real tests.
+
+1. **Submit.** The author fixes a blank line in exports with no orders, then submits the commit, sample file, and test command.
+2. **Verify.** The verifier runs the tests on that revision. Names with special characters still break the export. The failing case goes back to the original author’s session.
+3. **Retest.** The author switches to a CSV writer and submits a new commit. The verifier checks the new revision.
+4. **Merge.** For an isolated branch with a verifier, Swarx checks the verified commit before a lead-driven merge. Missing authorization, a moved branch, or uncommitted changes in the target worktree pause the merge.
+
+The task board is shared. Addressing a message to a worker controls who wakes up. Other members can still read the message.
+
+## Install from source or update
+
+For the current development version, install the Go version in [go.mod](go.mod), then run the installer from the checkout.
 
 ```sh
-git clone https://github.com/a1yamino/swarx.git
+git clone https://github.com/stillpluto/swarx.git
 cd swarx
 ./install.sh
 ```
 
-## 发布版本
+Keep the checkout because the source install links to its skill files. To update, rerun the installer. To pin a [release](https://github.com/stillpluto/swarx/releases), change `sh "$installer"` in the install command to `sh "$installer" v0.1.0` or use another stable tag. Use `command -v swarx` to check which binary is active. If Codex setup reports a conflicting MCP registration, inspect it with `codex mcp get swarx`. Setup leaves the existing entry intact. If `swarx doctor --json` reports `daemon_stale: true`, let active tasks finish before restarting `swarxd`.
 
-维护者可以在 GitHub 的 **Actions → Release → Run workflow** 中输入计划发布的版本（如 `v1.2.3`）做预演。四个标准运行器分别构建，并从压缩包里启动 CLI、接入技能、运行守护进程并完成一次真实任务冒烟。预演产物保留一天。
+<details>
+<summary>Maintainers · Package and verify a release</summary>
 
-确定发布时，把形如 `vX.Y.Z` 的 Git 标签推送到 GitHub。四个平台的验收全部通过后，工作流才会发布安装包、安装脚本、SHA-256 清单和版本说明。普通分支推送不触发打包。[发布工作流](.github/workflows/release.yml)
+Use **Actions → Release → Run workflow** with a version such as `v1.2.3` for a dry run. The [release workflow](.github/workflows/release.yml) builds on four runners and checks the packaged CLI, skill setup, and a task lifecycle against the daemon. Dry-run artifacts expire after one day. Pushing a `vX.Y.Z` tag publishes the archives, installer, checksums, and release notes after all four checks pass.
 
-在本机复现单个平台的打包和验收，可运行以下命令。将最后的 `darwin-arm64` 换成当前平台对应的 `darwin-amd64`、`linux-amd64` 或 `linux-arm64`。
+On Apple silicon, run these commands to reproduce the checks locally.
 
 ```sh
 release_dir=$(mktemp -d)
 scripts/package-release.sh v0.0.0 "$release_dir"
 scripts/verify-release.sh v0.0.0 "$release_dir" darwin-arm64
 ```
+
+</details>
+
+## Further reading (in Chinese)
+
+[Architecture](DESIGN.md) · [Permissions and approvals](docs/policy.md) · [Agent operations](skills/swarx/references/operations.md) · [Collaboration experiments and open questions](docs/agent-communication.md)

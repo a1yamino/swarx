@@ -17,8 +17,8 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/a1yamino/swarx/internal/client"
-	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/client"
+	"github.com/stillpluto/swarx/internal/protocol"
 )
 
 // Version is the CLI/MCP build version string (overridable via -ldflags).

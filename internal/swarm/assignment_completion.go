@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/a1yamino/swarx/internal/protocol"
+	"github.com/stillpluto/swarx/internal/protocol"
 )
 
 // Derive outstanding work from the same append-only history used by completion.

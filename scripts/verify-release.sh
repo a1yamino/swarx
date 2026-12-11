@@ -39,7 +39,7 @@ printf 'Unrelated workspace skill\n' > skills/swarx/SKILL.md
 socket="$scratch/daemon.sock"
 clean=(env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin SWARX_SOCKET="$socket")
 
-# Before publication, serve the two pinned release URLs from local build outputs.
+# Simulate GitHub’s latest release redirect and serve the unpublished archives locally.
 # Installation, digest checks, filesystem updates and CLI execution are all real.
 asset="swarx-$target.tar.gz"
 ln -s "$output/$asset" "$scratch/downloads/$asset"
@@ -56,20 +56,22 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 case "$url" in
-  "$RELEASE_BASE/SHA256SUMS"|"$RELEASE_BASE/$ASSET") cp "$DOWNLOADS/${url##*/}" "$destination" ;;
+  "$RELEASES/latest") printf '%s/tag/%s' "$RELEASES" "$RELEASE_TAG" ;;
+  "$RELEASES/download/$RELEASE_TAG/SHA256SUMS"|"$RELEASES/download/$RELEASE_TAG/$ASSET")
+    cp "$DOWNLOADS/${url##*/}" "$destination" ;;
   *) echo "Unexpected release URL: $url" >&2; exit 1 ;;
 esac
 SH
 chmod +x "$scratch/tools/curl"
 install_cli() {
   "${clean[@]}" HOME="$scratch/cli-home" PATH="$scratch/tools:/usr/bin:/bin:/usr/sbin:/sbin" \
-    RELEASE_BASE="https://github.com/a1yamino/swarx/releases/download/$tag" \
-    DOWNLOADS="$scratch/downloads" ASSET="$asset" sh "$repo/scripts/install-cli.sh" "$tag"
+    RELEASES="https://github.com/stillpluto/swarx/releases" RELEASE_TAG="$tag" \
+    DOWNLOADS="$scratch/downloads" ASSET="$asset" sh "$repo/scripts/install-cli.sh" "$@"
 }
 install_cli
 # An invalid digest on update must leave the working installation usable.
 printf '%064d  %s\n' 0 "$asset" > "$scratch/downloads/SHA256SUMS"
-if install_cli > "$scratch/bad-update.log" 2>&1; then
+if install_cli "$tag" > "$scratch/bad-update.log" 2>&1; then
   echo "Installer accepted a mismatched SHA-256" >&2
   exit 1
 fi
