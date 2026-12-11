@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Smoke-test the extracted artifacts from outside the checkout.
+# Smoke-test the extracted release archive from outside the checkout.
 set -euo pipefail
 
 if [[ $# -ne 3 ]]; then
@@ -20,12 +20,7 @@ fi
 scratch=$(mktemp -d /tmp/swarx-verify.XXXXXXXX)
 scratch=$(cd "$scratch" && pwd -P)
 daemon_pid=
-holder_pid=
 cleanup() {
-  if [[ -n $holder_pid && -S $socket ]] &&
-     [[ $(curl -fsS --max-time 1 --unix-socket "$socket" http://localhost/v1/health 2>/dev/null | jq -r '.pty_holder_pid // 0') == "$holder_pid" ]]; then
-    kill "$holder_pid" 2>/dev/null || true
-  fi
   if [[ -n $daemon_pid ]]; then
     kill "$daemon_pid" 2>/dev/null || true
     wait "$daemon_pid" 2>/dev/null || true
@@ -38,7 +33,7 @@ cleanup() {
 trap 'cleanup "$?"' EXIT
 trap 'exit 1' INT TERM
 
-mkdir -p "$scratch/work/skills/swarx" "$scratch/cli-home" "$scratch/app-home" "$scratch/downloads" "$scratch/tools"
+mkdir -p "$scratch/work/skills/swarx" "$scratch/cli-home" "$scratch/downloads" "$scratch/tools"
 cd "$scratch/work"
 printf 'Unrelated workspace skill\n' > skills/swarx/SKILL.md
 socket="$scratch/daemon.sock"
@@ -94,6 +89,7 @@ verify_cli() {
 cli="$scratch/cli-home/.local/bin/swarx"
 resources="$scratch/cli-home/.local/share/swarx/cli"
 verify_cli "$cli" "$resources" "$scratch/cli-home"
+
 "${clean[@]}" HOME="$scratch/cli-home" "$cli" daemon >"$scratch/daemon.log" 2>&1 &
 daemon_pid=$!
 for ((attempt = 0; attempt < 100; attempt++)); do
@@ -103,32 +99,12 @@ for ((attempt = 0; attempt < 100; attempt++)); do
 done
 "${clean[@]}" HOME="$scratch/cli-home" "$cli" doctor --json |
   jq -e --arg id "$revision" '.ok and .data.daemon_running and .data.daemon_health.build_id == $id' >/dev/null
-request=$(jq -nc --arg wd "$PWD" '{workspace_path:$wd, cwd:$wd, command:"/bin/sh", args:["-c", "echo swarx > shell-result"]}')
-curl -fsS --unix-socket "$socket" -H 'Content-Type: application/json' \
-  -d "$request" http://localhost/v1/pty/sessions | jq -e --arg wd "$PWD" '.session.cwd == $wd and (.session.id | length > 0)' >/dev/null
-for ((attempt = 0; attempt < 50; attempt++)); do
-  [[ -s shell-result ]] && break
-  sleep 0.1
-done
-[[ $(cat shell-result) == swarx ]]
-holder_pid=$(curl -fsS --unix-socket "$socket" http://localhost/v1/health |
-  jq -er 'select(.terminal_retention_supported) | .pty_holder_pid | select(. > 0)')
-case "$target" in
-  darwin-*) /usr/sbin/lsof -Fn -p "$holder_pid" | grep -Fx "n$resources/libghostty-vt.dylib" >/dev/null ;;
-  linux-*) grep -F " $resources/libghostty-vt.so" "/proc/$holder_pid/maps" >/dev/null ;;
-esac
 
-if [[ $target == darwin-* ]]; then
-  ditto -x -k "$output/Swarx-macos-${target#darwin-}.zip" "$scratch"
-  app="$scratch/Swarx.app/Contents"
-  codesign --verify --deep --strict "$scratch/Swarx.app"
-  for plist in "$app/Info.plist" "$app/Helpers/Swarx Tray.app/Contents/Info.plist"; do
-    [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist") == "$version" ]]
-  done
-  verify_cli "$app/MacOS/swarx" "$app/Resources" "$scratch/app-home"
-  "${clean[@]}" HOME="$scratch/app-home" "$app/MacOS/swarx-gui" --verify-startup > "$scratch/startup"
-  grep -Fx "libghostty-vt loaded: $app/Resources/libghostty-vt.dylib" "$scratch/startup"
-  grep -Fx "ApplicationVersion: $version" "$scratch/startup"
-  grep -Fx 'NotificationsSupported: true' "$scratch/startup"
-fi
+# Exercise a real task lifecycle against the packaged daemon.
+lead=("${clean[@]}" HOME="$scratch/cli-home" SWARX_LEAD_SOURCE="verify:smoke" "$cli" --json)
+task_id=$("${lead[@]}" create-task --workspace "$PWD" --lead-agent agy --title "Release smoke" --goal "Verify packaged runtime" |
+  jq -er 'select(.ok) | .data.task.id')
+"${lead[@]}" status --task "$task_id" | jq -e --arg id "$task_id" '.ok and .data.task.id == $id and .data.task.status == "active"' >/dev/null
+"${lead[@]}" complete --task "$task_id" --summary "Smoke verified" | jq -e '.ok and .data.status == "completed"' >/dev/null
+
 printf 'Verified %s %s (%s)\n' "$target" "$version" "$revision"

@@ -4,36 +4,16 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
-	"runtime"
 	"strings"
 
 	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/daemon"
 	"github.com/a1yamino/swarx/internal/mcp"
 	"github.com/a1yamino/swarx/internal/protocol"
-	"github.com/a1yamino/swarx/internal/ptyhost"
 )
 
 func init() {
 	DefaultDaemonRunner = func(ctx context.Context, cfg DaemonConfig) error {
-		// Prefer the matching library from this release. Source installs can
-		// share the workbench library even when the CLI lives in GOBIN.
-		if runtime.GOOS == "darwin" && os.Getenv("MYGO_GHOSTTY_VT") == "" {
-			resources, inApp := executableResourceDir()
-			library := ""
-			if resources != "" {
-				library = filepath.Join(resources, "libghostty-vt.dylib")
-			}
-			if !inApp && !fileExists(library) {
-				library = filepath.Join(macOSAppBundlePath, "Contents", "Resources", "libghostty-vt.dylib")
-			}
-			if info, err := os.Stat(library); err == nil && info.Mode().IsRegular() {
-				if err := os.Setenv("MYGO_GHOSTTY_VT", library); err != nil {
-					return err
-				}
-			}
-		}
 		return daemon.Run(ctx, daemon.Config{
 			SocketPath: cfg.SocketPath,
 			DBPath:     cfg.DBPath,
@@ -42,17 +22,6 @@ func init() {
 			Version:    Version,
 		})
 	}
-}
-
-// cmdPTYHolder is the detached child entry point used by the daemon.
-func (a *invocation) cmdPTYHolder(ctx context.Context, args []string) int {
-	if len(args) != 1 || args[0] == "" {
-		return a.failArg("PTY holder requires its socket path")
-	}
-	if err := ptyhost.ServeHolder(ctx, args[0]); err != nil {
-		return a.fail(err)
-	}
-	return 0
 }
 
 func (a *invocation) cmdDaemon(ctx context.Context, args []string) int {
@@ -134,10 +103,6 @@ func (a *invocation) cmdMCP(ctx context.Context, args []string) int {
 		}
 	})
 
-	managedSession := a.managedSessionCandidate(globalOpts{})
-	if managedSession != nil && isAGYProvider(leadAgent) {
-		managedSession.HasAGYContext = true
-	}
 	srv, err := mcp.NewServer(cli, mcp.Config{
 		Mode:                 mode,
 		TaskID:               taskID,
@@ -145,8 +110,6 @@ func (a *invocation) cmdMCP(ctx context.Context, args []string) int {
 		WorkerToken:          token,
 		DefaultWorkspacePath: workspace,
 		DefaultLeadAgent:     leadAgent,
-		ManagedSession:       managedSession,
-		ManagedSocketPath:    os.Getenv(client.EnvSocketPath),
 		ServerVersion:        Version,
 		Stderr:               a.Stderr,
 	})

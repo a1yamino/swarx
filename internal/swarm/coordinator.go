@@ -54,9 +54,6 @@ type Coordinator struct {
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 
-	conversationMu   sync.Mutex
-	conversationWork map[string]int
-
 	mu                  sync.Mutex
 	closed              bool
 	runners             map[string]*workerRunner                         // workerID -> active runner
@@ -108,7 +105,6 @@ func New(cfg Config) (*Coordinator, error) {
 		waitWindow:          waitTimeout,
 		baseCtx:             baseCtx,
 		baseCancel:          baseCancel,
-		conversationWork:    make(map[string]int),
 		runners:             make(map[string]*workerRunner),
 		reviving:            make(map[string]bool),
 		workerTokens:        make(map[string]string),
@@ -684,10 +680,6 @@ func (c *Coordinator) GetTaskSnapshot(ctx context.Context, taskID string) (proto
 	if err != nil {
 		return protocol.TaskSnapshot{}, err
 	}
-	sessionBinding, err := c.store.GetTaskSessionBinding(ctx, taskID)
-	if err != nil {
-		return protocol.TaskSnapshot{}, err
-	}
 	workers, err := c.store.ListWorkers(ctx, taskID)
 	if err != nil {
 		return protocol.TaskSnapshot{}, err
@@ -820,7 +812,6 @@ func (c *Coordinator) GetTaskSnapshot(ctx context.Context, taskID string) (proto
 	return protocol.TaskSnapshot{
 		Task:               task,
 		Workspace:          ws,
-		SessionBinding:     sessionBinding,
 		Workers:            workers,
 		MemberCursors:      cursors,
 		WorkerStates:       workerStates,
@@ -830,55 +821,6 @@ func (c *Coordinator) GetTaskSnapshot(ctx context.Context, taskID string) (proto
 		LatestBoardSeq:     latestSeq,
 		UnreadLeadCount:    unreadLeadCount,
 	}, nil
-}
-
-func (c *Coordinator) RecordManagedBinding(ctx context.Context, binding protocol.SessionBinding) (bool, error) {
-	stored, err := c.store.RecordManagedBinding(ctx, binding)
-	if err != nil || !stored {
-		return stored, err
-	}
-	_, err = c.publishTaskUpdated(ctx, binding.TaskID)
-	return true, err
-}
-
-// BindTaskSession records or replaces the latest external interactive CLI
-// session bound to a task and broadcasts a task_updated event.
-func (c *Coordinator) BindTaskSession(ctx context.Context, taskID string, req protocol.BindSessionRequest) (protocol.BindSessionResponse, error) {
-	task, err := c.store.GetTask(ctx, taskID)
-	if err != nil {
-		return protocol.BindSessionResponse{}, err
-	}
-	provider := strings.TrimSpace(req.Provider)
-	if provider == "" {
-		return protocol.BindSessionResponse{}, protocol.NewError(protocol.ErrInvalidArgument, "provider is required")
-	}
-	binding, err := c.store.UpsertTaskSessionBinding(ctx, protocol.SessionBinding{
-		TaskID:            task.ID,
-		PTYSessionID:      req.PTYSessionID,
-		Provider:          provider,
-		ExternalSessionID: req.ExternalSessionID,
-		Cwd:               req.Cwd,
-		ResumeArgv:        req.ResumeArgv,
-	})
-	if err != nil {
-		return protocol.BindSessionResponse{}, err
-	}
-	c.events.PublishStream(protocol.StreamTaskUpdated, task.ID, task)
-	return protocol.BindSessionResponse{Binding: binding}, nil
-}
-
-// ClearTaskSessionBinding removes any stored external CLI session binding for
-// a task and broadcasts a task_updated event.
-func (c *Coordinator) ClearTaskSessionBinding(ctx context.Context, taskID string) error {
-	task, err := c.store.GetTask(ctx, taskID)
-	if err != nil {
-		return err
-	}
-	if err := c.store.DeleteTaskSessionBinding(ctx, task.ID); err != nil {
-		return err
-	}
-	c.events.PublishStream(protocol.StreamTaskUpdated, task.ID, task)
-	return nil
 }
 
 // RenameTask updates a task's display title and broadcasts a task_updated event.
@@ -1077,7 +1019,6 @@ func (c *Coordinator) ListTasks(ctx context.Context, workspaceID, workspacePath 
 }
 
 func (c *Coordinator) CancelTask(ctx context.Context, taskID string, req protocol.CancelTaskRequest) (protocol.Task, error) {
-	defer c.trackConversationWork(taskID)()
 	task, err := c.store.GetTask(ctx, taskID)
 	if err != nil {
 		return protocol.Task{}, err
@@ -1355,7 +1296,6 @@ func (c *Coordinator) SetLeadMergeAuthorization(ctx context.Context, taskID stri
 }
 
 func (c *Coordinator) MergeWorker(ctx context.Context, taskID string, req protocol.MergeRequest) (protocol.MergeResponse, error) {
-	defer c.trackConversationWork(taskID)()
 	task, ws, err := c.loadTaskWorkspace(ctx, taskID)
 	if err != nil {
 		return protocol.MergeResponse{}, err

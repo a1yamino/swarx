@@ -66,7 +66,6 @@ arch=$(uname -m)
 case "$os" in
   Darwin)
     goos=darwin
-    vt_lib=libghostty-vt.dylib
     # Rosetta shells report x86_64 even when the hardware supports arm64.
     if [ "$arch" = x86_64 ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null || :)" = 1 ]; then
       arch=arm64
@@ -74,7 +73,6 @@ case "$os" in
     ;;
   Linux)
     goos=linux
-    vt_lib=libghostty-vt.so
     ;;
   *) fail "此脚本支持 macOS 和 Linux，当前系统为 ${os}。" ;;
 esac
@@ -173,11 +171,10 @@ mkdir "$payload" || fail "无法准备解包目录 ${payload}，请检查权限�
 tar -xzf "$stage/$asset" -C "$payload" ||
   fail "无法解包 ${asset}，请检查发布文件和可用空间。"
 if [ -L "$payload/swarx" ] || [ ! -f "$payload/swarx" ] || [ ! -x "$payload/swarx" ] ||
-  [ -L "$payload/$vt_lib" ] || [ ! -f "$payload/$vt_lib" ] ||
   [ -L "$payload/skills" ] || [ -L "$payload/skills/swarx" ] ||
   [ -L "$payload/skills/swarx/SKILL.md" ] || [ ! -f "$payload/skills/swarx/SKILL.md" ] ||
   exists "$payload/.swarx-release-cli"; then
-  fail "$tag 的 $asset 包结构有误，请检查发布文件中的可执行文件、$vt_lib 和 skills/swarx/SKILL.md。"
+  fail "$tag 的 $asset 包结构有误，请检查发布文件中的可执行文件和 skills/swarx/SKILL.md。"
 fi
 if ! staged_version=$("$payload/swarx" version); then
   if [ "$goos" = linux ]; then

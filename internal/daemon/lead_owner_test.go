@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -14,7 +13,7 @@ import (
 func TestLeadHandoffFencesDispatchAndSurvivesRestart(t *testing.T) {
 	ctx := t.Context()
 	h := newHarness(t, nil)
-	a, b := h.leadClient("external:first"), h.leadClient("pty:second")
+	a, b := h.leadClient("external:first"), h.leadClient("external:second")
 	task, err := a.CreateTask(ctx, protocol.CreateTaskRequest{WorkspacePath: h.repo, Title: "Handoff", Goal: "Deliver once", LeadAgent: "agy"})
 	if err != nil || task.Task.LeadOwner != "external:first" {
 		t.Fatalf("create: %+v %v", task, err)
@@ -34,12 +33,6 @@ func TestLeadHandoffFencesDispatchAndSurvivesRestart(t *testing.T) {
 	}
 
 	expected := task.Task.LeadOwner
-	if _, err := h.lead.CreatePTYSession(ctx, protocol.CreatePTYRequest{TaskID: id, WorkspacePath: h.repo, Command: filepath.Join(h.repo, "missing-command"), ExpectedLeadOwner: &expected}); err == nil {
-		t.Fatal("missing executable launched")
-	}
-	_, err = a.PostMessage(ctx, id, post)
-	testutil.NoError(t, err, "old lead lost after failed launch")
-
 	_, err = b.Takeover(ctx, id, expected)
 	testutil.NoError(t, err)
 	if _, err := a.Takeover(ctx, id, expected); !protocol.IsCode(err, protocol.ErrConflict) {

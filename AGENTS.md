@@ -1,6 +1,6 @@
 # Swarx development and delivery guidelines
 
-Swarx uses Go for its local multi-agent runtime and native desktop workbench. See the [design](DESIGN.md), [implementation plan](docs/implementation-plan.md), and [guide to how Swarm works](docs/google-swarm.md) for the architecture and implementation baseline.
+Swarx uses Go for its local multi-agent runtime (single-binary CLI, MCP server, and `swarxd` local daemon). See the [design](DESIGN.md), [implementation plan](docs/implementation-plan.md), and [guide to how Swarm works](docs/google-swarm.md) for the architecture and implementation baseline.
 
 ## Agent lint
 
@@ -22,11 +22,10 @@ Keep `main` linear, including changes from agent worktrees. Every commit after t
 
 ## Local delivery during development
 
-After executable changes to the CLI, daemon, MCP server, or desktop app pass final validation, the agent responsible for final delivery installs the standalone binaries and desktop app once from that same worktree. Users must be able to run the installed tools directly without `go run` or temporary development scripts.
+After executable changes to the CLI, daemon, or MCP server pass final validation, the agent responsible for final delivery installs the standalone `swarx` binary once from that same worktree. Users must be able to run the installed tool directly without `go run` or temporary development scripts.
 
-1. Build and install both binaries with `CGO_ENABLED=0`. The installation directory is `$(go env GOBIN)`, or `$(go env GOPATH)/bin` when `GOBIN` is empty. Keep it on `PATH`. On this machine it is `/Users/pluto/go/bin`.
-2. Install the self-contained desktop app at `/Applications/Swarx.app`. Generate the bundle in a temporary staging directory with `swarx-gui --bundle-app`. Include the full, matching-architecture CLI at `Contents/MacOS/swarx` so the app can start `swarxd` on demand when opened from Finder.
-3. Include `Contents/Resources/libghostty-vt.dylib` and an `Info.plist` under `Contents` with a `CFBundleIdentifier` for native macOS notifications. Apply a deep ad-hoc signature before replacing the installed app. Keep built binaries and app bundles outside the repository.
+1. Build and install `swarx` with `CGO_ENABLED=0`. The installation directory is `$(go env GOBIN)`, or `$(go env GOPATH)/bin` when `GOBIN` is empty. Keep it on `PATH`. On this machine it is `/Users/pluto/go/bin`.
+2. Keep built binaries outside the repository.
 
 ### Install and verify
 
@@ -34,14 +33,12 @@ After executable changes to the CLI, daemon, MCP server, or desktop app pass fin
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 ./install.sh
-# Client integrations (skills, MCP, hooks) are configured on demand via `swarx setup <codex|agy|claude>`.
+# Client integrations (skills, MCP) are configured on demand via `swarx setup <codex|agy|claude>`.
 
-# Verify the installed binaries, startup, and signature.
-which swarx swarx-gui
+# Verify the installed binary and daemon diagnostics.
+which swarx
+swarx version
 swarx doctor --json
-/Applications/Swarx.app/Contents/MacOS/swarx doctor --json
-/Applications/Swarx.app/Contents/MacOS/swarx-gui --verify-startup
-codesign --verify --deep --strict /Applications/Swarx.app
 ```
 
 ## Build and test commands
@@ -59,9 +56,8 @@ go test -count=1 -race ./...
 
 ## Architecture and safety requirements
 
-- **CGO-free builds.** Use `modernc.org/sqlite` for SQLite and the `purego` runtime loading provided by `egoist/mygo`. All packages, unit tests, and release builds must work with `CGO_ENABLED=0`.
+- **CGO-free builds.** Use `modernc.org/sqlite` for SQLite. All packages, unit tests, and release builds must work with `CGO_ENABLED=0`.
 - **Local CLI authorization.** Only `agy` and `codex-acp` are authorized as drivers by default on this machine. Limit discovery of other candidates such as `pi` and `claude` to `exec.LookPath`. Running them requires explicit user authorization.
-- **MyGo lifecycle.** Call native backend functions, including `mygo.NotificationsSupported`, `mygo.NewTray`, and `mygo.NewWindow`, inside the `mygo.App.WhenReady(...)` callback. Enable `UNUserNotificationCenter` only in an app bundle with a `CFBundleIdentifier`.
 - **Permissions and auditing.** Merge configuration in order from global settings to project settings to per-task overrides. Enforce hard `deny` rules in every mode, including `always_allow`. These rules protect credential directories such as `~/.ssh`, `~/.aws`, and `~/.gnupg` and cover high-risk forced operations. Record `decided_by` for every approval decision using `policy_auto`, `user`, `lead_delegated`, or `always_allow`.
 - **Worktrees and merges.** When a member uses an isolated worktree, commit its changes on its own branch before verification to establish an immutable commit SHA. Pause and preserve the worktree if the SHA changes during verification, the main worktree has conflicting uncommitted changes, or the lead lacks `allow_lead_merge` authorization. Preserve the user's uncommitted work.
 - **Git operations.** Committing, pushing, and rewriting history require an explicit user instruction.

@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
@@ -23,32 +22,6 @@ func openTestStore(t *testing.T) *Store {
 	testutil.NoError(t, err, "Open")
 	t.Cleanup(func() { _ = s.Close() })
 	return s
-}
-
-func seedDBAtVersion(t *testing.T, dbPath string, maxVersion int, extraSQL string, args ...any) {
-	t.Helper()
-	ctx := t.Context()
-	raw, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)")
-	testutil.NoError(t, err, "sql.Open raw")
-	defer func() { testutil.NoError(t, raw.Close(), "close raw db") }()
-	_, err = raw.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)`)
-	testutil.NoError(t, err, "create schema_migrations")
-	const appliedAt = "2026-01-01T00:00:00Z"
-	for _, m := range migrations {
-		if m.version > maxVersion {
-			break
-		}
-		if _, err := raw.ExecContext(ctx, m.sql); err != nil {
-			t.Fatalf("apply v%d (%s): %v", m.version, m.name, err)
-		}
-		_, err = raw.ExecContext(ctx, `INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)`, m.version, m.name, appliedAt)
-		testutil.NoError(t, err, "record migration")
-	}
-	if extraSQL != "" {
-		if _, err := raw.ExecContext(ctx, extraSQL, args...); err != nil {
-			t.Fatalf("seed v%d fixture: %v", maxVersion, err)
-		}
-	}
 }
 
 func assertSchemaVersionAndFKs(t *testing.T, s *Store) {
@@ -112,11 +85,17 @@ func TestOpenWALForeignKeysAndIdempotentMigrations(t *testing.T) {
 
 	for _, tbl := range []string{
 		"workspaces", "tasks", "workers", "board_posts", "member_cursors",
-		"permission_requests", "pty_sessions", "waiting_merges", "task_session_bindings", "model_catalogs", "agent_tabs",
+		"permission_requests", "waiting_merges", "model_catalogs",
 	} {
 		var name string
 		if err := s.DB().QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name=?", tbl).Scan(&name); err != nil {
 			t.Fatalf("expected table %q to exist: %v", tbl, err)
+		}
+	}
+	for _, removed := range []string{"pty_sessions", "agent_tabs", "task_session_bindings"} {
+		var name string
+		if err := s.DB().QueryRowContext(ctx, "SELECT name FROM sqlite_master WHERE type='table' AND name=?", removed).Scan(&name); err == nil {
+			t.Fatalf("expected table %q not to exist in clean schema", removed)
 		}
 	}
 
@@ -134,36 +113,7 @@ func TestOpenWALForeignKeysAndIdempotentMigrations(t *testing.T) {
 	assertSchemaVersionAndFKs(t, s2)
 }
 
-func TestForegroundModelMigrationPreservesLegacyWorker(t *testing.T) {
-	ctx := t.Context()
-	dbPath := filepath.Join(t.TempDir(), "v1.db")
-	seedDBAtVersion(t, dbPath, 1, `
-INSERT INTO workspaces VALUES ('ws-1', '/legacy', '2026-01-01T00:00:00Z');
-INSERT INTO tasks (id, workspace_id, title, goal, lead_agent, lead_profile, created_at, updated_at)
-VALUES ('task-1', 'ws-1', 'Existing task', 'Existing goal', 'codex', '', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
-INSERT INTO workers (id, task_id, name, role, profile_id, driver, native_session_id, worktree_path, updated_at)
-VALUES ('worker-1', 'task-1', 'Existing worker', 'general', 'self', 'codex', 'session-1', '/legacy', '2026-01-01T00:00:00Z');
-`)
-
-	s, err := Open(ctx, dbPath)
-	testutil.NoError(t, err, "migrate v1")
-	defer s.Close()
-	assertSchemaVersionAndFKs(t, s)
-
-	worker, err := s.GetWorker(ctx, "worker-1")
-	if err != nil || worker.NativeSessionID != "session-1" || worker.ForegroundModel != "" || worker.VerifiedSHA != "" ||
-		worker.AssignedVerifier != "" || worker.LastActivityAt != nil || worker.WorktreePath != "/legacy" ||
-		worker.WorktreeScope != protocol.WorktreeShared || worker.WorktreeRequested != "" || worker.WorktreeMode != "" ||
-		worker.WorktreeReason != "" || worker.TaskRootGitKind != "" || worker.TaskRootBranch != "" {
-		t.Fatalf("unexpected migrated legacy worker: %+v (%v)", worker, err)
-	}
-	task, err := s.GetTask(ctx, "task-1")
-	if err != nil || task.LeadWaitSeq != 0 || task.Archived {
-		t.Fatalf("unexpected migrated legacy task: %+v (%v)", task, err)
-	}
-}
-
-func TestMigrationV3RecoveryStateAndWaitingMergesCRUD(t *testing.T) {
+func TestRecoveryStateAndWaitingMergesCRUD(t *testing.T) {
 	ctx := t.Context()
 	s := openTestStore(t)
 	ws := createTestWorkspace(t, ctx, s)
@@ -236,7 +186,7 @@ func TestMigrationV3RecoveryStateAndWaitingMergesCRUD(t *testing.T) {
 	}
 }
 
-func TestWorkspacesTasksWorkersAndPTYCRUD(t *testing.T) {
+func TestWorkspacesTasksAndWorkersCRUD(t *testing.T) {
 	ctx := t.Context()
 	s := openTestStore(t)
 
@@ -289,16 +239,6 @@ func TestWorkspacesTasksWorkersAndPTYCRUD(t *testing.T) {
 	testutil.NoError(t, err)
 	if gotW.HeadSHA != "bbbb" || gotW.NativeSessionID != "sess-123" || gotW.ProfileID != "codex" {
 		t.Fatalf("unexpected worker state: %+v", gotW)
-	}
-
-	ptySess, err := s.CreatePTYSession(ctx, protocol.PTYSession{
-		WorkspaceID: ws1.ID, TaskID: task.ID, Command: "agy", Cwd: ws1.RootPath, Cols: 120, Rows: 40,
-	})
-	testutil.NoError(t, err)
-	testutil.NoError(t, s.RecordTerminalState(ctx, protocol.PTYSession{ID: ptySess.ID, Status: protocol.PTYExited, Cols: 140, Rows: 45}))
-	gotPTY, err := s.GetPTYSession(ctx, ptySess.ID)
-	if err != nil || gotPTY.Status != protocol.PTYExited || gotPTY.Cols != 140 || gotPTY.Rows != 45 {
-		t.Fatalf("unexpected pty session: %+v (%v)", gotPTY, err)
 	}
 }
 
@@ -554,145 +494,28 @@ func TestStoreV4LastActivityMemberCursorsBySeqsAndReservedNames(t *testing.T) {
 	}
 }
 
-func TestTaskSessionBindingCRUDAndManagedOwner(t *testing.T) {
+func TestReopenTaskAllowsSameWorkerNameAcrossRounds(t *testing.T) {
 	ctx := t.Context()
 	s := openTestStore(t)
 	ws := createTestWorkspace(t, ctx, s)
-	task := createTestTask(t, ctx, s, ws.ID, "Shell window", "Track session binding")
+	task := createTestTask(t, ctx, s, ws.ID, "Round 1", "goal 1")
+	w1 := createTestWorker(t, ctx, s, task.ID, "fixer", protocol.RoleFixer)
+	testutil.NoError(t, s.UpdateTaskStatus(ctx, task.ID, protocol.TaskCompleted))
 
-	if got, err := s.GetTaskSessionBinding(ctx, task.ID); err != nil || got != nil {
-		t.Fatalf("expected nil binding initially, got %+v (%v)", got, err)
-	}
-	if _, err := s.UpsertTaskSessionBinding(ctx, protocol.SessionBinding{TaskID: task.ID}); !protocol.IsCode(err, protocol.ErrInvalidArgument) {
-		t.Fatalf("expected ErrInvalidArgument for missing provider, got %v", err)
-	}
-	if _, err := s.UpsertTaskSessionBinding(ctx, protocol.SessionBinding{TaskID: "task_missing", Provider: "mycli"}); !protocol.IsCode(err, protocol.ErrNotFound) {
-		t.Fatalf("expected ErrNotFound for unknown task, got %v", err)
-	}
-
-	// Managed bindings honor task lead_owner and yield to explicit manual override.
-	for _, id := range []string{"old", "current"} {
-		_, err := s.CreatePTYSession(ctx, protocol.PTYSession{ID: id, TaskID: task.ID, WorkspaceID: ws.ID, Command: "/bin/sh"})
-		testutil.NoError(t, err)
-	}
-	recordManaged := func(ptyID, sessionID string, wantChange bool) {
-		t.Helper()
-		changed, err := s.RecordManagedBinding(ctx, protocol.SessionBinding{
-			TaskID: task.ID, PTYSessionID: ptyID, Provider: "codex", ExternalSessionID: sessionID,
-			ResumeArgv: []string{"codex", "resume", sessionID},
-		})
-		if err != nil || changed != wantChange {
-			t.Fatalf("RecordManagedBinding(%q, %q) = %t, %v; want %t", ptyID, sessionID, changed, err, wantChange)
-		}
-	}
-	recordManaged("old", "session-1", true)
-	recordManaged("current", "session-2", false)
-	testutil.NoError(t, s.ChangeLeadOwner(ctx, task.ID, "", "pty:current"))
-	recordManaged("current", "session-2", true)
-	if got, err := s.GetTaskSessionBinding(ctx, task.ID); err != nil || got == nil || got.PTYSessionID != "current" || got.ExternalSessionID != "session-2" {
-		t.Fatalf("managed binding = %+v (%v)", got, err)
-	}
-
-	// Explicit Upsert replaces provider/argv and prevents subsequent managed overwrite.
-	_, err := s.UpsertTaskSessionBinding(ctx, protocol.SessionBinding{
-		TaskID: task.ID, PTYSessionID: "current", Provider: "claude", ExternalSessionID: "sess-b",
-		Cwd: ws.RootPath, ResumeArgv: []string{"claude", "--resume", "sess-b"},
-	})
-	testutil.NoError(t, err)
-	recordManaged("current", "session-3", false)
-	got, err := s.GetTaskSessionBinding(ctx, task.ID)
-	if err != nil || got == nil || got.Provider != "claude" || got.ExternalSessionID != "sess-b" || len(got.ResumeArgv) != 3 || got.Cwd != ws.RootPath {
-		t.Fatalf("manual binding = %+v (%v)", got, err)
-	}
-
-	// Delete is idempotent and rejects unknown tasks.
-	testutil.NoError(t, s.DeleteTaskSessionBinding(ctx, task.ID))
-	testutil.NoError(t, s.DeleteTaskSessionBinding(ctx, task.ID))
-	if got, err = s.GetTaskSessionBinding(ctx, task.ID); err != nil || got != nil {
-		t.Fatalf("expected nil after delete, got %+v (%v)", got, err)
-	}
-	if err := s.DeleteTaskSessionBinding(ctx, "task_missing"); !protocol.IsCode(err, protocol.ErrNotFound) {
-		t.Fatalf("expected ErrNotFound, got %v", err)
-	}
-}
-
-func TestMigrationV10PreservesForeignKeysAndAllowsSameNameAcrossRounds(t *testing.T) {
-	ctx := t.Context()
-	dbPath := filepath.Join(t.TempDir(), "legacy-v9.db")
-	seedDBAtVersion(t, dbPath, 9, `
-INSERT INTO workspaces(id, root_path, created_at) VALUES ('ws_1', '/tmp/ws1', '2026-01-01T00:00:00Z');
-INSERT INTO tasks(id, workspace_id, title, goal, conventions_json, allowed_profiles_json, lead_agent, lead_profile, lead_approval_mode, allow_lead_merge, status, active_worktree_mode, rework_limit, created_at, updated_at)
-VALUES ('task_1', 'ws_1', 'Round 1', 'goal 1', '[]', '[]', 'codex', 'self', 'manual', 0, 'completed', 'auto', 3, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
-INSERT INTO workers(id, task_id, name, role, profile_id, driver, status, rework_count, updated_at)
-VALUES ('wrk_1', 'task_1', 'fixer', 'fixer', 'self', 'codex', 'stopped', 1, '2026-01-01T00:00:00Z');
-INSERT INTO board_posts(id, task_id, seq, author_id, kind, body, created_at)
-VALUES ('post_1', 'task_1', 1, 'fixer', 'progress', 'round 1 post', '2026-01-01T00:00:00Z');
-INSERT INTO permission_requests(id, task_id, worker_id, tool_name, command_or_path, decision, created_at)
-VALUES ('perm_1', 'task_1', 'wrk_1', 'exec', 'go test', 'allow', '2026-01-01T00:00:00Z');
-INSERT INTO waiting_merges(task_id, worker_id, worker_name, branch_name, reason, updated_at)
-VALUES ('task_1', 'wrk_1', 'fixer', 'swarm/t1/fixer', 'unauthorized', '2026-01-01T00:00:00Z');
-`)
-
-	s, err := Open(ctx, dbPath)
-	testutil.NoError(t, err, "Open v9->latest")
-	defer s.Close()
-	assertSchemaVersionAndFKs(t, s)
-
-	task, err := s.GetTask(ctx, "task_1")
-	if err != nil || task.Round != 1 || task.Status != protocol.TaskCompleted {
-		t.Fatalf("migrated task = %+v (%v)", task, err)
-	}
-	w1, err := s.GetWorker(ctx, "wrk_1")
-	if err != nil || w1.Round != 1 {
-		t.Fatalf("migrated worker = %+v (%v)", w1, err)
-	}
-	if perms, err := s.ListPermissionRequests(ctx, "task_1", ""); err != nil || len(perms) != 1 || perms[0].ID != "perm_1" {
-		t.Fatalf("migrated permissions = %+v (%v)", perms, err)
-	}
-	if merges, err := s.ListWaitingMerges(ctx, "task_1"); err != nil || len(merges) != 1 || merges[0].WorkerID != "wrk_1" {
-		t.Fatalf("migrated waiting_merges = %+v (%v)", merges, err)
-	}
-
-	reopened, err := s.ReopenTask(ctx, "task_1", protocol.ReopenTaskRequest{Goal: "goal 2"})
+	reopened, err := s.ReopenTask(ctx, task.ID, protocol.ReopenTaskRequest{Goal: "goal 2"})
 	if err != nil || reopened.Status != protocol.TaskActive || reopened.Round != 2 || reopened.Goal != "goal 2" {
 		t.Fatalf("reopened task = %+v (%v)", reopened, err)
 	}
-	w2 := createTestWorker(t, ctx, s, "task_1", "fixer", protocol.RoleFixer)
+	w2 := createTestWorker(t, ctx, s, task.ID, "fixer", protocol.RoleFixer)
 	if w2.Round != 2 || w2.ID == w1.ID {
 		t.Fatalf("expected new round-2 fixer, got %+v", w2)
 	}
 	if _, err := s.CreateWorker(ctx, protocol.Worker{
-		TaskID: "task_1", Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Driver: protocol.AgentCodex,
+		TaskID: task.ID, Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Driver: protocol.AgentCodex,
 	}); !protocol.IsCode(err, protocol.ErrConflict) {
 		t.Fatalf("expected ErrConflict for duplicate same-round name, got %v", err)
 	}
-	if byName, err := s.GetWorkerByName(ctx, "task_1", "fixer"); err != nil || byName.ID != w2.ID {
+	if byName, err := s.GetWorkerByName(ctx, task.ID, "fixer"); err != nil || byName.ID != w2.ID {
 		t.Fatalf("expected latest-round worker %s, got %+v (%v)", w2.ID, byName, err)
-	}
-}
-
-func TestMigrationV11BackfillsAgentTabsAndPreservesFKs(t *testing.T) {
-	ctx := t.Context()
-	dbPath := filepath.Join(t.TempDir(), "legacy-v10.db")
-	seedDBAtVersion(t, dbPath, 10, `
-INSERT INTO workspaces(id, root_path, created_at) VALUES ('ws_1', '/tmp/ws1', '2026-01-01T00:00:00Z');
-INSERT INTO tasks(id, workspace_id, title, goal, conventions_json, allowed_profiles_json, lead_agent, lead_profile, lead_approval_mode, allow_lead_merge, status, active_worktree_mode, rework_limit, round, created_at, updated_at)
-VALUES ('task_live', 'ws_1', 'Live Session', 'goal 1', '[]', '[]', 'codex', 'self', 'manual', 0, 'active', 'auto', 3, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
-INSERT INTO tasks(id, workspace_id, title, goal, conventions_json, allowed_profiles_json, lead_agent, lead_profile, lead_approval_mode, allow_lead_merge, status, active_worktree_mode, rework_limit, round, archived, created_at, updated_at)
-VALUES ('task_arch', 'ws_1', 'Archived Session', '', '[]', '[]', 'codex', 'self', 'manual', 0, 'completed', 'auto', 3, 1, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
-INSERT INTO task_session_bindings(task_id, pty_session_id, provider, external_session_id, cwd, resume_argv_json, updated_at)
-VALUES ('task_live', 'pty_1', 'codex', 'ext-42', '/tmp/ws1', '["codex","resume","ext-42"]', '2026-01-01T00:00:00Z'),
-       ('task_arch', 'pty_old', 'codex', 'ext-old', '/tmp/ws1', '["codex","resume","ext-old"]', '2026-01-01T00:00:00Z');
-`)
-
-	s, err := Open(ctx, dbPath)
-	testutil.NoError(t, err, "Open v10->latest")
-	defer s.Close()
-	assertSchemaVersionAndFKs(t, s)
-
-	tabs, err := s.ListAgentTabs(ctx, "ws_1", false)
-	testutil.NoError(t, err)
-	if len(tabs) != 1 || tabs[0].ActiveTaskID != "task_live" || tabs[0].Provider != "codex" || tabs[0].ExternalSessionID != "ext-42" {
-		t.Fatalf("expected non-archived bound task backfilled as AgentTab, got %+v", tabs)
 	}
 }

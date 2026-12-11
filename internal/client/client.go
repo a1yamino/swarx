@@ -51,8 +51,6 @@ type StartDaemonFunc func(ctx context.Context, socketPath string) error
 type Options struct {
 	// LeadSource identifies one foreground caller across its CLI/MCP requests.
 	LeadSource string
-	// InteractiveUser marks direct workbench actions performed by the user.
-	InteractiveUser bool
 	// SocketPath overrides DefaultSocketPath() when non-empty.
 	SocketPath string
 	// DisableAutoStart disables lazy-starting swarxd when the socket is
@@ -74,27 +72,23 @@ type Options struct {
 	WorkerToken string
 	// WorkerID attaches X-Swarx-Worker-ID to outgoing requests.
 	WorkerID string
-	// ManagedSession provides foreground recovery evidence for task calls.
-	ManagedSession *protocol.ManagedSession
 	// DialContext optionally overrides Unix socket dialing (mainly for tests).
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // Client is a thin Unix domain socket client for swarxd.
 type Client struct {
-	leadSource      string
-	interactiveUser bool
-	socketPath      string
-	autoStart       bool
-	startTimeout    time.Duration
-	requestTimeout  time.Duration
-	daemonBinary    string
-	daemonArgs      []string
-	startDaemonFn   StartDaemonFunc
-	workerToken     string
-	workerID        string
-	managedSession  string
-	dialContext     func(ctx context.Context, network, addr string) (net.Conn, error)
+	leadSource     string
+	socketPath     string
+	autoStart      bool
+	startTimeout   time.Duration
+	requestTimeout time.Duration
+	daemonBinary   string
+	daemonArgs     []string
+	startDaemonFn  StartDaemonFunc
+	workerToken    string
+	workerID       string
+	dialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
 
 	httpClient *http.Client
 	startMu    sync.Mutex
@@ -146,23 +140,21 @@ func New(opts Options) *Client {
 	}
 
 	source := strings.TrimSpace(opts.LeadSource)
-	if source == "" && !opts.InteractiveUser {
+	if source == "" {
 		source = fmt.Sprintf("process:%d", os.Getpid())
 	}
 	return &Client{
-		leadSource:      source,
-		interactiveUser: opts.InteractiveUser,
-		socketPath:      socketPath,
-		autoStart:       !opts.DisableAutoStart,
-		startTimeout:    startTimeout,
-		requestTimeout:  requestTimeout,
-		daemonBinary:    opts.DaemonBinary,
-		daemonArgs:      append([]string(nil), opts.DaemonArgs...),
-		startDaemonFn:   opts.StartDaemon,
-		workerToken:     opts.WorkerToken,
-		workerID:        opts.WorkerID,
-		managedSession:  encodeManagedSession(opts),
-		dialContext:     dialFn,
+		leadSource:     source,
+		socketPath:     socketPath,
+		autoStart:      !opts.DisableAutoStart,
+		startTimeout:   startTimeout,
+		requestTimeout: requestTimeout,
+		daemonBinary:   opts.DaemonBinary,
+		daemonArgs:     append([]string(nil), opts.DaemonArgs...),
+		startDaemonFn:  opts.StartDaemon,
+		workerToken:    opts.WorkerToken,
+		workerID:       opts.WorkerID,
+		dialContext:    dialFn,
 		httpClient: &http.Client{
 			Transport: transport,
 			Timeout:   0, // Controlled per-request via context deadlines.
@@ -183,7 +175,7 @@ func (c *Client) Close() error {
 	return nil
 }
 
-// --- Health & Workspaces ---
+// --- Health ---
 
 // Health checks swarxd health without triggering daemon lazy-start.
 func (c *Client) Health(ctx context.Context) (*protocol.HealthResponse, error) {
@@ -192,16 +184,6 @@ func (c *Client) Health(ctx context.Context) (*protocol.HealthResponse, error) {
 		return nil, err
 	}
 	return &resp, nil
-}
-
-// EnsureWorkspace registers an existing directory and returns its workspace.
-func (c *Client) EnsureWorkspace(ctx context.Context, path string) (*protocol.Workspace, error) {
-	return requestJSON[protocol.Workspace](ctx, c, http.MethodPost, protocol.PathWorkspaces, nil, protocol.EnsureWorkspaceRequest{WorkspacePath: path})
-}
-
-// WorkspaceDiff fetches the working-tree diff for a registered workspace.
-func (c *Client) WorkspaceDiff(ctx context.Context, workspaceID string) (*protocol.WorkspaceDiffResponse, error) {
-	return requestResource[protocol.WorkspaceDiffResponse](ctx, c, workspaceResource, http.MethodGet, workspaceID, nil, "diff")
 }
 
 // --- Profiles ---
@@ -232,10 +214,9 @@ func (c *Client) ValidateProfiles(ctx context.Context, req protocol.ValidateProf
 
 // ListTasksFilter filters tasks returned by ListTasks.
 type ListTasksFilter struct {
-	WorkspaceID       string
-	WorkspacePath     string
-	Status            protocol.TaskStatus
-	IncludeWorkspaces bool // Include projects, even empty ones, with an unfiltered task list.
+	WorkspaceID   string
+	WorkspacePath string
+	Status        protocol.TaskStatus
 }
 
 // ListTasks returns tasks matching the optional filter.
@@ -244,7 +225,6 @@ func (c *Client) ListTasks(ctx context.Context, filter ListTasksFilter) (*protoc
 		"workspace_id", filter.WorkspaceID,
 		"workspace_path", filter.WorkspacePath,
 		"status", string(filter.Status),
-		"include_workspaces", boolFlag(filter.IncludeWorkspaces),
 	)
 	return requestJSON[protocol.ListTasksResponse](ctx, c, http.MethodGet, protocol.PathTasks, q, nil)
 }
@@ -285,36 +265,6 @@ func (c *Client) ReopenTask(ctx context.Context, taskID string, req protocol.Reo
 		return nil, err
 	}
 	return requestJSON[protocol.TaskSnapshot](ctx, c, http.MethodPost, taskResource.path(taskID, "reopen"), nil, req)
-}
-
-// SetTaskArchived archives or restores a conversation in the task list.
-func (c *Client) SetTaskArchived(ctx context.Context, taskID string, archived bool) error {
-	return c.sendResource(ctx, taskResource, http.MethodPut, taskID, protocol.SetTaskArchivedRequest{Archived: &archived}, "archive")
-}
-
-// DeleteTask deletes a conversation and its Swarx records.
-func (c *Client) DeleteTask(ctx context.Context, taskID string) error {
-	return c.sendResource(ctx, taskResource, http.MethodDelete, taskID, nil)
-}
-
-// DeleteWorkspace deletes one workspace and its conversations from Swarx.
-func (c *Client) DeleteWorkspace(ctx context.Context, workspaceID string) error {
-	return c.sendResource(ctx, workspaceResource, http.MethodDelete, workspaceID, nil)
-}
-
-// DeleteProject deletes the Swarx project containing the given workspace.
-func (c *Client) DeleteProject(ctx context.Context, workspaceID string) error {
-	return c.sendResource(ctx, projectResource, http.MethodDelete, workspaceID, nil)
-}
-
-// BindTaskSession records or replaces an external CLI session binding for a task.
-func (c *Client) BindTaskSession(ctx context.Context, taskID string, req protocol.BindSessionRequest) (*protocol.BindSessionResponse, error) {
-	return requestResource[protocol.BindSessionResponse](ctx, c, taskResource, http.MethodPut, taskID, req, "session-binding")
-}
-
-// ClearTaskSessionBinding removes any stored external CLI session binding for a task.
-func (c *Client) ClearTaskSessionBinding(ctx context.Context, taskID string) error {
-	return c.sendResource(ctx, taskResource, http.MethodDelete, taskID, nil, "session-binding")
 }
 
 // CompleteTask marks a task completed after lead final review.
@@ -557,108 +507,6 @@ func (c *Client) Diff(ctx context.Context, taskID string, opts DiffOptions) (*pr
 	return requestJSON[protocol.DiffResponse](ctx, c, http.MethodGet, taskResource.path(taskID, "diff"), q, nil)
 }
 
-// --- PTY Session Control ---
-
-// ListPTYFilter filters PTY sessions returned by ListPTYSessions.
-type ListPTYFilter struct {
-	WorkspaceID string
-	TaskID      string
-}
-
-// ListPTYSessions lists daemon-hosted foreground PTY sessions.
-func (c *Client) ListPTYSessions(ctx context.Context, filter ListPTYFilter) (*protocol.ListPTYResponse, error) {
-	q := queryValues("workspace_id", filter.WorkspaceID, "task_id", filter.TaskID)
-	return requestJSON[protocol.ListPTYResponse](ctx, c, http.MethodGet, protocol.PathPTYSessions, q, nil)
-}
-
-// CreatePTYSession starts a daemon-hosted foreground CLI PTY session.
-func (c *Client) CreatePTYSession(ctx context.Context, req protocol.CreatePTYRequest) (*protocol.CreatePTYResponse, error) {
-	if req.ExpectedLeadOwner != nil {
-		if err := c.requireLeadOwnership(ctx); err != nil {
-			return nil, err
-		}
-	}
-	return requestJSON[protocol.CreatePTYResponse](ctx, c, http.MethodPost, protocol.PathPTYSessions, nil, req)
-}
-
-// GetPTYSession retrieves metadata for a single PTY session.
-func (c *Client) GetPTYSession(ctx context.Context, sessionID string) (*protocol.PTYSession, error) {
-	return requestResource[protocol.PTYSession](ctx, c, ptyResource, http.MethodGet, sessionID, nil)
-}
-
-func (c *Client) ReportAGYActivityContext(ctx context.Context, sessionID string, req protocol.AGYActivityContext) (*protocol.PTYSession, error) {
-	return requestResource[protocol.PTYSession](ctx, c, ptyResource, http.MethodPost, sessionID, req, "agy-context")
-}
-
-// ReportPTYActivity posts a CLI lifecycle hook activity transition for a PTY session.
-func (c *Client) ReportPTYActivity(ctx context.Context, sessionID string, req protocol.ReportPTYActivityRequest) (*protocol.PTYActivity, error) {
-	return requestResource[protocol.PTYActivity](ctx, c, ptyResource, http.MethodPost, sessionID, req, "activity")
-}
-
-// --- Agent Tabs ---
-
-func (c *Client) ListAgentTabs(ctx context.Context, workspaceID string, includeArchived bool) (*protocol.ListAgentTabsResponse, error) {
-	q := queryValues("workspace_id", strings.TrimSpace(workspaceID), "include_archived", boolFlag(includeArchived))
-	return requestJSON[protocol.ListAgentTabsResponse](ctx, c, http.MethodGet, protocol.PathAgentTabs, q, nil)
-}
-
-func (c *Client) CreateAgentTab(ctx context.Context, req protocol.CreateAgentTabRequest) (*protocol.AgentTab, error) {
-	// Older daemons require an explicit opt-in for newly created terminals.
-	req.KeepAfterLoss = true
-	return requestJSON[protocol.AgentTab](ctx, c, http.MethodPost, protocol.PathAgentTabs, nil, req)
-}
-
-func (c *Client) GetAgentTab(ctx context.Context, tabID string) (*protocol.AgentTab, error) {
-	return requestResource[protocol.AgentTab](ctx, c, tabResource, http.MethodGet, tabID, nil)
-}
-
-func (c *Client) UpdateAgentTab(ctx context.Context, tabID string, req protocol.UpdateAgentTabRequest) (*protocol.AgentTab, error) {
-	return requestResource[protocol.AgentTab](ctx, c, tabResource, http.MethodPatch, tabID, req)
-}
-
-func (c *Client) DeleteAgentTab(ctx context.Context, tabID string) error {
-	return c.sendResource(ctx, tabResource, http.MethodDelete, tabID, nil)
-}
-
-func (c *Client) EndAgentTab(ctx context.Context, tabID string) (*protocol.AgentTab, error) {
-	return requestResource[protocol.AgentTab](ctx, c, tabResource, http.MethodPost, tabID, nil, "end")
-}
-
-// RetryAgentTabTerminal requests recovery of a lost terminal.
-func (c *Client) RetryAgentTabTerminal(ctx context.Context, tabID string) (*protocol.AgentTab, error) {
-	if err := requireID("tab_id", tabID); err != nil {
-		return nil, err
-	}
-	tab, err := requestJSON[protocol.AgentTab](ctx, c, http.MethodPost, tabResource.path(tabID, "retry"), nil, nil)
-	if err != nil {
-		var pe *protocol.Error
-		if !errors.As(err, &pe) || pe.Code != protocol.ErrNotFound || pe.Message != "404 page not found" {
-			return nil, err
-		}
-		// Daemons without this route answered with http.NotFound and accepted
-		// an explicit keep request to retry recovery.
-		tab, err := c.GetAgentTab(ctx, tabID)
-		if err != nil {
-			return nil, err
-		}
-		if tab.TerminalStatus != protocol.PTYLost {
-			return nil, protocol.NewError(protocol.ErrConflict, "only a lost terminal can be retried")
-		}
-		keep := true
-		return c.UpdateAgentTab(ctx, tabID, protocol.UpdateAgentTabRequest{KeepAfterLoss: &keep})
-	}
-	return tab, nil
-}
-
-func (c *Client) BindAgentTabSession(ctx context.Context, tabID string, req protocol.BindTabSessionRequest) (*protocol.AgentTab, error) {
-	return requestResource[protocol.AgentTab](ctx, c, tabResource, http.MethodPost, tabID, req, "session")
-}
-
-// DeletePTYSession terminates a daemon-hosted PTY session.
-func (c *Client) DeletePTYSession(ctx context.Context, sessionID string) error {
-	return c.sendResource(ctx, ptyResource, http.MethodDelete, sessionID, nil)
-}
-
 // --- Internal HTTP Helpers ---
 
 func requestJSON[T any](ctx context.Context, c *Client, method, path string, query url.Values, reqBody any) (*T, error) {
@@ -755,32 +603,10 @@ func withAutoStart[T any](ctx context.Context, c *Client, allowAutoStart bool, a
 	return res, nil
 }
 
-func encodeManagedSession(opts Options) string {
-	if opts.ManagedSession == nil || opts.WorkerToken != "" || opts.WorkerID != "" {
-		return ""
-	}
-	raw, _ := json.Marshal(opts.ManagedSession)
-	return string(raw)
-}
-
 func (c *Client) applyAuthHeaders(req *http.Request) {
 	h := req.Header
 	if c.workerToken == "" && c.workerID == "" {
-		if c.interactiveUser {
-			h.Set(protocol.HeaderInteractiveUser, "1")
-		} else {
-			h.Set(protocol.HeaderLeadSource, c.leadSource)
-			evidence := c.managedSession
-			if session, ok := req.Context().Value(managedSessionKey{}).(managedSessionRequest); ok && session.matchesSocket(c.socketPath) {
-				evidence = encodeManagedSession(Options{ManagedSession: &session.ManagedSession})
-			}
-			if evidence != "" {
-				h.Set(protocol.HeaderManagedSession, evidence)
-			}
-		}
-		if tabID := strings.TrimSpace(os.Getenv("SWARX_TAB_ID")); tabID != "" {
-			h.Set(protocol.HeaderTabID, tabID)
-		}
+		h.Set(protocol.HeaderLeadSource, c.leadSource)
 	}
 	if c.workerToken != "" {
 		h.Set(HeaderWorkerToken, c.workerToken)
@@ -832,26 +658,13 @@ type resource struct {
 	idName   string
 }
 
-var (
-	taskResource      = resource{protocol.PathTasks, "task_id"}
-	workspaceResource = resource{protocol.PathWorkspaces, "workspace_id"}
-	projectResource   = resource{protocol.PathProjects, "workspace_id"}
-	ptyResource       = resource{protocol.PathPTYSessions, "session_id"}
-	tabResource       = resource{protocol.PathAgentTabs, "tab_id"}
-)
+var taskResource = resource{protocol.PathTasks, "task_id"}
 
 func requestResource[T any](ctx context.Context, c *Client, res resource, method, id string, body any, parts ...string) (*T, error) {
 	if err := requireID(res.idName, id); err != nil {
 		return nil, err
 	}
 	return requestJSON[T](ctx, c, method, res.path(id, parts...), nil, body)
-}
-
-func (c *Client) sendResource(ctx context.Context, res resource, method, id string, body any, parts ...string) error {
-	if err := requireID(res.idName, id); err != nil {
-		return err
-	}
-	return c.doJSON(ctx, method, res.path(id, parts...), nil, body, nil)
 }
 
 func (res resource) path(id string, parts ...string) string {

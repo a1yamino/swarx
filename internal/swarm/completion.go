@@ -12,7 +12,6 @@ import (
 )
 
 func (c *Coordinator) CompleteTask(ctx context.Context, taskID string, req protocol.CompleteTaskRequest) (protocol.Task, error) {
-	defer c.trackConversationWork(taskID)()
 	req.Reason = strings.TrimSpace(req.Reason)
 	if req.Interrupt || len(req.AcceptSubmits) > 0 {
 		if req.Reason == "" {

@@ -71,7 +71,7 @@ type StreamEvent struct {
 }
 
 // WorkerActivityEvent is the payload of StreamWorkerActivity for read-only
-// activity feeds in the desktop workbench and CLI logs.
+// activity feeds.
 type WorkerActivityEvent struct {
 	TaskID     string         `json:"task_id"`
 	WorkerID   string         `json:"worker_id"`
@@ -81,20 +81,4 @@ type WorkerActivityEvent struct {
 	Text       string         `json:"text,omitempty"`
 	Data       map[string]any `json:"data,omitempty"`
 	Timestamp  time.Time      `json:"timestamp"`
-}
-
-// PTYFrame is a framed message exchanged between swarxd PTY host and
-// attached clients (MyGo Ghostty terminal or `swarx attach`).
-type PTYFrame struct {
-	Type      PTYFrameType `json:"type"`
-	SessionID string       `json:"session_id,omitempty"`
-	Seq       uint64       `json:"seq,omitempty"`
-	Data      []byte       `json:"data,omitempty"`
-	Cols      int          `json:"cols,omitempty"`
-	Rows      int          `json:"rows,omitempty"`
-	CellW     int          `json:"cell_w,omitempty"`
-	CellH     int          `json:"cell_h,omitempty"`
-	ExitCode  *int         `json:"exit_code,omitempty"`
-	Error     string       `json:"error,omitempty"`
-	Timestamp time.Time    `json:"timestamp,omitempty"`
 }

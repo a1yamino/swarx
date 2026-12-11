@@ -15,7 +15,7 @@ import (
 
 // --- Workspaces ---
 
-const workspaceSelect = "SELECT id, root_path, project_path, created_at FROM workspaces"
+const workspaceSelect = "SELECT id, root_path, created_at FROM workspaces"
 const workspaceByPathQuery = workspaceSelect + " WHERE root_path = ?"
 
 // EnsureWorkspace returns the existing workspace for rootPath or creates a new
@@ -35,9 +35,7 @@ func (s *Store) EnsureWorkspace(ctx context.Context, rootPath string) (protocol.
 		return ws, err
 	}
 
-	projectPath := resolveWorkspaceProjectPath(ctx, clean)
 	err = s.withWriteTx(ctx, func(conn *sql.Conn) error {
-		// Another caller may have created this workspace during Git discovery.
 		var err error
 		ws, err = scanWorkspace(conn.QueryRowContext(ctx, workspaceByPathQuery, clean))
 		if !errors.Is(err, sql.ErrNoRows) {
@@ -45,14 +43,13 @@ func (s *Store) EnsureWorkspace(ctx context.Context, rootPath string) (protocol.
 		}
 
 		ws = protocol.Workspace{
-			ID:          generateID("ws"),
-			RootPath:    clean,
-			ProjectPath: projectPath,
-			CreatedAt:   time.Now().UTC(),
+			ID:        generateID("ws"),
+			RootPath:  clean,
+			CreatedAt: time.Now().UTC(),
 		}
 		_, err = conn.ExecContext(ctx,
-			"INSERT INTO workspaces(id, root_path, project_path, created_at) VALUES (?, ?, ?, ?)",
-			ws.ID, ws.RootPath, ws.ProjectPath, formatTime(ws.CreatedAt),
+			"INSERT INTO workspaces(id, root_path, created_at) VALUES (?, ?, ?)",
+			ws.ID, ws.RootPath, formatTime(ws.CreatedAt),
 		)
 		return err
 	})
@@ -76,7 +73,7 @@ func (s *Store) GetWorkspaceByPath(ctx context.Context, rootPath string) (protoc
 func scanWorkspace(sc scanner) (protocol.Workspace, error) {
 	var ws protocol.Workspace
 	var createdRaw string
-	if err := sc.Scan(&ws.ID, &ws.RootPath, &ws.ProjectPath, &createdRaw); err != nil {
+	if err := sc.Scan(&ws.ID, &ws.RootPath, &createdRaw); err != nil {
 		return protocol.Workspace{}, err
 	}
 	var err error
@@ -138,11 +135,11 @@ func (s *Store) CreateTask(ctx context.Context, task protocol.Task) (protocol.Ta
 	}
 	task.UpdatedAt = task.CreatedAt
 
-	err := s.execWrite(ctx, "INSERT INTO tasks("+taskColumns+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+	err := s.execWrite(ctx, "INSERT INTO tasks("+taskColumns+") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 		task.ID, task.WorkspaceID, task.Title, task.Goal, encodeStringSlice(task.Conventions), encodeStringSlice(task.AllowedProfiles),
 		task.LeadAgent, task.LeadProfile, string(task.LeadApprovalMode), task.AllowLeadMerge,
 		string(task.Status), task.Round, string(task.ActiveWorktreeMode), task.ReworkLimit, task.LeadWaitSeq,
-		formatTime(task.CreatedAt), formatTime(task.UpdatedAt), task.LeadOwner, task.Archived)
+		formatTime(task.CreatedAt), formatTime(task.UpdatedAt), task.LeadOwner)
 	if err != nil {
 		return protocol.Task{}, err
 	}
@@ -151,7 +148,7 @@ func (s *Store) CreateTask(ctx context.Context, task protocol.Task) (protocol.Ta
 
 const taskColumns = `id, workspace_id, title, goal, conventions_json, allowed_profiles_json,
        lead_agent, lead_profile, lead_approval_mode, allow_lead_merge,
-       status, round, active_worktree_mode, rework_limit, lead_wait_seq, created_at, updated_at, lead_owner, archived`
+       status, round, active_worktree_mode, rework_limit, lead_wait_seq, created_at, updated_at, lead_owner`
 const taskSelect = "SELECT " + taskColumns + " FROM tasks"
 
 func (s *Store) GetTask(ctx context.Context, id string) (protocol.Task, error) {
@@ -396,7 +393,7 @@ func scanTask(sc scanner) (protocol.Task, error) {
 	if err := sc.Scan(
 		&t.ID, &t.WorkspaceID, &t.Title, &t.Goal, &convRaw, &allowRaw,
 		&t.LeadAgent, &t.LeadProfile, &t.LeadApprovalMode, &t.AllowLeadMerge,
-		&t.Status, &t.Round, &t.ActiveWorktreeMode, &t.ReworkLimit, &t.LeadWaitSeq, &createdRaw, &updatedRaw, &t.LeadOwner, &t.Archived,
+		&t.Status, &t.Round, &t.ActiveWorktreeMode, &t.ReworkLimit, &t.LeadWaitSeq, &createdRaw, &updatedRaw, &t.LeadOwner,
 	); err != nil {
 		return protocol.Task{}, err
 	}
@@ -586,123 +583,6 @@ func scanWorker(sc scanner) (protocol.Worker, error) {
 		return protocol.Worker{}, err
 	}
 	return w, nil
-}
-
-// --- PTY Sessions ---
-
-const ptySessionSelect = `
-SELECT pty.id, pty.workspace_id, pty.task_id, pty.command, pty.cwd, pty.cols, pty.rows,
-	pty.status, pty.created_at, pty.exit_code, pty.last_local_cwd,
-	COALESCE((SELECT tab.id FROM agent_tabs AS tab WHERE tab.pty_session_id = pty.id` + latestAgentTabOrder + `), '')
-FROM pty_sessions AS pty`
-
-func (s *Store) CreatePTYSession(ctx context.Context, sess protocol.PTYSession) (protocol.PTYSession, error) {
-	if err := requireNonEmpty(sess.WorkspaceID, "pty workspace_id is required"); err != nil {
-		return protocol.PTYSession{}, err
-	}
-	if err := requireNonEmpty(sess.Command, "pty command is required"); err != nil {
-		return protocol.PTYSession{}, err
-	}
-	if sess.ID == "" {
-		sess.ID = generateID("pty")
-	}
-	if err := defaultEnum(&sess.Status, protocol.PTYRunning, "pty status"); err != nil {
-		return protocol.PTYSession{}, err
-	}
-	if sess.CreatedAt.IsZero() {
-		sess.CreatedAt = time.Now().UTC()
-	}
-
-	err := s.execWrite(ctx, `
-INSERT INTO pty_sessions(id, workspace_id, task_id, command, cwd, cols, rows, status, created_at, exit_code, last_local_cwd)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		sess.ID, sess.WorkspaceID, nullIfEmpty(sess.TaskID), sess.Command, sess.Cwd, sess.Cols, sess.Rows,
-		string(sess.Status), formatTime(sess.CreatedAt), terminalExitCode(sess), sess.LastLocalCwd)
-	return sess, err
-}
-
-func (s *Store) GetPTYSession(ctx context.Context, id string) (protocol.PTYSession, error) {
-	row := s.db.QueryRowContext(ctx, ptySessionSelect+` WHERE pty.id = ?`, id)
-	return scanExisting(row, scanPTYSession, "pty_session", id)
-}
-
-// ListTrackedPTYs returns running or lost instances for reconciliation with
-// the terminal host. The host's inventory establishes which processes are alive.
-func (s *Store) ListTrackedPTYs(ctx context.Context) ([]protocol.PTYSession, error) {
-	return queryRows(ctx, s.db, scanPTYSession, ptySessionSelect+` WHERE pty.status IN (?, ?) ORDER BY RTRIM(pty.created_at, 'Z'), pty.id`,
-		protocol.PTYRunning, protocol.PTYLost)
-}
-
-// ListRecentPTYs returns exited or lost instances, newest starts first.
-// A positive limit caps the result.
-func (s *Store) ListRecentPTYs(ctx context.Context, workspaceID, taskID string, limit int) ([]protocol.PTYSession, error) {
-	if limit <= 0 {
-		limit = -1
-	}
-	return queryRows(ctx, s.db, scanPTYSession, ptySessionSelect+` WHERE pty.status IN (?1, ?2)
-		AND (?3 = '' OR pty.workspace_id = ?3) AND (?4 = '' OR pty.task_id = ?4)
-		ORDER BY RTRIM(pty.created_at, 'Z') DESC, pty.id DESC LIMIT ?5`,
-		protocol.PTYExited, protocol.PTYLost, workspaceID, taskID, limit)
-}
-
-// RecordTerminalState updates a registered instance without modifying its task
-// binding. An exit can confirm a loss, and stale snapshots cannot reopen an instance.
-func (s *Store) RecordTerminalState(ctx context.Context, meta protocol.PTYSession) error {
-	if !meta.Status.Valid() {
-		return protocol.Errorf(protocol.ErrInvalidArgument, "invalid pty status %q", meta.Status)
-	}
-	var cols, rows any
-	if meta.Cols > 0 && meta.Rows > 0 {
-		cols, rows = meta.Cols, meta.Rows
-	}
-	return s.execExistingWrite(ctx, "pty_session", meta.ID, `
-UPDATE pty_sessions SET
-	status = CASE
-		WHEN status = 'exited' OR (status = 'lost' AND ?1 = 'running') THEN status
-		ELSE ?1
-	END,
-	exit_code = COALESCE(exit_code, ?2),
-	cols = COALESCE(?3, cols), rows = COALESCE(?4, rows),
-	last_local_cwd = COALESCE(NULLIF(?5, ''), last_local_cwd)
-WHERE id = ?6`, meta.Status, terminalExitCode(meta), cols, rows, meta.LastLocalCwd, meta.ID)
-}
-
-func terminalExitCode(sess protocol.PTYSession) *int {
-	if sess.Status == protocol.PTYExited && sess.Activity != nil {
-		return sess.Activity.ExitCode
-	}
-	return nil
-}
-
-func (s *Store) UpdatePTYSessionTaskID(ctx context.Context, id, taskID string) error {
-	return s.execExistingWrite(ctx, "pty_session", id, "UPDATE pty_sessions SET task_id = ? WHERE id = ?", nullIfEmpty(strings.TrimSpace(taskID)), id)
-}
-
-func scanPTYSession(sc scanner) (protocol.PTYSession, error) {
-	var sess protocol.PTYSession
-	var taskID sql.NullString
-	var exitCode *int
-	var createdRaw string
-	if err := sc.Scan(
-		&sess.ID, &sess.WorkspaceID, &taskID, &sess.Command, &sess.Cwd,
-		&sess.Cols, &sess.Rows, &sess.Status, &createdRaw, &exitCode, &sess.LastLocalCwd, &sess.TabID,
-	); err != nil {
-		return protocol.PTYSession{}, err
-	}
-	sess.TaskID = taskID.String
-	if exitCode != nil {
-		sess.Activity = &protocol.PTYActivity{SessionID: sess.ID, TabID: sess.TabID, ExitCode: exitCode}
-		if *exitCode == 0 {
-			sess.Activity.State = protocol.AgentTabIdle
-		} else {
-			sess.Activity.State = protocol.AgentTabError
-		}
-	}
-	var err error
-	if sess.CreatedAt, err = parseTime(createdRaw); err != nil {
-		return protocol.PTYSession{}, err
-	}
-	return sess, nil
 }
 
 // --- JSON Helpers ---

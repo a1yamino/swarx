@@ -38,7 +38,7 @@ import (
 type e2eWorkerHandler func(ctx context.Context, tc *fakeacp.TurnContext, wmcp *mcpSession) (sdk.PromptResponse, error)
 
 // e2eRig wires together a real daemon.Server over Unix socket, real SQLite WAL
-// store, real worktree.Manager, real ptyhost, real client.Client, real Lead and
+// store, real worktree.Manager, real client.Client, real Lead and
 // Worker mcp.Server instances, and deterministic acp + fakeacp runtimes.
 type e2eRig struct {
 	t        *testing.T
@@ -547,23 +547,6 @@ func (m *mcpSession) expectToolError(tool string, args map[string]any, wantSubst
 	}
 }
 
-func readPTYUntil(t *testing.T, conn *client.PTYConn, snapOnly bool, marker string) {
-	t.Helper()
-	var buf strings.Builder
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		f, err := conn.ReadFrame()
-		testutil.NoError(t, err, "ReadFrame")
-		if f.Type == protocol.PTYFrameSnapshot || (!snapOnly && f.Type == protocol.PTYFrameOutput) {
-			buf.Write(f.Data)
-			if strings.Contains(buf.String(), marker) {
-				return
-			}
-		}
-	}
-	t.Fatalf("PTY did not emit %q (snapOnly=%v), got %q", marker, snapOnly, buf.String())
-}
-
 // --- E2E Tests ---
 
 // The first revision fixes the extra empty line; the second also fixes RFC 4180 quoting.
@@ -1005,7 +988,7 @@ func TestE2ECSVExportFullLifecycleAndSafeMerge(t *testing.T) {
 	}
 }
 
-func TestE2ECircuitBreakerClarificationPermissionsSwitchMonitorAndPTY(t *testing.T) {
+func TestE2ECircuitBreakerClarificationPermissionsSwitchAndMonitor(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("3-round rework circuit breaker delivers rework_escalated", func(t *testing.T) {
@@ -1234,7 +1217,7 @@ func TestE2ECircuitBreakerClarificationPermissionsSwitchMonitorAndPTY(t *testing
 		}
 	})
 
-	t.Run("clarification flow, swarm_worker stop/retry/switch_profile, @monitor stall wakeup, and PTY detach/reattach", func(t *testing.T) {
+	t.Run("clarification flow, swarm_worker stop/retry/switch_profile, and @monitor stall wakeup", func(t *testing.T) {
 		var (
 			clarifierTurns atomic.Int32
 			cmu            sync.Mutex
@@ -1366,35 +1349,6 @@ func TestE2ECircuitBreakerClarificationPermissionsSwitchMonitorAndPTY(t *testing
 				return p.Kind == protocol.PostMonitorPing && p.AuthorID == protocol.MemberMonitor
 			})
 		})
-
-		// 4) PTY Host detach/reattach over daemon Unix socket
-		ptyCreated, err := rig.cli.CreatePTYSession(ctx, protocol.CreatePTYRequest{
-			WorkspacePath: rig.repoDir,
-			TaskID:        taskID,
-			Command:       "/bin/sh",
-			Cwd:           rig.repoDir,
-			Cols:          80,
-			Rows:          24,
-		})
-		testutil.NoError(t, err, "CreatePTYSession")
-		ptyID := ptyCreated.Session.ID
-
-		c1, err := rig.cli.AttachPTY(ctx, ptyID, client.PTYAttachOptions{Mode: client.PTYAttachRaw})
-		testutil.NoError(t, err, "AttachPTY 1")
-		testutil.NoError(t, c1.WriteInput([]byte("echo E2E_PTY_ALIVE\n")), "WriteInput")
-		readPTYUntil(t, c1, false, "E2E_PTY_ALIVE")
-		_ = c1.Close()
-
-		// Verify PTY stays running after client detach, and second client sees snapshot!
-		meta, err := rig.cli.GetPTYSession(ctx, ptyID)
-		if err != nil || meta.Status != protocol.PTYRunning {
-			t.Fatalf("expected PTY still running after client detach, got %+v (%v)", meta, err)
-		}
-		c2, err := rig.cli.AttachPTY(ctx, ptyID, client.PTYAttachOptions{Mode: client.PTYAttachRaw})
-		testutil.NoError(t, err, "AttachPTY 2")
-		defer c2.Close()
-		readPTYUntil(t, c2, true, "E2E_PTY_ALIVE")
-		testutil.NoError(t, rig.cli.DeletePTYSession(ctx, ptyID), "DeletePTYSession")
 	})
 }
 

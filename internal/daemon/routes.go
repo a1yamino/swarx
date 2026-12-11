@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -27,7 +26,6 @@ const (
 	leadNone leadGuard = iota
 	leadLockAndClaim
 	leadWaitUnlock
-	leadSessionBinding
 	leadBoardGet
 )
 
@@ -45,11 +43,9 @@ func (s *Server) buildHandler() http.Handler {
 	// Tasks collection & subroutes
 	mux.HandleFunc("GET "+protocol.PathTasks, s.userAPI(s.handleListTasks))
 	mux.HandleFunc("POST "+protocol.PathTasks, s.userAPI(s.handleCreateTask))
-	mux.HandleFunc("GET "+protocol.PathTasks+"/{taskID}", s.taskRoute(false, leadNone, true, s.handleGetTask))
-	mux.HandleFunc("PATCH "+protocol.PathTasks+"/{taskID}", s.taskRoute(false, leadNone, true, s.handleRenameTask))
-	mux.HandleFunc("DELETE "+protocol.PathTasks+"/{taskID}", s.convUserAPI(s.handleConversationDeletion))
+	mux.HandleFunc("GET "+protocol.PathTasks+"/{taskID}", s.taskRoute(false, leadNone, s.handleGetTask))
+	mux.HandleFunc("PATCH "+protocol.PathTasks+"/{taskID}", s.taskRoute(false, leadNone, s.handleRenameTask))
 	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/takeover", s.userAPI(s.handleTakeover))
-	mux.HandleFunc("PUT "+protocol.PathTasks+"/{taskID}/archive", s.convUserAPI(s.handleConversationArchive))
 
 	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/complete", taskJSONHandler(s, http.StatusOK, true, leadLockAndClaim, s.coord.CompleteTask))
 	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/reopen", taskJSONHandler(s, http.StatusOK, true, leadLockAndClaim, s.coord.ReopenTask))
@@ -57,49 +53,28 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/reply", taskJSONHandler(s, http.StatusOK, false, leadLockAndClaim, s.coord.ReplyClarification))
 	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/approval-mode", taskJSONHandler(s, http.StatusOK, false, leadNone, s.coord.SetApprovalMode))
 	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/merge", taskJSONHandler(s, http.StatusOK, true, leadLockAndClaim, s.coord.MergeWorker))
-	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/merge-authorization", s.taskRoute(false, leadNone, true, s.handleMergeAuthorization))
-	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/wait", s.taskRoute(false, leadWaitUnlock, true, s.handleTaskWait))
-	mux.HandleFunc("GET "+protocol.PathTasks+"/{taskID}/inbox", s.taskRoute(false, leadNone, true, s.handleTaskInbox))
-	mux.HandleFunc("GET "+protocol.PathTasks+"/{taskID}/diff", s.taskRoute(true, leadNone, true, s.handleTaskDiff))
+	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/merge-authorization", s.taskRoute(false, leadNone, s.handleMergeAuthorization))
+	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/wait", s.taskRoute(false, leadWaitUnlock, s.handleTaskWait))
+	mux.HandleFunc("GET "+protocol.PathTasks+"/{taskID}/inbox", s.taskRoute(false, leadNone, s.handleTaskInbox))
+	mux.HandleFunc("GET "+protocol.PathTasks+"/{taskID}/diff", s.taskRoute(true, leadNone, s.handleTaskDiff))
 
-	mux.HandleFunc("PUT "+protocol.PathTasks+"/{taskID}/session-binding", s.taskRoute(false, leadSessionBinding, false, s.handleBindTaskSession))
-	mux.HandleFunc("DELETE "+protocol.PathTasks+"/{taskID}/session-binding", s.taskRoute(false, leadSessionBinding, false, s.handleClearTaskSession))
-
-	mux.HandleFunc("GET "+protocol.PathTasks+"/{taskID}/board", s.taskRoute(true, leadBoardGet, true, s.handleListTaskBoard))
-	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/board", s.taskRoute(true, leadLockAndClaim, true, serveWorkerTaskPost(s, http.StatusCreated, prepareBoardPost, s.coord.PostMessage)))
-	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/submit-verify", s.taskRoute(true, leadLockAndClaim, true, serveWorkerTaskPost(s, http.StatusOK, prepareSubmitVerify, s.coord.SubmitVerify)))
-	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/report-verify", s.taskRoute(true, leadLockAndClaim, true, serveWorkerTaskPost(s, http.StatusOK, prepareReportVerify, s.coord.ReportVerify)))
-	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/ask-lead", s.taskRoute(true, leadLockAndClaim, true, serveWorkerTaskPost(s, http.StatusOK, prepareAskLead, s.coord.AskLead)))
-	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/integration-snapshot", s.taskRoute(true, leadNone, true, s.handleIntegrationSnapshot))
+	mux.HandleFunc("GET "+protocol.PathTasks+"/{taskID}/board", s.taskRoute(true, leadBoardGet, s.handleListTaskBoard))
+	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/board", s.taskRoute(true, leadLockAndClaim, serveWorkerTaskPost(s, http.StatusCreated, prepareBoardPost, s.coord.PostMessage)))
+	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/submit-verify", s.taskRoute(true, leadLockAndClaim, serveWorkerTaskPost(s, http.StatusOK, prepareSubmitVerify, s.coord.SubmitVerify)))
+	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/report-verify", s.taskRoute(true, leadLockAndClaim, serveWorkerTaskPost(s, http.StatusOK, prepareReportVerify, s.coord.ReportVerify)))
+	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/ask-lead", s.taskRoute(true, leadLockAndClaim, serveWorkerTaskPost(s, http.StatusOK, prepareAskLead, s.coord.AskLead)))
+	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/integration-snapshot", s.taskRoute(true, leadNone, s.handleIntegrationSnapshot))
 
 	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/workers", taskJSONHandler(s, http.StatusCreated, false, leadLockAndClaim, s.coord.SpawnWorker))
 	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/workers/{workerID}/stop", taskResourceJSONHandler(s, "workerID", true, leadLockAndClaim, s.coord.StopWorker))
 	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/workers/{workerID}/retry", taskResourceJSONHandler(s, "workerID", true, leadLockAndClaim, s.coord.RetryWorker))
 	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/workers/{workerID}/switch-profile", taskResourceJSONHandler(s, "workerID", false, leadLockAndClaim, s.coord.SwitchWorkerProfile))
 
-	mux.HandleFunc("GET "+protocol.PathTasks+"/{taskID}/permissions", s.taskRoute(false, leadNone, true, s.handleListPermissions))
+	mux.HandleFunc("GET "+protocol.PathTasks+"/{taskID}/permissions", s.taskRoute(false, leadNone, s.handleListPermissions))
 	mux.HandleFunc("POST "+protocol.PathTasks+"/{taskID}/permissions/{permID}/approve", taskResourceJSONHandler(s, "permID", false, leadLockAndClaim, s.coord.ApprovePermission))
 
-	// Agent tabs
-	mux.HandleFunc("GET "+protocol.PathAgentTabs, s.userAPI(s.handleListAgentTabs))
-	mux.HandleFunc("POST "+protocol.PathAgentTabs, userJSONHandler(s, http.StatusCreated, false, s.createAgentTab))
-	mux.HandleFunc("GET "+protocol.PathAgentTabs+"/{tabID}", s.userAPI(s.handleGetAgentTab))
-	mux.HandleFunc("PATCH "+protocol.PathAgentTabs+"/{tabID}", s.userAPI(s.handlePatchAgentTab))
-	mux.HandleFunc("DELETE "+protocol.PathAgentTabs+"/{tabID}", s.userAPI(s.handleDeleteAgentTab))
-	mux.HandleFunc("POST "+protocol.PathAgentTabs+"/{tabID}/end", s.userAPI(s.handleEndAgentTab))
-	mux.HandleFunc("POST "+protocol.PathAgentTabs+"/{tabID}/retry", s.userAPI(s.handleRetryAgentTab))
-	mux.HandleFunc("POST "+protocol.PathAgentTabs+"/{tabID}/session", s.userAPI(s.handleBindAgentTabSession))
-
-	// Workspaces & projects
-	mux.HandleFunc("POST "+protocol.PathWorkspaces, s.convUserAPI(s.handleEnsureWorkspace))
-	mux.HandleFunc("DELETE "+protocol.PathWorkspaces+"/{workspaceID}", s.convUserAPI(s.deleteWorkspaceRoute(deleteWorkspaceScope)))
-	mux.HandleFunc("GET "+protocol.PathWorkspaces+"/{workspaceID}/diff", s.userAPI(s.handleWorkspaceDiff))
-	mux.HandleFunc("DELETE "+protocol.PathProjects+"/{workspaceID}", s.convUserAPI(s.deleteWorkspaceRoute(deleteProjectScope)))
-
-	// Events & PTY
+	// Real-time SSE stream
 	mux.HandleFunc("GET "+protocol.PathEvents, s.handleEventsSSE)
-	mux.HandleFunc(protocol.PathPTYSessions, s.handlePTY)
-	mux.HandleFunc(protocol.PathPTYSessions+"/", s.handlePTY)
 
 	return mux
 }
@@ -123,16 +98,7 @@ func (s *Server) userAPI(fn apiFunc) http.HandlerFunc {
 	})
 }
 
-func (s *Server) convUserAPI(fn apiFunc) http.HandlerFunc {
-	return handleAPI(func(w http.ResponseWriter, r *http.Request) error {
-		if err := s.requireConversationUser(r); err != nil {
-			return err
-		}
-		return fn(w, r)
-	})
-}
-
-func (s *Server) taskRoute(allowWorker bool, guard leadGuard, bindManaged bool, fn taskAPIFunc) http.HandlerFunc {
+func (s *Server) taskRoute(allowWorker bool, guard leadGuard, fn taskAPIFunc) http.HandlerFunc {
 	return handleAPI(func(w http.ResponseWriter, r *http.Request) error {
 		taskID := strings.TrimSpace(r.PathValue("taskID"))
 		if taskID == "" {
@@ -157,15 +123,6 @@ func (s *Server) taskRoute(allowWorker bool, guard leadGuard, bindManaged bool, 
 				if err != nil {
 					return err
 				}
-			case leadSessionBinding:
-				// Order this before the lead lock, as in hosted PTY creation.
-				s.ptyLifecycle.Lock()
-				defer s.ptyLifecycle.Unlock()
-				unlock := s.lockLead(taskID)
-				defer unlock()
-				if err := s.checkLead(r, taskID, false); err != nil {
-					return err
-				}
 			case leadBoardGet:
 				q := r.URL.Query()
 				if !q.Has("seqs") && q.Get("member_id") != "" {
@@ -175,9 +132,6 @@ func (s *Server) taskRoute(allowWorker bool, guard leadGuard, bindManaged bool, 
 						return err
 					}
 				}
-			}
-			if bindManaged {
-				s.maybeBindManagedSession(r, taskID)
 			}
 		}
 		return fn(w, r, taskID)
@@ -192,8 +146,6 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		Version:                      s.version,
 		BuildID:                      s.buildID,
 		PID:                          os.Getpid(),
-		PTYHolderPID:                 s.holder.pid(),
-		TerminalRetentionSupported:   s.holder != nil,
 		StartedAt:                    s.startedAt,
 		SocketPath:                   s.socketPath,
 		DBPath:                       s.dbPath,
@@ -202,7 +154,6 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		ForegroundProviderSupported:  true,
 		WorkerMCPOverridesGlobal:     true,
 		LeadOwnershipSupported:       true,
-		SidebarLifecycleSupported:    true,
 		TaskReopenSupported:          true,
 		AssignmentWorkflowSupported:  true,
 		ReviewCheckpointSupported:    true,
@@ -228,22 +179,6 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) error {
 	if status != "" && !status.Valid() {
 		return protocol.Errorf(protocol.ErrInvalidArgument, "invalid status filter %q", status)
 	}
-	if wsID == "" && wsPath == "" && status == "" && q.Get("include_workspaces") == "true" {
-		tasks, workspaces, err := s.store.ListTasksAndWorkspaces(r.Context())
-		if err != nil {
-			return err
-		}
-		bindings, err := s.store.ListTaskSessionBindings(r.Context())
-		if err != nil {
-			return err
-		}
-		writeJSON(w, http.StatusOK, protocol.ListTasksResponse{
-			Tasks:           tasks,
-			Workspaces:      workspaces,
-			SessionBindings: bindings,
-		})
-		return nil
-	}
 	resp, err := s.coord.ListTasks(r.Context(), wsID, wsPath, status)
 	if err != nil {
 		return err
@@ -258,55 +193,17 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) error 
 		return err
 	}
 	req.LeadSource = leadSource(r)
-	tabID := defaultStr(strings.TrimSpace(req.TabID), strings.TrimSpace(r.Header.Get(protocol.HeaderTabID)))
-	var host terminalHost
-	var meta protocol.PTYSession
-	var err error
-	var attachToAGY bool
-	if tabID != "" || strings.HasPrefix(req.LeadSource, "pty:") {
-		s.ptyLifecycle.Lock()
-		defer s.ptyLifecycle.Unlock()
-		host, meta, err = s.callerAGYContext(r, tabID)
-		if err != nil {
-			return err
-		}
-		attachToAGY = host != nil
-	}
 	if id := strings.TrimSpace(req.ReuseTaskID); id != "" {
 		unlock := s.lockLead(id)
 		defer unlock()
 		if err := s.checkLead(r, id, false); err != nil {
 			return err
 		}
-		if host != nil {
-			binding, err := s.store.GetTaskSessionBinding(r.Context(), id)
-			if err != nil {
-				return err
-			}
-			attachToAGY = binding == nil || (canonicalProviderName(binding.Provider) == protocol.AgentAntigravity &&
-				binding.ExternalSessionID == meta.Activity.AGYContext.ConversationID)
-		}
 	}
 	resp, err := s.coord.CreateTask(r.Context(), req)
 	if err != nil {
 		return err
 	}
-	if attachToAGY {
-		tab, err := s.store.BindAGYContextTask(r.Context(), meta, resp.Task.ID)
-		if err != nil {
-			return err
-		}
-		if tab.ID != "" {
-			s.coord.Events().PublishStream(protocol.StreamTabUpdated, tab.ActiveTaskID, tab)
-		}
-		if err := s.syncAGYActivityContext(r.Context(), host, &meta); err != nil {
-			return err
-		}
-	} else if host == nil {
-		s.bindTaskToCallerTab(r.Context(), r, req.TabID, resp.Task.ID)
-		s.maybeBindManagedSession(r, resp.Task.ID)
-	}
-	s.maybeBindExternalLeadSession(r.Context(), req.LeadSource, resp.Task.ID)
 	writeJSON(w, http.StatusCreated, resp)
 	return nil
 }
@@ -330,36 +227,6 @@ func (s *Server) handleRenameTask(w http.ResponseWriter, r *http.Request, taskID
 		return err
 	}
 	writeJSON(w, http.StatusOK, task)
-	return nil
-}
-
-func (s *Server) handleBindTaskSession(w http.ResponseWriter, r *http.Request, taskID string) error {
-	var req protocol.BindSessionRequest
-	if err := decodeJSONBody(r, &req, false); err != nil {
-		return err
-	}
-	if req.InferAGYPermissions && req.ExternalSessionID != "" &&
-		(strings.EqualFold(req.Provider, "agy") || strings.EqualFold(req.Provider, "antigravity")) &&
-		slices.Equal(req.ResumeArgv, []string{"agy", "--conversation", req.ExternalSessionID}) {
-		if host, err := s.terminalHost(r.Context(), false); err == nil && host != nil {
-			if skips, err := host.SkipsPermissions(r.Context(), req.PTYSessionID, taskID); err == nil && skips {
-				req.ResumeArgv = append(req.ResumeArgv, "--dangerously-skip-permissions")
-			}
-		}
-	}
-	resp, err := s.coord.BindTaskSession(r.Context(), taskID, req)
-	if err != nil {
-		return err
-	}
-	writeJSON(w, http.StatusOK, resp)
-	return nil
-}
-
-func (s *Server) handleClearTaskSession(w http.ResponseWriter, r *http.Request, taskID string) error {
-	if err := s.coord.ClearTaskSessionBinding(r.Context(), taskID); err != nil {
-		return err
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"cleared": true, "task_id": taskID})
 	return nil
 }
 
@@ -653,104 +520,6 @@ func writeSSEEvent(w io.Writer, flusher http.Flusher, ev protocol.StreamEvent) e
 	return nil
 }
 
-// --- PTY Mount (/v1/pty/sessions & /v1/pty/sessions/...) ---
-
-func (s *Server) handlePTY(w http.ResponseWriter, r *http.Request) {
-	if err := s.rejectIfWorkerRequest(r); err != nil {
-		writeError(w, err)
-		return
-	}
-	isCollection := r.URL.Path == protocol.PathPTYSessions
-	if s.holder == nil && (s.ptyMgr == nil || s.ptyHandler != s.ptyMgr) {
-		if s.ptyHandler == nil {
-			writeError(w, protocol.NewError(protocol.ErrDriverUnavailable, "terminal host is not configured"))
-			return
-		}
-		if r.Method == http.MethodGet && isCollection && s.ptyMgr != nil &&
-			(r.URL.Query().Get("workspace_id") != "" || r.URL.Query().Get("task_id") != "") {
-			s.listTerminals(w, r)
-			return
-		}
-		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/attach") {
-			id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, protocol.PathPTYSessions+"/"), "/attach")
-			if resizer, ok := s.ptyHandler.(terminalResizer); ok {
-				resizeForAttach(resizer, id, r)
-			} else if s.ptyMgr != nil {
-				resizeForAttach(s.ptyMgr, id, r)
-			}
-		}
-		s.ptyHandler.ServeHTTP(w, r)
-		return
-	}
-	if (r.Method == http.MethodPost && isCollection) || r.Method == http.MethodDelete {
-		s.ptyLifecycle.Lock()
-		defer s.ptyLifecycle.Unlock()
-	}
-	if r.Method == http.MethodPost && isCollection {
-		s.createHostedPTY(w, r)
-		return
-	}
-	if r.Method == http.MethodGet && isCollection {
-		s.listTerminals(w, r)
-		return
-	}
-	id, action, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, protocol.PathPTYSessions+"/"), "/")
-	if r.Method == http.MethodDelete && id != "" && action == "" {
-		if err := s.endTerminal(r.Context(), id); err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"closed": true, "id": id})
-		return
-	}
-	host, err := s.terminalHost(r.Context(), false)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	if r.Method == http.MethodGet && action == "" && id != "" && s.holder != nil {
-		if meta, err := s.store.GetPTYSession(r.Context(), id); err == nil && meta.Status != protocol.PTYRunning {
-			writeJSON(w, http.StatusOK, meta)
-			return
-		}
-	}
-	if host == nil {
-		writeError(w, protocol.Errorf(protocol.ErrNotFound, "terminal %q is not running", id))
-		return
-	}
-	if r.Method == http.MethodPost && id != "" && action == "agy-context" {
-		s.reportAGYActivityContext(w, r, id, host)
-		return
-	}
-	if r.Method == http.MethodGet && id != "" && action == "" {
-		s.ptyLifecycle.Lock()
-		defer s.ptyLifecycle.Unlock()
-		meta, err := s.getLiveTerminal(r.Context(), host, id)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, meta)
-		return
-	}
-	if r.Method == http.MethodGet && action == "attach" && s.ptyMgr != nil {
-		resizeForAttach(s.ptyMgr, id, r)
-	}
-	host.ServeHTTP(w, r)
-}
-
-type terminalResizer interface {
-	Resize(string, int, int, int, int) error
-}
-
-func resizeForAttach(host terminalResizer, id string, r *http.Request) {
-	cols, _ := strconv.Atoi(r.URL.Query().Get("cols"))
-	rows, _ := strconv.Atoi(r.URL.Query().Get("rows"))
-	if id != "" && cols > 0 && rows > 0 {
-		_ = host.Resize(id, cols, rows, 0, 0)
-	}
-}
-
 // --- Worker Isolation & Auth Helpers ---
 
 func extractWorkerAuth(r *http.Request) (workerID string, token string, isWorkerReq bool) {
@@ -829,7 +598,7 @@ func userJSONHandler[Req, Resp any](s *Server, status int, allowEmpty bool, acti
 }
 
 func taskJSONHandler[Req, Resp any](s *Server, status int, allowEmpty bool, guard leadGuard, action func(context.Context, string, Req) (Resp, error)) http.HandlerFunc {
-	return s.taskRoute(false, guard, true, func(w http.ResponseWriter, r *http.Request, taskID string) error {
+	return s.taskRoute(false, guard, func(w http.ResponseWriter, r *http.Request, taskID string) error {
 		return serveJSON(w, r, status, allowEmpty, func(ctx context.Context, req Req) (Resp, error) {
 			return action(ctx, taskID, req)
 		})
@@ -837,7 +606,7 @@ func taskJSONHandler[Req, Resp any](s *Server, status int, allowEmpty bool, guar
 }
 
 func taskResourceJSONHandler[Req, Resp any](s *Server, param string, allowEmpty bool, guard leadGuard, action func(context.Context, string, string, Req) (Resp, error)) http.HandlerFunc {
-	return s.taskRoute(false, guard, true, func(w http.ResponseWriter, r *http.Request, taskID string) error {
+	return s.taskRoute(false, guard, func(w http.ResponseWriter, r *http.Request, taskID string) error {
 		resourceID := strings.TrimSpace(r.PathValue(param))
 		return serveJSON(w, r, http.StatusOK, allowEmpty, func(ctx context.Context, req Req) (Resp, error) {
 			return action(ctx, taskID, resourceID, req)

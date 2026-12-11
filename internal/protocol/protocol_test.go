@@ -71,8 +71,6 @@ func TestEnumsValidationAndHelpers(t *testing.T) {
 		t.Fatal("actionable WaitEventTypes must report NeedsLead=true")
 	}
 
-	checkEnum(t, []AgentTabStatus{AgentTabIdle, AgentTabWorking, AgentTabWaiting, AgentTabError}, "busy")
-	checkEnum(t, []PTYStatus{PTYRunning, PTYExited, PTYLost}, "paused")
 	checkEnum(t, []VerifyResult{VerifyPass, VerifyFail}, "skip")
 
 	for _, reserved := range []string{"lead", "LEAD", " all ", "user", "Monitor", "verifiers", "VERIFIERS", "fixers", "generals"} {

@@ -911,3 +911,32 @@ func runGitCommand(cmd *exec.Cmd) ([]byte, error) {
 	}
 	return stdout.Bytes(), nil
 }
+
+func gitExited(err error, code int) bool {
+	var exitErr *exec.ExitError
+	return errors.As(err, &exitErr) && exitErr.ExitCode() == code
+}
+
+func readSharedDiff(git func(...string) (string, error), handle Handle, headSHA, revision string) (protocol.BranchDiff, error) {
+	stat, err := git(verificationGitArgs([]string{"diff", "--stat", revision}, handle.VerifyPaths)...)
+	if err != nil {
+		return protocol.BranchDiff{}, err
+	}
+	patch, err := git(verificationGitArgs([]string{"diff", revision}, handle.VerifyPaths)...)
+	if err != nil {
+		return protocol.BranchDiff{}, err
+	}
+	_, dirtyFiles, err := readDirtyFiles(git, handle.VerifyPaths)
+	if err != nil {
+		return protocol.BranchDiff{}, err
+	}
+	return protocol.BranchDiff{
+		WorkerID:     handle.WorkerID,
+		WorkerName:   handle.WorkerName,
+		BaseSHA:      handle.BaseSHA,
+		HeadSHA:      headSHA,
+		Stat:         strings.TrimSpace(stat),
+		Patch:        patch,
+		ChangedFiles: dirtyFiles,
+	}, nil
+}

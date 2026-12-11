@@ -116,8 +116,6 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return call.succeed(map[string]string{"version": Version}, func(w io.Writer) {
 			fmt.Fprintf(w, "swarx %s\n", Version)
 		})
-	case "__pty-holder":
-		return call.cmdPTYHolder(ctx, subArgs)
 	case "create-task":
 		cmd = "create"
 	}
@@ -159,12 +157,7 @@ var commands = []struct {
 	{"switch", "Switch a worker to another allowlisted profile", (*invocation).cmdWorker},
 	{"complete", "Complete a task after final review", (*invocation).cmdComplete},
 	{"reopen", "Reopen a completed task into a new collaboration round", (*invocation).cmdReopen},
-	{"attach", "Attach raw terminal to a daemon-hosted foreground PTY session", (*invocation).cmdAttach},
-	{"term", "Start, find, attach, recover, or end hosted terminals", (*invocation).cmdTerm},
-	{"session", "Bind, clear, or manage hooks for external CLI sessions on a task", (*invocation).cmdSession},
 	{"setup", "Connect Codex, Antigravity, or Claude Code to Swarx on demand", (*invocation).cmdSetup},
-	{"open", "Open the desktop workbench (optionally focused on --task)", (*invocation).cmdGUI},
-	{"tray", "Start the menu bar companion tray mode silently (--tray)", (*invocation).cmdGUI},
 	{"doctor", "Inspect local environment, CLI availability, and daemon status", (*invocation).cmdDoctor},
 }
 
@@ -220,15 +213,10 @@ func (a *invocation) client() *client.Client {
 }
 
 func (a *invocation) openClient(g globalOpts, extra ...func(*client.Options)) *client.Client {
-	evidence := a.managedSessionCandidate(g)
-	if evidence != nil && evidence.HasAGYContext {
-		evidence.TaskID = ""
-	}
 	opts := client.Options{
 		SocketPath:       g.socketPath,
 		DisableAutoStart: g.noAutoStart,
 		LeadSource:       currentLeadSource(),
-		ManagedSession:   evidence,
 	}
 	for _, fn := range extra {
 		fn(&opts)

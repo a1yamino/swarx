@@ -1,7 +1,6 @@
 // Package daemon implements swarxd: the local persistent Unix domain
 // socket server hosting HTTP/JSON REST APIs, real-time SSE event feeds,
-// upgraded full-duplex PTY streams, PID/lock file management, stale socket
-// cleanup, and graceful shutdown.
+// PID/lock file management, stale socket cleanup, and graceful shutdown.
 package daemon
 
 import (
@@ -24,7 +23,6 @@ import (
 	"github.com/a1yamino/swarx/internal/client"
 	"github.com/a1yamino/swarx/internal/profile"
 	"github.com/a1yamino/swarx/internal/protocol"
-	"github.com/a1yamino/swarx/internal/ptyhost"
 	"github.com/a1yamino/swarx/internal/store"
 	"github.com/a1yamino/swarx/internal/swarm"
 	"github.com/a1yamino/swarx/internal/worktree"
@@ -50,9 +48,6 @@ type Config struct {
 	LockPath   string
 	Version    string
 	BuildID    string
-	// HolderExecutable is the CLI which can serve the independent terminal host.
-	// Embedded users may supply their own in-process manager/handler instead.
-	HolderExecutable string
 
 	// Optional pre-constructed dependencies (if nil, Server initializes defaults).
 	Store       *store.Store
@@ -60,8 +55,6 @@ type Config struct {
 	Runtime     swarm.Runtime
 	Worktree    swarm.WorktreeManager
 	ACPPool     *acp.ClientPool
-	PTYManager  *ptyhost.Manager
-	PTYHandler  http.Handler
 
 	// Optional coordinator tuning.
 	GlobalProfilesPath  string
@@ -117,21 +110,9 @@ type Server struct {
 	ownsStore      bool
 	coord          *swarm.Coordinator
 	ownsCoord      bool
-	acpPool        *acp.ClientPool
-	ownsPool       bool
-	ptyMgr         *ptyhost.Manager
-	ownsPTY        bool
-	ptyHandler     http.Handler
-	handler        http.Handler
-	ptyLifecycle   sync.Mutex // serializes hosted terminal start/stop with deletion
-	holder         *holderConnection
-	terminalWake   chan struct{}
-	terminalDone   chan struct{}
-	terminalCancel context.CancelFunc
-	lastTerminals      map[string]protocol.PTYSession
-	lastHolderID       string
-	recoveryErrors     sync.Map // tab ID to cold recovery failure
-	supersededSessions map[string]map[string]bool // ptyID -> superseded provider:externalSessionID (guarded by ptyLifecycle)
+	acpPool    *acp.ClientPool
+	ownsPool   bool
+	handler    http.Handler
 
 	leadLocks    sync.Map // task ID -> *sync.Mutex; serializes handoff with admitted writes
 	mu           sync.Mutex
@@ -145,8 +126,8 @@ type Server struct {
 }
 
 // NewServer validates configuration, initializes missing dependencies (SQLite
-// store, ACP pool, Git worktree manager, PTY host, and swarm Coordinator), and
-// constructs the HTTP/SSE/PTY mux.
+// store, ACP pool, Git worktree manager, and swarm Coordinator), and
+// constructs the HTTP/SSE mux.
 func NewServer(cfg Config) (*Server, error) {
 	socketPath, lockPath := daemonEndpoint(cfg)
 
@@ -249,30 +230,6 @@ func NewServer(cfg Config) (*Server, error) {
 		s.ownsCoord = true
 	}
 	s.coord = coord
-
-	// 3) PTY Host Manager / Handler
-	s.ptyMgr = cfg.PTYManager
-	s.ptyHandler = cfg.PTYHandler
-	if cfg.HolderExecutable != "" && s.ptyMgr == nil && s.ptyHandler == nil {
-		s.holder = &holderConnection{executable: cfg.HolderExecutable, socket: holderSocketPath(stateDir)}
-		s.terminalWake = make(chan struct{}, 1)
-		s.terminalDone = make(chan struct{})
-	} else if s.ptyHandler == nil {
-		if s.ptyMgr == nil {
-			s.ptyMgr = ptyhost.NewManager(
-				ptyhost.WithSessionCallback(func(meta protocol.PTYSession) {
-					s.syncPTYSessionToStore(meta)
-					s.coord.Events().PublishStream(protocol.StreamPTYUpdated, meta.TaskID, meta)
-				}),
-				ptyhost.WithActivityCallback(func(act protocol.PTYActivity) {
-					s.coord.Events().PublishStream(protocol.StreamPTYActivity, act.SessionID, act)
-				}),
-			)
-			s.ownsPTY = true
-		}
-		s.ptyHandler = s.ptyMgr
-	}
-
 	s.handler = s.buildHandler()
 	return s, nil
 }
@@ -282,9 +239,6 @@ func (s *Server) Handler() http.Handler { return s.handler }
 
 // Coordinator returns the server's swarm Coordinator.
 func (s *Server) Coordinator() *swarm.Coordinator { return s.coord }
-
-// PTYManager returns the server's PTY Manager (if configured).
-func (s *Server) PTYManager() *ptyhost.Manager { return s.ptyMgr }
 
 // SocketPath returns the Unix domain socket path.
 func (s *Server) SocketPath() string { return s.socketPath }
@@ -387,13 +341,6 @@ func (s *Server) start(ctx context.Context, lockFile *os.File) error {
 	s.started = true
 	s.startedAt = time.Now().UTC()
 
-	if s.holder != nil {
-		var terminalCtx context.Context
-		terminalCtx, s.terminalCancel = context.WithCancel(ctx)
-		// Reconcile before serving a stale tab to a reconnecting workbench.
-		s.syncRetainedTerminals(terminalCtx, true)
-		go s.watchTerminals(terminalCtx)
-	}
 	go func() {
 		defer close(s.serveDone)
 		_ = httpSrv.Serve(ln)
@@ -403,9 +350,8 @@ func (s *Server) start(ctx context.Context, lockFile *os.File) error {
 }
 
 // Shutdown gracefully stops the HTTP server, terminates active SSE/wait
-// connections, stops background workers and releases its terminal connection.
-// Independently hosted PTYs survive. It closes the SQLite store and removes the socket,
-// PID, and lock files. Shutdown is safe to call multiple times.
+// connections, stops background workers, closes the SQLite store, and removes
+// the socket, PID, and lock files. Shutdown is safe to call multiple times.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	if s.shuttingDown {
@@ -426,11 +372,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 	// Signal active SSE and long-polling Wait handlers to exit immediately.
 	close(s.shutdownCh)
-	if s.terminalCancel != nil {
-		s.terminalCancel()
-		<-s.terminalDone
-		s.holder.close()
-	}
 
 	var errs []error
 	if s.cfg.OnShutdown != nil {
@@ -447,9 +388,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		if err := s.acpPool.CloseAll(); err != nil {
 			errs = append(errs, err)
 		}
-	}
-	if s.ownsPTY && s.ptyMgr != nil {
-		s.ptyMgr.Shutdown()
 	}
 
 	if wasStarted && httpSrv != nil {
@@ -493,15 +431,8 @@ func Run(ctx context.Context, cfg Config) error {
 	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if cfg.PTYManager == nil && cfg.PTYHandler == nil && cfg.HolderExecutable == "" {
-		exe, err := os.Executable()
-		if err != nil {
-			return err
-		}
-		cfg.HolderExecutable = exe
-	}
-	// Losing concurrent launchers must leave migrations, worker rehydration,
-	// and adopted PTYs untouched. Take the daemon lease before opening SQLite.
+	// Losing concurrent launchers must leave migrations and worker rehydration
+	// untouched. Take the daemon lease before opening SQLite.
 	socket, lockPath := daemonEndpoint(cfg)
 	stateDir, err := daemonStateDir(cfg, socket)
 	if err != nil {
@@ -511,8 +442,8 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	// Different socket aliases can name the same state directory. Only one
-	// controller may migrate it or decide which missing terminals to restore.
-	controller, err := acquireFileLock(filepath.Join(stateDir, "terminal-controller.lock"))
+	// controller may migrate it at a time.
+	controller, err := acquireFileLock(filepath.Join(stateDir, "state.lock"))
 	if err != nil {
 		return err
 	}
@@ -536,46 +467,6 @@ func Run(ctx context.Context, cfg Config) error {
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return srv.Shutdown(shutCtx)
-}
-
-func (s *Server) syncPTYSessionToStore(meta protocol.PTYSession) {
-	if s.store == nil || meta.ID == "" {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	_ = s.store.RecordTerminalState(ctx, meta)
-	if meta.Recovery != nil && meta.Recovery.State == "imported" {
-		s.maybeUpgradeImportedAGYSession(ctx, meta)
-	}
-}
-
-// Initial registration is confined to the start request. Resize and exit
-// callbacks can arrive after a conversation has been deleted.
-func (s *Server) registerPTYSession(ctx context.Context, meta protocol.PTYSession, workspaceID string) error {
-	if workspaceID == "" {
-		root := strings.TrimSpace(meta.WorkspaceID)
-		if root == "" {
-			root = meta.Cwd
-		}
-		if root == "" {
-			return protocol.NewError(protocol.ErrInvalidArgument, "terminal workspace is required")
-		}
-		ws, err := s.store.GetWorkspace(ctx, root)
-		if protocol.IsCode(err, protocol.ErrNotFound) {
-			ws, err = s.store.EnsureWorkspace(ctx, root)
-		}
-		if err != nil {
-			return err
-		}
-		workspaceID = ws.ID
-	}
-	meta.WorkspaceID = workspaceID
-	if _, err := s.store.CreatePTYSession(ctx, meta); err != nil {
-		return err
-	}
-	return s.store.RecordTerminalState(ctx, meta)
 }
 
 func writePIDFile(pidPath string) error {

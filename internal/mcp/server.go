@@ -32,7 +32,6 @@ func (m Mode) Valid() bool { return m == ModeLead || m == ModeWorker }
 // Backend defines the swarxd operations required by the MCP server.
 // *client.Client directly implements Backend.
 type Backend interface {
-	ResolveImplicitTask(ctx context.Context, legacy string) (client.TaskContext, error)
 	ListProfiles(ctx context.Context, req protocol.ListProfilesRequest) (*protocol.ListProfilesResponse, error)
 	CreateTask(ctx context.Context, req protocol.CreateTaskRequest) (*protocol.CreateTaskResponse, error)
 	GetTask(ctx context.Context, taskID string) (*protocol.TaskSnapshot, error)
@@ -68,8 +67,6 @@ type Config struct {
 	WorkerToken          string
 	DefaultWorkspacePath string
 	DefaultLeadAgent     string
-	ManagedSession       *protocol.ManagedSession
-	ManagedSocketPath    string
 	ServerName           string
 	ServerVersion        string
 	Stderr               io.Writer
@@ -369,8 +366,6 @@ func (s *Server) handleToolCall(ctx context.Context, id json.RawMessage, rawPara
 		if errResp, rejected := s.checkWorkerIdentitySpoof(id, name, args); rejected {
 			return errResp
 		}
-	} else if s.cfg.ManagedSession != nil {
-		ctx = withLeadToolSession(ctx, *s.cfg.ManagedSession, s.cfg.ManagedSocketPath, params.Meta)
 	}
 
 	result, err := s.tools[index].call(ctx, args)

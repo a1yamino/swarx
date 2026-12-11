@@ -1,8 +1,6 @@
 package client
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -133,7 +131,6 @@ func TestOlderDaemonCompatibilityRejections(t *testing.T) {
 	legacy := wireExchange{line: "GET /v1/health", response: `{"status":"ok"}`}
 	assignOnly := wireExchange{line: "GET /v1/health", response: `{"status":"ok","assignment_workflow_supported":true}`}
 	codexModelOnly := wireExchange{line: "GET /v1/health", response: `{"status":"ok","foreground_model_supported":true}`}
-	emptyOwner := ""
 
 	cases := []struct {
 		name      string
@@ -205,13 +202,6 @@ func TestOlderDaemonCompatibilityRejections(t *testing.T) {
 			name: "task reuse on legacy daemon", exchanges: []wireExchange{legacy},
 			call: func(ctx context.Context, c *Client) error {
 				_, err := c.CreateTask(ctx, protocol.CreateTaskRequest{ReuseTaskID: "closed"})
-				return err
-			},
-		},
-		{
-			name: "owned PTY launch on legacy daemon", exchanges: []wireExchange{legacy},
-			call: func(ctx context.Context, c *Client) error {
-				_, err := c.CreatePTYSession(ctx, protocol.CreatePTYRequest{TaskID: "busy", ExpectedLeadOwner: &emptyOwner})
 				return err
 			},
 		},
@@ -298,12 +288,6 @@ func TestClientRESTAllEndpointsAndAuthHeaders(t *testing.T) {
 			response: `{"task_id":"t-1","diffs":[{"worker_name":"fixer","head_sha":"abc123","patch":"+fixed"}]}`},
 		wireExchange{line: "POST /v1/tasks/t-1/complete", request: `{"summary":"done"}`, response: `{"id":"t-1","status":"completed"}`},
 		wireExchange{line: "POST /v1/tasks/t-1/cancel", request: `{"reason":"test"}`, response: `{"id":"t-1","status":"cancelled"}`},
-		wireExchange{line: "POST /v1/pty/sessions", status: http.StatusCreated,
-			request:  `{"workspace_path":"/repo","task_id":"t-1","command":"agy"}`,
-			response: `{"session":{"id":"pty-1","task_id":"t-1","command":"agy","status":"running"}}`},
-		wireExchange{line: "GET /v1/pty/sessions?task_id=t-1", response: `{"sessions":[{"id":"pty-1","task_id":"t-1","status":"running"}]}`},
-		wireExchange{line: "GET /v1/pty/sessions/pty-1", response: `{"id":"pty-1","status":"running"}`},
-		wireExchange{line: "DELETE /v1/pty/sessions/pty-1"},
 	)
 	ctx := t.Context()
 	check := func(name string, ok bool, err error) {
@@ -372,13 +356,6 @@ func TestClientRESTAllEndpointsAndAuthHeaders(t *testing.T) {
 	check("CompleteTask", completed != nil && completed.Status == protocol.TaskCompleted, err)
 	cancelled, err := cli.CancelTask(ctx, "t-1", protocol.CancelTaskRequest{Reason: "test"})
 	check("CancelTask", cancelled != nil && cancelled.Status == protocol.TaskCancelled, err)
-	ptyCreated, err := cli.CreatePTYSession(ctx, protocol.CreatePTYRequest{WorkspacePath: "/repo", TaskID: "t-1", Command: "agy"})
-	check("CreatePTYSession", ptyCreated != nil && ptyCreated.Session.ID == "pty-1", err)
-	ptyList, err := cli.ListPTYSessions(ctx, ListPTYFilter{TaskID: "t-1"})
-	check("ListPTYSessions", ptyList != nil && len(ptyList.Sessions) == 1, err)
-	pty, err := cli.GetPTYSession(ctx, "pty-1")
-	check("GetPTYSession", pty != nil && pty.ID == "pty-1" && pty.Status == protocol.PTYRunning, err)
-	testutil.NoError(t, cli.DeletePTYSession(ctx, "pty-1"), "DeletePTYSession")
 }
 
 func TestClientStructuredErrorDecoding(t *testing.T) {
@@ -497,80 +474,8 @@ func TestClientSubscribeEventsSSE(t *testing.T) {
 	testutil.NoError(t, stream.Err(), "stream.Err")
 }
 
-func TestClientPTYFrameStream(t *testing.T) {
-	largeSnapshot := bytes.Repeat([]byte("X"), 130*1024)
-	cli := startMockClient(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/pty/sessions/missing/attach" {
-			testutil.WriteJSON(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, "session not found")})
-			return
-		}
-		if r.URL.Path != "/v1/pty/sessions/pty-1/attach" {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		if !strings.EqualFold(r.Header.Get("Upgrade"), UpgradeProtocolPTY) {
-			t.Errorf("expected Upgrade: %s, got %q", UpgradeProtocolPTY, r.Header.Get("Upgrade"))
-		}
-		if r.URL.Query().Get("mode") != "raw" || r.URL.Query().Get("cols") != "100" || r.URL.Query().Get("rows") != "30" {
-			t.Errorf("unexpected PTY query params: %v", r.URL.Query())
-		}
-		conn, rw, err := w.(http.Hijacker).Hijack()
-		if err != nil {
-			t.Errorf("hijack: %v", err)
-			return
-		}
-		defer conn.Close()
-		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: swarx-pty\r\n\r\n")
-		_ = rw.Flush()
-		enc := json.NewEncoder(conn)
-		dec := json.NewDecoder(bufio.NewReader(rw))
-		_ = enc.Encode(protocol.PTYFrame{Type: protocol.PTYFrameSnapshot, SessionID: "pty-1", Data: largeSnapshot})
-		for {
-			var f protocol.PTYFrame
-			if err := dec.Decode(&f); err != nil {
-				return
-			}
-			switch f.Type {
-			case protocol.PTYFrameInput:
-				_ = enc.Encode(protocol.PTYFrame{Type: protocol.PTYFrameOutput, SessionID: "pty-1", Data: append([]byte("echo:"), f.Data...)})
-			case protocol.PTYFrameResize:
-				_ = enc.Encode(protocol.PTYFrame{Type: protocol.PTYFrameResize, SessionID: "pty-1", Cols: f.Cols, Rows: f.Rows, CellW: f.CellW, CellH: f.CellH})
-			case protocol.PTYFrameClear:
-				code := 0
-				_ = enc.Encode(protocol.PTYFrame{Type: protocol.PTYFrameExited, SessionID: "pty-1", ExitCode: &code})
-				return
-			}
-		}
-	})
-
-	if _, err := cli.AttachPTY(t.Context(), "missing", PTYAttachOptions{Mode: PTYAttachRaw}); !protocol.IsCode(err, protocol.ErrNotFound) {
-		t.Fatalf("expected ErrNotFound for missing PTY session, got %v", err)
-	}
-	ptyConn, err := cli.AttachPTY(t.Context(), "pty-1", PTYAttachOptions{Mode: PTYAttachRaw, Cols: 100, Rows: 30})
-	testutil.NoError(t, err, "AttachPTY")
-	defer ptyConn.Close()
-
-	if snap, err := ptyConn.ReadFrame(); err != nil || snap.Type != protocol.PTYFrameSnapshot || !bytes.Equal(snap.Data, largeSnapshot) {
-		t.Fatalf("snapshot mismatch: err=%v type=%s len=%d", err, snap.Type, len(snap.Data))
-	}
-	testutil.NoError(t, ptyConn.WriteInput([]byte("ls\n")))
-	if out, err := ptyConn.ReadFrame(); err != nil || out.Type != protocol.PTYFrameOutput || string(out.Data) != "echo:ls\n" {
-		t.Fatalf("unexpected output frame: %+v err=%v", out, err)
-	}
-	testutil.NoError(t, ptyConn.ResizePixels(120, 40, 9, 18))
-	if rsz, err := ptyConn.ReadFrame(); err != nil || rsz.Type != protocol.PTYFrameResize || rsz.Cols != 120 || rsz.Rows != 40 || rsz.CellW != 9 || rsz.CellH != 18 {
-		t.Fatalf("unexpected resize frame: %+v err=%v", rsz, err)
-	}
-	testutil.NoError(t, ptyConn.Clear())
-	if exited, err := ptyConn.ReadFrame(); err != nil || exited.Type != protocol.PTYFrameExited || exited.ExitCode == nil || *exited.ExitCode != 0 {
-		t.Fatalf("unexpected exited frame: %+v err=%v", exited, err)
-	}
-}
-
-func TestClientListBoardSeqsAndSyncPTYTheme(t *testing.T) {
+func TestClientListBoardSeqs(t *testing.T) {
 	var gotSeqsQuery string
-	var gotThemeRequests atomic.Int32
-	var gotThemeBody map[string]any
 
 	cli := startMockClient(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -579,13 +484,6 @@ func TestClientListBoardSeqsAndSyncPTYTheme(t *testing.T) {
 			testutil.WriteJSON(w, http.StatusOK, protocol.ListBoardResponse{
 				TaskID: "t-1", Posts: []protocol.BoardPost{{Seq: 1}, {Seq: 4}, {Seq: 7}},
 			})
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/pty/sessions/pty-1/theme":
-			gotThemeRequests.Add(1)
-			_ = json.NewDecoder(r.Body).Decode(&gotThemeBody)
-			w.WriteHeader(http.StatusOK)
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/pty/sessions/pty-missing/theme":
-			gotThemeRequests.Add(1)
-			testutil.WriteJSON(w, http.StatusNotFound, protocol.ErrorEnvelope{Error: protocol.NewError(protocol.ErrNotFound, "session not found")})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -595,19 +493,4 @@ func TestClientListBoardSeqsAndSyncPTYTheme(t *testing.T) {
 	if resp, err := cli.ListBoard(ctx, "t-1", ListBoardOptions{Seqs: []int64{1, 4, 7}}); err != nil || len(resp.Posts) != 3 || gotSeqsQuery != "1,4,7" {
 		t.Fatalf("ListBoard(Seqs): resp=%+v query=%q err=%v", resp, gotSeqsQuery, err)
 	}
-
-	type themePayload struct {
-		Name string `json:"name"`
-	}
-	var typedNil *themePayload
-	testutil.NoError(t, cli.SyncPTYTheme(ctx, "pty-1", nil))
-	testutil.NoError(t, cli.SyncPTYTheme(ctx, "pty-1", typedNil))
-	if gotThemeRequests.Load() != 0 {
-		t.Fatalf("expected nil/typed-nil SyncPTYTheme to skip HTTP request, got %d", gotThemeRequests.Load())
-	}
-	testutil.NoError(t, cli.SyncPTYTheme(ctx, "pty-1", &themePayload{Name: "dark"}))
-	if gotThemeBody["name"] != "dark" {
-		t.Fatalf("unexpected theme payload sent: %+v", gotThemeBody)
-	}
-	testutil.NoError(t, cli.SyncPTYTheme(ctx, "pty-missing", &themePayload{Name: "dark"}), "ignore ErrNotFound")
 }

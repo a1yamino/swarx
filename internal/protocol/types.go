@@ -14,13 +14,11 @@ type MCPServerConfig struct {
 	Env     map[string]string `json:"env,omitempty"`
 }
 
-// Workspace maps uniquely to a working directory on disk. Linked worktrees
-// can share a ProjectPath while keeping distinct workspace IDs and RootPaths.
+// Workspace maps uniquely to a working directory on disk.
 type Workspace struct {
-	ID          string    `json:"id"`
-	RootPath    string    `json:"root_path"`
-	ProjectPath string    `json:"project_path,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
+	ID        string    `json:"id"`
+	RootPath  string    `json:"root_path"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // Task represents a collaborative swarm task inside a workspace.
@@ -38,7 +36,6 @@ type Task struct {
 	AllowLeadMerge     bool         `json:"allow_lead_merge"`
 	Status             TaskStatus   `json:"status"`
 	Round              int          `json:"round,omitempty"`
-	Archived           bool         `json:"archived,omitempty"`
 	ActiveWorktreeMode WorktreeMode `json:"active_worktree_mode"`
 	ReworkLimit        int          `json:"rework_limit"`
 	LeadWaitSeq        int64        `json:"lead_wait_seq,omitempty"`
@@ -188,107 +185,8 @@ type PermissionRequest struct {
 	ResolvedAt    *time.Time      `json:"resolved_at,omitempty"`
 }
 
-// PTYActivity captures the real-time activity state of a foreground PTY.
-type PTYActivity struct {
-	SessionID  string         `json:"session_id"`
-	TabID      string         `json:"tab_id,omitempty"`
-	State      AgentTabStatus `json:"state"`
-	HookDriven bool           `json:"hook_driven,omitempty"`
-	ExitCode   *int           `json:"exit_code,omitempty"`
-	Source     string         `json:"source,omitempty"`
-	UpdatedAt  time.Time      `json:"updated_at"`
-	// ForegroundProvider is the live CLI provider or "shell" when the original
-	// shell owns the foreground. An empty value means it has not been identified.
-	ForegroundProvider string `json:"foreground_provider,omitempty"`
-	// ForegroundSessionID is the native session ID extracted from a live
-	// foreground resume command when running in this terminal.
-	ForegroundSessionID string `json:"foreground_session_id,omitempty"`
-	// AGYContext is present when the live AGY job has reported its active
-	// conversation. A present context with an empty ID selects a fresh chat.
-	AGYContext *AGYActivityContext `json:"agy_context,omitempty"`
-}
-
-// AGYActivityContext describes a title update from the foreground AGY process.
-type AGYActivityContext struct {
-	PID               int    `json:"pid"`
-	Revision          uint64 `json:"revision"` // Source monotonic clock, in nanoseconds.
-	ConversationID    string `json:"conversation_id"`
-	ConversationTitle string `json:"conversation_title,omitempty"`
-	SkipPermissions   bool   `json:"skip_permissions,omitempty"` // Set by the PTY host from live argv.
-}
-
-// AgentTab represents an independent interactive terminal or CLI agent tab inside
-// a workspace, decoupled from Swarm collaboration tasks until dynamically bound.
-type AgentTab struct {
-	// RecoveryPTYID identifies the instance which verified this tab's native resume data.
-	RecoveryPTYID     string    `json:"-"`
-	ID                string    `json:"id"`
-	WorkspaceID       string    `json:"workspace_id"`
-	Title             string    `json:"title"`                  // Custom title or original fallback.
-	CustomTitle       string    `json:"custom_title,omitempty"` // Empty uses automatic naming.
-	BaseTitle         string    `json:"base_title,omitempty"`   // Original fallback when a custom title is set.
-	Provider          string    `json:"provider"`
-	Cwd               string    `json:"cwd,omitempty"`
-	PTYSessionID      string    `json:"pty_session_id,omitempty"`
-	ExternalSessionID string    `json:"external_session_id,omitempty"`
-	ResumeArgv        []string  `json:"resume_argv,omitempty"`
-	ActiveTaskID      string    `json:"active_task_id,omitempty"`
-	Pinned            bool      `json:"pinned,omitempty"`
-	Archived          bool      `json:"archived,omitempty"`
-	KeepAfterLoss     bool      `json:"keep_after_loss"` // Deprecated; current daemons always return true.
-	TerminalStatus    PTYStatus `json:"terminal_status,omitempty"`
-	ExitCode          *int      `json:"exit_code,omitempty"`
-	RecoveryError     string    `json:"recovery_error,omitempty"`
-	CreatedAt         time.Time `json:"created_at"`
-	UpdatedAt         time.Time `json:"updated_at"`
-}
-
-// PTYSession records a foreground interactive CLI session hosted by swarxd
-// and shared between the MyGo desktop GUI and `swarx attach`.
-type PTYSession struct {
-	// NativeResumeArgv is present only for a recognized native resume launch.
-	NativeResumeArgv []string     `json:"native_resume_argv,omitempty"`
-	ID               string       `json:"id"`
-	WorkspaceID      string       `json:"workspace_id"`
-	TaskID           string       `json:"task_id,omitempty"`
-	TabID            string       `json:"tab_id,omitempty"`
-	Command          string       `json:"command"`
-	Cwd              string       `json:"cwd"`
-	LastLocalCwd     string       `json:"last_local_cwd,omitempty"` // Most recent directory observed on the local root shell process.
-	Cols             int          `json:"cols,omitempty"`
-	Rows             int          `json:"rows,omitempty"`
-	Status           PTYStatus    `json:"status"`
-	CreatedAt        time.Time    `json:"created_at"`
-	Recovery         *PTYRecovery `json:"recovery,omitempty"`
-	Activity         *PTYActivity `json:"activity,omitempty"`
-}
-
-// PTYRecovery records what AGY reported rendering or importing during this PTY's resume.
-type PTYRecovery struct {
-	State                string `json:"state"`
-	Items                int    `json:"items,omitempty"`
-	ConversationID       string `json:"conversation_id,omitempty"`
-	SourceConversationID string `json:"source_conversation_id,omitempty"`
-	SourceApp            string `json:"source_app,omitempty"`
-	SourceTaskID         string `json:"source_task_id,omitempty"`
-}
-
-// SessionBinding records an external interactive CLI session reported inside a
-// task's foreground terminal (for example via a CLI hook or `swarx session bind`)
-// so the workbench can offer a generic resume action without hardcoding any
-// specific agent CLI.
-type SessionBinding struct {
-	TaskID            string    `json:"task_id"`
-	PTYSessionID      string    `json:"pty_session_id,omitempty"`
-	Provider          string    `json:"provider"`
-	ExternalSessionID string    `json:"external_session_id,omitempty"`
-	Cwd               string    `json:"cwd,omitempty"`
-	ResumeArgv        []string  `json:"resume_argv,omitempty"`
-	UpdatedAt         time.Time `json:"updated_at"`
-}
-
 // ProfileView is the wire representation of an authorized member profile
-// exposed to leads, CLI users, and the desktop workbench.
+// exposed to leads and CLI users.
 type ProfileView struct {
 	ID          string   `json:"id"`
 	Agent       string   `json:"agent"`

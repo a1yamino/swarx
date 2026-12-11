@@ -11,31 +11,13 @@ const (
 	PathProfilesValidate = "/v1/profiles/validate"
 	PathPolicyDefaults   = "/v1/policy/defaults"
 	PathTasks            = "/v1/tasks"
-	PathAgentTabs        = "/v1/tabs"
-	PathWorkspaces       = "/v1/workspaces"
-	PathProjects         = "/v1/projects"
 	PathEvents           = "/v1/events"
-	PathPTYSessions      = "/v1/pty/sessions"
 
-	HeaderLeadSource      = "X-Swarx-Lead-Source"
-	HeaderInteractiveUser = "X-Swarx-Interactive-User"
-	HeaderTabID           = "X-Swarx-Tab-Id"
-	// HeaderManagedSession carries recovery evidence from an interactive CLI or
-	// its MCP process. Lead ownership is carried separately.
-	HeaderManagedSession = "X-Swarx-Managed-Session"
+	HeaderLeadSource = "X-Swarx-Lead-Source"
 )
 
 type TakeoverRequest struct {
 	ExpectedOwner *string `json:"expected_owner"`
-}
-
-type ManagedSession struct {
-	TaskID        string `json:"task_id,omitempty"`
-	TabID         string `json:"tab_id,omitempty"`
-	PTYID         string `json:"pty_id"`
-	AGYID         string `json:"agy_id,omitempty"`
-	HasAGYContext bool   `json:"has_agy_context,omitempty"`
-	CodexID       string `json:"codex_id,omitempty"`
 }
 
 // CLIResponse is a uniform JSON envelope emitted by `swarx --json ...`.
@@ -47,8 +29,6 @@ type CLIResponse struct {
 
 // HealthResponse is returned by GET /v1/health.
 type HealthResponse struct {
-	PTYHolderPID                 int       `json:"pty_holder_pid,omitempty"`
-	TerminalRetentionSupported   bool      `json:"terminal_retention_supported,omitempty"`
 	Status                       string    `json:"status"` // "ok"
 	Version                      string    `json:"version,omitempty"`
 	BuildID                      string    `json:"build_id,omitempty"`
@@ -60,16 +40,10 @@ type HealthResponse struct {
 	ForegroundModelForAllDrivers bool      `json:"foreground_model_for_all_drivers,omitempty"`
 	ForegroundProviderSupported  bool      `json:"foreground_provider_supported,omitempty"`
 	LeadOwnershipSupported       bool      `json:"lead_ownership_supported,omitempty"`
-	SidebarLifecycleSupported    bool      `json:"sidebar_lifecycle_supported,omitempty"`
 	WorkerMCPOverridesGlobal     bool      `json:"worker_mcp_overrides_global,omitempty"`
 	TaskReopenSupported          bool      `json:"task_reopen_supported,omitempty"`
 	AssignmentWorkflowSupported  bool      `json:"assignment_workflow_supported,omitempty"`
 	ReviewCheckpointSupported    bool      `json:"review_checkpoint_supported,omitempty"`
-}
-
-// EnsureWorkspaceRequest registers an existing directory as a workspace.
-type EnsureWorkspaceRequest struct {
-	WorkspacePath string `json:"workspace_path"`
 }
 
 // ListProfilesRequest filters authorized profiles for a repo/task context.
@@ -159,7 +133,6 @@ type CreateTaskRequest struct {
 	WorktreeMode           WorktreeMode `json:"worktree_mode,omitempty" mcp:"Git worktree strategy for workers." enum:"auto,on,off"`
 	ReworkLimit            int          `json:"rework_limit,omitempty" mcp:"Maximum consecutive verification failures before escalating to lead (default 3)."`
 	ReuseTaskID            string       `json:"reuse_task_id,omitempty" mcp:"Upgrade an existing open or completed task in place. A failed or cancelled task returns a conflict. Defaults to SWARX_TASK_ID when forwarded."`
-	TabID                  string       `json:"tab_id,omitempty"`
 }
 
 // PolicyDefaultsResponse reports resolved default approval and merge settings
@@ -190,27 +163,6 @@ type ReopenTaskRequest struct {
 	Reason      string   `json:"reason,omitempty" mcp:"Optional reason for starting the new collaboration round."`
 }
 
-// SetTaskArchivedRequest changes conversation visibility. A value is required.
-type SetTaskArchivedRequest struct {
-	Archived *bool `json:"archived"`
-}
-
-// BindSessionRequest binds an external interactive CLI session to a task so
-// clients can surface and resume it generically.
-type BindSessionRequest struct {
-	Provider            string   `json:"provider"`
-	ExternalSessionID   string   `json:"external_session_id,omitempty"`
-	PTYSessionID        string   `json:"pty_session_id,omitempty"`
-	Cwd                 string   `json:"cwd,omitempty"`
-	ResumeArgv          []string `json:"resume_argv,omitempty"`
-	InferAGYPermissions bool     `json:"infer_agy_permissions,omitempty"`
-}
-
-// BindSessionResponse returns the persisted session binding for a task.
-type BindSessionResponse struct {
-	Binding SessionBinding `json:"binding"`
-}
-
 // WorkerRuntimeState captures per-worker live activity, board cursor, and
 // coordination wait/submission state inside TaskSnapshot.
 type WorkerRuntimeState struct {
@@ -231,7 +183,6 @@ type TaskSnapshot struct {
 	PendingAssignments []BoardPost           `json:"pending_assignments,omitempty"`
 	Task               Task                  `json:"task"`
 	Workspace          Workspace             `json:"workspace"`
-	SessionBinding     *SessionBinding       `json:"session_binding,omitempty"`
 	Workers            []Worker              `json:"workers"`
 	MemberCursors      []MemberCursor        `json:"member_cursors,omitempty"`
 	WorkerStates       []WorkerRuntimeState  `json:"worker_states,omitempty"`
@@ -243,9 +194,7 @@ type TaskSnapshot struct {
 
 // ListTasksResponse returns tasks matching a workspace/status filter.
 type ListTasksResponse struct {
-	Tasks           []Task           `json:"tasks"`
-	Workspaces      []Workspace      `json:"workspaces,omitempty"`       // Included on request for the unfiltered list.
-	SessionBindings []SessionBinding `json:"session_bindings,omitempty"` // Included on request for the unfiltered list.
+	Tasks []Task `json:"tasks"`
 }
 
 // CompleteTaskRequest marks a task completed after lead final review.
@@ -516,92 +465,4 @@ type BranchDiff struct {
 type DiffResponse struct {
 	TaskID string       `json:"task_id"`
 	Diffs  []BranchDiff `json:"diffs"`
-}
-
-// WorkspaceDiffResponse describes the working tree of a registered workspace.
-// IsGit is false when the directory is outside a Git working tree.
-type WorkspaceDiffResponse struct {
-	IsGit bool       `json:"is_git"`
-	Diff  BranchDiff `json:"diff"`
-}
-
-// CreatePTYRequest starts a daemon-hosted foreground CLI PTY session.
-type CreatePTYRequest struct {
-	ExpectedLeadOwner *string           `json:"expected_lead_owner,omitempty"` // Compare and transfer ownership before running a lead.
-	WorkspacePath     string            `json:"workspace_path"`
-	TaskID            string            `json:"task_id,omitempty"`
-	TabID             string            `json:"tab_id,omitempty"`
-	Command           string            `json:"command"`
-	Args              []string          `json:"args,omitempty"`
-	Argv              []string          `json:"argv,omitempty"` // Exact argument vector. Command may specify the executable path separately.
-	Cwd               string            `json:"cwd,omitempty"`
-	Env               map[string]string `json:"env,omitempty"`
-	Cols              int               `json:"cols,omitempty"`
-	Rows              int               `json:"rows,omitempty"`
-	AGYImportSourceID string            `json:"agy_import_source_id,omitempty"`
-}
-
-// CreatePTYResponse returns the newly created PTYSession.
-type CreatePTYResponse struct {
-	Session PTYSession `json:"session"`
-}
-
-// ListPTYResponse lists active and recent PTY sessions.
-type ListPTYResponse struct {
-	Sessions []PTYSession `json:"sessions"`
-}
-
-// ResizePTYRequest resizes a daemon-hosted PTY session.
-type ResizePTYRequest struct {
-	Cols  int `json:"cols"`
-	Rows  int `json:"rows"`
-	CellW int `json:"cell_w,omitempty"`
-	CellH int `json:"cell_h,omitempty"`
-}
-
-// ReportPTYActivityRequest reports CLI lifecycle hook activity for a hosted PTY.
-type ReportPTYActivityRequest struct {
-	State  AgentTabStatus `json:"state"`
-	Source string         `json:"source,omitempty"`
-}
-
-// CreateAgentTabRequest creates a new foreground Agent tab in a workspace.
-type CreateAgentTabRequest struct {
-	WorkspacePath     string   `json:"workspace_path"`
-	Title             string   `json:"title,omitempty"`
-	CustomTitle       string   `json:"custom_title,omitempty"`
-	Provider          string   `json:"provider"`
-	Cwd               string   `json:"cwd,omitempty"`
-	PTYSessionID      string   `json:"pty_session_id,omitempty"`
-	ExternalSessionID string   `json:"external_session_id,omitempty"`
-	ResumeArgv        []string `json:"resume_argv,omitempty"`
-	ActiveTaskID      string   `json:"active_task_id,omitempty"`
-	Pinned            bool     `json:"pinned,omitempty"`
-	KeepAfterLoss     bool     `json:"keep_after_loss,omitempty"` // Deprecated; recovery is automatic for all terminals.
-}
-
-// UpdateAgentTabRequest updates editable or binding metadata on an Agent tab.
-type UpdateAgentTabRequest struct {
-	Title         *string `json:"title,omitempty"`        // Legacy alias for setting a custom title.
-	CustomTitle   *string `json:"custom_title,omitempty"` // Empty returns the tab to automatic naming.
-	PTYSessionID  *string `json:"pty_session_id,omitempty"`
-	ActiveTaskID  *string `json:"active_task_id,omitempty"`
-	Pinned        *bool   `json:"pinned,omitempty"`
-	Archived      *bool   `json:"archived,omitempty"`
-	KeepAfterLoss *bool   `json:"keep_after_loss,omitempty"` // Deprecated; true can still retry recovery for older clients.
-}
-
-// BindTabSessionRequest records or rotates the CLI session bound to an Agent tab.
-// When ExternalSessionID changes (e.g. /new), ActiveTaskID is automatically cleared.
-type BindTabSessionRequest struct {
-	Provider          string   `json:"provider,omitempty"`
-	PTYSessionID      string   `json:"pty_session_id,omitempty"`
-	ExternalSessionID string   `json:"external_session_id,omitempty"`
-	Cwd               string   `json:"cwd,omitempty"`
-	ResumeArgv        []string `json:"resume_argv,omitempty"`
-}
-
-// ListAgentTabsResponse returns Agent tabs across workspaces.
-type ListAgentTabsResponse struct {
-	Tabs []AgentTab `json:"tabs"`
 }

@@ -23,8 +23,7 @@ func registerTaskTool[Args, Res any](s *Server, name, description string, handle
 }
 
 func registerToolImpl[Args any](s *Server, name, description string, withTask bool, handler func(context.Context, string, Args) (any, error)) {
-	managedAGY := s.cfg.ManagedSession != nil && s.cfg.ManagedSession.HasAGYContext
-	schema, nonblank := toolSchema(reflect.TypeFor[Args](), s.cfg.Mode, withTask, managedAGY)
+	schema, nonblank := toolSchema(reflect.TypeFor[Args](), s.cfg.Mode, withTask)
 	tool := Tool{Name: name, Description: description, InputSchema: schema}
 	call := func(ctx context.Context, raw json.RawMessage) (any, error) {
 		var task leadTaskArgs
@@ -38,10 +37,7 @@ func registerToolImpl[Args any](s *Server, name, description string, withTask bo
 			return nil, err
 		}
 		if withTask {
-			taskID, err := s.resolveMCPTaskID(ctx, task.TaskID)
-			if err != nil {
-				return nil, err
-			}
+			taskID := s.resolveMCPTaskID(task.TaskID)
 			if taskID == "" {
 				return nil, protocol.NewError(protocol.ErrInvalidArgument, "task_id is required")
 			}
@@ -62,18 +58,13 @@ func registerToolImpl[Args any](s *Server, name, description string, withTask bo
 // mcp is absent). JSON fields without an active tag can still be decoded for
 // aliases, older clients, or explicit permission checks. The required tag lists
 // fields in the schema; "nonblank" also validates text before tool-specific rules.
-func toolSchema(args reflect.Type, mode Mode, withTask, managed bool) (map[string]any, []textField) {
+func toolSchema(args reflect.Type, mode Mode, withTask bool) (map[string]any, []textField) {
 	properties := map[string]any{}
 	var required []string
 	var nonblank []textField
 	if withTask {
-		description := "Task ID."
-		if managed {
-			description = "Task ID. Omit to use the task for the current hosted Antigravity conversation."
-		} else {
-			required = append(required, "task_id")
-		}
-		properties["task_id"] = map[string]any{"type": "string", "description": description}
+		required = append(required, "task_id")
+		properties["task_id"] = map[string]any{"type": "string", "description": "Task ID."}
 	}
 	for _, field := range reflect.VisibleFields(args) {
 		var description string

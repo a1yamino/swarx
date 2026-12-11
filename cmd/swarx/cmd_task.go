@@ -16,20 +16,11 @@ import (
 	"github.com/a1yamino/swarx/internal/protocol"
 )
 
-func (a *invocation) resolveTaskIDFlag(ctx context.Context, taskID string) (string, error) {
+func (a *invocation) resolveTaskIDFlag(_ context.Context, taskID string) (string, error) {
 	if taskID = strings.TrimSpace(taskID); taskID != "" {
 		return taskID, nil
 	}
-	resolved, err := a.implicitTaskContext(ctx)
-	return resolved.ID, err
-}
-
-func (a *invocation) implicitTaskContext(ctx context.Context) (client.TaskContext, error) {
-	legacy := os.Getenv("SWARX_TASK_ID")
-	if managed := a.managedSessionCandidate(globalOpts{}); managed != nil {
-		return a.client().ResolveImplicitTask(client.WithManagedSession(ctx, *managed, os.Getenv(client.EnvSocketPath)), legacy)
-	}
-	return client.TaskContext{ID: strings.TrimSpace(legacy)}, nil
+	return strings.TrimSpace(os.Getenv("SWARX_TASK_ID")), nil
 }
 
 func explicitFlags(fs *flag.FlagSet) map[string]bool {
@@ -459,14 +450,7 @@ func (a *invocation) cmdStatus(ctx context.Context, args []string) int {
 		taskID = fs.Arg(0)
 	}
 	if taskID == "" && strings.TrimSpace(workspace) == "" && strings.TrimSpace(statusStr) == "" {
-		resolved, err := a.implicitTaskContext(ctx)
-		if err != nil {
-			return a.fail(err)
-		}
-		if resolved.HostedAGY && resolved.ID == "" {
-			return a.fail(protocol.NewError(protocol.ErrNotFound, "the current Antigravity conversation has no collaboration task"))
-		}
-		taskID = resolved.ID
+		taskID, _ = a.resolveTaskIDFlag(ctx, "")
 	}
 
 	cli := a.client()
@@ -845,7 +829,6 @@ func (a *invocation) cmdReopen(ctx context.Context, args []string) int {
 
 func foregroundSessionSource() string {
 	for _, pair := range [][2]string{
-		{"pty:", os.Getenv("SWARX_PTY_SESSION_ID")},
 		{"external:", os.Getenv("SWARX_LEAD_SOURCE")},
 		{"agy:", agysession.CurrentConversationID()},
 		{"codex:", os.Getenv("CODEX_THREAD_ID")},

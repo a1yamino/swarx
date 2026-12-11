@@ -1,10 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"flag"
 	"fmt"
@@ -12,13 +10,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 
 	"github.com/a1yamino/swarx/internal/mcp"
 	"github.com/a1yamino/swarx/internal/protocol"
-	"github.com/a1yamino/swarx/internal/sessionhook"
 )
 
 var swarxContextEnvKeys = map[string]bool{
@@ -43,154 +39,38 @@ func (a *invocation) cmdSetup(ctx context.Context, args []string) int {
 		return a.cmdSetupAgy(rest)
 	case "claude", "claude-code":
 		return a.cmdSetupClaude(rest)
-	case "tray":
-		return a.cmdSetupTray(rest)
 	default:
-		return a.failArg("unknown setup target %q (supported: codex, agy, claude, tray)", target)
+		return a.failArg("unknown setup target %q (supported: codex, agy, claude)", target)
 	}
 }
 
 func (a *App) printSetupUsage(w io.Writer) {
 	fmt.Fprint(w, `Usage:
-  swarx setup <codex|agy|claude|tray> [flags]
+  swarx setup <codex|agy|claude> [flags]
 
-Connect an external CLI or launch companion to Swarx on demand (idempotent, preserves existing user configs):
-  codex   Link Swarx skill (~/.agents/skills/swarx), register global Codex MCP server, and install SessionStart hook
-  agy     Link Swarx skill and track the active conversation inside hosted terminals
-  claude  Link Swarx skill (~/.claude/skills/swarx) and install Claude Code SessionStart hook
-  tray    Install or manage user LaunchAgent (~/Library/LaunchAgents/io.swarx.tray.plist) with --enable|--disable|--status
+Connect an external CLI to Swarx on demand (idempotent, preserves existing user configs):
+  codex   Link Swarx skill (~/.agents/skills/swarx) and register global Codex MCP server
+  agy     Link Swarx skill (~/.gemini/config/skills/swarx)
+  claude  Link Swarx skill (~/.claude/skills/swarx)
 
 Flags:
   --skill-dir <path>   Override the Swarx skill source directory (default: packaged skill, repo ./skills/swarx, then ~/.local/share/swarx/skills/swarx)
-  --no-hook            Skip installing the SessionStart hook (codex/claude)
-  --no-skill           Skip linking the Swarx skill (claude)
-  --enable|--disable|--status   Manage menu bar tray LaunchAgent (tray)
+  --binary <path>      Override swarx binary path registered in Codex MCP (codex)
 `)
 }
 
-const trayLaunchAgentLabel = "io.swarx.tray"
-
-func (a *invocation) cmdSetupTray(args []string) int {
-	var (
-		enable   bool
-		disable  bool
-		plistDir string
-		guiBin   string
-	)
-	fs := a.newFlagSet("setup tray")
-	fs.BoolVar(&enable, "enable", false, "Install and enable the user-level LaunchAgent for swarx tray")
-	fs.BoolVar(&disable, "disable", false, "Remove the user-level LaunchAgent for swarx tray")
-	fs.Bool("status", false, "Inspect LaunchAgent installation status")
-	fs.StringVar(&plistDir, "plist-dir", "", "Override LaunchAgents directory (defaults to ~/Library/LaunchAgents)")
-	fs.StringVar(&guiBin, "gui-bin", "", "Override swarx-gui executable path written into the LaunchAgent plist")
-	if code, ok := a.parseFlags(fs, args); !ok {
-		return code
+// executableResourceDir returns the directory containing the swarx binary after
+// following PATH symlinks (used to locate packaged skills/swarx).
+func executableResourceDir() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
 	}
-	if enable && disable {
-		return a.failArg("--enable and --disable cannot be used together")
+	exe, err = filepath.EvalSymlinks(exe)
+	if err != nil {
+		return ""
 	}
-
-	dir := firstNonEmpty(plistDir, os.Getenv("SWARX_LAUNCH_AGENTS_DIR"))
-	customDir := dir != ""
-	if !customDir {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return a.fail(err)
-		}
-		dir = filepath.Join(home, "Library", "LaunchAgents")
-	}
-	plistPath := filepath.Join(dir, trayLaunchAgentLabel+".plist")
-	launchctl := func(subcmds ...string) {
-		if runtime.GOOS != "darwin" || customDir {
-			return
-		}
-		domain := fmt.Sprintf("gui/%d", os.Getuid())
-		for _, sub := range subcmds {
-			_ = exec.Command("launchctl", sub, domain, plistPath).Run()
-		}
-	}
-	payload := map[string]any{"target": "tray", "plist_path": plistPath}
-
-	if enable {
-		targetBin := strings.TrimSpace(guiBin)
-		if targetBin == "" {
-			exe, _ := os.Executable()
-			targetBin = resolveTrayBinaryForPlist(runtime.GOOS, exe, a.LookPath)
-		}
-		if targetBin == "" {
-			return a.fail(protocol.NewError(protocol.ErrNotFound, "could not locate swarx-gui binary or /Applications/Swarx.app"))
-		}
-		var escaped bytes.Buffer
-		_ = xml.EscapeText(&escaped, []byte(targetBin))
-		plistBody := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>Label</key>
-	<string>%s</string>
-	<key>ProgramArguments</key>
-	<array>
-		<string>%s</string>
-		<string>--tray</string>
-	</array>
-	<key>RunAtLoad</key>
-	<true/>
-	<key>KeepAlive</key>
-	<false/>
-</dict>
-</plist>
-`, trayLaunchAgentLabel, escaped.String())
-		if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
-			return a.fail(err)
-		}
-		if err := os.WriteFile(plistPath, []byte(plistBody), 0o644); err != nil {
-			return a.fail(err)
-		}
-		launchctl("bootout", "bootstrap")
-		payload["enabled"], payload["gui_bin"] = true, targetBin
-		return a.succeed(payload, func(w io.Writer) {
-			fmt.Fprintf(w, "Enabled Swarx tray LaunchAgent: %s (%s --tray)\n", plistPath, targetBin)
-		})
-	}
-
-	if disable {
-		launchctl("bootout")
-		existed := false
-		if err := os.Remove(plistPath); err == nil {
-			existed = true
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return a.fail(err)
-		}
-		payload["enabled"], payload["removed"] = false, existed
-		return a.succeed(payload, func(w io.Writer) {
-			if existed {
-				fmt.Fprintf(w, "Disabled Swarx tray LaunchAgent: removed %s\n", plistPath)
-			} else {
-				fmt.Fprintf(w, "Swarx tray LaunchAgent already disabled (%s not present)\n", plistPath)
-			}
-		})
-	}
-
-	_, err := os.Stat(plistPath)
-	enabled := err == nil
-	payload["enabled"] = enabled
-	return a.succeed(payload, func(w io.Writer) {
-		fmt.Fprintf(w, "Swarx tray LaunchAgent is %s (%s)\n", labelIf(enabled, "enabled", "disabled"), plistPath)
-	})
-}
-
-func resolveTrayBinaryForPlist(goos, exePath string, lookPath func(string) (string, error)) string {
-	if goos == "darwin" {
-		if tray := packagedTrayExecutable(exePath, os.Stat); tray != "" {
-			return tray
-		}
-	}
-	appBin := filepath.Join(macOSAppBundlePath, "Contents", "MacOS", "swarx-gui")
-	if fileExists(appBin) {
-		return appBin
-	}
-	found, _ := findGUIBinary(goos, exePath, os.Stat, lookPath)
-	return found
+	return filepath.Dir(exe)
 }
 
 func (a *App) resolveSkillSourceDir(explicit string) (string, error) {
@@ -199,7 +79,7 @@ func (a *App) resolveSkillSourceDir(explicit string) (string, error) {
 	if explicit != "" {
 		candidates = append(candidates, explicit)
 	} else {
-		if dir, _ := executableResourceDir(); dir != "" {
+		if dir := executableResourceDir(); dir != "" {
 			candidates = append(candidates, filepath.Join(dir, "skills", "swarx"))
 		}
 		if wd, err := a.Getwd(); err == nil && wd != "" {
@@ -288,93 +168,46 @@ func (a *invocation) cmdSetupAgy(args []string) int {
 	if err != nil {
 		return a.fail(err)
 	}
-	hook, err := sessionhook.InstallAGYContext(sessionhook.Options{})
-	if err != nil {
-		return a.fail(err)
-	}
 	return a.succeed(map[string]any{
-		"session_context": hook,
-		"target":          "agy",
-		"skill_link":      linkPath,
-		"action":          action,
+		"target":     "agy",
+		"skill_link": linkPath,
+		"action":     action,
 	}, func(w io.Writer) {
-		fmt.Fprintf(w, "Antigravity CLI session tracking %s: %s\n", hook.Action, hook.ConfigPath)
 		fmt.Fprintf(w, "Antigravity CLI skill %s: %s\n", action, linkPath)
 	})
 }
 
 func (a *invocation) cmdSetupClaude(args []string) int {
-	var (
-		skillDirFlag string
-		noHook       bool
-		noSkill      bool
-		binaryPath   string
-	)
+	var skillDirFlag string
 	fs := a.newFlagSet("setup claude")
 	fs.StringVar(&skillDirFlag, "skill-dir", "", "Override Swarx skill source directory")
-	fs.BoolVar(&noHook, "no-hook", false, "Skip installing the SessionStart hook")
-	fs.BoolVar(&noSkill, "no-skill", false, "Skip linking the Swarx skill into ~/.claude/skills/swarx")
-	fs.StringVar(&binaryPath, "binary", "", "Override swarx binary path written into hook config")
 	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
 	}
-	if noHook && noSkill {
-		return a.succeed(map[string]any{"target": "claude", "hook": "skipped", "skill_action": "skipped"}, func(w io.Writer) {
-			fmt.Fprintln(w, "Claude Code setup skipped (--no-hook --no-skill).")
-		})
+	skillDir, skillLink, err := a.prepareSkillLink(skillDirFlag, ".claude", "skills", "swarx")
+	if err != nil {
+		return a.fail(err)
 	}
-
-	var skillDir, skillLink string
-	var err error
-	if !noSkill {
-		if skillDir, skillLink, err = a.prepareSkillLink(skillDirFlag, ".claude", "skills", "swarx"); err != nil {
-			return a.fail(err)
-		}
+	skillAction, err := ensureSkillSymlink(skillLink, skillDir)
+	if err != nil {
+		return a.fail(err)
 	}
-
-	var results []sessionhook.Result
-	if !noHook {
-		results, err = sessionhook.Install(sessionhook.Options{BinaryPath: binaryPath, LookPath: a.LookPath}, "claude")
-		if err != nil {
-			return a.fail(err)
-		}
-	}
-
-	skillAction := "skipped"
-	if !noSkill {
-		if skillAction, err = ensureSkillSymlink(skillLink, skillDir); err != nil {
-			return a.fail(err)
-		}
-	}
-
-	payload := map[string]any{"target": "claude", "skill_action": skillAction}
-	if skillLink != "" {
-		payload["skill_link"] = skillLink
-	}
-	if !noHook {
-		payload["hooks"] = results
-	} else {
-		payload["hook"] = "skipped"
-	}
-	return a.succeed(payload, func(w io.Writer) {
-		if skillLink != "" {
-			fmt.Fprintf(w, "Claude Code skill %s: %s\n", skillAction, skillLink)
-		}
-		for _, r := range results {
-			fmt.Fprintf(w, "Claude Code SessionStart hook %s: %s\n", r.Action, r.ConfigPath)
-		}
+	return a.succeed(map[string]any{
+		"target":       "claude",
+		"skill_link":   skillLink,
+		"skill_action": skillAction,
+	}, func(w io.Writer) {
+		fmt.Fprintf(w, "Claude Code skill %s: %s\n", skillAction, skillLink)
 	})
 }
 
 func (a *invocation) cmdSetupCodex(ctx context.Context, args []string) int {
 	var (
 		skillDirFlag string
-		noHook       bool
 		binaryPath   string
 	)
 	fs := a.newFlagSet("setup codex")
 	fs.StringVar(&skillDirFlag, "skill-dir", "", "Override Swarx skill source directory")
-	fs.BoolVar(&noHook, "no-hook", false, "Skip installing the SessionStart hook")
 	fs.StringVar(&binaryPath, "binary", "", "Override swarx binary path")
 	if code, ok := a.parseFlags(fs, args); !ok {
 		return code
@@ -454,29 +287,13 @@ func (a *invocation) cmdSetupCodex(ctx context.Context, args []string) int {
 		return a.fail(err)
 	}
 
-	var hookResults []sessionhook.Result
-	if !noHook {
-		hookResults, err = sessionhook.Install(sessionhook.Options{
-			BinaryPath: exePath,
-			LookPath:   a.LookPath,
-		}, "codex")
-		if err != nil {
-			return a.fail(err)
-		}
-	}
-
 	return a.succeed(map[string]any{
 		"target":       "codex",
 		"mcp_action":   mcpAction,
 		"skill_link":   skillLink,
 		"skill_action": skillAction,
-		"hooks":        hookResults,
 	}, func(w io.Writer) {
-		fmt.Fprintf(w, "Codex setup complete (mcp=%s, skill=%s", mcpAction, skillAction)
-		if len(hookResults) > 0 {
-			fmt.Fprintf(w, ", hook=%s", hookResults[0].Action)
-		}
-		fmt.Fprintln(w, ").")
+		fmt.Fprintf(w, "Codex setup complete (mcp=%s, skill=%s).\n", mcpAction, skillAction)
 	})
 }
 

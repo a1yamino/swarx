@@ -270,7 +270,7 @@ func (t WaitEventType) Valid() bool {
 // user, rather than being a periodic timeout heartbeat.
 func (t WaitEventType) NeedsLead() bool { return t.Valid() && t != EventHeartbeat }
 
-// StreamEventType classifies real-time daemon SSE events pushed to CLI/GUI.
+// StreamEventType classifies real-time daemon SSE events pushed to clients.
 type StreamEventType string
 
 const (
@@ -281,56 +281,7 @@ const (
 	StreamBoardPosted       StreamEventType = "board_posted"
 	StreamPermissionUpdated StreamEventType = "permission_updated"
 	StreamWaitEvent         StreamEventType = "wait_event"
-	StreamPTYUpdated        StreamEventType = "pty_updated"
-	StreamPTYActivity       StreamEventType = "pty_activity"
-	StreamTabUpdated        StreamEventType = "tab_updated"
-	StreamTabDeleted        StreamEventType = "tab_deleted"
 	StreamKeepalive         StreamEventType = "keepalive"
-)
-
-// AgentTabStatus represents the 4-state indicator light model for an Agent tab.
-type AgentTabStatus string
-
-const (
-	AgentTabIdle    AgentTabStatus = "idle"
-	AgentTabWorking AgentTabStatus = "working"
-	AgentTabWaiting AgentTabStatus = "waiting"
-	AgentTabError   AgentTabStatus = "error"
-)
-
-func (s AgentTabStatus) Valid() bool {
-	switch s {
-	case AgentTabIdle, AgentTabWorking, AgentTabWaiting, AgentTabError:
-		return true
-	}
-	return false
-}
-
-// PTYStatus represents the lifecycle state of a daemon-hosted foreground PTY.
-type PTYStatus string
-
-const (
-	PTYRunning PTYStatus = "running"
-	PTYExited  PTYStatus = "exited"
-	PTYLost    PTYStatus = "lost"
-)
-
-func (s PTYStatus) Valid() bool { return s == PTYRunning || s == PTYExited || s == PTYLost }
-
-// PTYFrameType identifies a frame exchanged over a PTY attach/mirror stream.
-type PTYFrameType string
-
-const (
-	PTYFrameInput       PTYFrameType = "input"
-	PTYFrameOutput      PTYFrameType = "output"
-	PTYFrameResize      PTYFrameType = "resize"
-	PTYFrameClear       PTYFrameType = "clear"
-	PTYFrameSnapshot    PTYFrameType = "snapshot"
-	PTYFrameMirrorFrame PTYFrameType = "mirror_frame"
-	PTYFrameExited      PTYFrameType = "exited"
-	PTYFrameError       PTYFrameType = "error"
-	PTYFramePing        PTYFrameType = "ping"
-	PTYFramePong        PTYFrameType = "pong"
 )
 
 // VerifyResult is the outcome of a verification or review.

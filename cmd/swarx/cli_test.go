@@ -1,17 +1,14 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -29,15 +26,7 @@ type cliMockDaemon struct {
 func startCLIMockDaemon(t *testing.T, handler func(w http.ResponseWriter, r *http.Request, body []byte)) *cliMockDaemon {
 	t.Helper()
 	md := &cliMockDaemon{sock: filepath.Join(testutil.ShortTempDir(t, "osw-cmd-*"), "d.sock")}
-	record := md.Wrap(handler)
-	testutil.StartUnixHTTPGracefully(t, md.sock, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/attach") {
-			// Do not read body before hijack for PTY upgrade requests.
-			handler(w, r, nil)
-			return
-		}
-		record(w, r)
-	}))
+	testutil.StartUnixHTTPGracefully(t, md.sock, md.Wrap(handler))
 	return md
 }
 
@@ -115,15 +104,6 @@ func runAppErr(t *testing.T, sock string, wantCode protocol.ErrorCode, args ...s
 		t.Fatalf("expected %s for %v, got %+v", wantCode, args, env)
 	}
 	return env
-}
-
-func fakeStat(entries map[string]os.FileInfo) func(string) (os.FileInfo, error) {
-	return func(p string) (os.FileInfo, error) {
-		if info, ok := entries[p]; ok {
-			return info, nil
-		}
-		return nil, os.ErrNotExist
-	}
 }
 
 func TestDaemonRunnerHookAndMissingRunner(t *testing.T) {
@@ -351,115 +331,6 @@ func TestMCPSubcommandModesAndWorkerIsolation(t *testing.T) {
 	}
 }
 
-func TestAttachSubcommandStreamAndDetach(t *testing.T) {
-	var serverSawInput bytes.Buffer
-	var serverMu sync.Mutex
-
-	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
-		switch r.URL.Path {
-		case protocol.PathPTYSessions:
-			testutil.WriteJSON(w, http.StatusOK, protocol.ListPTYResponse{
-				Sessions: []protocol.PTYSession{{ID: "pty-9", TaskID: "t-1", Status: protocol.PTYRunning}},
-			})
-		case "/v1/pty/sessions/pty-9/attach":
-			hj := w.(http.Hijacker)
-			conn, rw, err := hj.Hijack()
-			if err != nil {
-				return
-			}
-			defer conn.Close()
-			_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: swarx-pty\r\n\r\n")
-			_ = rw.Flush()
-
-			enc := json.NewEncoder(conn)
-			dec := json.NewDecoder(bufio.NewReader(rw))
-
-			_ = enc.Encode(protocol.PTYFrame{Type: protocol.PTYFrameOutput, Data: []byte("welcome>")})
-			_ = enc.Encode(protocol.PTYFrame{Type: protocol.PTYFrameClear})
-
-			for {
-				var f protocol.PTYFrame
-				if err := dec.Decode(&f); err != nil {
-					return
-				}
-				if f.Type == protocol.PTYFrameInput {
-					serverMu.Lock()
-					serverSawInput.Write(f.Data)
-					serverMu.Unlock()
-					_ = enc.Encode(protocol.PTYFrame{Type: protocol.PTYFrameOutput, Data: f.Data})
-				}
-			}
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	})
-
-	// Send "hello" followed by Ctrl-] (0x1d) detach byte over stdin pipe.
-	inR, inW := io.Pipe()
-	app, stdout, stderr := newTestApp(md.sock, inR)
-
-	done := make(chan int, 1)
-	go func() {
-		done <- app.Run(context.Background(), []string{"attach", "--task", "t-1"})
-	}()
-
-	_, _ = inW.Write([]byte("hello"))
-	time.Sleep(40 * time.Millisecond)
-	_, _ = inW.Write([]byte{0x1d}) // Ctrl-] detach
-	_ = inW.Close()
-
-	select {
-	case code := <-done:
-		if code != 0 {
-			t.Fatalf("attach exited %d (stderr=%s)", code, stderr.String())
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("attach did not detach cleanly on Ctrl-]")
-	}
-
-	out := stdout.String()
-	if !strings.Contains(out, "welcome>") || !strings.Contains(out, "\x1b[2J\x1b[H") {
-		t.Fatalf("unexpected attach output: %q", out)
-	}
-	serverMu.Lock()
-	gotIn := serverSawInput.String()
-	serverMu.Unlock()
-	if gotIn != "hello" {
-		t.Fatalf("expected server to receive 'hello' before detach byte, got %q", gotIn)
-	}
-}
-
-func TestAttachSubcommandPropagatesRemoteExitCode(t *testing.T) {
-	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
-		if r.URL.Path != "/v1/pty/sessions/pty-exit/attach" {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		hj := w.(http.Hijacker)
-		conn, rw, err := hj.Hijack()
-		if err != nil {
-			return
-		}
-		defer conn.Close()
-		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: swarx-pty\r\n\r\n")
-		_ = rw.Flush()
-
-		enc := json.NewEncoder(conn)
-		_ = enc.Encode(protocol.PTYFrame{Type: protocol.PTYFrameOutput, Data: []byte("bye\n")})
-		exitCode := 42
-		_ = enc.Encode(protocol.PTYFrame{Type: protocol.PTYFrameExited, ExitCode: &exitCode})
-	})
-
-	app, stdout, _ := newTestApp(md.sock, strings.NewReader(""))
-	code := app.Run(context.Background(), []string{"attach", "--session", "pty-exit"})
-	if code != 42 {
-		t.Fatalf("expected remote exit code 42, got %d", code)
-	}
-	if stdout.String() != "bye\n" {
-		t.Fatalf("expected 'bye\\n' on stdout, got %q", stdout.String())
-	}
-}
-
 func TestNativeDriverInDoctorAndProfiles(t *testing.T) {
 	md := startCLIMockDaemon(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
 		switch r.URL.Path {
@@ -609,47 +480,6 @@ func TestSwarxTaskIDEnvFallbackInCLI(t *testing.T) {
 	runJSON("--json", "complete", "--summary", "done")
 	if len(seenPaths) != 7 {
 		t.Fatalf("unexpected CLI paths hit: %+v", seenPaths)
-	}
-}
-
-func TestResolveGUILaunchCommand(t *testing.T) {
-	tmp := t.TempDir()
-	appDir := filepath.Join(tmp, "Swarx.app")
-	testutil.NoError(t, os.MkdirAll(appDir, 0o755))
-	appInfo, err := os.Stat(appDir)
-	testutil.NoError(t, err)
-	binFile := filepath.Join(tmp, "swarx-gui")
-	testutil.NoError(t, os.WriteFile(binFile, []byte("#!/bin/sh\n"), 0o755))
-	binInfo, err := os.Stat(binFile)
-	testutil.NoError(t, err)
-
-	for _, tc := range []struct {
-		name, goos, exe, sock, task string
-		stat                        func(string) (os.FileInfo, error)
-		lookPath                    func(string) (string, error)
-		wantCmd, wantArgs           string
-		wantErr                     bool
-	}{
-		{"darwin app", "darwin", "/usr/local/bin/swarx", "/tmp/swarxd.sock", "task_42", fakeStat(map[string]os.FileInfo{macOSAppBundlePath: appInfo}), nil, "open", "-a|" + macOSAppBundlePath + "|--args|--socket|/tmp/swarxd.sock|--task|task_42", false},
-		{"sibling", "darwin", filepath.Join(tmp, "swarx"), "", "task_sibling", fakeStat(map[string]os.FileInfo{binFile: binInfo}), nil, binFile, "--task|task_sibling", false},
-		{"lookpath", "linux", "/nonexistent/swarx", "/tmp/s.sock", "", fakeStat(nil), func(n string) (string, error) {
-			if n == "swarx-gui" {
-				return "/opt/bin/swarx-gui", nil
-			}
-			return "", os.ErrNotExist
-		}, "/opt/bin/swarx-gui", "--socket|/tmp/s.sock", false},
-		{"missing", "linux", "/nonexistent/swarx", "", "", fakeStat(nil), func(string) (string, error) { return "", os.ErrNotExist }, "", "", true},
-	} {
-		cmd, args, err := resolveGUILaunchCommand(tc.goos, tc.exe, tc.sock, tc.task, false, tc.stat, tc.lookPath)
-		if tc.wantErr {
-			if err == nil {
-				t.Fatalf("%s: expected error", tc.name)
-			}
-			continue
-		}
-		if err != nil || cmd != tc.wantCmd || strings.Join(args, "|") != tc.wantArgs {
-			t.Fatalf("%s: got cmd=%q args=%v err=%v", tc.name, cmd, args, err)
-		}
 	}
 }
 
@@ -806,66 +636,6 @@ func TestPolicyShowSubcommand(t *testing.T) {
 	}
 	if out := runAppOK(t, md.sock, "policy", "show"); !strings.Contains(out, "lead_delegated (source=repo)") || !strings.Contains(out, "true (source=global)") {
 		t.Fatalf("unexpected policy show human output:\n%s", out)
-	}
-}
-
-func TestTrayLaunchCommandAndSetupTrayPlist(t *testing.T) {
-	tmp := t.TempDir()
-	guiBin := filepath.Join(tmp, "swarx-gui")
-	testutil.NoError(t, os.WriteFile(guiBin, []byte("#!/bin/sh\nexit 0\n"), 0o755))
-	guiInfo, err := os.Stat(guiBin)
-	testutil.NoError(t, err)
-	cmd, args, err := resolveGUILaunchCommand("darwin", filepath.Join(tmp, "swarx"), "/tmp/tray.sock", "", true, fakeStat(map[string]os.FileInfo{guiBin: guiInfo}), nil)
-	testutil.NoError(t, err, "resolveGUILaunchCommand tray")
-	if cmd != guiBin || strings.Join(args, "|") != "--tray|--socket|/tmp/tray.sock" {
-		t.Fatalf("unexpected tray launch args: cmd=%q args=%v", cmd, args)
-	}
-
-	appBundle := filepath.Join(tmp, "Swarx.app")
-	bundledCLI := filepath.Join(appBundle, "Contents", "MacOS", "swarx")
-	trayBin := filepath.Join(appBundle, "Contents", "Helpers", "Swarx Tray.app", "Contents", "MacOS", "swarx-gui")
-	testutil.NoError(t, os.MkdirAll(filepath.Dir(trayBin), 0o755))
-	testutil.NoError(t, os.WriteFile(trayBin, []byte("#!/bin/sh\nexit 0\n"), 0o755))
-	cmd, args, err = resolveGUILaunchCommand("darwin", bundledCLI, "/tmp/tray.sock", "", true, os.Stat, nil)
-	if err != nil || cmd != trayBin || strings.Join(args, "|") != "--tray|--socket|/tmp/tray.sock" {
-		t.Fatalf("unexpected bundled tray launch: cmd=%q args=%v err=%v", cmd, args, err)
-	}
-	if got := resolveTrayBinaryForPlist("darwin", bundledCLI, nil); got != trayBin {
-		t.Fatalf("resolved LaunchAgent executable = %q, want %q", got, trayBin)
-	}
-	appInfo, err := os.Stat(appBundle)
-	testutil.NoError(t, err)
-	cmd, args, err = resolveGUILaunchCommand("darwin", bundledCLI, "/tmp/tray.sock", "", true, fakeStat(map[string]os.FileInfo{macOSAppBundlePath: appInfo}), nil)
-	if err != nil || cmd != "open" || strings.Join(args, "|") != "-a|"+macOSAppBundlePath+"|--hide|--args|--tray|--socket|/tmp/tray.sock" {
-		t.Fatalf("unexpected legacy tray launch: cmd=%q args=%v err=%v", cmd, args, err)
-	}
-
-	plistDir := filepath.Join(tmp, "LaunchAgents")
-	runAppJSON[any](t, "", "--json", "setup", "tray", "--enable", "--plist-dir", plistDir, "--gui-bin", guiBin)
-	plistPath := filepath.Join(plistDir, "io.swarx.tray.plist")
-	rawPlist, err := os.ReadFile(plistPath)
-	testutil.NoError(t, err, "read generated plist")
-	if !strings.Contains(string(rawPlist), guiBin) || !strings.Contains(string(rawPlist), "<string>--tray</string>") || !strings.Contains(string(rawPlist), "<key>RunAtLoad</key>") {
-		t.Fatalf("unexpected LaunchAgent plist:\n%s", string(rawPlist))
-	}
-
-	app2, out2, err2 := newTestApp("", nil)
-	if code := app2.Run(context.Background(), []string{"--json", "setup", "tray", "--status", "--plist-dir", plistDir}); code != 0 {
-		t.Fatalf("setup tray --status failed: code=%d stderr=%s", code, err2.String())
-	}
-	if !strings.Contains(out2.String(), `"enabled":true`) {
-		t.Fatalf("expected enabled=true in status output: %s", out2.String())
-	}
-
-	app3, out3, err3 := newTestApp("", nil)
-	if code := app3.Run(context.Background(), []string{"--json", "setup", "tray", "--disable", "--plist-dir", plistDir}); code != 0 {
-		t.Fatalf("setup tray --disable failed: code=%d stderr=%s", code, err3.String())
-	}
-	if !strings.Contains(out3.String(), `"enabled":false`) {
-		t.Fatalf("expected enabled=false after disable: %s", out3.String())
-	}
-	if _, statErr := os.Stat(plistPath); !os.IsNotExist(statErr) {
-		t.Fatalf("expected plist removed after disable, stat err=%v", statErr)
 	}
 }
 

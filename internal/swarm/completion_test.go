@@ -172,6 +172,9 @@ func TestReopenCompletedTaskIsolatesRoundsAndSameNameMembersAcrossRestart(t *tes
 	f1 := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{Name: "fixer", Role: protocol.RoleFixer, ProfileID: "self", Brief: "round 1 fix", Verifier: "verifier"})
 	v1 := mustSpawnWorker(t, ctx, coord, taskID, protocol.SpawnWorkerRequest{Name: "verifier", Role: protocol.RoleVerifier, ProfileID: "self", Brief: "round 1 verify"})
 	waitWorkersStatus(t, ctx, coord, protocol.WorkerIdle, f1.Worker.ID, v1.Worker.ID)
+	for len(woke) > 0 {
+		<-woke
+	}
 
 	sub1 := mustSubmitVerify(t, ctx, coord, taskID, protocol.SubmitVerifyRequest{WorkerID: f1.Worker.ID, Summary: "round 1 submit"})
 	// Wait for the async @verifier wake triggered by SubmitVerify (with Verifier:"verifier")

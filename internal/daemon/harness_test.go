@@ -131,10 +131,6 @@ func (h *testHarness) client(opts client.Options) *client.Client {
 	return cli
 }
 
-func (h *testHarness) userClient() *client.Client {
-	return h.client(client.Options{InteractiveUser: true})
-}
-
 func (h *testHarness) leadClient(source string) *client.Client {
 	return h.client(client.Options{LeadSource: source})
 }
